@@ -1188,18 +1188,27 @@ fn acquire_change(
     let selection = git_selection_param(params)?;
     // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
     // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8).
-    if selection == GitSelection::WorkingTree {
-        refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
+    // (lane C2.9: the homes that look learned guard the nested look's spellings)
+    let known = if selection == GitSelection::WorkingTree {
+        let known = refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
         crate::deadline::check()?;
-    }
+        Some(known)
+    } else {
+        None
+    };
     // Every Git command of the acquisition runs with the Git directory and the top level the
     // check approved, and finds nothing again from the path asked for (lane C2 of 0.11.2, C2.2):
     // the top level is the checked one, under a root. Before the diff, the directories on the way
     // to every path it compares are looked at (lane C2.10 of 0.11.2, KI-297).
     let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
-    let acquisition = deep_diff_forge_patch::acquire_within(&dirs, &selection, &options, &within)
-        .map_err(|e| acquire_error(e, wording))?
-        .map_err(|why| inside_refusal(&sent, why))?;
+    let acquisition = match &known {
+        Some(known) => {
+            deep_diff_forge_patch::acquire_within_known(&dirs, &selection, &options, &within, known)
+        }
+        None => deep_diff_forge_patch::acquire_within(&dirs, &selection, &options, &within),
+    }
+    .map_err(|e| acquire_error(e, wording))?
+    .map_err(|why| inside_refusal(&sent, why))?;
     drop(looked);
     crate::deadline::check()?;
     let top = dirs.top;
@@ -1348,16 +1357,16 @@ fn refuse_foreign_submodules(
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
     (sent, wording): (&str, Wording),
-) -> Result<(), RpcError> {
+) -> Result<deep_diff_forge_patch::KnownHomes, RpcError> {
     let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
-    match deep_diff_forge_patch::look_at_submodules(dirs, options, &within)
+    match deep_diff_forge_patch::look_at_submodules_known(dirs, options, &within)
         .map_err(|e| acquire_error(e, wording))?
     {
-        Ok(()) => Ok(()),
-        Err(deep_diff_forge_patch::Indirection::NameTooLong) => Err(inside_refusal(
-            sent,
-            deep_diff_forge_patch::Indirection::NameTooLong,
-        )),
+        Ok(known) => Ok(known),
+        Err(
+            why @ (deep_diff_forge_patch::Indirection::NameTooLong
+            | deep_diff_forge_patch::Indirection::HookLinkSpelling),
+        ) => Err(inside_refusal(sent, why)),
         Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
     }
 }
@@ -1398,6 +1407,10 @@ fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcErr
         ),
         Indirection::UntrackedUnlooked => format!(
             "repo {sent}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause"
+        ),
+        // (lane C2.9 of 0.11.3, KI-033: Vesper's sentence, answer 1 §2, verbatim)
+        Indirection::HookLinkSpelling => format!(
+            "repo {sent}: a Git or common directory is named through a symbolic link tolerated only as a hook entry, so this server refuses the repository."
         ),
         Indirection::UntrackedPipe => format!(
             "repo {sent}: an untracked entry is a FIFO or a symbolic link to one, which Git would read through instead of reviewing the link as a link, so this server refuses the read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a link)"

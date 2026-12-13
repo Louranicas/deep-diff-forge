@@ -38,9 +38,10 @@ mod json;
 pub use decode::{DecodedPatch, decode};
 pub use git_acquire::{
     FileIdentity, GitAcquireOptions, GitAcquisition, GitEnvironment, GitSelection, INDEX_KEPT_MOST,
-    INDEX_RECORD_MOST, Indirection, LOOK_DEPTH, LOOK_ENTRIES, Looked, NESTED_DIRS, RepositoryDirs,
-    acquire as acquire_git, acquire_checked, acquire_within, diff_files, git_version,
-    inherited_config_refusal, look_at_submodules, look_inside, repository_dirs,
+    INDEX_RECORD_MOST, Indirection, KnownHomes, LOOK_DEPTH, LOOK_ENTRIES, Looked, NESTED_DIRS,
+    RepositoryDirs, acquire as acquire_git, acquire_checked, acquire_within, acquire_within_known,
+    diff_files, git_version, inherited_config_refusal, look_at_submodules,
+    look_at_submodules_known, look_inside, repository_dirs,
 };
 pub use git_raw::{
     GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath, StructuredDiff,

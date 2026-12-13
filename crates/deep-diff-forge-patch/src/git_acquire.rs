@@ -1862,6 +1862,13 @@ pub enum Indirection {
     /// listing past this server's bounds ([`INDEX_RECORD_MOST`], [`INDEX_KEPT_MOST`]), or a `git
     /// check-ignore` that failed ([`acquire_within`], KI-309).
     NestedUnlooked,
+    /// A Git or common directory is named, by the repository's own spelling (the top level's
+    /// `.git` file or `commondir`, a submodule's `.git` (a file's `gitdir:`, or a link) or
+    /// `commondir`, an untracked nested repository's `.git` or `commondir`), through a symbolic
+    /// link the look tolerates only as a hook entry: `<D>/hooks` itself, or one directly inside a
+    /// real `<D>/hooks`, `D` a Git or common directory of the read (lane C2.9 of 0.11.3,
+    /// KI-033; Vesper's answers 0 item 3 and 1 §2, §4, §6).
+    HookLinkSpelling,
 }
 
 /// The most entries [`look_inside`] looks at; a repository with more is refused. 1,000,000 since
@@ -1933,6 +1940,12 @@ fn look_within(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(Indirection::Unlooked),
     }
+    // (lane C2.9, KI-033: the two homes of this read, each with the identity of its `hooks`
+    // entry, taken before the walk; both even where one root is walked. Then the top level's own
+    // spellings of them, before anything in them is used: a spelling through a link the walk
+    // tolerates only as a hook entry refuses)
+    let homes = homes_of(&[&dirs.git_dir, &dirs.common_dir], &[]).ok_or(Indirection::Unlooked)?;
+    top_spellings(dirs, &homes).map_err(Spelled::refusal)?;
     let looked: Vec<&Path> = if dirs.git_dir.starts_with(&dirs.common_dir) {
         vec![&dirs.common_dir]
     } else if dirs.common_dir.starts_with(&dirs.git_dir) {
@@ -1961,9 +1974,6 @@ fn look_within(
     if named() != Some(git_dir_id) {
         return Err(Indirection::Unlooked);
     }
-    // (lane C2.9, KI-033: the two homes of this read, each with the identity of its `hooks`
-    // entry, taken before the walk; both even where one root is walked)
-    let homes = homes_of(&[&dirs.git_dir, &dirs.common_dir], &[]).ok_or(Indirection::Unlooked)?;
     let mut look = Look {
         left: entries,
         deepest: depth,
@@ -2288,6 +2298,18 @@ impl Look {
 /// time limit, not by a count.
 /// A look followed by a use, as [`look_inside`] (`SECURITY.md`, L3b).
 ///
+/// Lane C2.9 of 0.11.3 (KI-033; Vesper's answer 1 §6): in two passes. Pass 1, per gitlink, only
+/// the bounded discovery of its Git directory and `commondir` above, each spelling resolved with
+/// the homes known by then (the superproject's, the earlier submodules', its own Git directory's
+/// for its `commondir`), refusing a spelling through a link tolerated only as a hook entry
+/// ([`Indirection::HookLinkSpelling`]); no `HEAD`, refs, objects or index is read, nothing is
+/// taken as covered or walked. The bounded read of `commondir` is discovery, not verification.
+/// Pass 2, before any walk or coverage decision: the top level's spellings and every submodule's
+/// are read and resolved again with the complete set of homes, and must name the same directories
+/// (by path and identity) under the roots; anything else refuses. A failure or a race in either
+/// pass refuses. Then the walks, each with its own homes, where a directory at or under a `hooks`
+/// whose links an earlier walk tolerated is walked by itself despite `starts_with`.
+///
 /// # Errors
 /// The outer [`GitAcquireError`]: `git ls-files` failed. The inner [`Indirection::Submodule`]:
 /// why the repository is refused.
@@ -2296,6 +2318,35 @@ pub fn look_at_submodules(
     options: &GitAcquireOptions,
     allowed: &dyn Fn(&Path) -> bool,
 ) -> Result<Result<(), Indirection>, GitAcquireError> {
+    Ok(look_at_submodules_known(dirs, options, allowed)?.map(drop))
+}
+
+/// The Git and common directories of a working-tree read, and their `hooks` identities
+/// ([`look_at_submodules_known`]): what the nested look ([`acquire_within_known`]) checks an
+/// untracked repository's spellings against (lane C2.9 of 0.11.3; Vesper's answer 1 §4).
+#[derive(Debug, Clone)]
+pub struct KnownHomes(Vec<Home>);
+
+/// One submodule's Git and common directories, by path and identity, as a pass found them.
+#[derive(Debug, PartialEq, Eq)]
+struct Found {
+    git_dir: (PathBuf, FileIdentity),
+    common: (PathBuf, FileIdentity),
+}
+
+/// [`look_at_submodules`], keeping the homes it learned.
+///
+/// # Errors
+/// As [`look_at_submodules`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "the two passes and the walks, in the order the conditions give them"
+)]
+pub fn look_at_submodules_known(
+    dirs: &RepositoryDirs,
+    options: &GitAcquireOptions,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Result<KnownHomes, Indirection>, GitAcquireError> {
     let deadline = deadline_after(options.time_limit);
     let mut pinned = options.clone();
     pinned.env.extend([
@@ -2324,92 +2375,77 @@ pub fn look_at_submodules(
         Err(ListingStop::TooLong) => return Ok(Err(Indirection::NameTooLong)),
         Err(_) => return Ok(Err(Indirection::Submodule)),
     };
-    let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
-    // (lane C2.9, KI-033: the Git and common directories of the read so far, by identity, and the
-    // `hooks` entries where a walk done tolerated a link: the superproject's, as `look_inside`
-    // found them, then each submodule walk's)
+    let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
+    // (the superproject's homes, as `look_inside` found them; its spellings, read now and again
+    // in pass 2)
     let Some(top_homes) = homes_of(&[&dirs.git_dir, &dirs.common_dir], &[]) else {
         return Ok(Err(Indirection::Submodule));
     };
-    let mut gds: Vec<FileIdentity> = top_homes.iter().map(|home| home.id).collect();
-    let mut zones: Vec<FileIdentity> = top_homes.iter().filter_map(|home| home.hooks).collect();
-    let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
-    // (any stage, as package C2b has it: each matching index record is resolved; the stages of
-    // an unmerged gitlink name one `<path>/.git`, and a directory already walked is not walked
-    // again)
+    let top_first = match top_spellings(dirs, &top_homes) {
+        Ok(spelled) => spelled,
+        Err(why) => return Ok(Err(why.submodule())),
+    };
+    // Pass 1 (any stage, as package C2b has it: each matching index record is resolved; the
+    // stages of an unmerged gitlink name one `<path>/.git`)
+    let mut known = top_homes.clone();
+    let mut subs: Vec<(Vec<u8>, Found)> = Vec::new();
     for path in gitlinks.paths() {
-        // In this order, per gitlink (review of part two, Astra A3-M6 and C2P2-CL-M1, ruling 3
-        // row 3): the deadline; `lstat` of `<path>/.git`; the Git directory it names; that
-        // directory under a root before anything in it is opened; its `commondir`; that one
-        // under a root; the walks. The only reads are the two of `exact_name`, each of a regular
-        // file by `lstat` and at most `NAME_FILE_MOST` bytes (a FIFO at `commondir` held a read
-        // with no end).
         if passed() {
             return Ok(Err(Indirection::Submodule));
         }
-        let relative = path_from_bytes(path);
-        // (C2.8c: the way from the top to the gitlink's entry holds no symbolic link, the entry
-        // itself included, looked at by `lstat` per component and never followed: a link there
-        // had `<path>/.git` looked at and read where it led, outside the roots too, before any
-        // roots check. Review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2. An entry
-        // that does not exist is not checked out; Git reads a link there as a type change)
-        match no_link_on_the_way(&dirs.top, &relative) {
-            Way::Plain => {}
-            // (C2.8b, KI-041: an entry that is a regular file, or lies under one, is read by Git
-            // as a type change or a deletion: `ce_match_stat_basic` resolves a gitlink's HEAD
-            // only for a directory, and `lstat` under a file fails with ENOTDIR; measured with
-            // Git 2.56.1, Git opens a regular file at the entry for its contents and nothing
-            // under it; above the entry, a read with untracked files reads it as untracked.
-            // KI-042: an entry that is itself a symbolic link is a type change too, and Git
-            // only `lstat`s it and reads the link's text; a link in a component above the entry
-            // is refused, since Git opens `<component>/.gitattributes` through it, measured)
-            Way::Absent | Way::File | Way::Link => continue,
-            Way::Refused => return Ok(Err(Indirection::Submodule)),
-            Way::TooLong => return Ok(Err(Indirection::NameTooLong)),
-        }
-        let at = dirs.top.join(&relative);
-        let dotgit = at.join(".git");
-        let kind = match std::fs::symlink_metadata(&dotgit) {
-            Ok(found) => found.file_type(),
-            // (not checked out: Git reads nothing of it)
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
-                return Ok(Err(Indirection::NameTooLong));
-            }
-            Err(_) => return Ok(Err(Indirection::Submodule)),
-        };
-        let Some(git_dir) = submodule_git_dir(&at, &dotgit, kind) else {
-            return Ok(Err(Indirection::Submodule));
-        };
-        if !allowed(&git_dir) {
-            return Ok(Err(Indirection::Submodule));
-        }
-        let named = git_dir.join("commondir");
-        let common = match std::fs::symlink_metadata(&named) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
-            Ok(found) if found.file_type().is_file() => {
-                let Some(common) = named_dir(&git_dir, &named, b"") else {
+        match discover(dirs, &path, &known, allowed) {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                let Some(homes) = homes_of(&[&found.git_dir.0, &found.common.0], &[]) else {
                     return Ok(Err(Indirection::Submodule));
                 };
-                common
+                known.extend(homes);
+                subs.push((path, found));
             }
-            _ => return Ok(Err(Indirection::Submodule)),
-        };
-        if !allowed(&common) {
+            Err(why) => return Ok(Err(why)),
+        }
+    }
+    // The complete set of homes, the tolerance withdrawn where a `hooks` entry is any Git or
+    // common directory of the read (Vesper's answer 1 §2)
+    let mut every: Vec<&Path> = vec![&dirs.git_dir, &dirs.common_dir];
+    for (_, found) in &subs {
+        every.extend([found.git_dir.0.as_path(), found.common.0.as_path()]);
+    }
+    let Some(full) = homes_of(&every, &[]) else {
+        return Ok(Err(Indirection::Submodule));
+    };
+    // (what the guard asks of: the complete set, and the superproject's homes as its walk in
+    // `look_inside` tolerated them, before any submodule's directory was known)
+    let guard: Vec<Home> = top_homes.iter().chain(&full).cloned().collect();
+    // Pass 2: every spelling again, with the complete set; the same directories or a refusal
+    match top_spellings(dirs, &guard) {
+        Ok(spelled) if spelled == top_first => {}
+        Ok(_) => return Ok(Err(Indirection::Submodule)),
+        Err(why) => return Ok(Err(why.submodule())),
+    }
+    for (path, found) in &subs {
+        if passed() {
             return Ok(Err(Indirection::Submodule));
         }
-        // (this submodule's two homes, their tolerance withdrawn where a `hooks` entry is any Git
-        // or common directory of the read known so far: Vesper's answer 1 §2)
-        for dir in [&git_dir, &common] {
-            match std::fs::symlink_metadata(dir) {
-                Ok(found) => gds.push(identity(&found)),
-                Err(_) => return Ok(Err(Indirection::Submodule)),
-            }
+        match discover(dirs, path, &guard, allowed) {
+            Ok(Some(again)) if again == *found => {}
+            Ok(_) => return Ok(Err(Indirection::Submodule)),
+            Err(why) => return Ok(Err(why)),
         }
-        let Some(homes) = homes_of(&[&git_dir, &common], &gds) else {
-            return Ok(Err(Indirection::Submodule));
-        };
-        for dir in [&git_dir, &common] {
+    }
+    // The walks
+    let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
+    // (the `hooks` entries where a walk done tolerated a link: the superproject's, then each
+    // submodule walk's)
+    let mut zones: Vec<FileIdentity> = top_homes.iter().filter_map(|home| home.hooks).collect();
+    for (_, found) in &subs {
+        let own = [&found.git_dir.0, &found.common.0];
+        let homes: Vec<Home> = full
+            .iter()
+            .filter(|home| own.contains(&&home.dir))
+            .cloned()
+            .collect();
+        for dir in own {
             // (a directory at or under one already walked is covered: every walk goes through
             // its whole tree and passes nothing by name. Review of C2 part two, Vesper H1: with
             // round 2's passed `hooks`, a submodule's Git directory under it was taken as covered
@@ -2445,7 +2481,83 @@ pub fn look_at_submodules(
     if passed() {
         return Ok(Err(Indirection::Submodule));
     }
-    Ok(Ok(()))
+    Ok(Ok(KnownHomes(guard)))
+}
+
+/// Pass 1's discovery of one gitlink at `path` (and pass 2's again), its spellings resolved with
+/// `homes`: `None` where Git reads no submodule there.
+///
+/// In this order (review of part two, Astra A3-M6 and C2P2-CL-M1, ruling 3 row 3): `lstat` of
+/// `<path>/.git`; the Git directory it names; that directory under a root before anything in it
+/// is opened; its `commondir`, resolved with its own home added to `homes`; that one under a
+/// root. The only reads are the two of `exact_name`, each of a regular file by `lstat` and at
+/// most `NAME_FILE_MOST` bytes (a FIFO at `commondir` held a read with no end).
+fn discover(
+    dirs: &RepositoryDirs,
+    path: &[u8],
+    homes: &[Home],
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Option<Found>, Indirection> {
+    let relative = path_from_bytes(path.to_vec());
+    // (C2.8c: the way from the top to the gitlink's entry holds no symbolic link, the entry
+    // itself included, looked at by `lstat` per component and never followed: a link there
+    // had `<path>/.git` looked at and read where it led, outside the roots too, before any
+    // roots check. Review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2. An entry
+    // that does not exist is not checked out; Git reads a link there as a type change)
+    match no_link_on_the_way(&dirs.top, &relative) {
+        Way::Plain => {}
+        // (C2.8b, KI-041: an entry that is a regular file, or lies under one, is read by Git
+        // as a type change or a deletion: `ce_match_stat_basic` resolves a gitlink's HEAD
+        // only for a directory, and `lstat` under a file fails with ENOTDIR; measured with
+        // Git 2.56.1, Git opens a regular file at the entry for its contents and nothing
+        // under it; above the entry, a read with untracked files reads it as untracked.
+        // KI-042: an entry that is itself a symbolic link is a type change too, and Git
+        // only `lstat`s it and reads the link's text; a link in a component above the entry
+        // is refused, since Git opens `<component>/.gitattributes` through it, measured)
+        Way::Absent | Way::File | Way::Link => return Ok(None),
+        Way::Refused => return Err(Indirection::Submodule),
+        Way::TooLong => return Err(Indirection::NameTooLong),
+    }
+    let at = dirs.top.join(&relative);
+    let dotgit = at.join(".git");
+    let kind = match std::fs::symlink_metadata(&dotgit) {
+        Ok(found) => found.file_type(),
+        // (not checked out: Git reads nothing of it)
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+            return Err(Indirection::NameTooLong);
+        }
+        Err(_) => return Err(Indirection::Submodule),
+    };
+    let git_dir = submodule_git_dir(&at, &dotgit, kind, homes).map_err(Spelled::submodule)?;
+    if !allowed(&git_dir) {
+        return Err(Indirection::Submodule);
+    }
+    let with_own = {
+        let mut with_own = homes.to_vec();
+        with_own.extend(homes_of(&[&git_dir], &[]).ok_or(Indirection::Submodule)?);
+        with_own
+    };
+    let named = git_dir.join("commondir");
+    let common = match std::fs::symlink_metadata(&named) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+        Ok(found) if found.file_type().is_file() => {
+            named_dir(&git_dir, &named, b"", &with_own).map_err(Spelled::submodule)?
+        }
+        _ => return Err(Indirection::Submodule),
+    };
+    if !allowed(&common) {
+        return Err(Indirection::Submodule);
+    }
+    let id = |dir: &Path| {
+        std::fs::symlink_metadata(dir)
+            .map(|found| identity(&found))
+            .map_err(|_| Indirection::Submodule)
+    };
+    Ok(Some(Found {
+        git_dir: (git_dir.clone(), id(&git_dir)?),
+        common: (common.clone(), id(&common)?),
+    }))
 }
 
 /// What [`no_link_on_the_way`] found on the way to a gitlink's entry.
@@ -2502,13 +2614,21 @@ fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
 /// anything else, a link to a `.git` file among them (Git 2.56.1
 /// reads two directories through one: HEAD relative to the link's directory, the configuration
 /// and the object store relative to the file's; measured, lane C2.8b).
-fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Option<PathBuf> {
+///
+/// Lane C2.9 of 0.11.3: resolved by [`canonical_dir_in`] with the read's `homes`, so that a name
+/// that goes through a symbolic link tolerated only as a hook entry refuses ([`Spelled::Hook`]).
+fn submodule_git_dir(
+    at: &Path,
+    dotgit: &Path,
+    kind: std::fs::FileType,
+    homes: &[Home],
+) -> Result<PathBuf, Spelled> {
     if kind.is_file() {
-        named_dir(at, dotgit, b"gitdir: ")
+        named_dir(at, dotgit, b"gitdir: ", homes)
     } else if kind.is_dir() || kind.is_symlink() {
-        canonical_dir(dotgit)
+        canonical_dir_in(dotgit, homes)
     } else {
-        None
+        Err(Spelled::Unread)
     }
 }
 
@@ -2516,13 +2636,101 @@ fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Optio
 /// joined to `base` as Git joins it (a name that starts with `/` stands alone), resolved by
 /// [`canonical_dir`]; unless the earlier reader ([`base_reads`]) accepts the file's bytes with the
 /// same name, the joined path shorter than [`JOINED_MOST`].
-fn named_dir(base: &Path, file: &Path, prefix: &[u8]) -> Option<PathBuf> {
-    let (name, as_before) = exact_name(file, prefix)?;
+/// Resolved with the read's `homes` (lane C2.9 of 0.11.3): see [`resolved_in`].
+fn named_dir(base: &Path, file: &Path, prefix: &[u8], homes: &[Home]) -> Result<PathBuf, Spelled> {
+    let (name, as_before) = exact_name(file, prefix).ok_or(Spelled::Unread)?;
     let joined = base.join(name);
     if !as_before && joined.as_os_str().len() >= JOINED_MOST {
-        return None;
+        return Err(Spelled::Unread);
     }
-    canonical_dir(&joined)
+    canonical_dir_in(&joined, homes)
+}
+
+/// Why a repository's own spelling of a Git or common directory was not resolved (lane C2.9 of
+/// 0.11.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spelled {
+    /// Its resolution met a symbolic link tolerated only as a hook entry ([`tolerated_link`]).
+    Hook,
+    /// It could not be read or resolved, or the two readings did not agree.
+    Unread,
+}
+
+impl Spelled {
+    /// The refusal of the top level's look: [`Indirection::HookLinkSpelling`], or
+    /// [`Indirection::Unlooked`] for a spelling that could not be read, resolved or agreed.
+    fn refusal(self) -> Indirection {
+        match self {
+            Self::Hook => Indirection::HookLinkSpelling,
+            Self::Unread => Indirection::Unlooked,
+        }
+    }
+
+    /// The refusal of the submodule look: [`Indirection::HookLinkSpelling`], or
+    /// [`Indirection::Submodule`].
+    fn submodule(self) -> Indirection {
+        match self {
+            Self::Hook => Indirection::HookLinkSpelling,
+            Self::Unread => Indirection::Submodule,
+        }
+    }
+
+    /// The refusal of the nested look: [`Indirection::HookLinkSpelling`], or
+    /// [`Indirection::Nested`].
+    fn nested(self) -> Indirection {
+        match self {
+            Self::Hook => Indirection::HookLinkSpelling,
+            Self::Unread => Indirection::Nested,
+        }
+    }
+}
+
+/// What the top level's own spellings name (lane C2.9 of 0.11.3; Vesper's answer 0 item 3): its
+/// `.git` (a directory, or a file's `gitdir:` joined to the top level) and the Git directory's
+/// `commondir` (joined to it), each resolved with the read's `homes` ([`canonical_dir_in`]);
+/// `None` where there is none. A top level with no `.git` (a work tree another Git directory
+/// names by `core.worktree`) has no spelling to read: a stated limit (Vesper's answer 1 §5). A
+/// `.git` that is a link, and a `commondir` that is not a regular file, are not read here: the
+/// look refuses them as links (or other entries) of the Git directory.
+#[derive(Debug, PartialEq, Eq)]
+struct TopSpelled {
+    git: Option<(PathBuf, FileIdentity)>,
+    common: Option<(PathBuf, FileIdentity)>,
+}
+
+/// The top level's spellings of `dirs`, resolved with `homes` ([`TopSpelled`]).
+fn top_spellings(dirs: &RepositoryDirs, homes: &[Home]) -> Result<TopSpelled, Spelled> {
+    let with_id = |dir: PathBuf| -> Result<(PathBuf, FileIdentity), Spelled> {
+        let id = identity(&std::fs::symlink_metadata(&dir).map_err(|_| Spelled::Unread)?);
+        Ok((dir, id))
+    };
+    let dotgit = dirs.top.join(".git");
+    let git = match std::fs::symlink_metadata(&dotgit) {
+        Ok(found) if found.is_file() => {
+            let (name, _) = exact_name(&dotgit, b"gitdir: ").ok_or(Spelled::Unread)?;
+            Some(with_id(canonical_dir_in(&dirs.top.join(name), homes)?)?)
+        }
+        Ok(found) if found.is_dir() => Some(with_id(canonical_dir_in(&dotgit, homes)?)?),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(Spelled::Unread),
+    };
+    let named = dirs.git_dir.join("commondir");
+    let common = match std::fs::symlink_metadata(&named) {
+        Ok(found) if found.is_file() => {
+            let (name, _) = exact_name(&named, b"").ok_or(Spelled::Unread)?;
+            Some(with_id(canonical_dir_in(&dirs.git_dir.join(name), homes)?)?)
+        }
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(Spelled::Unread),
+    };
+    Ok(TopSpelled { git, common })
+}
+
+/// [`canonical_dir`], the resolution walk guarded by `homes` ([`resolved_in`]).
+fn canonical_dir_in(path: &Path, homes: &[Home]) -> Result<PathBuf, Spelled> {
+    agreed_dir_in(path, homes, system_reading)
 }
 
 /// `path` resolved to a directory where two readings name the same place, or `None`: the system's
@@ -2571,16 +2779,45 @@ fn system_reading(path: &Path) -> std::io::Result<PathBuf> {
 /// below it that led outside. On Linux the two readings never differ where the system's
 /// succeeds (lane C2.8m), so nothing answered there before is refused.
 fn agreed_path(path: &Path) -> Option<PathBuf> {
-    let real = system_reading(path).ok()?;
-    (resolved_as_git_reads(path).as_deref() == Some(real.as_path())).then_some(real)
+    agreed_path_in(path, &[]).ok()
+}
+
+/// [`agreed_path`], the walk guarded by `homes` first: a link tolerated only as a hook entry is
+/// met before anything is read through it (lane C2.9 of 0.11.3).
+fn agreed_path_in(path: &Path, homes: &[Home]) -> Result<PathBuf, Spelled> {
+    let walked = resolved_in(path, homes)?;
+    let real = system_reading(path).map_err(|_| Spelled::Unread)?;
+    if walked == real {
+        Ok(real)
+    } else {
+        Err(Spelled::Unread)
+    }
 }
 
 /// [`canonical_dir`] with the system's reading `system` given: the unit tests give one that
 /// disagrees with the walk, which no Linux file system makes `realpath(3)` do (lane C2.8m: the
 /// agreement rule had no Linux test that could fail).
 fn agreed_dir(path: &Path, system: impl Fn(&Path) -> std::io::Result<PathBuf>) -> Option<PathBuf> {
-    let real = system(path).ok().filter(|dir| dir.is_dir())?;
-    (resolved_as_git_reads(path).as_deref() == Some(real.as_path())).then_some(real)
+    agreed_dir_in(path, &[], system).ok()
+}
+
+/// [`agreed_dir`], the walk guarded by `homes` first (lane C2.9 of 0.11.3; see
+/// [`agreed_path_in`]).
+fn agreed_dir_in(
+    path: &Path,
+    homes: &[Home],
+    system: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, Spelled> {
+    let walked = resolved_in(path, homes)?;
+    let real = system(path)
+        .ok()
+        .filter(|dir| dir.is_dir())
+        .ok_or(Spelled::Unread)?;
+    if walked == real {
+        Ok(real)
+    } else {
+        Err(Spelled::Unread)
+    }
 }
 
 /// The most symbolic links [`resolved_as_git_reads`] follows for one path: glibc's `realpath(3)`
@@ -2602,6 +2839,16 @@ const LINKS_MOST: usize = 40;
 /// looked at (the last one too), for a link whose text is empty, past [`LINKS_MOST`] links, and
 /// for a relative `path`. Lane C2.8m of 0.11.2 (KI-323).
 fn resolved_as_git_reads(path: &Path) -> Option<PathBuf> {
+    resolved_in(path, &[]).ok()
+}
+
+/// [`resolved_as_git_reads`] with the read's `homes` (lane C2.9 of 0.11.3, KI-033; Vesper's
+/// answers 0 item 3 and 1 §2): at each component it appends and finds by `lstat` to be a symbolic
+/// link, before the link's text or any later `..` is applied, it asks [`tolerated_link`] whether
+/// that link is one the look tolerates only as a hook entry; such a link refuses the spelling
+/// ([`Spelled::Hook`]). A real `hooks` directory on the way is not one: the walk entered it and
+/// looked at every entry.
+fn resolved_in(path: &Path, homes: &[Home]) -> Result<PathBuf, Spelled> {
     use std::path::Component;
     /// A component still to resolve.
     enum Part {
@@ -2620,7 +2867,7 @@ fn resolved_as_git_reads(path: &Path) -> Option<PathBuf> {
         }
     }
     if !path.has_root() {
-        return None;
+        return Err(Spelled::Unread);
     }
     let mut resolved = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
     let mut left = Vec::new();
@@ -2631,7 +2878,7 @@ fn resolved_as_git_reads(path: &Path) -> Option<PathBuf> {
     let mut directory = true;
     while let Some(part) = left.pop() {
         if !directory {
-            return None;
+            return Err(Spelled::Unread);
         }
         match part {
             // (at the root `pop` leaves the root, as Git's `strip_last_component` does)
@@ -2640,15 +2887,22 @@ fn resolved_as_git_reads(path: &Path) -> Option<PathBuf> {
             }
             Part::Name(name) => {
                 resolved.push(&name);
-                let found = std::fs::symlink_metadata(&resolved).ok()?;
+                let found = std::fs::symlink_metadata(&resolved).map_err(|_| Spelled::Unread)?;
                 if found.file_type().is_symlink() {
+                    // (lane C2.9: before its text, and before any later `..`)
+                    if !homes.is_empty()
+                        && tolerated_link(homes, resolved.parent().unwrap_or(&resolved), &found)
+                            .unwrap_or(true)
+                    {
+                        return Err(Spelled::Hook);
+                    }
                     links += 1;
                     if links > LINKS_MOST {
-                        return None;
+                        return Err(Spelled::Unread);
                     }
-                    let text = std::fs::read_link(&resolved).ok()?;
+                    let text = std::fs::read_link(&resolved).map_err(|_| Spelled::Unread)?;
                     if text.as_os_str().is_empty() {
-                        return None;
+                        return Err(Spelled::Unread);
                     }
                     if text.has_root() {
                         resolved = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
@@ -2662,7 +2916,22 @@ fn resolved_as_git_reads(path: &Path) -> Option<PathBuf> {
             }
         }
     }
-    Some(resolved)
+    Ok(resolved)
+}
+
+/// Whether the symbolic link `link` (by `lstat`), an entry of the directory `parent`, is one the
+/// look tolerates only as a hook entry (lane C2.9 of 0.11.3; Vesper's answer 1 §2, §3): a home's
+/// own `hooks` entry (its parent that home's directory, its identity the one recorded), or a link
+/// directly inside a real `hooks` directory that is a home's (the parent's identity that one).
+/// By identity, never by name. `None` where `parent` cannot be looked at (the caller refuses).
+fn tolerated_link(homes: &[Home], parent: &Path, link: &std::fs::Metadata) -> Option<bool> {
+    let parent = identity(&std::fs::symlink_metadata(parent).ok()?);
+    let link = identity(link);
+    Some(homes.iter().any(|home| {
+        home.hooks.is_some_and(|hooks| {
+            (home.id == parent && hooks == link) || (hooks.kind.is_dir() && hooks == parent)
+        })
+    }))
 }
 
 /// The most bytes of a `.git` file or a `commondir` file [`exact_name`] reads: Git's own bound for
@@ -2840,7 +3109,7 @@ enum Nested {
 fn look_at_nested(
     runner: &Runner<'_>,
     top: &Path,
-    git_dir: &Path,
+    (git_dir, homes): (&Path, &[Home]),
     allowed: &dyn Fn(&Path) -> bool,
     most: usize,
 ) -> Result<Result<(), Indirection>, GitAcquireError> {
@@ -2921,7 +3190,12 @@ fn look_at_nested(
                 Ok(false) => {}
                 Err(why) => return Ok(Err(why)),
             }
-            match nested_git_dir(&top.join(path_from_bytes(child.clone())), git_dir, allowed) {
+            match nested_git_dir_in(
+                &top.join(path_from_bytes(child.clone())),
+                git_dir,
+                allowed,
+                homes,
+            ) {
                 Ok(Nested::Plain) => queue.push_back((child, None)),
                 Ok(Nested::Repository | Nested::Unsearchable) => {}
                 Err(why) => return Ok(Err(why)),
@@ -3060,10 +3334,25 @@ impl Drop for CheckIgnore {
 /// the safe direction: a directory entered is looked at (its own nested `.git` entries too), while
 /// a directory skipped is trusted to be skipped by Git as well; round 1 skipped a directory whose
 /// `HEAD` it read otherwise than Git, and missed a `.git` leading outside below it.
+#[cfg(test)]
 fn nested_git_dir(
     dir: &Path,
     git_dir: &Path,
     allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Nested, Indirection> {
+    nested_git_dir_in(dir, git_dir, allowed, &[])
+}
+
+/// What the documentation above says of a nested `.git` (the test wrapper `nested_git_dir` keeps
+/// it, with no homes), each spelling (the `.git` link's text, a `.git` file's `gitdir:`, the
+/// `commondir`) resolved with the read's `homes`: one that goes through a link the look tolerates
+/// only as a hook entry refuses before the nested directory's `HEAD`, `objects` or `refs` are
+/// looked at ([`Indirection::HookLinkSpelling`]; lane C2.9 of 0.11.3, Vesper's answer 1 §4).
+fn nested_git_dir_in(
+    dir: &Path,
+    git_dir: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+    homes: &[Home],
 ) -> Result<Nested, Indirection> {
     let dotgit = dir.join(".git");
     match std::fs::symlink_metadata(&dotgit) {
@@ -3085,7 +3374,7 @@ fn nested_git_dir(
         Ok(_) => {}
     }
     // (lane MAC2, KI-343: only where the system's reading and the walk agree)
-    let resolved = agreed_path(&dotgit).ok_or(Indirection::Nested)?;
+    let resolved = agreed_path_in(&dotgit, homes).map_err(Spelled::nested)?;
     if !allowed(&resolved) {
         return Err(Indirection::Nested);
     }
@@ -3095,7 +3384,7 @@ fn nested_git_dir(
     let named = if kind.is_dir() {
         resolved.clone()
     } else if kind.is_file() {
-        let named = named_dir(dir, &resolved, b"gitdir: ").ok_or(Indirection::Nested)?;
+        let named = named_dir(dir, &resolved, b"gitdir: ", homes).map_err(Spelled::nested)?;
         if !allowed(&named) {
             return Err(Indirection::Nested);
         }
@@ -3131,7 +3420,7 @@ fn nested_git_dir(
         // at, not a `commondir` of another kind)
         Err(_) => return Err(Indirection::NestedUnlooked),
         Ok(found) if found.file_type().is_file() => {
-            let common = named_dir(&named, &named_common, b"").ok_or(Indirection::Nested)?;
+            let common = named_dir(&named, &named_common, b"", homes).map_err(Spelled::nested)?;
             if !allowed(&common) {
                 return Err(Indirection::Nested);
             }
@@ -3448,7 +3737,33 @@ pub fn acquire_within(
     options: &GitAcquireOptions,
     allowed: &dyn Fn(&Path) -> bool,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
-    checked_at(dirs, selection, options, Some(allowed))
+    // (lane C2.9: the homes the nested look, with untracked files only, guards against are the
+    // read's own two here)
+    let homes = if options.include_untracked {
+        let Some(homes) = homes_of(&[&dirs.git_dir, &dirs.common_dir], &[]) else {
+            return Ok(Err(Indirection::NestedUnlooked));
+        };
+        homes
+    } else {
+        Vec::new()
+    };
+    checked_at(dirs, selection, options, Some((allowed, &homes)))
+}
+
+/// [`acquire_within`] for a working-tree read after [`look_at_submodules_known`]: the nested look
+/// guards an untracked repository's spellings against every home `known` holds, the
+/// submodules' too (lane C2.9 of 0.11.3; Vesper's answer 1 §4).
+///
+/// # Errors
+/// As [`acquire_within`].
+pub fn acquire_within_known(
+    dirs: &RepositoryDirs,
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+    allowed: &dyn Fn(&Path) -> bool,
+    known: &KnownHomes,
+) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
+    checked_at(dirs, selection, options, Some((allowed, &known.0)))
 }
 
 /// [`acquire_checked`] and [`acquire_within`]: `GIT_DIR` and `GIT_WORK_TREE` pinned.
@@ -3456,7 +3771,7 @@ fn checked_at(
     dirs: &RepositoryDirs,
     selection: &GitSelection,
     options: &GitAcquireOptions,
-    allowed: Option<&dyn Fn(&Path) -> bool>,
+    allowed: Option<(&dyn Fn(&Path) -> bool, &[Home])>,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
     untracked_only_with_the_working_tree(selection, options)?;
     let mut pinned = options.clone();
@@ -3475,7 +3790,7 @@ fn checked_at(
         selection,
         &pinned,
         deadline_after(options.time_limit),
-        allowed.map(|allowed| (allowed, dirs.git_dir.as_path())),
+        allowed.map(|(allowed, homes)| (allowed, dirs.git_dir.as_path(), homes)),
     )
 }
 
@@ -3494,8 +3809,9 @@ fn untracked_only_with_the_working_tree(
 
 /// What a server may read ([`acquire_within`]): the test of a resolved path against its roots, and
 /// the repository's own Git directory (an untracked `.git` that is it is not a nested repository
-/// to Git).
-type Within<'a> = (&'a dyn Fn(&Path) -> bool, &'a Path);
+/// to Git), and the read's homes (lane C2.9: a nested spelling through a link tolerated only as a
+/// hook entry refuses).
+type Within<'a> = (&'a dyn Fn(&Path) -> bool, &'a Path, &'a [Home]);
 
 /// [`acquire`] from the top level `root`, by `deadline`; with `allowed`, the look of
 /// [`acquire_within`] first.
@@ -3549,7 +3865,7 @@ fn acquire_at(
             }
         };
     selection_args.push(OsString::from("--"));
-    let mut way = allowed.map(|(allowed, _)| OnTheWay::new(&root, allowed, deadline));
+    let mut way = allowed.map(|(allowed, _, _)| OnTheWay::new(&root, allowed, deadline));
     if let Some(way) = way.as_mut() {
         let mut args: Vec<&OsStr> = LISTING_ARGS.iter().map(OsStr::new).collect();
         args.extend(selection_args.iter().map(OsString::as_os_str));
@@ -3561,9 +3877,9 @@ fn acquire_at(
     }
     // (KI-309: before `git ls-files --others` probes the untracked directories for nested
     // repositories)
-    if let Some((allowed, git_dir)) = allowed
+    if let Some((allowed, git_dir, homes)) = allowed
         && options.include_untracked
-        && let Err(why) = look_at_nested(&runner, &root, git_dir, allowed, NESTED_DIRS)?
+        && let Err(why) = look_at_nested(&runner, &root, (git_dir, homes), allowed, NESTED_DIRS)?
     {
         return Ok(Err(why));
     }
@@ -5675,12 +5991,12 @@ mod runner_tests {
         let git_dir = top.join(".git");
         // the top, `u`, `u/v` and `w`: four directories
         assert_eq!(
-            look_at_nested(&runner, &top, &git_dir, &all, 4).unwrap(),
+            look_at_nested(&runner, &top, (&git_dir, &[]), &all, 4).unwrap(),
             Ok(()),
             "(control) at the count"
         );
         assert_eq!(
-            look_at_nested(&runner, &top, &git_dir, &all, 3).unwrap(),
+            look_at_nested(&runner, &top, (&git_dir, &[]), &all, 3).unwrap(),
             Err(Indirection::NestedUnlooked),
             "past the count"
         );

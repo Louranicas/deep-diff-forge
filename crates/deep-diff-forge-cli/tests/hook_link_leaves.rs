@@ -553,3 +553,317 @@ fn a_submodule_git_directory_at_or_under_hooks_is_walked_by_itself() {
         }
     }
 }
+
+/// Vesper's sentence (answer 1 §2) for a Git or common directory named through a link the look
+/// tolerates only as a hook entry.
+fn spelling_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: a Git or common directory is named through a symbolic link tolerated only as a hook entry, so this server refuses the repository.",
+        sent.display()
+    )
+}
+
+/// Move everything of the Git directory `git_dir` but `HEAD`, `index` and `hooks` into its
+/// directory `c` (the layout of X1): `c` is then a common directory `commondir` can name.
+fn common_in(git_dir: &Path, c: &str) -> PathBuf {
+    let common = git_dir.join(c);
+    std::fs::create_dir_all(&common).unwrap();
+    for entry in std::fs::read_dir(git_dir).unwrap().filter_map(Result::ok) {
+        let name = entry.file_name();
+        if !["HEAD", "index", "hooks", c].contains(&name.to_str().unwrap()) {
+            std::fs::rename(entry.path(), common.join(&name)).unwrap();
+        }
+    }
+    common
+}
+
+/// Vesper's answers 0 item 3 and 8.1 (second half), 8.2, and 1 §2: the top level's `.git` file
+/// and its Git directory's `commondir`, each spelled through a link the look tolerates (the Git
+/// directory's `hooks` itself a link, or a link directly inside its real `hooks`; directly, and
+/// with `..` after the link, whose final directory is the very one the plain spelling names),
+/// refuse all three selections with her sentence. The controls, answered: the plain spellings,
+/// and the same spellings through a real `hooks` directory (`hooks/..`, `hooks/sub/..`).
+#[test]
+fn a_top_level_spelling_through_a_tolerated_hook_link_is_refused() {
+    // (the `.git` file)
+    let gitfile = |name: &str, spelled: &str, layout: &dyn Fn(&Path)| -> Dir {
+        let r = two_commits(name);
+        std::fs::rename(r.0.join(".git"), r.0.join("real.git")).unwrap();
+        layout(&r.0.join("real.git"));
+        std::fs::write(r.0.join(".git"), format!("gitdir: {spelled}\n")).unwrap();
+        r
+    };
+    let r = gitfile("s-plain", "real.git", &|_| {});
+    answers(&r.0, &r.0, "(control) gitdir: real.git");
+    let r = gitfile("s-real-hooks", "real.git/hooks/sub/../..", &|g| {
+        std::fs::create_dir_all(g.join("hooks/sub")).unwrap();
+    });
+    answers(&r.0, &r.0, "(control) gitdir through a real hooks");
+    let r = gitfile("s-at", "real.git/hooks", &|g| {
+        std::fs::remove_dir_all(g.join("hooks")).unwrap();
+        std::os::unix::fs::symlink(g, g.join("hooks")).unwrap();
+    });
+    refused_with(
+        &r.0,
+        &r.0,
+        "gitdir: real.git/hooks, a link to it",
+        &spelling_refusal(&r.0),
+    );
+    let r = gitfile("s-in", "real.git/hooks/x/..", &|g| {
+        std::os::unix::fs::symlink(g.join("objects"), g.join("hooks/x")).unwrap();
+    });
+    refused_with(
+        &r.0,
+        &r.0,
+        "gitdir: real.git/hooks/x/.., x a link",
+        &spelling_refusal(&r.0),
+    );
+    // (`commondir`)
+    let common = |name: &str, spelled: &str, layout: &dyn Fn(&Path, &Path)| -> Dir {
+        let r = two_commits(name);
+        let git_dir = r.0.join(".git");
+        let c = common_in(&git_dir, "c");
+        layout(&git_dir, &c);
+        std::fs::write(git_dir.join("commondir"), format!("{spelled}\n")).unwrap();
+        r
+    };
+    let r = common("s-c-plain", "c", &|_, _| {});
+    answers(&r.0, &r.0, "(control) commondir c");
+    let r = common("s-c-real", "hooks/../c", &|_, _| {});
+    answers(&r.0, &r.0, "(control) commondir through a real hooks");
+    let r = common("s-c-at", "hooks", &|g, c| {
+        std::fs::remove_dir_all(g.join("hooks")).unwrap();
+        std::os::unix::fs::symlink(c, g.join("hooks")).unwrap();
+    });
+    refused_with(
+        &r.0,
+        &r.0,
+        "commondir hooks, a link to c",
+        &spelling_refusal(&r.0),
+    );
+    let r = common("s-c-in", "hooks/x/..", &|g, c| {
+        std::os::unix::fs::symlink(c.join("objects"), g.join("hooks/x")).unwrap();
+    });
+    refused_with(
+        &r.0,
+        &r.0,
+        "commondir hooks/x/.., x a link",
+        &spelling_refusal(&r.0),
+    );
+}
+
+/// An embedded submodule `name` of `sup` (one commit), its Git directory moved to `sup/<gd>` and
+/// its `.git` a file that names it with `spelled`.
+fn moved_submodule(sup: &Path, name: &str, gd: &str, spelled: &str) -> PathBuf {
+    let sub = sup.join(name);
+    std::fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    git(&sub, &["add", "f.txt"]);
+    git(&sub, &["commit", "-qm", name]);
+    git(sup, &["-c", "advice.addEmbeddedRepo=false", "add", name]);
+    git(sup, &["commit", "-qm", name]);
+    std::fs::rename(sub.join(".git"), sup.join(gd)).unwrap();
+    std::fs::write(sub.join(".git"), format!("gitdir: {spelled}\n")).unwrap();
+    std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+    sup.join(gd)
+}
+
+/// The working-tree read of `sup`: answered, or refused with `sentence`.
+fn working_tree(sup: &Path, what: &str, sentence: Option<&str>) {
+    let answer = call(
+        &allowing(&[sup]),
+        &json!({"repo": sup, "selection": "working_tree"}),
+    );
+    match sentence {
+        None => drop(answer.unwrap_or_else(|e| panic!("{what}: refused: {}", e.message))),
+        Some(sentence) => assert_eq!(
+            answer
+                .err()
+                .unwrap_or_else(|| panic!("{what}: answered"))
+                .message,
+            sentence,
+            "{what}"
+        ),
+    }
+}
+
+/// Vesper's answers 0, 8.2, and 1 §2: a submodule's `gitdir:` and its `commondir`, each spelled
+/// through a link the look tolerates (in the superproject's `hooks` for `gitdir:`, in the
+/// submodule's own for `commondir`; directly, and with `..` after the link), refuse the
+/// working-tree read with her sentence before the coverage decision; the staged read, which
+/// reads none of it, is answered. The controls, answered: the plain spellings, and the spelling
+/// through a real `hooks` directory.
+#[test]
+fn a_submodule_spelling_through_a_tolerated_hook_link_is_refused() {
+    let case = |name: &str, spelled: &str, layout: &dyn Fn(&Path, &Path), refused: bool| {
+        let sup = two_commits(name);
+        let gd = moved_submodule(&sup.0, "m", "gd", spelled);
+        layout(&sup.0, &gd);
+        let sentence = spelling_refusal(&sup.0);
+        working_tree(&sup.0, name, refused.then_some(sentence.as_str()));
+        call(
+            &allowing(&[&sup.0]),
+            &json!({"repo": sup.0, "selection": "staged"}),
+        )
+        .unwrap_or_else(|e| panic!("{name}: staged refused: {}", e.message));
+    };
+    case("sm-plain", "../gd", &|_, _| {}, false);
+    case("sm-real-hooks", "../.git/hooks/../../gd", &|_, _| {}, false);
+    case(
+        "sm-at",
+        "../.git/hooks",
+        &|sup, gd| {
+            std::fs::remove_dir_all(sup.join(".git/hooks")).unwrap();
+            std::os::unix::fs::symlink(gd, sup.join(".git/hooks")).unwrap();
+        },
+        true,
+    );
+    case(
+        "sm-in",
+        "../.git/hooks/x",
+        &|sup, gd| std::os::unix::fs::symlink(gd, sup.join(".git/hooks/x")).unwrap(),
+        true,
+    );
+    case(
+        "sm-in-up",
+        "../.git/hooks/x/..",
+        &|sup, gd| {
+            std::os::unix::fs::symlink(gd.join("objects"), sup.join(".git/hooks/x")).unwrap();
+        },
+        true,
+    );
+    // (its `commondir`)
+    let with_common = |spelled: &'static str, link: Option<&'static str>| {
+        move |_: &Path, gd: &Path| {
+            let c = common_in(gd, "c");
+            if let Some(at) = link {
+                let to = if at == "hooks" {
+                    c.clone()
+                } else {
+                    c.join("objects")
+                };
+                if at == "hooks" {
+                    std::fs::remove_dir_all(gd.join("hooks")).unwrap();
+                }
+                std::os::unix::fs::symlink(to, gd.join(at)).unwrap();
+            }
+            std::fs::write(gd.join("commondir"), format!("{spelled}\n")).unwrap();
+        }
+    };
+    case("smc-plain", "../gd", &with_common("c", None), false);
+    case("smc-real", "../gd", &with_common("hooks/../c", None), false);
+    case(
+        "smc-at",
+        "../gd",
+        &with_common("hooks", Some("hooks")),
+        true,
+    );
+    case(
+        "smc-in-up",
+        "../gd",
+        &with_common("hooks/x/..", Some("hooks/x")),
+        true,
+    );
+}
+
+/// Vesper's answer 1 §6: a submodule's spelling that goes through a link tolerated in the
+/// `hooks` of a home learned only from a later submodule (`a`'s `gitdir:` names `gdb/hooks/x/..`,
+/// `x` a link into `a`'s own Git directory `gda`; `gdb` is `b`'s Git directory, named by `b`'s
+/// `.git`, which the index lists after `a`) is refused by the second pass, before any walk.
+#[test]
+fn a_spelling_through_a_hook_link_of_a_later_submodule_is_refused_by_the_second_pass() {
+    let sup = two_commits("two-pass");
+    let gda = moved_submodule(&sup.0, "a", "gda", "../gdb/hooks/x/..");
+    let gdb = moved_submodule(&sup.0, "b", "gdb", "../gdb");
+    std::fs::create_dir_all(gdb.join("hooks")).unwrap();
+    std::os::unix::fs::symlink(gda.join("objects"), gdb.join("hooks/x")).unwrap();
+    working_tree(
+        &sup.0,
+        "a's gitdir: through b's hook link",
+        Some(&spelling_refusal(&sup.0)),
+    );
+    // (the control: `a`'s plain spelling, the link still in `b`'s hooks)
+    std::fs::write(sup.0.join("a/.git"), "gitdir: ../gda\n").unwrap();
+    working_tree(&sup.0, "(control) a's plain gitdir:", None);
+}
+
+/// A nested repository's Git directory for the members below: `git init` at `at`, its `.git`
+/// moved to `gd`, and the directory `at` removed.
+fn nested_git_dir_at(at: &Path, gd: &Path) {
+    std::fs::create_dir_all(at).unwrap();
+    git(at, &["init", "-q"]);
+    std::fs::rename(at.join(".git"), gd).unwrap();
+    std::fs::remove_dir_all(at).unwrap();
+}
+
+/// Vesper's answer 1 §4: an untracked directory `u` whose `.git` file names a nested repository's
+/// Git directory through a link tolerated in the superproject's `hooks` (directly inside a real
+/// `hooks`; with `..` after it; `hooks` itself a link) refuses the working-tree read with
+/// untracked files with her sentence, before the nested directory's `HEAD`, `objects` or `refs`
+/// are looked at; without untracked files it is answered. The control: the nested Git directory
+/// inside a real `hooks` (`.git/hooks/ngd`), named through it, is answered with untracked files.
+#[test]
+fn a_nested_spelling_through_a_tolerated_hook_link_is_refused() {
+    let ask = |r: &Path, untracked: bool| {
+        call(
+            &allowing(&[r]),
+            &json!({"repo": r, "selection": "working_tree", "include_untracked": untracked}),
+        )
+    };
+    let case = |name: &str, spelled: &str, layout: &dyn Fn(&Path), refused: bool| {
+        let r = two_commits(name);
+        layout(&r.0);
+        std::fs::create_dir(r.0.join("u")).unwrap();
+        std::fs::write(r.0.join("u/.git"), format!("gitdir: {spelled}\n")).unwrap();
+        ask(&r.0, false).unwrap_or_else(|e| panic!("{name}: without untracked: {}", e.message));
+        let answer = ask(&r.0, true);
+        if refused {
+            assert_eq!(
+                answer
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: answered"))
+                    .message,
+                spelling_refusal(&r.0),
+                "{name}"
+            );
+        } else {
+            answer.unwrap_or_else(|e| panic!("{name}: refused: {}", e.message));
+        }
+    };
+    case(
+        "n-real",
+        "../.git/hooks/ngd",
+        &|r| nested_git_dir_at(&r.join("made"), &r.join(".git/hooks/ngd")),
+        false,
+    );
+    case(
+        "n-in",
+        "../.git/hooks/x",
+        &|r| {
+            nested_git_dir_at(&r.join("made"), &r.join("ngd"));
+            std::os::unix::fs::symlink(r.join("ngd"), r.join(".git/hooks/x")).unwrap();
+        },
+        true,
+    );
+    case(
+        "n-in-up",
+        "../.git/hooks/x/..",
+        &|r| {
+            nested_git_dir_at(&r.join("made"), &r.join("ngd"));
+            std::os::unix::fs::symlink(r.join("ngd/objects"), r.join(".git/hooks/x")).unwrap();
+        },
+        true,
+    );
+    case(
+        "n-at",
+        "../.git/hooks/ngd",
+        &|r| {
+            std::fs::create_dir(r.join("holder")).unwrap();
+            nested_git_dir_at(&r.join("made"), &r.join("holder/ngd"));
+            std::fs::remove_dir_all(r.join(".git/hooks")).unwrap();
+            std::os::unix::fs::symlink(r.join("holder"), r.join(".git/hooks")).unwrap();
+        },
+        true,
+    );
+}
