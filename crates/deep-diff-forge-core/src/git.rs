@@ -132,7 +132,16 @@ shared_git_args!(
 /// scratch initialization failed on the measured stop and `agent check`, so neither reached its
 /// judge, while the session-start probe still reached its judge (measured on the base and on
 /// 0.11.1). A repository that uses reftable names its format in its own configuration
-/// (`extensions.refStorage`), which Git reads without the variable.
+/// (`extensions.refStorage`), which Git reads without the variable. And `GIT_CONFIG_PARAMETERS`
+/// (lane C2.9 of 0.11.3, Vesper's answer 1, item 1; ported to 0.11.2 by lane CFGHOOK from lane
+/// C2.9's commit `d442491f`, the removal alone): Git's own hand-over format for `git -c`, which
+/// every Git call of `review_change`, the command line's Git input, `doctor` and the council storage
+/// inherited (measured on `d8acb3f7` with a recording `git`; the hooks' Git already started without
+/// it). The product's `-c core.hooksPath=/dev/null` and its other fixed controls came after it and
+/// won (measured: the canary `post-index-change` ran zero times), so it is removed to keep those
+/// controls the one command-line source besides the caller's `GIT_CONFIG_COUNT` set, which is
+/// kept. On 0.11.1 a configuration hook it defined ran at every working-tree door (measured by lane
+/// CFGHOOK with Git 2.56.1).
 pub const ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -153,6 +162,7 @@ pub const ENV_REMOVED: &[&str] = &[
     "GIT_CONFIG",
     "GIT_REFERENCE_BACKEND",
     "GIT_QUARANTINE_PATH",
+    "GIT_CONFIG_PARAMETERS",
 ];
 
 /// Variables set in the child: replacement objects, grafts and lazy fetches stay off even where
@@ -199,9 +209,11 @@ mod tests {
             "GIT_CONFIG",
             "GIT_REFERENCE_BACKEND",
             "GIT_QUARANTINE_PATH",
+            "GIT_CONFIG_PARAMETERS",
         ] {
             assert!(ENV_REMOVED.contains(&name), "{name}");
         }
+        assert!(!ENV_REMOVED.contains(&"GIT_CONFIG_COUNT"));
         assert!(ENV_SET.contains(&("GIT_NO_LAZY_FETCH", "1")));
         assert!(
             ENV_SET.contains(&("GIT_ATTR_NOSYSTEM", "1")),
