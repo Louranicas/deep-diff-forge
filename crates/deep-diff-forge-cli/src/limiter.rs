@@ -4,17 +4,17 @@
 //! [`deep_diff_forge_core::git::PRIVATE_FILE_MOST`] (never above the hard limit it was started
 //! with) and executes the Git program named by argument 2 with the rest of its arguments. Its
 //! environment and standard streams are the ones it was started with. With this build's default
-//! Rust signal handling, the runtime ignores SIGPIPE at startup and CommandExt::exec resets it to
-//! SIG_DFL before executing the requested program (library/std/src/sys/process/unix/unix.rs,
-//! do_exec). In the Linux control, the starter ignored SIGPIPE and SIGXFSZ. Through the role, the
-//! executed program had SIGPIPE at its default and still ignored SIGXFSZ. It reads nothing but
+//! Rust signal handling, the runtime ignores SIGPIPE at startup and `CommandExt::exec` resets it
+//! to `SIG_DFL` before executing the requested program (`library/std/src/sys/process/unix/unix.rs`,
+//! `do_exec`). In the Linux control, the starter ignored SIGPIPE and SIGXFSZ. Through the role,
+//! the executed program had SIGPIPE at its default and still ignored SIGXFSZ. It reads nothing but
 //! those two arguments and its own current limit, and it never enters review, daemon or hook
 //! logic. Anything else refuses with [`LIMITED_GIT_FAILED`] and one fixed line.
 //!
 //! The limit is the operating system's, per regular file. A regular-file write crossing the limit
 //! can be short. An attempt to extend the file at or beyond the limit raises SIGXFSZ. With the
 //! default disposition and the signal unblocked, delivery terminates the process. If the process
-//! ignores SIGXFSZ, the write fails with EFBIG. RLIMIT_FSIZE does not limit pipes.
+//! ignores SIGXFSZ, the write fails with EFBIG. `RLIMIT_FSIZE` does not limit pipes.
 
 use deep_diff_forge_core::git::{
     LIMITED_GIT_FAILED, LIMITED_GIT_FAILED_WORDS, LIMITED_GIT_ROLE, PRIVATE_FILE_MOST,

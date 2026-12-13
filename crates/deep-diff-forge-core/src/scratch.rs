@@ -837,9 +837,10 @@ impl MadeDir {
 
     /// `path_for_exec` returns the name an external program can be given; it does not prove that
     /// the name still denotes this held directory. The server integration is planned for C3. It
-    /// must check still_named immediately before each spawn that uses path_for_exec. C2's hooks
-    /// continue to pass paths to Git and the judge without that pre-spawn check. Existing hook callers do not yet make that check and remain
-    /// subject to the documented same-account pathname-replacement limit.
+    /// must check `still_named` immediately before each spawn that uses `path_for_exec`. C2's
+    /// hooks continue to pass paths to Git and the judge without that pre-spawn check. Existing
+    /// hook callers do not yet make that check and remain subject to the documented same-account
+    /// pathname-replacement limit.
     #[must_use]
     pub fn path_for_exec(&self) -> &Path {
         &self.path
