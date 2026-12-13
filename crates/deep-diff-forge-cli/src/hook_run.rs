@@ -4874,6 +4874,10 @@ impl Halt {
             Stopped::OutputLimit { limit_bytes } => Self::Output(*limit_bytes),
             Stopped::Spawn(e) => Self::Start(e.to_string()),
             Stopped::Io(e) => Self::Incomplete(e.to_string()),
+            // (it exited; its output was not collected whole: its own words, register KI-424)
+            collection @ Stopped::PostExitDrainTimedOut { .. } => {
+                Self::Incomplete(collection.to_string())
+            }
         }
     }
 
@@ -4940,11 +4944,10 @@ fn run_judge(
             .arg(&bound.head);
     }
     command.arg("--json");
-    let limits = Limits {
-        time: time.min(JUDGE_TIME),
-        stdout_bytes: JUDGE_STDOUT,
-        stderr_bytes: JUDGE_STDERR,
-    };
+    // The run's share holds both of its bounds: the judge runs for all but the collection's
+    // reserve, and its output is collected in that reserve after its exit is observed, so the
+    // two together never pass the share (register KI-424; Vesper's condition 3).
+    let limits = Limits::within(time.min(JUDGE_TIME), JUDGE_STDOUT, JUDGE_STDERR);
     match run_bounded(&mut command, b"", limits) {
         Ok(done) => {
             // A document that gives a key twice is not read: two readers of it can disagree.
@@ -5037,11 +5040,11 @@ fn takes_bound_mode(program: &Path, deadline: Deadline) -> bool {
     let mut command = std::process::Command::new(program);
     without_git_redirection(&mut command);
     command.arg("check").arg("--help");
-    let limits = Limits {
-        time: deadline.left().min(Duration::from_secs(2)),
-        stdout_bytes: 64 * 1024,
-        stderr_bytes: 64 * 1024,
-    };
+    let limits = Limits::within(
+        deadline.left().min(Duration::from_secs(2)),
+        64 * 1024,
+        64 * 1024,
+    );
     run_bounded(&mut command, b"", limits).is_ok_and(|done| {
         done.status.success()
             && String::from_utf8_lossy(&done.stdout)
@@ -11486,15 +11489,11 @@ fn sealed_rankers_by(
     if let Some(dir) = crate::flag_value(args, "--ranker-dir") {
         command.arg("--ranker-dir").arg(dir);
     }
-    let limits = Limits {
-        time: limit,
-        stdout_bytes: 256 * 1024,
-        stderr_bytes: 4 * 1024,
-    };
+    // (`limit` holds the helper's run and the collection of its list: register KI-424)
+    let limits = Limits::within(limit, 256 * 1024, 4 * 1024);
     // (the helper's own deadline, [`SEAL_MARGIN`] before this kill: register KI-387)
-    let done = run_bounded(&mut command, &helper_input(limit), limits).map_err(|stopped| {
-        format!("the rankers could not be listed and hashed in the time a hook has ({stopped})")
-    })?;
+    let done = run_bounded(&mut command, &helper_input(limits.time), limits)
+        .map_err(|stopped| format!("the rankers could not be listed and hashed ({stopped})"))?;
     let list: Value = serde_json::from_slice(&done.stdout).unwrap_or(Value::Null);
     let entries = list
         .as_array()
@@ -13811,11 +13810,7 @@ fn judge_reads(program: &Path, path: &Path, deadline: Deadline) -> Result<(), Ac
     let mut command = std::process::Command::new(program);
     without_git_redirection(&mut command);
     command.arg("lint").arg(path).arg("--json");
-    let limits = Limits {
-        time: JUDGE_TIME.min(deadline.left()),
-        stdout_bytes: 64 * 1024,
-        stderr_bytes: JUDGE_STDERR,
-    };
+    let limits = Limits::within(JUDGE_TIME.min(deadline.left()), 64 * 1024, JUDGE_STDERR);
     match run_bounded(&mut command, b"", limits) {
         Ok(done) if done.status.success() => Ok(()),
         Ok(done) => Err((
@@ -14409,11 +14404,7 @@ fn advice_beyond(
     // lane C2.4, Vesper's V-L1 and the Claude reviewer's C-L5)
     without_git_redirection(&mut command);
     command.args(["--stdin-patch", "--rank", "--json"]);
-    let limits = Limits {
-        time: deadline.left().min(JUDGE_TIME),
-        stdout_bytes: JUDGE_STDOUT,
-        stderr_bytes: JUDGE_STDERR,
-    };
+    let limits = Limits::within(deadline.left().min(JUDGE_TIME), JUDGE_STDOUT, JUDGE_STDERR);
     let done = run_bounded(&mut command, patch, limits)
         .map_err(|stopped| format!("the admitted ranker gave no ranking: {stopped}"))?;
     if !done.status.success() {
@@ -20212,9 +20203,9 @@ mod tests {
         let started = now();
         let ended = sealed_rankers_by(&stalled, &[], Duration::from_millis(300));
         assert!(
-            ended
-                .as_ref()
-                .is_err_and(|why| why.contains("in the time a hook has")),
+            ended.as_ref().is_err_and(|why| why.starts_with(
+                "the rankers could not be listed and hashed (the command ran past its"
+            )),
             "{ended:?}"
         );
         assert!(
@@ -20244,8 +20235,9 @@ mod tests {
 
     /// KI-387, properties 1 and 4 of ruling 0, row 2: the parent gives its helper a deadline on
     /// the shared clock [`SEAL_MARGIN`] before its own kill, and its own kill is the limit it
-    /// was given, no later: a helper that never prints is still ended at that limit and the
-    /// stop says so (the words of `the_helper_that_hashes_rankers_is_ended_at_the_deadline`).
+    /// was given less the collection's reserve (register KI-424: `core::process::POST_EXIT_DRAIN`), no later:
+    /// a helper that never prints is still ended there and the stop says so (the words of
+    /// `the_helper_that_hashes_rankers_is_ended_at_the_deadline`).
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -20283,7 +20275,10 @@ mod tests {
             .strip_suffix('\n')
             .and_then(|digits| digits.parse().ok())
             .unwrap_or_else(|| panic!("the helper was given {text:?}"));
-        let ahead = limit.saturating_sub(SEAL_MARGIN).as_nanos();
+        let ahead = limit
+            .saturating_sub(deep_diff_forge_core::process::POST_EXIT_DRAIN)
+            .saturating_sub(SEAL_MARGIN)
+            .as_nanos();
         assert!(
             before + ahead <= until && until <= after + ahead,
             "the helper's deadline is not the parent's limit less the margin: {} ns after the call began, {} ns after it ended (the margin leaves {ahead} ns)",
@@ -20294,17 +20289,19 @@ mod tests {
         // stop gets no list
         let stalled = program("stalled", "#!/bin/sh\ncat > /dev/null\nsleep 30\n");
         let started = now();
-        let ended = sealed_rankers_by(&stalled, &[], Duration::from_millis(300));
+        let limit = Duration::from_secs(1);
+        let ended = sealed_rankers_by(&stalled, &[], limit);
         let waited = started.elapsed();
         assert!(
             ended.as_ref().is_err_and(|why| why.starts_with(
-                "the rankers could not be listed and hashed in the time a hook has ("
+                "the rankers could not be listed and hashed (the command ran past its"
             )),
             "{ended:?}"
         );
+        let kill = limit.saturating_sub(deep_diff_forge_core::process::POST_EXIT_DRAIN);
         assert!(
-            waited >= Duration::from_millis(300) && waited < Duration::from_secs(10),
-            "the helper was ended after {waited:?}, not at its 300 ms"
+            waited >= kill && waited < Duration::from_secs(10),
+            "the helper was ended after {waited:?}, not at its {kill:?}"
         );
     }
 

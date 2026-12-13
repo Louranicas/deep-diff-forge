@@ -297,9 +297,10 @@ pub(crate) fn git_input(
     input: &[u8],
     cap: u64,
 ) -> Result<Vec<u8>> {
-    use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
+    use deep_diff_forge_core::process::{Limits, POST_EXIT_DRAIN, Stopped, run_bounded};
     let limits = Limits {
         time: GIT_TIME_LIMIT,
+        post_exit_drain: POST_EXIT_DRAIN,
         stdout_bytes: cap,
         stderr_bytes: 0,
     };
@@ -310,8 +311,8 @@ pub(crate) fn git_input(
                     ReviewFailure("Git output acquisition budget exceeded".into())
                 }
                 Stopped::Spawn(e) | Stopped::Io(e) => ReviewFailure::from(e),
-                timed_out @ Stopped::TimedOut { .. } => {
-                    ReviewFailure(format!("Git acquisition command stopped: {timed_out}"))
+                stopped @ (Stopped::TimedOut { .. } | Stopped::PostExitDrainTimedOut { .. }) => {
+                    ReviewFailure(format!("Git acquisition command stopped: {stopped}"))
                 }
             },
         )?;

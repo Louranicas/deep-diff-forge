@@ -33,6 +33,7 @@ const LOG_CAP: u64 = 16 * 1024 * 1024;
 /// (production readiness 2026-11-04).
 const TUICR_LIMITS: deep_diff_forge_core::process::Limits = deep_diff_forge_core::process::Limits {
     time: std::time::Duration::from_secs(120),
+    post_exit_drain: deep_diff_forge_core::process::POST_EXIT_DRAIN,
     stdout_bytes: SESSION_CAP,
     // 64 KiB, as a shift: a zero cap would drop the stderr a failed tuicr is reported with.
     stderr_bytes: 1 << 16,

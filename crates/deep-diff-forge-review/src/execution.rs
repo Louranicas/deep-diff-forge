@@ -604,7 +604,7 @@ fn record_provider(
     cwd: &Path,
     environment: &[(OsString, OsString)],
 ) -> Result<()> {
-    use deep_diff_forge_core::process::{Limits, run_bounded};
+    use deep_diff_forge_core::process::{Limits, POST_EXIT_DRAIN, run_bounded};
     let mut names = environment
         .iter()
         .map(|(key, _)| key.to_string_lossy().into_owned())
@@ -621,6 +621,7 @@ fn record_provider(
                 .envs(environment.iter().cloned());
             let limits = Limits {
                 time: Duration::from_secs(10),
+                post_exit_drain: POST_EXIT_DRAIN,
                 stdout_bytes: 4096,
                 stderr_bytes: 4096,
             };
