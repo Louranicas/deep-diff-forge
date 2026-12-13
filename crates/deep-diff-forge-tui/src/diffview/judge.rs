@@ -1211,8 +1211,22 @@ mod tests {
     /// both layouts, wrap off and on).
     #[test]
     fn the_quick_proof_answers_only_where_every_model_differs() {
+        // U+1F3FB (an emoji modifier, which widens the character before it in the renderer) and
+        // U+FE0F (a selector, escaped by `display_safe`) since the fix round's row 11 (the Claude
+        // reviewer's L6: a byte-after check that refused only U+FF9E and U+FF9F passed the member).
         let units = [
-            "a", "b", " ", "\t", "\u{b7}", "e\u{301}", "\u{301}", "界", "\u{FF9E}", ";",
+            "a",
+            "b",
+            " ",
+            "\t",
+            "\u{b7}",
+            "e\u{301}",
+            "\u{301}",
+            "界",
+            "\u{FF9E}",
+            ";",
+            "\u{1F3FB}",
+            "\u{FE0F}",
         ];
         let mut texts = vec![String::new()];
         for a in units {
