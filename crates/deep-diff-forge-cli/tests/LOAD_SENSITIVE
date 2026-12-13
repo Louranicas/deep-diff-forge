@@ -3,18 +3,25 @@
 # whose cause is not measured is marked so. One test a line, by the name its test binary prints
 # and `--exact` matches: a test of this directory by its function name, as it is written after
 # `fn`; a unit test of a library by its path in that library (`module::tests::name`). `#` starts a
-# comment, and blank lines are skipped. `linux: <name>` lists an integration test of this crate,
-# by its unqualified name, that runs on Linux only (its own `cfg_attr(not(target_os = "linux"),
-# ignore …)` ignores it elsewhere; a unit test cannot carry the mark): on Linux it is as every
-# other entry; on another system the step requires it to run 0 times, and a list that marks a test
-# fails the step when `uname -s` fails or says nothing (lane LIST of 0.11.3, rulings 1, 2 and 4). No
-# other prefix is read.
+# comment, and blank lines are skipped. `linux: <name>` lists a test that runs on Linux only, its
+# own `cfg_attr(not(target_os = "linux"), ignore …)` ignoring it elsewhere: an integration test by
+# its name or a unit test by its path. On Linux it is as every other entry; on another system the
+# step requires its test target to list it as ignored and to run it 0 times; a list that marks a
+# test fails the step when `uname -s` fails or says nothing (lane LIST of 0.11.3, rulings 1 and 2).
+# No other prefix is read. Before either pass the step asks the compiled test targets which tests
+# they hold and which they ignore here (lane TESTS-1 of 0.11.3, KI-396): each name must occur
+# exactly once in the all-tests listing, and a Linux-only name zero times in the ignored listing
+# on Linux and once elsewhere, or the step fails before anything runs. (The test named below
+# still reads a marked name's attribute in Rust source, and refuses a marked unit test, until that
+# reading is removed from agent_hook.rs: KI-396's last part, after lane HOOKS-2.)
 #
 # Who reads it: the gate's test step, scripts/test_step.sh (the step `test` of ci.yml's job `gate`
 # and of scripts/ci_local.sh, and the step `test on macOS` of the job `macos`). It runs the
 # workspace's tests with these names skipped, then these names alone, one at a time
-# (`--test-threads=1`): every name here runs in every gate. The mutation driver does not read it
-# yet (it is to pass them as `--skip` filters and to rerun alone a mutant that only they caught).
+# (`--test-threads=1`). Pass one skips all listed names. On a successful gate, pass two runs each
+# unmarked name once. A Linux-only name runs once on Linux and stays ignored elsewhere. The
+# mutation driver does not read it yet (it is to pass them as `--skip` filters and to rerun alone
+# a mutant that only they caught).
 #
 # How a name gets on it: a failure of the test that is not of the code, recorded with the run that
 # showed it (a command and its log) and its cause, while the test passes on the same tree
