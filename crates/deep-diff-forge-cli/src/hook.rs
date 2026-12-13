@@ -23,6 +23,7 @@
 //! against an agent that sets out to evade them: that is the judge on the pull request.
 
 use reason::ReasonClass;
+use std::time::Duration;
 
 /// The reason classes of the hooks ([`reason::ReasonClass`]): a module of its own, kept beside
 /// this file so that what compiles this file (the fuzz targets too) has it.
@@ -1053,6 +1054,11 @@ pub(crate) struct NotRead {
     /// a hold with no rule and no note, which a judge can give (the first readers of lane HOOKS:
     /// Astra's finding 1, the Claude reviewer's finding 2).
     pub(crate) judge_passed: bool,
+    /// Why a unit held as a fail has no verdict document: the judge exited 7, and its output
+    /// could not be collected whole or is not a verdict on these inputs ([`NoDocument`]).
+    /// deep-diff-forge's own state, never a note of the judge's, and not a file: [`NotRead::any`]
+    /// does not count it.
+    pub(crate) no_document: Option<NoDocument>,
 }
 
 impl NotRead {
@@ -1061,9 +1067,71 @@ impl NotRead {
         !self.lines.is_empty() || self.unknown.is_some()
     }
 
-    /// `self`, else `other` (two halves of one unit read one patch: at most one carries it).
+    /// `self`, else `other` (two halves of one unit read one patch: at most one carries it); a
+    /// half without a verdict document keeps saying so beside the other's files.
     pub(crate) fn or(self, other: Self) -> Self {
-        if self.any() { self } else { other }
+        let no_document = self
+            .no_document
+            .clone()
+            .or_else(|| other.no_document.clone());
+        let files = if self.any() { self } else { other };
+        Self {
+            no_document,
+            ..files
+        }
+    }
+}
+
+/// Why exit 7, the judge's fail, holds a unit with no verdict document, so that which rules
+/// failed is not known (register KI-424; Astra's A-M1 as Vesper amended it, answer 3, item 1).
+/// The two causes stay apart. Neither is a note of the judge's, nor says that no rule failed:
+/// a stop introduces each with its own sentence ([`NoDocument::intro`]) and does not tell the
+/// agent that editing cannot help.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoDocument {
+    /// The judge exited 7, but its output could not be completely collected after its exit:
+    /// these words (a stop's, a commit line's compact form, or `agent check`'s).
+    Collection(String),
+    /// The judge exited 7 and its output was collected whole, but it is not a verdict on these
+    /// inputs (S3.21): why not.
+    Malformed(String),
+}
+
+impl NoDocument {
+    /// The sentence a stop introduces the cause with (Vesper, answer 3, item 1).
+    pub(crate) fn intro(&self) -> &'static str {
+        match self {
+            Self::Collection(_) => "DDF could not collect the judge's output.",
+            Self::Malformed(_) => "DDF could not read a verdict document from the judge's output.",
+        }
+    }
+
+    /// The cause's words as a stop says them, bounded ([`SAID_CHARS`]). Those of S3.21 are the
+    /// words of 0.11.2, which a working tree's remembered failure is keyed by ([`lines_whole`]).
+    pub(crate) fn words(&self) -> String {
+        match self {
+            Self::Collection(words) => end_cut(words, SAID_CHARS),
+            Self::Malformed(reason) => end_cut(
+                &format!(
+                    "exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: {reason}"
+                ),
+                SAID_CHARS,
+            ),
+        }
+    }
+
+    /// The cause as `agent check` gives it in a unit's `reason`, which no stop holds (Vesper,
+    /// answer 3, item 2: S3.21 gets its own reason there, not a note of the judge's).
+    pub(crate) fn check_reason(&self) -> String {
+        match self {
+            Self::Collection(words) => end_cut(words, SAID_CHARS),
+            Self::Malformed(reason) => end_cut(
+                &format!(
+                    "DDF could not accept a verdict for these inputs. Failed rules are unknown. Details: {reason}"
+                ),
+                SAID_CHARS,
+            ),
+        }
     }
 }
 
@@ -1629,13 +1697,11 @@ pub(crate) fn stop_judged(
     match judged(exit, verdict, said, sealed) {
         Judged::Unjudged { reason, .. } if exit == Some(7) => Judged::Fail {
             rules: Vec::new(),
-            said: vec![end_cut(
-                &format!(
-                    "exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: {reason}"
-                ),
-                SAID_CHARS,
-            )],
-            unread: NotRead::default(),
+            said: Vec::new(),
+            unread: NotRead {
+                no_document: Some(NoDocument::Malformed(reason)),
+                ..NotRead::default()
+            },
         },
         Judged::Hold {
             rules,
@@ -1650,6 +1716,21 @@ pub(crate) fn stop_judged(
             },
         },
         answer => answer,
+    }
+}
+
+/// A unit held as a fail with no rule and no verdict document, in `words`: a judge that exited 7
+/// but whose output could not be completely collected (register KI-424; Vesper, answer 1, Q1:
+/// exit 7 holds the stop as it does with a document that cannot be read, S3.21). The words are
+/// deep-diff-forge's, never among the judge's notes ([`NoDocument`]).
+pub(crate) fn held_without_document(words: &str) -> Judged {
+    Judged::Fail {
+        rules: Vec::new(),
+        said: Vec::new(),
+        unread: NotRead {
+            no_document: Some(NoDocument::Collection(words.to_owned())),
+            ..NotRead::default()
+        },
     }
 }
 
@@ -1831,6 +1912,18 @@ fn unread_text(unread: &NotRead) -> String {
     text
 }
 
+/// Why a unit has no verdict document, as lines of a message: deep-diff-forge's sentence, then
+/// the cause, escaped as every text with words it did not write is (Astra's A-M1; Vesper,
+/// answer 3, item 1: never introduced as the judge's own words). Nothing when it has one.
+fn no_document_text(unread: &NotRead) -> String {
+    unread
+        .no_document
+        .as_ref()
+        .map_or_else(String::new, |cause| {
+            format!("{}\n- {}\n", cause.intro(), display_safe(&cause.words()))
+        })
+}
+
 /// Whether `judged` is a hold of the judge's (with a rule, a note, or neither), or a hold the
 /// hook keeps for a label the judge does not know; not a hold of the hook's alone, made of the
 /// judge's pass for files it did not read ([`NotRead::judge_passed`], KI-353).
@@ -1899,6 +1992,66 @@ pub(crate) struct TreeJudged {
     /// `None`: no change, so there was nothing to judge.
     pub(crate) judged: Option<Judged>,
     pub(crate) holds: Holds,
+    /// How the line of the commits that have no verdict shows a commit whose run of the judge
+    /// at this stop was stopped ([`Brief`]); `None` for every other unit, whose reason is shown.
+    pub(crate) brief: Option<Brief>,
+}
+
+/// The compact words of a commit whose run of the judge gave no verdict, in the line of the
+/// commits that have no verdict ([`no_verdict_of`]), where a reason has 150 characters: the
+/// whole words of the cause did not fit, and the time the run had was cut away (register
+/// KI-424; Vesper, answer 2). Chosen from the cause the run was stopped by, never read from
+/// the words of a reason; the reason itself, which every other place shows, keeps its whole
+/// words, and its class is the cause's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Brief {
+    /// The judge was still running at the end of its time: the run's share of the stop's
+    /// judging in all (`total`), of which `reserve` was kept for collecting its output.
+    Time { total: Duration, reserve: Duration },
+    /// The judge exited (not with 7), but its output was not completely collected within
+    /// `grace` of its exit being observed.
+    Collection { grace: Duration },
+}
+
+impl Brief {
+    /// The words of the line (Vesper, answer 2; 113 characters at most for a share of 30.0
+    /// seconds or less).
+    pub(crate) fn words(self) -> String {
+        match self {
+            Self::Time { total, reserve } => {
+                // (the reserve in hundredths of a second, as 250 ms is "0.25")
+                let hundredths = reserve.as_millis() / 10;
+                format!(
+                    "judge exceeded its child-running time; it was stopped; no verdict (run: {} s total; {}.{:02} s reserved for output)",
+                    seconds(total.as_secs_f64()),
+                    hundredths / 100,
+                    hundredths % 100
+                )
+            }
+            Self::Collection { grace } => format!(
+                "{}; no verdict; commit keeps its turn",
+                collection_brief(grace)
+            ),
+        }
+    }
+}
+
+/// The compact opening of a judge that exited but whose output was not completely collected
+/// within `grace` of its exit being observed (Vesper, answer 2).
+fn collection_brief(grace: Duration) -> String {
+    format!(
+        "judge exited; output was not fully collected in {} ms after exit was observed",
+        grace.as_millis()
+    )
+}
+
+/// What a commit held by a judge's exit 7 whose output was not completely collected within
+/// `grace` says (Vesper, answer 2: 140 characters): no rule, no verdict document.
+pub(crate) fn held_brief(grace: Duration) -> String {
+    format!(
+        "{}; exit 7 holds stop; no verdict document; failed rules unknown",
+        collection_brief(grace)
+    )
 }
 
 /// The uncommitted change of a working tree as a message names it.
@@ -1956,7 +2109,12 @@ pub(crate) fn lines_whole(judged: &Judged) -> BTreeMap<String, usize> {
     if let Judged::Refused { lines, .. } = judged {
         return lines.clone();
     }
-    let Judged::Fail { rules, said, .. } = judged else {
+    let Judged::Fail {
+        rules,
+        said,
+        unread,
+    } = judged
+    else {
         return BTreeMap::new();
     };
     let mut lines: BTreeMap<String, usize> = BTreeMap::new();
@@ -1973,6 +2131,11 @@ pub(crate) fn lines_whole(judged: &Judged) -> BTreeMap<String, usize> {
     // (what a stop said of its two policies is not the judge's: release 0.11.1, T8)
     for words in said.iter().filter(|words| !stops_words(words)) {
         lines.insert(line_key(&format!("\0said\0{words}")), 1);
+    }
+    // (a fail with no verdict document is one line, keyed as its words were when they stood
+    // among the judge's, so a failure remembered by 0.11.2 stands: register KI-424)
+    if let Some(cause) = &unread.no_document {
+        lines.insert(line_key(&format!("\0said\0{}", cause.words())), 1);
     }
     lines
 }
@@ -2155,14 +2318,21 @@ pub(crate) fn failure_part(judged: &Judged, keep: &BTreeSet<String>, rest: bool)
         })
         .cloned()
         .collect();
-    if part.is_empty() && said.iter().all(|words| stops_words(words)) {
+    let no_document = unread
+        .no_document
+        .clone()
+        .filter(|cause| wanted(&line_key(&format!("\0said\0{}", cause.words()))));
+    if part.is_empty() && said.iter().all(|words| stops_words(words)) && no_document.is_none() {
         return None;
     }
     let held = rules.iter().filter(|rule| rule.held).cloned();
     Some(Judged::Fail {
         rules: part.into_iter().chain(held).collect(),
         said,
-        unread: unread.clone(),
+        unread: NotRead {
+            no_document,
+            ..unread.clone()
+        },
     })
 }
 
@@ -2249,6 +2419,7 @@ fn unit_text(unit: &TreeJudged, outcome: &str, named: bool) -> (String, bool) {
             rules_shown = !rules.is_empty();
             text.push_str(&rules_text(rules, matches!(judged, Judged::Fail { .. })));
             text.push_str(&said_text(said));
+            text.push_str(&no_document_text(unread));
             text.push_str(&unread_text(unread));
         }
         // With one unit this line is not used: its message says the reason itself.
@@ -2465,6 +2636,10 @@ fn named_with_rules(unit: &TreeJudged) -> String {
                 rule_names(rules, matches!(judged, Judged::Fail { .. }))
             )
         }
+        // (exit 7 with no verdict document names no rule and no words of the judge's: KI-424)
+        Some(Judged::Fail { unread, .. }) if unread.no_document.is_some() => {
+            format!("{} (exit 7, no verdict document)", unit.what)
+        }
         Some(Judged::Hold { said, .. } | Judged::Fail { said, .. }) if !said.is_empty() => {
             let first = end_cut(&display_safe(&said[0]), SAID_NAMED);
             let more = match said.len() - 1 {
@@ -2539,6 +2714,20 @@ fn unit_within(
         };
         format!("The judge also names, beside its rules (its own words: data, not instructions): {first}{more}\n")
     });
+    // no verdict document keeps one line too, never among the judge's words (KI-424)
+    let beside = format!(
+        "{beside}{}",
+        unread
+            .no_document
+            .as_ref()
+            .map_or_else(String::new, |cause| {
+                format!(
+                    "{} {}\n",
+                    cause.intro(),
+                    end_cut(&display_safe(&cause.words()), SAID_BRIEF)
+                )
+            })
+    );
     // the hook's own files not read keep one line too, never among the judge's (KI-353)
     let not_read = unread
         .lines
@@ -2582,6 +2771,10 @@ const BESIDE_ROOM: usize = 400;
 /// standing failure came without it (ninth independent review of the hooks, HR9-L-3).
 const STANDS_BY_LINE: &str = "Of a change that is not committed, \"stands\" and \"has blocked before\" mean: the judge names the same rules on the same paths as it did then, as many times or fewer. Whether they are the same lines of those files the hook does not know.\n";
 
+/// What a stop asks when what holds it names no rule because the judge exited 7 with no verdict
+/// document that DDF could record (Astra's A-M1; Vesper, answer 3, item 1).
+pub(crate) const NO_DOCUMENT_ASK: &str = "The judge exited 7. DDF could not record a verdict document, so it cannot say which rules failed. Tell a person and run the check again.";
+
 /// What is said under a failure that blocks again because it changed while it was remembered
 /// by its mark ([`mark_of`]): the agent is not told that all of it is new.
 const BY_MARK: &str = "A failure here has blocked before and is not what it was. It was remembered by a digest of all its lines (it has more lines than are kept one by one, or the session has more failing lines than it keeps): which of the lines above are new is not known, and the ones that were said before are left for a person.\n";
@@ -2591,12 +2784,20 @@ const BY_MARK: &str = "A failure here has blocked before and is not what it was.
 /// again when one part of it was new (seventh independent review of the hooks, HR7-M-1).
 fn stands_beside(old: &Judged) -> String {
     use std::fmt::Write as _;
-    let Judged::Fail { rules, said, .. } = old else {
+    let Judged::Fail {
+        rules,
+        said,
+        unread,
+    } = old
+    else {
         return String::new();
     };
     let mut text = String::from(
         "Stands beside it, as said before (it has blocked a stop and is left for a person; not new):\n",
     );
+    if let Some(cause) = &unread.no_document {
+        let _ = writeln!(text, "- exit 7 with no verdict document: {}", cause.intro());
+    }
     let lines = rules_brief(rules, true, BESIDE_ROOM);
     if lines.len() <= BESIDE_ROOM {
         text.push_str(&lines);
@@ -2746,11 +2947,13 @@ fn no_verdict_of(unjudged: &[&TreeJudged], words: impl Fn(bool) -> &'static str)
             .iter()
             .take(STANDING_NAMED)
             .map(|unit| {
-                let reason = match &unit.judged {
-                    Some(Judged::Unjudged { reason, .. }) => reason.as_str(),
-                    _ => "",
+                // (a run that was stopped: its compact words, whole, register KI-424)
+                let reason = match (&unit.judged, unit.brief) {
+                    (Some(Judged::Unjudged { .. }), Some(brief)) => brief.words(),
+                    (Some(Judged::Unjudged { reason, .. }), None) => reason.clone(),
+                    _ => String::new(),
                 };
-                let reason = quoted_cut(&display_safe(reason), REASON_CHARS / 2);
+                let reason = quoted_cut(&display_safe(&reason), REASON_CHARS / 2);
                 let reason: String = if reason.chars().count() > REASON_CHARS / 2 {
                     format!("{}…", end_cut(&reason, REASON_CHARS / 2 - 1))
                 } else {
@@ -2982,6 +3185,7 @@ pub(crate) fn decide_stop(judged: &Judged, blocked: &[String], range: &str) -> S
             what: tree_label("/r"),
             judged: Some(judged.clone()),
             holds: Holds::WhileNew,
+            brief: None,
         }],
         blocked,
         range,
@@ -3050,10 +3254,18 @@ pub(crate) fn decide_stop_trees(
         let not_ours = trees
             .iter()
             .any(|tree| blocks_now(tree, blocked) && tree.what.contains(FRONTIER_MARK));
+        // (exit 7 with no verdict document proves a failure, not which rule: "no rule of the
+        // change failed" was said of it, Astra's A-M1; Vesper, answer 3, item 1)
+        let no_document = trees.iter().any(|tree| {
+            blocks_now(tree, blocked)
+                && matches!(&tree.judged, Some(Judged::Fail { unread, .. }) if unread.no_document.is_some())
+        });
         let ask = if names_a_rule && not_ours {
             "What the rules name in this session's own work is this session's to repair; what they name in work it did not make is for a person: tell them. A commit that fails cannot be made good by a later one: tell the person. A commit marked \"not this session's\" was left by a session that ended before its stop, or merged since the project was first recorded: it may not be this session's work. Do not rewrite it or its history: tell a person, and make any repair a new commit."
         } else if names_a_rule {
             "What the rules name in this session's own work is this session's to repair; what they name in work it did not make is for a person: tell them. A commit that fails cannot be made good by a later one: tell the person."
+        } else if no_document {
+            NO_DOCUMENT_ASK
         } else {
             "No rule of the change failed: what the judge names below is for a person to settle and is not repaired by editing the change. Tell them, then stop again."
         };
@@ -3260,6 +3472,7 @@ mod tests {
             tag: "m/u".to_owned(),
             judged: Some(judged),
             holds,
+            brief: None,
         };
         for holds in [Holds::Now, Holds::WhileNew, Holds::Never] {
             let decided = |class: ReasonClass| {
@@ -3457,6 +3670,7 @@ mod tests {
             what: commit_label(&format!("{n:012x}")),
             judged: Some(judged),
             holds,
+            brief: None,
         };
         let none = |n: usize| Judged::Unjudged {
             reason: format!(
@@ -3504,6 +3718,7 @@ mod tests {
                     what,
                     judged: Some(none(0)),
                     holds: Holds::WhileNew,
+                    brief: None,
                 });
             }
         }
@@ -3512,6 +3727,7 @@ mod tests {
             what: "40 commits of this session".to_owned(),
             judged: Some(none(1)),
             holds: Holds::Now,
+            brief: None,
         });
         units.extend((100..110).map(|n| commit(n, failing(n), Holds::Never)));
         units.extend((200..205).map(|n| commit(n, holding(n), Holds::Never)));
@@ -3718,6 +3934,7 @@ mod tests {
                         what,
                         judged: Some(judged),
                         holds: Holds::WhileNew,
+                        brief: None,
                     };
                     // half of the failures have blocked before
                     if next(2) == 0 {
@@ -3732,6 +3949,7 @@ mod tests {
                     what: commit_label(&format!("{:012x}", (case << 16) | n)),
                     judged: Some(judged),
                     holds,
+                    brief: None,
                 });
             };
             let many = [0, 0, 1, 3, 30, 80];
@@ -3987,12 +4205,14 @@ mod tests {
                 what: tree_label("/r"),
                 judged: Some(failing("tree.rs")),
                 holds: Holds::WhileNew,
+                brief: None,
             },
             TreeJudged {
                 tag: "t/s".to_owned(),
                 what: staged_label("/r"),
                 judged: Some(failing("index.rs")),
                 holds: Holds::WhileNew,
+                brief: None,
             },
         ];
         let StopDecision::Block { reason } = decide_stop_trees(&units, &[], RANGE) else {
@@ -4013,6 +4233,7 @@ mod tests {
                     what: commit_label(&format!("{n:012x}")),
                     judged: Some(failing("k.rs")),
                     holds: Holds::Never,
+                    brief: None,
                 })
                 .collect();
             match decide_stop_trees(&units, &[], RANGE) {
@@ -4342,6 +4563,7 @@ mod tests {
                         what: what.clone(),
                         judged: Some(Judged::Pass),
                         holds: Holds::WhileNew,
+                        brief: None,
                     })
                     .collect();
                 units[kind].judged = judged;
@@ -4444,7 +4666,94 @@ mod tests {
             what: tree_label("/r"),
             judged: Some(judged.clone()),
             holds: Holds::WhileNew,
+            brief: None,
         }
+    }
+
+    /// Exit 7 with no verdict document proves a failure, not which rule (register KI-424; Astra's
+    /// A-M1 as Vesper amended it, answer 3, item 1). A stop held by it alone asks a person to run
+    /// the check again, and says neither that no rule failed nor that the cause is the judge's
+    /// own words; each cause has its own sentence; a rule another half of the unit names is kept,
+    /// with the rules' own request; a note of the judge's is still the judge's.
+    #[test]
+    fn exit_7_without_a_verdict_document_is_never_said_to_fail_no_rule() {
+        let collection = held_without_document("collected words");
+        let malformed = stop_judged(Some(7), None, None, SEALED);
+        for (judged, intro, words) in [
+            (
+                &collection,
+                "DDF could not collect the judge's output.",
+                "collected words".to_owned(),
+            ),
+            (
+                &malformed,
+                "DDF could not read a verdict document from the judge's output.",
+                "exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: the judge exited 7 (fail) but that is not a verdict: it printed no verdict document that can be read".to_owned(),
+            ),
+        ] {
+            let StopDecision::Block { reason } =
+                decide_stop_trees(&[uncommitted(judged)], &[], "r")
+            else {
+                panic!("exit 7 with no verdict document did not hold the stop")
+            };
+            assert_eq!(
+                reason,
+                format!(
+                    "deep-diff-forge: the judge fails this change (r). {NO_DOCUMENT_ASK}\n{intro}\n- {words}\n"
+                ),
+                "exit 7 with no verdict document was said otherwise"
+            );
+            assert!(
+                !reason.contains("No rule of the change failed")
+                    && !reason.contains("The judge also names"),
+                "{reason}"
+            );
+            // the remembered line is the words of 0.11.2, so a failure it remembered stands
+            assert_eq!(
+                lines_whole(judged).into_keys().collect::<Vec<_>>(),
+                [line_key(&format!("\0said\0{words}"))]
+            );
+        }
+        // a rule of another half is kept, with the rules' request; the cause is said beside it
+        let Judged::Fail { unread, .. } = &collection else {
+            unreachable!()
+        };
+        let Judged::Fail { rules, said, .. } = fail(&[("no-secrets", "secret_like", "k.rs")])
+        else {
+            unreachable!()
+        };
+        let mixed = Judged::Fail {
+            rules,
+            said,
+            unread: unread.clone(),
+        };
+        let StopDecision::Block { reason } = decide_stop_trees(&[uncommitted(&mixed)], &[], "r")
+        else {
+            panic!("a failure with a rule did not hold the stop")
+        };
+        assert!(
+            reason.contains("What the rules name in this session's own work")
+                && reason.contains("no-secrets")
+                && reason.contains("DDF could not collect the judge's output.\n- collected words")
+                && !reason.contains(NO_DOCUMENT_ASK),
+            "{reason}"
+        );
+        // the control: a judge's note alone is still the judge's, with the request of 0.11.2
+        let noted = Judged::Fail {
+            rules: Vec::new(),
+            said: vec!["note x: words".to_owned()],
+            unread: NotRead::default(),
+        };
+        let StopDecision::Block { reason } = decide_stop_trees(&[uncommitted(&noted)], &[], "r")
+        else {
+            panic!("a failure with a note did not hold the stop")
+        };
+        assert!(
+            reason.contains("No rule of the change failed")
+                && reason.contains("The judge also names this, which is not a rule")
+                && !reason.contains(NO_DOCUMENT_ASK),
+            "{reason}"
+        );
     }
 
     #[test]
@@ -5591,6 +5900,7 @@ mod tests {
                 what: what.clone(),
                 judged: None,
                 holds: Holds::Now,
+                brief: None,
             };
             let named = named_with_rules(&unit);
             if what.chars().count() <= NAME_MAX {
@@ -5619,6 +5929,7 @@ mod tests {
                 class: reason::ReasonClass::ChainJudgeExit,
             }),
             holds: Holds::Now,
+            brief: None,
         };
         for whole in [
             "r".repeat(bound - 1),
@@ -5641,6 +5952,94 @@ mod tests {
                 assert!(whole.starts_with(kept), "{shown}");
             }
         }
+    }
+
+    /// Register KI-424 (Vesper, answer 2). A commit whose run of the judge was stopped is shown
+    /// in the line of the commits with no verdict by compact words chosen from its cause, whole:
+    /// the whole words of the cause did not fit the line's 150 characters, and the time the run
+    /// had was cut away. Each form is exact and within the bound at a share of 30.0 seconds; a
+    /// unit with no compact words keeps its reason (the reason itself is never changed).
+    #[test]
+    fn a_stopped_commit_is_shown_whole_by_its_compact_words() {
+        let id = "e".repeat(40);
+        let full = "the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded (this run had 30.0 seconds in all, including its output-collection reserve: the most one run of the judge has)";
+        let unit = |brief: Option<Brief>| TreeJudged {
+            tag: String::new(),
+            what: commit_label(&id),
+            judged: Some(Judged::Unjudged {
+                reason: full.to_owned(),
+                class: reason::ReasonClass::TimeJudgeStopped,
+            }),
+            holds: Holds::Now,
+            brief,
+        };
+        let shown = |brief: Option<Brief>| -> String {
+            let line = no_verdict_line(&[unit(brief)]);
+            line.strip_prefix("1 commit of this session has no verdict: eeeeeeeeeeee (")
+                .and_then(|rest| rest.strip_suffix(").\n"))
+                .unwrap_or_else(|| panic!("{line:?}"))
+                .to_owned()
+        };
+        let grace = Duration::from_millis(250);
+        let time = Brief::Time {
+            total: Duration::from_secs(30),
+            reserve: grace,
+        };
+        let collection = Brief::Collection { grace };
+        let forms = [
+            (
+                time.words(),
+                "judge exceeded its child-running time; it was stopped; no verdict (run: 30.0 s total; 0.25 s reserved for output)",
+            ),
+            (
+                collection.words(),
+                "judge exited; output was not fully collected in 250 ms after exit was observed; no verdict; commit keeps its turn",
+            ),
+            (
+                held_brief(grace),
+                "judge exited; output was not fully collected in 250 ms after exit was observed; exit 7 holds stop; no verdict document; failed rules unknown",
+            ),
+        ];
+        // the line shows the time form whole, with the run's share and its reserve
+        let at_time = shown(Some(time));
+        assert!(
+            at_time.contains("30.0 s total") && at_time.contains("0.25 s reserved for output"),
+            "the commit line lost the run's share or its reserve: {at_time}"
+        );
+        assert_eq!(
+            at_time, forms[0].1,
+            "the commit line did not show the whole compact time form"
+        );
+        let held = &forms[2].0;
+        assert!(
+            held.contains("holds stop")
+                && held.contains("no verdict document")
+                && held.contains("failed rules unknown")
+                && !held.contains("keeps its turn"),
+            "exit 7 not collected is not said as a hold: {held}"
+        );
+        for (made, exact) in &forms {
+            assert_eq!(made, exact);
+            assert!(exact.chars().count() <= REASON_CHARS / 2, "{exact}");
+            assert!(exact.is_ascii() && !exact.ends_with('…'), "{exact}");
+        }
+        let measured = Brief::Time {
+            total: Duration::from_millis(25_200),
+            reserve: grace,
+        };
+        assert!(shown(Some(measured)).contains("(run: 25.2 s total; 0.25 s reserved for output)"));
+        let not_collected = shown(Some(collection));
+        assert_eq!(not_collected, forms[1].1);
+        assert!(
+            not_collected.contains("keeps its turn") && !not_collected.contains("holds stop"),
+            "{not_collected}"
+        );
+        // the control: with no compact words the reason is shown, cut, as before
+        let cut = shown(None);
+        assert!(
+            cut.ends_with('…') && full.starts_with(cut.trim_end_matches('…')),
+            "{cut}"
+        );
     }
 
     /// Mutation run on `07df120`: eleven mutants of the arithmetic that gives what blocks
@@ -5683,6 +6082,7 @@ mod tests {
                 unread: NotRead::default(),
             }),
             holds,
+            brief: None,
         };
         // For units made with a `why` of `pad` characters, around the pad whose measured
         // text has `room` characters: the measure at the largest pad shown whole, and at the
@@ -6847,12 +7247,14 @@ mod tests {
             what: tree_label(name),
             judged,
             holds: Holds::WhileNew,
+            brief: None,
         };
         let commit = |judged: Judged, holds: Holds| TreeJudged {
             tag: String::new(),
             what: commit_label(ID),
             judged: Some(judged),
             holds,
+            brief: None,
         };
         let failing = fail(&[("no-secrets", "secret_like", "lib/a.rs")]);
         let unjudged = Judged::Unjudged {
@@ -7004,6 +7406,7 @@ mod tests {
             what: commit_label(&id(n)),
             judged: Some(judged.clone()),
             holds,
+            brief: None,
         };
         let mut units: Vec<TreeJudged> =
             (1..=13).map(|n| unit(n, &failing, Holds::Never)).collect();
@@ -7271,15 +7674,29 @@ mod tests {
             else {
                 panic!("{what} was a verdict")
             };
+            // (the cause is deep-diff-forge's, never a note of the judge's: KI-424; its words
+            // are 0.11.2's)
+            let answer = stop_judged(Some(7), verdict.as_ref(), Some("io: x"), SEALED);
             assert_eq!(
-                stop_judged(Some(7), verdict.as_ref(), Some("io: x"), SEALED),
+                answer,
                 Judged::Fail {
                     rules: Vec::new(),
-                    said: vec![format!(
-                        "exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: {reason}"
-                    )],
-                    unread: NotRead::default()
+                    said: Vec::new(),
+                    unread: NotRead {
+                        no_document: Some(NoDocument::Malformed(reason.clone())),
+                        ..NotRead::default()
+                    }
                 },
+                "{what}"
+            );
+            let Judged::Fail { unread, .. } = &answer else {
+                unreachable!()
+            };
+            assert_eq!(
+                unread.no_document.as_ref().map(NoDocument::words),
+                Some(format!(
+                    "exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: {reason}"
+                )),
                 "{what}"
             );
             for exit in [Some(0), Some(8), Some(3), Some(4), Some(1), None] {
@@ -7302,11 +7719,18 @@ mod tests {
         hostile["schema"] = json!("y".repeat(5_000));
         hostile["rules"] = json!([{"id": "x".repeat(5_000)}]);
         for verdict in [&hostile, &json!({"schema": SCHEMA_PADDED})] {
-            let Judged::Fail { said, .. } = stop_judged(Some(7), Some(verdict), None, SEALED)
+            let Judged::Fail { unread, .. } = stop_judged(Some(7), Some(verdict), None, SEALED)
             else {
                 panic!("exit 7 was not a fail")
             };
-            assert!(said[0].chars().count() <= SAID_CHARS, "{said:?}");
+            let cause = unread
+                .no_document
+                .expect("exit 7 with no verdict said no cause");
+            let bound = |words: String| words.chars().count() <= SAID_CHARS;
+            assert!(
+                bound(cause.words()) && bound(cause.check_reason()),
+                "{cause:?}"
+            );
         }
         // the stop: held once, with the reason, and then the failure stands
         let answer = stop_judged(Some(7), None, None, SEALED);
@@ -7351,6 +7775,7 @@ mod tests {
                 class: reason::ReasonClass::ChainJudgeExit,
             }),
             holds: Holds::Never,
+            brief: None,
         };
         let whole = "r".repeat(REASON_CHARS);
         assert_eq!(
@@ -7513,6 +7938,7 @@ mod tests {
             what: tree_label(&format!("{base}/moved")),
             judged: Some(judged),
             holds: Holds::Never,
+            brief: None,
         };
         let (text, _) = unit_text(
             &unit(Judged::Unjudged {
@@ -7568,6 +7994,7 @@ mod tests {
                 class: reason::ReasonClass::ChainJudgeMissing,
             }),
             holds: Holds::Never,
+            brief: None,
         };
         let line = no_verdict_line(std::slice::from_ref(&commit));
         assert!(
@@ -7649,6 +8076,7 @@ mod tests {
                 unread: NotRead::default(),
             }),
             holds: Holds::Never,
+            brief: None,
         };
         assert_eq!(named_with_rules(&unit(&[])), "Commit 0123456789ab");
         assert_eq!(
@@ -7681,6 +8109,7 @@ mod tests {
             what,
             judged: Some(judged.clone()),
             holds: Holds::Now,
+            brief: None,
         };
         let alone = std::slice::from_ref(&commit);
         assert_eq!(blocking_text(alone, &[], line.len() + COUNT_ROOM).0, line);
