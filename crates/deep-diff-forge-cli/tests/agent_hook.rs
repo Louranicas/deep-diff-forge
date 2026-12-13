@@ -449,12 +449,15 @@ fn post_tool_says_a_new_finding_once_and_changes_nothing_in_the_work_tree() {
     )
     .unwrap();
     assert_eq!(hook("post-tool", &[], &event).1, "");
-    // another session has not been told yet
+    // another session has not been told yet (what it was told is printed when it is not
+    // this, with what the hooks did: lane TESTS-2 of 0.11.3; a red on lane TUI-W's gate
+    // said only the assertion)
     let other = input("PostToolUse", &root, "s2", false);
+    let (code, said, stderr) = hook("post-tool", &[], &other);
     assert!(
-        hook("post-tool", &[], &other)
-            .1
-            .contains("check_suppressed")
+        said.contains("check_suppressed"),
+        "session s2 was not told of the finding (exit {code}, stderr {stderr:?}): {said}{}",
+        what_the_hooks_did()
     );
     // a second finding in the first session is said, and only that one
     std::fs::write(
@@ -465,11 +468,17 @@ fn post_tool_says_a_new_finding_once_and_changes_nothing_in_the_work_tree() {
     let (_, stdout, _) = hook("post-tool", &[], &event);
     assert!(
         stdout.contains("unsafe_added") && !stdout.contains("check_suppressed"),
-        "{stdout}"
+        "{stdout}{}",
+        what_the_hooks_did()
     );
     // a new file that is not tracked yet is part of the change
     std::fs::write(root.join("new.rs"), "#[allow(unused)]\nfn n() {}\n").unwrap();
-    assert!(hook("post-tool", &[], &event).1.contains("\\\"new.rs\\\""));
+    let (code, said, stderr) = hook("post-tool", &[], &event);
+    assert!(
+        said.contains("\\\"new.rs\\\""),
+        "the new file was not named (exit {code}, stderr {stderr:?}): {said}{}",
+        what_the_hooks_did()
+    );
 }
 
 #[test]
@@ -10139,6 +10148,24 @@ fn a_repository_the_user_hides_with_a_ceiling_stays_hidden() {
     assert_eq!(shown(&log), Vec::<String>::new());
 }
 
+/// Require an allowed stop whose message starts with one unjudged directory and ends with the
+/// standing-failure text for a path ending in /pruned.
+fn pruned_stands(decision: &Value) {
+    let said = allowed(decision);
+    assert!(
+        said.starts_with(
+            "deep-diff-forge: 1 thing in this project is not judged: the directory \""
+        ) && said.ends_with("/pruned\" (no longer a working tree; a failure stands there)."),
+        "{said}{}",
+        what_the_hooks_did()
+    );
+}
+
+/// Require a null stop answer after the tree is listed again.
+fn said_nothing(decision: &Value) {
+    assert_eq!(decision, &Value::Null, "{decision}{}", what_the_hooks_did());
+}
+
 /// Fourteenth independent review of the hooks, HR14-L-2, as reproduced: a linked tree beside
 /// the project whose `.git` file and administrative directory were removed (or its `.git`
 /// file, and then `git worktree prune`, which a stop advises). Git places its directory in no
@@ -10189,9 +10216,11 @@ fn a_tree_no_longer_listed_stands_while_its_directory_does() {
         shown(&log)
     );
 
-    // `both` is gone: what blocked there is forgotten
+    // After both is removed its failure is forgotten. The old test discarded four stop answers
+    // and a later state assertion failed without them. Check each answer against the quiet runs
+    // and retain the state checks.
     std::fs::remove_dir_all(&both).unwrap();
-    let _ = stop_from(&root, "s", &script);
+    pruned_stands(&stop_from(&root, "s", &script));
     let left = remembered_lines();
     assert!(left.len() < before.len() && !left.is_empty(), "{left:?}");
     // `pruned` is a tree again, made in its emptied directory: forgotten when the judge's
@@ -10199,10 +10228,10 @@ fn a_tree_no_longer_listed_stands_while_its_directory_does() {
     for entry in std::fs::read_dir(&pruned).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
-    let _ = stop_from(&root, "s", &script);
+    pruned_stands(&stop_from(&root, "s", &script));
     assert_eq!(remembered_lines(), left, "an emptied directory stands");
     linked_tree(&root, &pruned, "again");
-    let _ = stop_from(&root, "s", &script);
+    said_nothing(&stop_from(&root, "s", &script));
     assert_eq!(remembered_lines(), Vec::<String>::new());
     assert_eq!(the_state()["trees"], json!({}));
 
@@ -10221,7 +10250,7 @@ fn a_tree_no_longer_listed_stands_while_its_directory_does() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
     linked_tree(&root, &pruned, "once-more");
-    let _ = stop_from(&pruned, "s", &script);
+    said_nothing(&stop_from(&pruned, "s", &script));
     assert_eq!(
         remembered_lines(),
         Vec::<String>::new(),
@@ -13976,11 +14005,9 @@ struct RaceTimes {
 }
 
 impl RaceTimes {
-    /// Whether the two stops were both running before the first stop's judge run began: only
-    /// then were they "two first stops at once". Decided from these times alone, before an
-    /// answer is read (register KI-386: in the one red run on macOS the second stop came to the
-    /// session's lock only after the first stop's 30 s of judging; whether its process had even
-    /// started by then was not recorded).
+    /// Require two process registrations. If a first judge run was observed, both registrations
+    /// must precede that observation. These times do not establish when either stop reached the
+    /// lock.
     fn at_once(&self) -> bool {
         match (self.registered.as_slice(), self.first_run) {
             ([_, _], None) => true,
@@ -18796,85 +18823,6 @@ fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
     })
 }
 
-/// Why the test `name` that `LOAD_SENSITIVE` marks `linux: ` does not agree with its marker, or
-/// `None` (lane LIST, rulings 1 to 4). A Linux-only mark is for an integration test of this crate
-/// only: `name` must be unqualified (no `::`) and a test function of `sources` (the integration
-/// tests' text), and one of its own attributes must be `cfg_attr(not(target_os = "linux"),
-/// ignore …)` (white space aside). Its own attributes are the attribute lines (beginning `#[`
-/// after white space, each read to its closing `]`) among the lines above its `fn` up to a blank
-/// line or the end of the item before; comments, doc comments among them, are not read.
-///
-/// This source check looks for the expected attribute spelling above the first matching function
-/// name. It can accept an unmarked test or refuse a correctly marked one. The gate checks the run
-/// count on each platform. (`a_linux_only_mark_is_for_an_integration_test_only` holds the cases
-/// it was tried on.) A marked unit test (by its module path) is refused: which unit test a source reader resolves is not what the
-/// compiled test binary runs (Astra's R3 findings: conditional modules, non-ASCII text).
-fn marked_test_disagrees(sources: &str, name: &str) -> Option<String> {
-    if name.contains("::") {
-        return Some(format!(
-            "{name}: a Linux-only mark is for an integration test of this crate, by its name; a unit test cannot carry it yet"
-        ));
-    }
-    let Some(at) = sources.find(&format!("fn {name}()")) else {
-        return Some(format!("{name} is not here"));
-    };
-    let ignored = own_attributes(sources, at).iter().any(|attribute| {
-        let bare: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
-        bare.starts_with("#[cfg_attr(not(target_os=\"linux\"),ignore")
-    });
-    (!ignored).then(|| format!("{name} is not ignored off Linux by its own attribute"))
-}
-
-/// The attributes of the item whose line holds `at` in `text` ([`marked_test_disagrees`]): the
-/// lines above it up to a blank line or a line that ends an item (`}`, `;`, `{`), and of them the
-/// attribute lines, each `#[` read with the lines after it to its closing `]` (brackets in a
-/// quoted string not counted), white space at each line's ends trimmed.
-fn own_attributes(text: &str, at: usize) -> Vec<String> {
-    let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
-    let above: Vec<&str> = text[..line].lines().collect();
-    let mut first = above.len();
-    while first > 0 {
-        let previous = above[first - 1].trim();
-        if previous.is_empty()
-            || previous.ends_with('}')
-            || previous.ends_with(';')
-            || previous.ends_with('{')
-        {
-            break;
-        }
-        first -= 1;
-    }
-    let mut attributes = Vec::new();
-    let mut open: Option<(String, i64)> = None;
-    for line in &above[first..] {
-        let line = line.trim();
-        let (mut attribute, mut depth) = match open.take() {
-            Some(open) => open,
-            None if line.starts_with("#[") => (String::new(), 0),
-            None => continue,
-        };
-        let mut quoted = false;
-        let mut escaped = false;
-        for c in line.chars() {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' if quoted => escaped = true,
-                '"' => quoted = !quoted,
-                '[' if !quoted => depth += 1,
-                ']' if !quoted => depth -= 1,
-                _ => {}
-            }
-        }
-        attribute.push_str(line);
-        if depth > 0 {
-            open = Some((attribute, depth));
-        } else {
-            attributes.push(attribute);
-        }
-    }
-    attributes
-}
-
 /// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
 /// so a renamed or removed test leaves no stale name for a run that skips the list: a test
 /// function of this directory by its name, a unit test of a library by its path in it
@@ -18896,23 +18844,14 @@ fn the_load_sensitive_list_names_tests_that_exist() {
         .filter_map(|line| line.split('#').next().map(str::trim))
         .filter(|name| !name.is_empty())
         .collect();
-    // (a line is a test's name, or `linux: ` and a test's name: a test that runs on Linux only,
-    // ignored elsewhere by its own `cfg_attr`, which the step requires to run nowhere else)
+    // (a line is a test's name, or `linux: ` and a test's name: a test that runs on Linux only;
+    // whether its test target ignores it off Linux is checked by scripts/test_step.sh against
+    // the compiled targets' own lists, not here: lane TESTS-1, KI-396)
     let names: Vec<&str> = lines
         .iter()
         .map(|line| line.strip_prefix("linux: ").unwrap_or(line))
         .collect();
     assert!(!names.is_empty(), "LOAD_SENSITIVE names no test");
-    for line in &lines {
-        if let Some(name) = line.strip_prefix("linux: ") {
-            let disagrees = marked_test_disagrees(&sources, name);
-            assert!(
-                disagrees.is_none(),
-                "LOAD_SENSITIVE marks a test for Linux: {}",
-                disagrees.unwrap_or_default()
-            );
-        }
-    }
     let unknown: Vec<&&str> = names
         .iter()
         .filter(|name| match name.rsplit_once("::") {
@@ -18950,99 +18889,6 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     once.sort_unstable();
     once.dedup();
     assert_eq!(once.len(), names.len(), "LOAD_SENSITIVE names a test twice");
-}
-
-/// Lane LIST, ruling 4: a Linux-only mark is for an integration test of this crate only. The
-/// reading of a marked entry (`marked_test_disagrees`) refuses a marked unit test by its module
-/// path in its own words, takes the list's real marked entry, and holds the cases it was tried
-/// on: the unmarked ones refused (the condition quoted in a doc comment, a line comment or a block
-/// comment, or a condition and an `#[ignore]` in two attributes: the Claude reviewer's finding 1
-/// on `43c4d4fd`) and a correctly marked one written otherwise (a comment inside the attribute)
-/// refused. This source check looks for the expected attribute spelling above the first matching
-/// function name. It can accept an unmarked test or refuse a correctly marked one. The gate checks
-/// the run count on each platform. (The step's own refusal of such a line, before any runner
-/// call, is held in `repo_scripts.rs`.)
-#[test]
-fn a_linux_only_mark_is_for_an_integration_test_only() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let mut sources = String::new();
-    for entry in std::fs::read_dir(&tests).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|extension| extension == "rs") {
-            sources.push_str(&std::fs::read_to_string(&path).unwrap());
-        }
-    }
-    let refused = marked_test_disagrees(&sources, "m::tests::three");
-    assert!(
-        refused.as_deref().is_some_and(
-            |why| why.contains("a Linux-only mark is for an integration test of this crate")
-        ),
-        "a marked unit test by its module path was taken: {refused:?}"
-    );
-    assert_eq!(
-        marked_test_disagrees(
-            &sources,
-            "a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole"
-        ),
-        None,
-        "the list's marked integration test was refused"
-    );
-    let condition = "cfg_attr(not(target_os = \"linux\"), ignore)";
-    for (case, text) in [
-        ("with no attribute", "}\n\n#[test]\nfn three() {}\n".to_owned()),
-        (
-            "the condition quoted in a doc comment",
-            format!("}}\n\n/// It is `{condition}` off Linux.\n#[test]\nfn three() {{}}\n"),
-        ),
-        (
-            "the condition in a line comment",
-            format!("}}\n\n#[test]\n// {condition}\nfn three() {{}}\n"),
-        ),
-        (
-            "the condition in a block comment",
-            format!("}}\n\n#[test]\n/* {condition} */\nfn three() {{}}\n"),
-        ),
-        (
-            "the condition and ignore in two attributes",
-            "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), should_panic)]\n#[ignore]\nfn three() {}\n"
-                .to_owned(),
-        ),
-    ] {
-        assert!(
-            marked_test_disagrees(&text, "three").is_some(),
-            "an integration test not marked ({case}) was taken"
-        );
-    }
-    for (case, mark) in [
-        (
-            "one line",
-            "#[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n",
-        ),
-        (
-            "lines of its own, a bracket in the reason",
-            "#[cfg_attr(\n    not(target_os = \"linux\"),\n    ignore = \"Linux only [here]\"\n)]\n",
-        ),
-    ] {
-        for text in [
-            format!("}}\n\n#[test]\n{mark}fn three() {{}}\n"),
-            format!("}}\n\n{mark}#[test]\npub(crate) fn three() {{}}\n"),
-        ] {
-            assert_eq!(
-                marked_test_disagrees(&text, "three"),
-                None,
-                "(control) a marked integration test ({case}) was refused"
-            );
-        }
-    }
-    // a correct mark with a comment inside it is refused
-    assert!(
-        marked_test_disagrees(
-            "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), /* why */ ignore)]\nfn three() {}\n",
-            "three"
-        )
-        .is_some(),
-        "the limit is not as stated: a mark with a comment inside it was read"
-    );
 }
 
 // ---- Release 0.11.1, P5c: the session's lock is taken wherever the state is written ----
@@ -19258,12 +19104,11 @@ fn a_git_directory_above_the_state_directory_changes_nothing_of_the_lock() {
 /// stop); the client's continuing stop is then let through; and the state names the hooks' key
 /// (test T1, [`a_git_directory_above_the_state_directory_changes_nothing_of_the_lock`]).
 ///
-/// The pair is "at once" only when the test saw both stops' processes started before the first
-/// run of the judge began ([`RaceTimes::at_once`], decided before an answer is read). An attempt
-/// that was not is inconclusive: it is printed with its times and made again in a fresh home, at
-/// most [`RACE_ATTEMPTS`] in all; that many inconclusive attempts fail the test with their times,
-/// they never pass it. The assertion of a conclusive attempt is the one it was (lane HOOKS of
-/// 0.11.3, register KI-386: red once on macOS, CI run 47759649087, not reproduced in 90 tries
+/// Decide eligibility from registration and judge-log observations before inspecting the
+/// returned decisions. Retry an ineligible pair in a fresh home, up to [`RACE_ATTEMPTS`] in all.
+/// Every eligible pair must give two blocks and exactly one lock-busy reason.
+///
+/// The assertion of a conclusive attempt is the one it was (lane HOOKS of 0.11.3, register KI-386: red once on macOS, CI run 47759649087, not reproduced in 90 tries
 /// here; the times are what that run's failure did not say).
 fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, above: Above) {
     let mut inconclusive = Vec::new();
@@ -19280,13 +19125,13 @@ fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, abo
             break (both, times);
         }
         eprintln!(
-            "{above:?}: attempt {} of two first stops is inconclusive, the second stop was not started before the first run of the judge began: {times:?}",
+            "{above:?}: attempt {} did not meet the registration condition for two first stops: {times:?}",
             inconclusive.len() + 1
         );
         inconclusive.push(times);
         assert!(
             inconclusive.len() < RACE_ATTEMPTS,
-            "{above:?}: {RACE_ATTEMPTS} attempts of two first stops, none with both stops started before the first run of the judge began (no conclusive attempt is no pass): {inconclusive:?}"
+            "{above:?}: no eligible pair in {RACE_ATTEMPTS} attempts: {inconclusive:?}"
         );
     };
     let blocks = both
@@ -19304,7 +19149,7 @@ fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, abo
     assert_eq!(
         (blocks, waited),
         (2, 1),
-        "{above:?}: two first stops of a session ran at once: {both:?}; what the test saw (after {} inconclusive attempts): {times:?}",
+        "{above:?}: expected two blocks and one lock-busy reason from two first stops, got {both:?} after {} inconclusive attempts: {times:?}",
         inconclusive.len()
     );
     let (code, stdout, stderr) = hook(
