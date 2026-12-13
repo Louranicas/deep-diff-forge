@@ -36,12 +36,9 @@ fn scratch(name: &str) -> Scratch {
     Scratch(guard.path().to_owned(), guard)
 }
 
-/// Writes an executable shell script. The script is made at `path` by a child process
-/// (`install`), never by a write of this process: this test binary starts children from many
-/// threads, and a child started while this process held the file open for writing holds that
-/// descriptor until its own program starts, so the script could not be run then ("Text file
-/// busy", ETXTBSY; lane TESTS-2 of 0.11.3: a stand-in `uname` said nothing once on lane TUI-W's
-/// gate). The text is staged beside it first; the staged file is never run.
+/// A concurrently spawned child can inherit a writable descriptor for a script and temporarily
+/// prevent execution with ETXTBSY. The parent now writes only a staging file and a child installs
+/// the executable.
 fn tool(path: &Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut staged = path.as_os_str().to_owned();
@@ -1559,8 +1556,8 @@ fn a_test_listed_for_linux_only_runs_alone_there_and_nowhere_else() {
     )
     .unwrap();
     let words = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
-    // (what a failure prints: the step's output and its stderr, where bash says why a stand-in
-    // did not run; lane TESTS-2 of 0.11.3: the red on lane TUI-W's gate printed the output only)
+    // Show the step's stdout and stderr together where the assertion reports the step output.
+    // The old failure showed only stdout.
     let shown = |out: &Output| {
         format!(
             "{}\n(stderr) {}",
@@ -1582,13 +1579,19 @@ fn a_test_listed_for_linux_only_runs_alone_there_and_nowhere_else() {
     assert_eq!(
         after(&calls[1])[2..],
         all,
-        "on Linux the second pass names every entry"
+        "on Linux the second pass names every entry: {}",
+        shown(&out)
     );
     let skipped: Vec<String> = after(&calls[0])[1..]
         .chunks(2)
         .map(|pair| pair[1].clone())
         .collect();
-    assert_eq!(skipped, all, "the first pass skips every entry");
+    assert_eq!(
+        skipped,
+        all,
+        "the first pass skips every entry: {}",
+        shown(&out)
+    );
     // Linux: the marked entry not run is missing, as any entry
     let (out, _) = test_step_on(&s, &checkout, 0, "two_test", "Linux");
     assert!(
@@ -1603,7 +1606,8 @@ fn a_test_listed_for_linux_only_runs_alone_there_and_nowhere_else() {
     assert_eq!(
         after(&calls[1])[2..],
         all,
-        "the second pass names the marked entry too"
+        "the second pass names the marked entry too: {}",
+        shown(&out)
     );
     // another system: a marked entry that runs fails the step by its own words
     let (out, _) = test_step_on(&s, &checkout, 0, "", "Darwin");
