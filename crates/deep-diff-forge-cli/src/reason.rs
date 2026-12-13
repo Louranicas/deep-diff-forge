@@ -41,6 +41,7 @@ pub(crate) enum ReasonClass {
     ChainNotAVerdict,
     ChainPatchTooLarge,
     TimeJudgeStopped,
+    TimeJudgeOutputCollection,
     TimeNoTimeLeft,
     TimeNotAsked,
     TimeGit,
@@ -72,7 +73,7 @@ pub(crate) enum ReasonClass {
 
 impl ReasonClass {
     /// Every class, in the order of the table.
-    pub(crate) const ALL: [Self; 51] = [
+    pub(crate) const ALL: [Self; 52] = [
         Self::Pass,
         Self::FailNew,
         Self::FailStands,
@@ -97,6 +98,7 @@ impl ReasonClass {
         Self::ChainNotAVerdict,
         Self::ChainPatchTooLarge,
         Self::TimeJudgeStopped,
+        Self::TimeJudgeOutputCollection,
         Self::TimeNoTimeLeft,
         Self::TimeNotAsked,
         Self::TimeGit,
@@ -304,6 +306,12 @@ impl ReasonClass {
                 "never",
                 "the judge was stopped before it gave a verdict",
             ),
+            Self::TimeJudgeOutputCollection => (
+                "time.judge_output_collection",
+                "UNJUDGED",
+                "never",
+                "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed",
+            ),
             Self::TimeNoTimeLeft => (
                 "time.no_time_left",
                 "UNJUDGED",
@@ -493,7 +501,7 @@ pub(crate) fn class_of_words(words: &str) -> ReasonClass {
             ReasonClass::PlaceGitFailed
         }
     };
-    let opening: [(&str, ReasonClass); 17] = [
+    let opening: [(&str, ReasonClass); 19] = [
         (
             "the judge refused the policy, the ranking or the ranker (exit 4)",
             ReasonClass::ChainJudgeRefused,
@@ -505,6 +513,17 @@ pub(crate) fn class_of_words(words: &str) -> ReasonClass {
         (
             "the judge was stopped before it gave a verdict",
             ReasonClass::TimeJudgeStopped,
+        ),
+        // (register KI-424: a judge still running at the end of its time, and one that exited but
+        // whose output could not be collected; a reason kept with the opening above is still a
+        // stopped judge's)
+        (
+            "the judge did not exit within the child-running time allotted to this run",
+            ReasonClass::TimeJudgeStopped,
+        ),
+        (
+            "the judge exited, but its bounded output could not be completely collected",
+            ReasonClass::TimeJudgeOutputCollection,
         ),
         // (a run that gave no exit code for another cause than its time, KI-391: the class a
         // stop records for it)

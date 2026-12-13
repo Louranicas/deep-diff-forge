@@ -476,13 +476,27 @@ fn unit(kind: &str, commit: Option<&str>, judged: &Judged) -> Value {
     let (outcome, rules, said, reason) = match judged {
         Judged::Pass => ("pass", json!([]), &[][..], None),
         Judged::Hold { rules: r, said, .. } => ("hold", rules(r), &said[..], None),
-        Judged::Fail { rules: r, said, .. } => ("fail", rules(r), &said[..], None),
-        Judged::Unjudged { reason, .. } => ("unjudged", json!([]), &[][..], Some(reason.as_str())),
+        // (exit 7 with no verdict document: deep-diff-forge's reason, no note of the judge's;
+        // Astra's A-M2; Vesper, answer 3, item 2)
+        Judged::Fail {
+            rules: r,
+            said,
+            unread,
+        } => (
+            "fail",
+            rules(r),
+            &said[..],
+            unread
+                .no_document
+                .as_ref()
+                .map(hook::NoDocument::check_reason),
+        ),
+        Judged::Unjudged { reason, .. } => ("unjudged", json!([]), &[][..], Some(reason.clone())),
         // (what a stop holds once for, F12: the stop's own sentence, no words of Git or the judge)
         Judged::Refused {
             class, sentence, ..
-        } if class.is_work() => ("unjudged", json!([]), &[][..], Some(sentence.as_str())),
-        Judged::Refused { sentence, .. } => ("hold", json!([]), &[][..], Some(sentence.as_str())),
+        } if class.is_work() => ("unjudged", json!([]), &[][..], Some(sentence.clone())),
+        Judged::Refused { sentence, .. } => ("hold", json!([]), &[][..], Some(sentence.clone())),
     };
     let mut doc = json!({"unit": kind, "commit": commit, "ranker": null, "advice_only": null, "advice_unread": null, "outcome": outcome, "rules": rules, "judge_notes": said.len(),
            "judge_note_codes": said.iter().map(|words| note_code(words)).collect::<Vec<_>>(), "reason": reason,
@@ -668,6 +682,9 @@ fn unit_text(unit: &Value, out: &mut Vec<String>) {
         } else if matches!(unit["outcome"].as_str(), Some("hold" | "fail"))
             && unit["rules"].as_array().is_none_or(Vec::is_empty)
             && unit["unread_hold_alone"] != true
+            // (a fail with no verdict document says why beside FAIL: which rules the judge
+            // named is not known, KI-424)
+            && unit["reason"].is_null()
         {
             out.push("  the judge named no rule and nothing beside its rules".to_owned());
         }

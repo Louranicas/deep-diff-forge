@@ -2083,6 +2083,11 @@ const BROKEN_PIPE_SITES: &[(&str, &str, &str)] = &[
         "closed_by_daemon",
         "classifies a daemon connection the daemon closed, not stdout",
     ),
+    (
+        "deep-diff-forge-core/src/process.rs",
+        "input_writer",
+        "a child's input pipe the child closed, not stdout (KI-424; Vesper, answer 5)",
+    ),
 ];
 
 /// F7.h2: a closed stdout is handled in one place, `refusal::stdout_closed`, which keeps a

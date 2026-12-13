@@ -592,6 +592,11 @@ pub(crate) fn provider_environment(provider: Provider) -> Result<Vec<(OsString, 
         })
         .collect())
 }
+/// The bounds of a provider's `--version`: ten seconds in all, its output's collection after its
+/// exit included (register KI-424; Vesper's M1: the total it had before), and 4 KiB of each stream.
+pub(crate) const VERSION_LIMITS: deep_diff_forge_core::process::Limits =
+    deep_diff_forge_core::process::Limits::within(Duration::from_secs(10), 4096, 4096);
+
 /// Record, beside the job, the names a provider was started with (never a value) and what its
 /// `--version` printed under the same environment, within ten seconds and 4 KiB.
 #[expect(
@@ -604,7 +609,7 @@ fn record_provider(
     cwd: &Path,
     environment: &[(OsString, OsString)],
 ) -> Result<()> {
-    use deep_diff_forge_core::process::{Limits, run_bounded};
+    use deep_diff_forge_core::process::run_bounded;
     let mut names = environment
         .iter()
         .map(|(key, _)| key.to_string_lossy().into_owned())
@@ -619,12 +624,7 @@ fn record_provider(
                 .current_dir(cwd)
                 .env_clear()
                 .envs(environment.iter().cloned());
-            let limits = Limits {
-                time: Duration::from_secs(10),
-                stdout_bytes: 4096,
-                stderr_bytes: 4096,
-            };
-            match run_bounded(&mut command, b"", limits) {
+            match run_bounded(&mut command, b"", VERSION_LIMITS) {
                 Ok(done) => (
                     Some(deep_diff_forge_core::display_safe_bounded(
                         String::from_utf8_lossy(&done.stdout).trim(),
