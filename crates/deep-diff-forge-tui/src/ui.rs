@@ -206,8 +206,9 @@ fn render_diff(frame: &mut Frame, app: &ReviewApp, palette: &Palette, area: Rect
     let total = window.total;
     frame.render_widget(Paragraph::new(window.lines).block(block), area);
     // The frame's budget summary (lane TUI-W row 5; Vesper's answer 3, step 4): in rows of its
-    // own at the foot of the pane, below the document, in the cockpit's reversed style that no
-    // source row carries; the document scrolls above it and cannot reach it.
+    // own at the foot of the pane, below the document, in the cockpit's reversed accent style,
+    // which source text never takes (row 6's code-point tokens take it too, inside a source
+    // row); the document scrolls above it and cannot reach it.
     if let Some(summary) = window.summary {
         let rows = u16::try_from(summary.len())
             .unwrap_or(u16::MAX)

@@ -844,8 +844,26 @@ mod tests {
                 side(width, true),
             ] {
                 let (painted, wrap) = mode.painted();
-                for old in &texts {
-                    for new in &texts {
+                // The same pairs again with the difference at the last compared cells, where a
+                // character a mark widens is not drawn at all (plant P13: without the byte after
+                // the difference, "x…aﾞ" and "x…bﾞ" were proved different there).
+                let mut groups = vec![texts.clone()];
+                for pad in [painted.saturating_sub(1), painted.saturating_sub(2)] {
+                    let x = "x".repeat(pad);
+                    groups.push(
+                        units
+                            .iter()
+                            .flat_map(|a| units.iter().map(move |b| (a, b)))
+                            .map(|(a, b)| format!("{x}{a}{b}"))
+                            .collect(),
+                    );
+                }
+                for (old, new) in groups.iter().flat_map(|group| {
+                    group
+                        .iter()
+                        .flat_map(move |old| group.iter().map(move |new| (old, new)))
+                }) {
+                    {
                         if old == new {
                             continue;
                         }
