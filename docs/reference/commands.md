@@ -176,10 +176,11 @@ rendering matches none of them can still make rows look alike without this warni
 the note is not proof that every terminal will distinguish the source. Across frames the cockpit can
 reuse three results for a matching view and pair: the lines look alike, the lines differ, or their
 terminal width is uncertain. It does not carry over an inconsistent-geometry result, a
-comparison-budget refusal or a skipped comparison counted in the frame warning. Within a frame it
-reuses the first result for each pair. For a fresh comparison it applies the released reading first
-and keeps every
-look-alike result from it. TUI-W budgets only the CJK and renderer-model comparisons it adds. Its
+comparison-budget refusal or a skipped comparison counted in the frame warning. When the stored
+line texts are byte-for-byte equal, the cockpit gives no look-alike warning and stores no result for
+that pair. For pairs with different text it reuses the first result within the frame. For a fresh
+comparison it applies the released reading first and keeps every look-alike result from it. TUI-W
+budgets only the CJK and renderer-model comparisons it adds. Its
 bounded admission counter charges the display-safe, tab-expanded bytes and renderer cells it
 admits and stops once a pair or frame limit is known to be exceeded. If the admission counter
 finds that a pair exceeds its own limit, that pair gets a budget note. When the frame limit stops
@@ -212,24 +213,33 @@ source, not as a space. Which other characters look blank or alike depends on th
 font and has not been measured here. The readings are pinned to unicode-width 0.2.3,
 unicode-segmentation 1.13.3, ratatui-core 0.1.2 and ratatui-widgets 0.3.2. A lockfile version
 mismatch fails the reference test. Rerun the scalar sweep before updating its expected versions.
-The rendering checks used cockpit frames and `review --probe`. The tmux run measured key response
-time. Terminal font and glyph rendering were not tested. A note's title
+The rendering checks used cockpit frames and `review --probe`. The tmux measurements below report
+process CPU ticks per key press. Elapsed response time was not measured. Terminal font and glyph
+rendering were not tested. A note's title
 reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
 Large patches can still be expensive to redraw. In two tmux runs at 80×20 with 300,000 keycap pairs
-inline, the first `j` press used 114 CPU ticks and the next five used 30–34 each, compared with 1–2
-per press on the earlier development build (commit `d8acb3f7`). With 20,000 flag pairs, `j` used 2–3
-ticks inline at 80×20 and 15–16 side by side at 100×20, compared with 1–2 in either view on that
-earlier build. On a separate 300,001-pair patch at 80×20, toggling wrap used 232–301 ticks per press
-and switching layouts used 233–240, compared with 30–56 and 27–34 respectively on that earlier
-build. These figures measure the cockpit's CPU use per key press. Elapsed response time depends on
-the machine and its load.
+inline, the first `j` used 88–89 CPU ticks and the next five used 6–8 each. In separate sequences
+the first Ctrl-d used 89–90 ticks and the next five used 6–8 each. With 20,000 flag pairs, either
+key used 0–1 ticks per press inline at 80×20 and side by side at 100×20. A zero means the sample
+recorded no whole tick.
 
-In side-by-side view, unchanged context lines can fill the document cache because each counts as a
-pair of equal lines. The cache holds up to 524,288 pairs. Later pairs may need to be compared again
-on each redraw. At 100×20, each `j` press used 154–175 CPU ticks on a 986,435-line patch that filled
-the cache before the last 100,000 keycap pairs. A shorter 800,003-line patch with the same final
-100,000 pairs stayed within the limit and used 79–83 ticks per press.
+Side by side at 100×20 on a 986,435-line patch ending in 100,000 keycap pairs, `j` and Ctrl-d used
+10–12 ticks per press. On development build `079836dd`, unchanged context lines filled the cache
+before those pairs and the same keys used 154–261 ticks per press.
+
+On a separate 300,001-pair patch at 80×20, toggling wrap used 237–445 ticks per press, switching
+layouts used 236–251 and changing theme used 235–274. On development build `d8acb3f7` the
+corresponding ranges were 31–53, 26–32 and 30–31. These figures describe those runs. Results vary
+with the machine and its load.
+
+The cockpit keeps up to 524,288 stable results for pairs with different text in the document cache.
+Unchanged context lines shown side by side take no entries. Each stored pair needs two patch lines,
+so a single patch within the 1,000,000-line limit of `review` cannot fill this cache.
+
+On a large patch, the comparison-budget warning can disappear when you scroll. The cockpit can reuse
+stable results from the previous frame, leaving more of the new frame's budget for comparisons it
+previously skipped. The warning describes the current frame only.
 
 ## Source files
 

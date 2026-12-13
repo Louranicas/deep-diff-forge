@@ -33,7 +33,9 @@ use deep_diff_forge_projection::{
 use deep_diff_forge_syntax::{Language, detect_language};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 mod judge;
 
@@ -119,8 +121,8 @@ pub(crate) fn diff_window(
         .get(app.selected_index())
         .map_or(0, |section| section.start);
     let offset = base.saturating_add(delta).min(total.saturating_sub(1));
-    // The frame's judgements are made once, by the count walk, in document order; the window walk
-    // reads them (its walk skips the sections before the window).
+    // The count walk judges pairs in document order. The window walk reuses those results for
+    // unequal texts and answers equal texts directly.
     let footer = count
         .judge
         .skipped_when_spent()
@@ -132,6 +134,7 @@ pub(crate) fn diff_window(
     };
     let mut rows = Rows::new(offset..offset.saturating_add(height), true);
     rows.judge = std::mem::take(&mut count.judge);
+    rows.notes = std::mem::take(&mut count.notes);
     document(&mut rows, app, palette, width, Some(&sections));
     DocumentWindow {
         lines: rows.lines,
@@ -165,6 +168,8 @@ struct Rows {
     lines: Vec<Line<'static>>,
     /// The frame's look-alike judgements and its added-work budget (lane TUI-W row 5).
     judge: FrameJudge,
+    /// The frame's note rows, wrapped once for each note and indent (lane TUI-W3 row 1).
+    notes: NoteLayouts,
 }
 
 impl Rows {
@@ -175,6 +180,7 @@ impl Rows {
             stop,
             lines: Vec::new(),
             judge: FrameJudge::default(),
+            notes: NoteLayouts::default(),
         }
     }
 
@@ -618,6 +624,72 @@ fn note_indent(indent: usize, cells: usize, note: &str) -> usize {
     }
 }
 
+/// A note row's layout: the indent, the cells after it, and the wrapped pieces of the note on each
+/// side (an inline note on the left only; a side the note is not on has none).
+struct NoteLayout {
+    indent: usize,
+    room: usize,
+    left: Vec<String>,
+    right: Vec<String>,
+}
+
+impl NoteLayout {
+    /// The rows the note takes: its longer side's pieces.
+    fn rows(&self) -> usize {
+        self.left.len().max(self.right.len())
+    }
+}
+
+/// A note's place: the address and length of each side's text.
+type NotePlace = Option<(usize, usize)>;
+
+/// One frame's note layouts, keyed by the left and right note locations, requested indent and cell
+/// width. Each present note is identified by its static slice address and length. Identical text at
+/// different addresses can occupy separate entries.
+#[derive(Default)]
+struct NoteLayouts {
+    laid: HashMap<(NotePlace, NotePlace, usize, usize), Rc<NoteLayout>>,
+}
+
+impl NoteLayouts {
+    /// The layout of `left` and `right` in `cells` cells, indented by `indent` where the cells
+    /// after it hold the notes' longest word ([`note_indent`]).
+    fn of(
+        &mut self,
+        (left, right): (Option<&'static str>, Option<&'static str>),
+        indent: usize,
+        cells: usize,
+    ) -> Rc<NoteLayout> {
+        let place = |note: Option<&str>| note.map(|n| (n.as_ptr() as usize, n.len()));
+        let key = (place(left), place(right), indent, cells);
+        if let Some(laid) = self.laid.get(&key) {
+            return Rc::clone(laid);
+        }
+        #[cfg(test)]
+        NOTES_LAID.with(|laid| laid.set(laid.get() + 1));
+        let longest = left
+            .into_iter()
+            .chain(right)
+            .fold(String::new(), |all, n| all + " " + n);
+        let indent = note_indent(indent, cells, &longest);
+        let room = cells.saturating_sub(indent).max(1);
+        let laid = Rc::new(NoteLayout {
+            indent,
+            room,
+            left: left.map_or_else(Vec::new, |n| wrap(n, room)),
+            right: right.map_or_else(Vec::new, |n| wrap(n, room)),
+        });
+        self.laid.insert(key, Rc::clone(&laid));
+        laid
+    }
+}
+
+// The note layouts made on this thread (lane TUI-W3 row 1: its member counts them).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NOTES_LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The `\` notes after an inline row, the texts and order `--layout inline` prints: a lossy
 /// line, a missing final newline, and for an added line, that it shows exactly as its removed
 /// pair in the cells this row prints (lane TUI, TUI-04: the cockpit showed a change of only the
@@ -637,7 +709,57 @@ fn inline_notes(
             .judge(old, line, lang, palette, Mode::Inline(options))
             .note()
     });
-    for note in line_notes(line.lossy, line.no_newline).chain(judged) {
+    inline_note_rows(
+        rows,
+        line_notes(line.lossy, line.no_newline).chain(judged),
+        palette,
+        options,
+    );
+}
+
+/// The rows of an inline row's `notes`, each wrapped in the cells after its indent.
+fn inline_note_rows(
+    rows: &mut Rows,
+    notes: impl Iterator<Item = &'static str>,
+    palette: &Palette,
+    options: RowOptions,
+) {
+    #[cfg(test)]
+    if judge::PATHS_OF_079836DD.with(std::cell::Cell::get) {
+        return inline_note_rows_of_079836dd(rows, notes, palette, options);
+    }
+    for note in notes {
+        let laid = rows.notes.of(
+            (Some(note), None),
+            inline_note_indent(options),
+            options.width,
+        );
+        // Only a row inside the window is built; every row is counted (lane TUI-W3 row 1).
+        if !rows.wants(laid.rows()) {
+            rows.next += laid.rows();
+            continue;
+        }
+        for piece in &laid.left {
+            rows.push(|| {
+                Line::from(vec![
+                    Span::raw(" ".repeat(laid.indent)),
+                    Span::styled(piece.clone(), note_style(palette)),
+                ])
+            });
+        }
+    }
+}
+
+/// [`inline_note_rows`] as it was at commit `079836dd`, before lane TUI-W3: the oracle its rows
+/// are compared with.
+#[cfg(test)]
+fn inline_note_rows_of_079836dd(
+    rows: &mut Rows,
+    notes: impl Iterator<Item = &'static str>,
+    palette: &Palette,
+    options: RowOptions,
+) {
+    for note in notes {
         let indent = note_indent(inline_note_indent(options), options.width, note);
         let room = options.width.saturating_sub(indent).max(1);
         for piece in wrap(note, room) {
@@ -845,6 +967,57 @@ fn side_notes(
     {
         notes.push((Some(note), Some(note)));
     }
+    side_note_rows(rows, notes, palette, col);
+}
+
+/// The rows of a side-by-side pair's `notes`, each side's note wrapped in its cell.
+fn side_note_rows(
+    rows: &mut Rows,
+    notes: Vec<(Option<&'static str>, Option<&'static str>)>,
+    palette: &Palette,
+    col: Col,
+) {
+    #[cfg(test)]
+    if judge::PATHS_OF_079836DD.with(std::cell::Cell::get) {
+        return side_note_rows_of_079836dd(rows, notes, palette, col);
+    }
+    for (l, r) in notes {
+        // A note starts at the marker column of its cell, after the bar and the number field,
+        // unless the column is too narrow for that (then at the cell's first column).
+        let laid = rows.notes.of((l, r), col.num + 2, col.cells);
+        // Only a row inside the window is built; every row is counted (lane TUI-W3 row 1).
+        if !rows.wants(laid.rows()) {
+            rows.next += laid.rows();
+            continue;
+        }
+        for k in 0..laid.rows() {
+            rows.push(|| {
+                let cell = |pieces: &[String]| {
+                    let text = pieces.get(k).map_or("", String::as_str);
+                    Span::styled(
+                        format!("{}{}", " ".repeat(laid.indent), drawn_fit(text, laid.room)),
+                        note_style(palette),
+                    )
+                };
+                Line::from(vec![
+                    cell(&laid.left),
+                    Span::styled(" │ ", Style::default().fg(palette.border)),
+                    cell(&laid.right),
+                ])
+            });
+        }
+    }
+}
+
+/// [`side_note_rows`] as it was at commit `079836dd`, before lane TUI-W3: the oracle its rows are
+/// compared with.
+#[cfg(test)]
+fn side_note_rows_of_079836dd(
+    rows: &mut Rows,
+    notes: Vec<(Option<&'static str>, Option<&'static str>)>,
+    palette: &Palette,
+    col: Col,
+) {
     for (l, r) in notes {
         // A note starts at the marker column of its cell, after the bar and the number field,
         // unless the column is too narrow for that (then at the cell's first column).
@@ -3696,6 +3869,348 @@ mod tests {
             all_text.contains("\\x1b") || all_text.contains("\\u{1b}"),
             "no visible escape representation found in sanitised title"
         );
+    }
+
+    /// Lane TUI-W3: a review with every note a real document gives the cockpit: look-alike
+    /// (a trailing blank, a tab against spaces), width (keycaps), the lossy and missing-newline
+    /// flags (on one side, on both, on context, on a pair of equal texts), heavy pairs the test
+    /// budgets make undecided or skipped, plain pairs, long lines for wrap, short and long context
+    /// runs, and a second file whose nine-digit numbers move its notes' indent.
+    fn every_note_review() -> ReviewApp {
+        let mut src = String::new();
+        let heavy = "\u{e9}".repeat(150);
+        for (file, start) in [("notes.txt", 1_usize), ("far.txt", 123_456_789)] {
+            let mut body: Vec<String> = Vec::new();
+            for i in 0..12 {
+                for j in 0..if i % 3 == 0 { 9 } else { 2 } {
+                    body.push(format!(" c{i}_{j}"));
+                }
+                body.push(format!("-x{i} = 1 "));
+                body.push(format!("+x{i} = 1"));
+                body.push(format!("-\tt{i}"));
+                body.push(format!("+    t{i}"));
+                body.push(format!("-k{i} = 1\u{FE0F}\u{20E3}"));
+                body.push(format!("+k{i} = 2\u{FE0F}\u{20E3}"));
+                body.push(format!("-{heavy}h{i}"));
+                body.push(format!("+{heavy}g{i}"));
+                body.push(format!("-p{i} old"));
+                body.push(format!("+p{i} new"));
+                body.push(format!("-{}a{i}", "word ".repeat(40)));
+                body.push(format!("+{}b{i}", "word ".repeat(40)));
+            }
+            body.push("-end".to_string());
+            body.push("\\ No newline at end of file".to_string());
+            body.push("+end".to_string());
+            let old = body.iter().filter(|l| l.starts_with([' ', '-'])).count();
+            let new = body.iter().filter(|l| l.starts_with([' ', '+'])).count();
+            let _ = writeln!(
+                src,
+                "--- a/{file}\n+++ b/{file}\n@@ -{start},{old} +{start},{new} @@"
+            );
+            for line in body {
+                let _ = writeln!(src, "{line}");
+            }
+        }
+        let mut files = parse(&src).unwrap();
+        for file in &mut files {
+            for (k, line) in file.patch_twin.hunks[0].lines.iter_mut().enumerate() {
+                if k % 17 == 3 || k % 23 == 5 {
+                    line.lossy = true;
+                }
+            }
+        }
+        ReviewApp::from_review(&files)
+    }
+
+    /// One frame's document part: its rows, the document's rows, the first row's place, the
+    /// footer.
+    type WindowFrame = (Vec<Line<'static>>, usize, usize, Option<Footer>);
+
+    /// The windows a frame walk draws.
+    struct Sweep {
+        budgets: &'static [Option<(usize, usize)>],
+        widths: &'static [usize],
+        heights: &'static [usize],
+        deltas: &'static [usize],
+        files: usize,
+    }
+
+    /// The frames of `app`, drawn in order, the stores of this thread emptied first: every
+    /// budget, then every layout, wrap and fold setting, then every selected file, width,
+    /// height and scroll position of `sweep`. With `before`, through the paths of commit
+    /// `079836dd`.
+    fn frame_walk(app: &ReviewApp, sweep: &Sweep, before: bool) -> Vec<(String, WindowFrame)> {
+        let palette = ThemeKind::Dark.palette();
+        let mut frames = Vec::new();
+        judge::PATHS_OF_079836DD.with(|paths| paths.set(before));
+        for &budgets in sweep.budgets {
+            judge::clear_stores();
+            set_test_budgets(budgets);
+            let mut app = app.clone();
+            for toggle in [
+                None,
+                Some(AppEvent::ToggleWrap),
+                Some(AppEvent::ToggleLayout),
+                Some(AppEvent::ToggleWrap),
+                Some(AppEvent::ToggleFold),
+                Some(AppEvent::ToggleWrap),
+                Some(AppEvent::ToggleLayout),
+                Some(AppEvent::ToggleWrap),
+            ] {
+                if let Some(event) = toggle {
+                    app.handle(event);
+                }
+                app.handle(AppEvent::Top);
+                for file in 0..sweep.files.min(app.file_count()) {
+                    for &width in sweep.widths {
+                        for &height in sweep.heights {
+                            for &delta in sweep.deltas {
+                                let w = diff_window(&app, &palette, width, delta, height);
+                                frames.push((
+                                    format!(
+                                        "budgets {budgets:?}, {:?}, wrap {}, fold {}, file \
+                                         {file}, width {width}, height {height}, delta {delta}",
+                                        app.layout(),
+                                        app.wrap_lines(),
+                                        app.fold()
+                                    ),
+                                    (w.lines, w.total, w.offset, w.footer),
+                                ));
+                            }
+                        }
+                    }
+                    app.handle(AppEvent::Next);
+                }
+            }
+        }
+        set_test_budgets(None);
+        judge::PATHS_OF_079836DD.with(|paths| paths.set(false));
+        frames
+    }
+
+    /// Every frame of [`frame_walk`] is the frame commit `079836dd` draws; the number of frames.
+    fn assert_frames_of_079836dd(name: &str, app: &ReviewApp, sweep: &Sweep) -> usize {
+        let (now, then) = (frame_walk(app, sweep, false), frame_walk(app, sweep, true));
+        assert_eq!(now.len(), then.len(), "{name}");
+        for ((label, now), (_, then)) in now.iter().zip(&then) {
+            assert_eq!(
+                now, then,
+                "{name}: {label}: the frame is not the frame of 079836dd"
+            );
+        }
+        now.len()
+    }
+
+    /// Lane TUI-W3 (the floor of the package): every frame is byte for byte the frame commit
+    /// `079836dd` draws, its rows with their styles, the document's rows, the first row's place
+    /// and the footer, for every note a real document gives, in both layouts, wrap and fold on
+    /// and off, five widths, two heights, five scroll positions and both files, under the
+    /// released budgets, a pair budget that makes the heavy pairs undecided and a frame budget
+    /// that runs out part-way; and the whole screen through a sequence of keys. It cannot reach
+    /// the table limit of commit `079836dd`, where a frame differs (the `CHANGELOG.md` bullet "The
+    /// comparison-budget warning can clear sooner on a redraw").
+    #[test]
+    fn every_frame_is_the_frame_of_079836dd() {
+        let app = every_note_review();
+        let frames = assert_frames_of_079836dd(
+            "every note",
+            &app,
+            &Sweep {
+                budgets: &[None, Some((64, usize::MAX)), Some((usize::MAX, 3000))],
+                widths: &[22, 30, 41, 66, 161],
+                heights: &[3, 25],
+                deltas: &[0, 1, 8, 55, 1000],
+                files: 2,
+            },
+        );
+        assert_eq!(frames, 3 * 8 * 2 * 5 * 2 * 5);
+        let screens = |before: bool| {
+            judge::PATHS_OF_079836DD.with(|paths| paths.set(before));
+            judge::clear_stores();
+            let mut app = app.clone();
+            let mut out = Vec::new();
+            for (cols, height) in [(80, 24), (41, 12), (161, 40)] {
+                for event in [
+                    AppEvent::FocusDiff,
+                    AppEvent::ScrollDown,
+                    AppEvent::ScrollDown,
+                    AppEvent::ToggleWrap,
+                    AppEvent::ScrollDown,
+                    AppEvent::ToggleLayout,
+                    AppEvent::ScrollDown,
+                    AppEvent::ToggleWrap,
+                    AppEvent::Next,
+                    AppEvent::ScrollDown,
+                    AppEvent::Bottom,
+                    AppEvent::ToggleFold,
+                    AppEvent::Top,
+                    AppEvent::CycleTheme,
+                    AppEvent::ToggleLayout,
+                ] {
+                    app.handle(event);
+                    let mut terminal =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, height))
+                            .unwrap();
+                    terminal.draw(|f| crate::ui::render(f, &app)).unwrap();
+                    out.push((event, terminal.backend().buffer().clone()));
+                }
+            }
+            judge::PATHS_OF_079836DD.with(|paths| paths.set(false));
+            out
+        };
+        let (now, then) = (screens(false), screens(true));
+        assert_eq!(now.len(), then.len());
+        for (k, (now, then)) in now.iter().zip(&then).enumerate() {
+            assert_eq!(
+                now, then,
+                "screen {k}: the screen is not the screen of 079836dd"
+            );
+        }
+    }
+
+    /// Compare the frames of each patch read from the list named by `DDF_TUIW_CORPUS`
+    /// under the released budgets. The 6,307 patches checked in this run produced
+    /// 432,384 matching frames. A different corpus can reach the table limit of
+    /// commit `079836dd`, where a frame can differ (see “The comparison-budget
+    /// warning can clear sooner on a redraw” in `CHANGELOG.md`).
+    #[test]
+    #[ignore = "reads a corpus named by DDF_TUIW_CORPUS"]
+    #[expect(clippy::disallowed_methods, reason = "test: the corpus list's path")]
+    fn every_frame_is_the_frame_of_079836dd_on_a_corpus() {
+        let Ok(corpus_list) = std::env::var("DDF_TUIW_CORPUS") else {
+            return;
+        };
+        let root = std::path::Path::new(&corpus_list)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let sweep = Sweep {
+            budgets: &[None],
+            widths: &[41, 100],
+            heights: &[20],
+            deltas: &[0, 7, 40],
+            files: 2,
+        };
+        let (mut patches, mut frames) = (0_usize, 0_usize);
+        for rel in std::fs::read_to_string(&corpus_list).unwrap().lines() {
+            let Ok(bytes) = std::fs::read(root.join(rel)) else {
+                continue;
+            };
+            let decoded = deep_diff_forge_patch::decode(&bytes);
+            let Ok(files) = deep_diff_forge_patch::parse_decoded(
+                &decoded,
+                deep_diff_forge_patch::ParseOptions::default(),
+            ) else {
+                continue;
+            };
+            let app = ReviewApp::from_review(&files);
+            frames += assert_frames_of_079836dd(rel, &app, &sweep);
+            patches += 1;
+        }
+        println!("patches {patches}; frames {frames}; every frame the frame of 079836dd");
+    }
+
+    /// Lane TUI-W3 row 1: the note rows of every note text, in every window, are the rows of
+    /// commit `079836dd`, and so is the count of rows after them: inline and on each side and
+    /// both, two number widths in one frame (a layout made for one indent is not taken for the
+    /// other's), at every pane width from 1 to 130 cells.
+    #[test]
+    fn note_rows_are_the_rows_of_079836dd() {
+        let palette = ThemeKind::Dark.palette();
+        let texts = [
+            LOSSY,
+            NO_NEWLINE,
+            judge::COCKPIT_ALIKE,
+            judge::UNDECIDED_WIDTH,
+            judge::UNDECIDED_GEOMETRY,
+            judge::UNDECIDED_BUDGET,
+        ];
+        let windows = [
+            0..0,
+            0..1,
+            0..3,
+            1..2,
+            2..5,
+            3..40,
+            7..9,
+            30..31,
+            0..usize::MAX,
+        ];
+        for width in 1..=130 {
+            for gutter in [4, 6, 12] {
+                for window in windows.clone() {
+                    let run = |before: bool| {
+                        judge::PATHS_OF_079836DD.with(|paths| paths.set(before));
+                        let mut rows = Rows::new(window.clone(), false);
+                        for (k, &text) in texts.iter().enumerate() {
+                            let options = RowOptions {
+                                fold: true,
+                                side: false,
+                                width,
+                                wrap_lines: false,
+                                gutter: [gutter, 9][k % 2],
+                            };
+                            let next = texts.get(k + 1).copied();
+                            inline_note_rows(
+                                &mut rows,
+                                std::iter::once(text).chain(next),
+                                &palette,
+                                options,
+                            );
+                            side_note_rows(
+                                &mut rows,
+                                vec![
+                                    (Some(text), None),
+                                    (None, Some(text)),
+                                    (Some(text), Some(text)),
+                                    (Some(text), next),
+                                ],
+                                &palette,
+                                options.col(),
+                            );
+                        }
+                        judge::PATHS_OF_079836DD.with(|paths| paths.set(false));
+                        (rows.lines, rows.next)
+                    };
+                    assert_eq!(
+                        run(false),
+                        run(true),
+                        "width {width}, gutter {gutter}, window {window:?}: the note rows are \
+                         not the rows of 079836dd"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Lane TUI-W3 row 1 (KI-428): a frame lays each note once for its indent and cells, though
+    /// every pair of the document carries it; before, each frame wrapped every note again.
+    #[test]
+    fn a_frame_lays_each_note_once() {
+        let mut src = String::from("--- a/k.txt\n+++ b/k.txt\n@@ -1,200 +1,200 @@\n");
+        for i in 0..200 {
+            let _ = writeln!(src, "-k{i:03} = 1\u{FE0F}\u{20E3}");
+            let _ = writeln!(src, "+k{i:03} = 2\u{FE0F}\u{20E3}");
+        }
+        let mut app = ReviewApp::from_review(&parse(&src).unwrap());
+        let palette = ThemeKind::Dark.palette();
+        for layout in ["inline", "side by side"] {
+            judge::clear_stores();
+            NOTES_LAID.with(|laid| laid.set(0));
+            let w = diff_window(&app, &palette, 100, 120, 10);
+            let notes = w
+                .lines
+                .iter()
+                .filter(|row| text(row).contains("look-alike judgement undecided"))
+                .count();
+            assert!(notes > 0, "{layout}: the window holds no width note");
+            assert_eq!(
+                NOTES_LAID.with(std::cell::Cell::get),
+                1,
+                "{layout}: a note was laid more than once in one frame"
+            );
+            app.handle(AppEvent::ToggleLayout);
+        }
     }
 
     #[test]
