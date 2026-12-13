@@ -97,11 +97,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - **New refusals (changed behaviour):** a working-tree read of a superproject whose submodule's Git
   directory lies under its real `hooks` and holds a `reftable/tables.list` entry is refused with
   the submodule sentence (the lane's base took that directory as covered by the superproject's
-  look and answered); a top level whose `.git` file or `commondir`
-  this server cannot resolve as Git does, or whose two readings (the system's and this server's
-  walk) do not agree, is refused as not looked through ("the repository's Git directory could not
-  be looked through within this server's bounds …"; Git resolves `<file>/..` by its text, the
-  kernel refuses it).
+  look and answered); a top level whose `commondir` Git reads and the system does not, or whose
+  `commondir` or `.git` file this server does not read whole, is refused in every selection as not
+  looked through ("the repository's Git directory could not be looked through within this
+  server's bounds …"). The lane's base answered the three measured forms: a `commondir` of
+  `c/config/..` (Git strips `config/..` by its text; the kernel refuses a file's `..`) and a NUL
+  byte in a `commondir` or a `.git` file (Git reads the name before it)
+  (`a_top_level_spelling_the_system_does_not_read_as_git_does_is_refused`). By reading
+  `exact_name`, a `commondir` over 1 MiB is refused the same way; Git reads one of any length.
 - **One rule for the inherited Git configuration at every launcher** (`review_change`, the command
   line's `--git-*` input, `deploy doctor`, the council's storage; the hooks have had it since
   lane HOOKS-ENV, above): `GIT_CONFIG_PARAMETERS` is discarded, a well-formed `GIT_CONFIG_COUNT` set reaches Git

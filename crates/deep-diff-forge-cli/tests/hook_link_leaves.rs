@@ -49,6 +49,8 @@ fn two_commits(name: &str) -> Dir {
     std::fs::create_dir_all(dir.0.join("src")).unwrap();
     std::fs::create_dir_all(dir.0.join("sub")).unwrap();
     git(&dir.0, &["init", "-q"]);
+    // (a real `hooks` whatever Git's templates hold)
+    std::fs::create_dir_all(dir.0.join(".git/hooks")).unwrap();
     std::fs::write(dir.0.join("src/lib.rs"), "fn a() {}\n").unwrap();
     std::fs::write(dir.0.join("sub/x.txt"), "x\n").unwrap();
     git(&dir.0, &["add", "."]);
@@ -658,6 +660,7 @@ fn moved_submodule(sup: &Path, name: &str, gd: &str, spelled: &str) -> PathBuf {
     let sub = sup.join(name);
     std::fs::create_dir(&sub).unwrap();
     git(&sub, &["init", "-q"]);
+    std::fs::create_dir_all(sub.join(".git/hooks")).unwrap();
     std::fs::write(sub.join("f.txt"), "f\n").unwrap();
     git(&sub, &["add", "f.txt"]);
     git(&sub, &["commit", "-qm", name]);
@@ -933,4 +936,53 @@ fn a_hooks_entry_that_is_the_common_directory_has_no_exception() {
         "commondir hooks, its objects a link directly inside that hooks",
         &link_refusal(&r.0),
     );
+}
+
+/// Vesper's answer 0, item 3 ("refuse whenever the kernel/system reading and Git's reading cannot
+/// be shown to agree"): the top level's `.git` file and `commondir` are now read back by this
+/// server before the walk, as a submodule's have been since C2.8. A `commondir` that Git reads and
+/// the system cannot (`c/config/..`: Git strips `config/..` by its text; the kernel refuses a
+/// file's `..`), or a `commondir` or `.git` file this server does not read whole (a NUL byte: Git
+/// reads the name before it), refuses all three selections with the look's sentence. The lane's
+/// base answered all three (`probes/top_unagreed.py`, `logs/top-unagreed-base.log` in the lane's
+/// directory). The controls, `c` and `gitdir: real.git`, are answered.
+#[test]
+fn a_top_level_spelling_the_system_does_not_read_as_git_does_is_refused() {
+    let case = |name: &str, spelled: &[u8]| -> Dir {
+        let r = two_commits(name);
+        let git_dir = r.0.join(".git");
+        common_in(&git_dir, "c");
+        let mut text = spelled.to_vec();
+        text.push(b'\n');
+        std::fs::write(git_dir.join("commondir"), text).unwrap();
+        r
+    };
+    let r = case("u-plain", b"c");
+    answers(&r.0, &r.0, "(control) commondir c");
+    let unlooked = |sent: &Path| {
+        format!(
+            "repo {}: the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)",
+            sent.display()
+        )
+    };
+    for (name, spelled) in [
+        ("u-file-up", &b"c/config/.."[..]),
+        ("u-nul", &b"c\0junk"[..]),
+    ] {
+        let r = case(name, spelled);
+        refused_with(&r.0, &r.0, name, &unlooked(&r.0));
+    }
+    let gitfile = |name: &str, spelled: &[u8]| -> Dir {
+        let r = two_commits(name);
+        std::fs::rename(r.0.join(".git"), r.0.join("real.git")).unwrap();
+        let mut text = b"gitdir: ".to_vec();
+        text.extend_from_slice(spelled);
+        text.push(b'\n');
+        std::fs::write(r.0.join(".git"), text).unwrap();
+        r
+    };
+    let r = gitfile("u-g-plain", b"real.git");
+    answers(&r.0, &r.0, "(control) gitdir: real.git");
+    let r = gitfile("u-g-nul", b"real.git\0junk");
+    refused_with(&r.0, &r.0, "u-g-nul", &unlooked(&r.0));
 }
