@@ -16,6 +16,15 @@ bounded form: what fails and blocks; what fails and stands; what the judge holds
 no verdict (a commit that waits, one that is asked about again, one that cannot be judged);
 and what is named beside the verdict.
 
+**A Git hold blocks every stop (since 0.11.2, lane CFGHOOK, register KI-429).** Where the effective
+Git configuration defines a hook (`hook.<name>.command` or `hook.<name>.event`, in any scope) or
+the Git on `PATH` is a version this release does not admit (2.54.x, a minor newer than 2.56, a
+pre-release, a vendor build other than Apple's: [SECURITY.md](../../SECURITY.md)), a hook reads no
+repository, runs no judge and writes nothing: a stop is blocked with fixed words, never UNJUDGED
+nor a pass, at every attempt while the cause stands; a session's start and a tool's end say
+HOLD; `agent check` exits 3. The hooks take no override. A non-repairable Git hold blocks the first stop attempt. On a client whose halt response DDF has verified, the repeated stop attempt ends the agent turn and shows the hold to the operator; it does not pass the stop. On other clients DDF continues to block while the cause stands. No client's halt
+response is verified in 0.11.2.
+
 A review at the end comes too late for an agent: it works one tool call at a time. With
 Claude Code's hooks, this binary tells the agent what its own change looks like while it is
 still working, and asks a judge before it stops. `agent setup --hooks` prints the settings and

@@ -172,6 +172,12 @@ server on an owner-private Unix domain socket.
 - **No repository unless allowed.** `review.change` reads Git only in a repository whose
   canonical path and Git top level are both at or under a root named with
   `daemon start --allow-repo PATH` (also `rpc` and `mcp`). Without one it reads nothing.
+  Before the first Git command of each request the server asks `git version`: a version this
+  release does not admit for hook-free reads is refused with error 3 and no repository command
+  runs, and a hook the effective Git configuration defines refuses the read with error -32602
+  (since 0.11.2, lane CFGHOOK: [SECURITY.md](../../SECURITY.md)). `--allow-unaudited-git-minor
+  MAJOR.MINOR` at start-up (also for `rpc`, `mcp`, the one-shot `--git-*` reads and `council`)
+  admits exactly one newer minor, admitted but unaudited; no request can set it.
   Symlinks are resolved first, and Git is stopped after 30 s. A Git failure is error 3.
   A root is the directory its path named when the server started (since 0.11.2): each root is
   resolved and held at start, and a request under a root whose path no longer names that

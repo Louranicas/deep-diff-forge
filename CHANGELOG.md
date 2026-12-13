@@ -73,9 +73,13 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
 - **A filter the repository's own configuration defines no longer runs when `GIT_CONFIG` is inherited**
 - **An inherited `GIT_REFERENCE_BACKEND` or `GIT_QUARANTINE_PATH` no longer changes an answer**
 - **Reports differently (lane ENV-2)**: an operator's own setting of one of the three variables no longer applies to the product's reads
+- **A hook Git configuration defines no longer runs on a read (lane CFGHOOK, KI-429, DDF-2026-013 section 20)**: a `hook.<name>.command` or `hook.<name>.event` in any scope refuses the read before a command that can run it; both event switches are set for the 28 audited events; a listing after each such command discards an answer where a hook appeared; inherited `GIT_CONFIG_PARAMETERS` is removed; the insert-and-remove race is stated
+- **Changed behaviour, refused where 0.11.1 answered (lane CFGHOOK)**: a read whose effective Git configuration defines a hook is refused (CLI exit 3, server error -32602); remedy: remove the hook definition, or scope it away from the repository and from deep-diff-forge's Git configuration
+- **Changed behaviour, refused where 0.11.1 answered (lane CFGHOOK)**: Git 2.54.x, a Git minor newer than 2.56, a pre-release or development build and a vendor build other than Apple's are refused before any repository command (CLI exit 3, server error 3); remedy: an audited upstream Git first on PATH, or, for a newer minor only, `--allow-unaudited-git-minor MAJOR.MINOR` at start-up (admitted but unaudited)
 
 ### The agent hooks and `agent check`
 
+- **Changed behaviour (lane CFGHOOK)**: under a hook definition in the effective Git configuration or a Git version not admitted, every stop is blocked while the cause stands (never UNJUDGED nor a pass), a session's start and a tool's end say HOLD, nothing is written, and `agent check` exits 3; the hooks take no override
 - **A hook whose session lock file was found removed or replaced writes nothing over another hook's state**
 - **A `flock` refusal is no longer taken as a file system without locks whatever its errno.**
 - **Changed from 0.11.1: a hook that cannot save its state now gives FAIL STANDS or no advice where 0.11.1 wrote.**

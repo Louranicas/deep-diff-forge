@@ -19,6 +19,14 @@ selects the JSON form of `--rank`, `--diagnostics` and `--cluster` (and is accep
 refused when given twice; here only `--address` and `--path` repeat (and `--allow-repo` and
 `--workload` repeat on their own commands).
 
+A Git read (`--git-*`, and the servers' and the council's reads) first asks `git version` and
+refuses, exit 3, a Git this release does not admit for hook-free reads (2.54.x, a minor newer than
+2.56, a pre-release or development build, a vendor build other than Apple's), and a read whose
+effective Git configuration defines a hook (since 0.11.2, lane CFGHOOK:
+[SECURITY.md](../../SECURITY.md)). `--allow-unaudited-git-minor MAJOR.MINOR`, given once on the
+command line of a `--git-*` read, `rpc`, `mcp`, `daemon start` or `council`, admits exactly that
+newer minor, admitted but unaudited; the hooks and `agent check` do not take it.
+
 | Mode | Output |
 | --- | --- |
 | *(none)* | One line per file: status, path, `+adds -dels`, hunk count. |

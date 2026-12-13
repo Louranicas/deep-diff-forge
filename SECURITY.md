@@ -1659,9 +1659,9 @@ says when it closed:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
   `git add` would never record. A hostile repository can still choose, through
   `.gitattributes`, which of the user's filters reads which file, as any `git status` in it
-  would. Nothing else in any scope runs: fsmonitor, the hooks path, an external diff, a diff
-  driver's `textconv` or `command`, and transports are overridden on the command line or by flag,
-  which no configuration file outranks. Measured with planted global and system files, set
+  would. Fsmonitor, an external diff, a diff driver's `textconv` or `command`, and transports are
+  overridden on the command line or by flag, which no configuration file outranks; hooks, which
+  configuration can also define, are the next item. Measured with planted global and system files, set
   directly and through `include.path` and `includeIf`
   (`protected_config_keeps_its_filters_and_runs_nothing_else`): only the user's filter ran and the
   capture was byte for byte the one taken without the planted programs. The review of an LFS file
@@ -1676,6 +1676,49 @@ says when it closed:
   system's; `an_attributes_file_configuration_names_is_still_read`). The
   product's own call sites set the variable; a library caller can set it otherwise through
   `GitAcquireOptions::env`.
+- **Hooks Git configuration defines (since 0.11.2, lane CFGHOOK, register KI-429, advisory
+  DDF-2026-013 section 20).** Since Git 2.54 a hook can be defined in Git configuration
+  (`hook.<name>.command` with `hook.<name>.event`); `core.hooksPath=/dev/null` turns off filesystem
+  hooks only, and 0.11.1 ran a repository's `post-index-change` command on a working-tree read.
+  On admitted Git 2.55 and 2.56, DDF refuses an effective `hook.<name>.command` or `hook.<name>.event` definition found before an answer-producing repository command. It also sets `core.hooksPath=/dev/null` and sets both `hook.<event>.enabled=false` and `hook.<event>.parallel=false` for each of the 28 audited events. After a command that can fire a configuration-hook event, DDF lists the effective configuration again; if a hook definition is then present, it discards the answer and reports that a hook may have run. These checks prevent static definitions and the measured event-name `parallel` route. They cannot prevent or reliably detect a same-account writer that inserts an event-named `.command` after the pre-command listing and removes it before the post-command listing. The controls cover Git DDF starts, not Git started by an external judge or a replacement executable supplied by the operator.
+  DDF removes inherited `GIT_CONFIG_PARAMETERS` before starting Git. The listing reads every scope
+  Git reads (system, global, local, worktree, their `include.path` and `includeIf`, and a
+  `GIT_CONFIG_COUNT` set), and its refusal names no key, value, scope or file
+  (`a_hook_in_every_scope_is_refused_before_it_can_run`); the 28 events are held against an
+  inventory read from Git's sources at v2.55.0 to v2.56.1
+  (`crates/deep-diff-forge-core/src/git_hook_events.inventory`); the commands classed as able to
+  fire an event, and the listing before and after each, are in `deep_diff_forge_core::git`
+  (`able_to_run_a_hook`). The insert-and-remove race is held as a stated limit by
+  `the_stated_limit_a_hook_present_only_between_the_listings_runs_undetected`, not as a passing
+  property.
+  DDF refuses a Git minor newer than its audited configuration-hook event table before repository access. An operator may explicitly admit one exact newer minor. The admission does not disable any other control: DDF still refuses effective configuration-hook definitions and disables every event in its audited table.
+  An operator-admitted newer Git minor is unaudited. It may add a hook-defining key, change the meaning of an event-disable setting, or add an event that can be inserted after DDF's configuration scan and before Git starts. DDF may then run a configuration hook despite the known-event controls. Do not use this admission where a repository writer is not trusted with the DDF process's account. Upgrade to a DDF release that audits the Git minor to restore the hook-free claim.
+  The admission, asked of `git version` from `/` before the first repository-dependent Git
+  command of each request (`deep_diff_forge_core::git_admission`): an exact stable upstream
+  release below 2.54 is admitted (Git has no configuration hooks there); every 2.54.x is refused,
+  with no override (configuration hooks with no event-wide switch); 2.55.x and 2.56.x are
+  admitted; a newer minor is refused unless the process was started with
+  `--allow-unaudited-git-minor MAJOR.MINOR` naming exactly it (one-shot `--git-*` reads, `rpc`,
+  `mcp`, `daemon start` and `council` take it; the hooks and `agent check` do not, and nothing
+  from a repository, a request, an environment variable or a configuration file can set it): it
+  is then admitted but unaudited; a pre-release, development, malformed, overflowed or
+  control-bearing line is refused, and a version shown in words is sanitized and bounded. Apple's
+  build (`git version X.Y.Z (Apple Git-N)` with a base below 2.54) is admitted only after a
+  capability probe, once per process for its absolute executable and exact line: in two new
+  scratch repositories outside every root, a filesystem `post-index-change` hook must run and the
+  same canary defined as a configuration hook must not. It is a behaviorally checked legacy
+  family, not source-audited Git: a vendor could implement a different configuration-hook path
+  the probe does not exercise; the refusal of every static `hook.*.command` or `.event`
+  definition still applies to it. Every other vendor build is refused. The selected Git
+  executable and its truthful version are operator-trusted.
+  Under a refused version or a hook definition, a hook start, a stop and `agent check` read no
+  repository and write nothing: a stop is blocked with fixed words, never UNJUDGED nor a pass;
+  `agent check` exits 3. A non-repairable Git hold blocks the first stop attempt. On a client whose halt response DDF has verified, the repeated stop attempt ends the agent turn and shows the hold to the operator; it does not pass the stop. On other clients DDF continues to block while the cause stands. No client's halt response is verified in 0.11.2, so every stop is
+  blocked while the cause stands. A hook definition first met during a hook's reading (one in a
+  submodule's configuration, or one that appears after the hook's first look) holds that hook's
+  answer the same way, with words that say a hook may already have run; what the hook recorded
+  before it met it is not undone (by reading `hook_run.rs`: the hold replaces the hook's answer
+  after the event).
 - **A file pair is compared through Git, outside any repository (since 0.6.0).**
   `deep-diff-forge <old> <new>` refuses a path that is itself a symbolic link, a directory or a
   special file, and two files over the 64 MiB budget, then runs `git diff --no-index` with the
