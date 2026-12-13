@@ -26,6 +26,34 @@ pub fn safe_span(raw: &str, style: Style) -> Span<'static> {
     Span::styled(expand_tabs(&display_safe(raw)).into_owned(), style)
 }
 
+/// Spans for one diff row's text that the caller already passed through [`display_safe`] (and
+/// cut, wrapped or tab-expanded): `escaped` says whether `display_safe` changed the patch line.
+/// Such a line is one unstyled span, as [`themed_spans`] gives an unsafe raw line, so the
+/// invariant above holds for rows built from escaped text too (lane TUI, TUI-09: before 0.11.2
+/// the diff rows were escaped first and then coloured, so a line with a raw `ESC` was
+/// syntax-highlighted).
+#[must_use]
+pub fn row_spans(
+    language: Language,
+    shown: &str,
+    escaped: bool,
+    palette: &Palette,
+    base: Style,
+) -> Vec<Span<'static>> {
+    if escaped {
+        vec![Span::styled(expand_tabs(shown).into_owned(), base)]
+    } else {
+        themed_spans(language, shown, palette, base)
+    }
+}
+
+/// Whether [`display_safe`] changes `raw`: it holds a terminal-unsafe or a Trojan-Source
+/// character.
+#[must_use]
+pub fn needs_escaping(raw: &str) -> bool {
+    matches!(display_safe(raw), Cow::Owned(_))
+}
+
 /// Convert one source line into themed, terminal-safe spans over `base`.
 ///
 /// `base` carries the row's background tint (e.g. the added/removed gutter
@@ -151,6 +179,30 @@ mod tests {
         let p = palette();
         let spans = themed_spans(Language::Rust, "", &p, Style::default());
         assert_eq!(joined(&spans), "");
+    }
+
+    /// Lane TUI, TUI-09: a row whose patch line needed escaping is one unstyled span even
+    /// when it arrives already escaped; a clean row is still coloured.
+    #[test]
+    fn an_escaped_row_is_never_coloured() {
+        let p = palette();
+        let raw = "let evil = \"\u{1b}[31mRED\";";
+        assert!(needs_escaping(raw));
+        let shown = display_safe(raw).into_owned();
+        let spans = row_spans(
+            Language::Rust,
+            &shown,
+            needs_escaping(raw),
+            &p,
+            Style::default(),
+        );
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].style, Style::default());
+        assert_eq!(joined(&spans), shown);
+        let clean = "let calm = \"\\x1b[31mRED\";";
+        assert!(!needs_escaping(clean));
+        let spans = row_spans(Language::Rust, clean, false, &p, Style::default());
+        assert!(spans.len() > 1, "a clean row is coloured: {spans:?}");
     }
 
     #[test]

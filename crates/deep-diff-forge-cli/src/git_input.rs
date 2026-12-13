@@ -6,7 +6,8 @@
 //! Unlike `git diff | deep-diff-forge --stdin-patch`, these selections run Git
 //! themselves (fixed argv, no shell), take every path from Git's NUL-delimited
 //! raw records instead of display headers, and can include untracked files
-//! (`--include-untracked`, working tree only) without touching the index.
+//! (`--include-untracked`, working tree only) without staging anything (Git can refresh cached
+//! stat data in the index for a working-tree read).
 //!
 //! Exit codes: 2 = usage error or invalid selection, 3 = Git could not be run
 //! or failed, 4 = structured output was malformed, mismatched, over budget or
@@ -36,7 +37,7 @@ pub(crate) fn reject_with_stdin(opts: &[String]) {
 fn usage(message: &str) -> ! {
     eprintln!("error: {message}");
     eprintln!(
-        "usage: deep-diff-forge {{--git-working-tree [--include-untracked] | --git-staged | --git-range A..B}} [--repo PATH] [--acquisition-json | --json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST] | --cluster | --layout inline|side-by-side] [--require-files] [--require-hunks]"
+        "usage: deep-diff-forge {{--git-working-tree [--include-untracked] | --git-staged | --git-range A..B}} [--repo PATH] [--acquisition-json | --json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster | --layout inline|side-by-side] [--require-files] [--require-hunks]"
     );
     std::process::exit(exit::USAGE);
 }
@@ -118,6 +119,7 @@ pub(crate) fn run(selector: &str, opts: &[String]) {
             "--max-bytes",
             "--cursor",
             "--fail-on",
+            "--accept-unread",
         ],
         positionals: 0,
     };

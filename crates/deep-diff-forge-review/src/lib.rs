@@ -58,6 +58,33 @@ pub(crate) fn segment(value: &str) -> Result<&str> {
     require(identifier(value), "id is not a safe path segment")?;
     Ok(value)
 }
+/// The program the council starts for `name` (`podman`, `codex`, `claude`, or the operator's
+/// `DDF_COUNCIL_PODMAN`): a name holding `/` must be an absolute path to an executable regular
+/// file; a bare name is looked up only in the absolute entries of `PATH`, so an empty or relative
+/// entry (`.`, `bin`), which would name a directory below whatever the working directory is, is
+/// never searched (KI-023). `None` when there is no such program.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the council's program door: reads PATH"
+)]
+pub(crate) fn program(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let runnable = |path: &std::path::Path| {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') {
+        let path = std::path::Path::new(name);
+        return (path.is_absolute() && runnable(path)).then(|| path.to_owned());
+    }
+    let search = std::env::var_os("PATH")?;
+    std::env::split_paths(&search)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| runnable(candidate))
+}
 pub(crate) fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 80

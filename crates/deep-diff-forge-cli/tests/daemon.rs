@@ -297,6 +297,171 @@ fn a_daemon_this_user_may_not_use_is_not_reported_absent() {
     drop(listener);
 }
 
+/// When a pair of silent connections is looked at: 4 s after it was made. A control slot holds a
+/// silent connection for 5 s from its admission; one given no slot is closed unanswered by the
+/// overflow within 250 ms.
+const PAIR_LOOK: Duration = Duration::from_secs(4);
+/// The holders' and the silent pairs' retries end this long after the first holder was answered:
+/// the daemon closes an idle data connection after 30 s, and every holder must still hold its slot
+/// when the last answer is judged.
+const SETTLE: Duration = Duration::from_secs(20);
+
+/// Whether the daemon has closed neither of the silent `connections` (made at `made`): each is
+/// read without blocking once [`PAIR_LOOK`] has passed since they were made (after a wait when
+/// that is still ahead, at once when it has passed). The end of a stream stays readable, so a
+/// connection the daemon closed before then is seen as closed.
+fn pair_open(connections: &[std::os::unix::net::UnixStream], made: std::time::Instant) -> bool {
+    use std::io::Read as _;
+    std::thread::sleep((made + PAIR_LOOK).saturating_duration_since(std::time::Instant::now()));
+    connections.iter().all(|connection| {
+        connection.set_nonblocking(true).unwrap();
+        let mut byte = [0u8; 1];
+        match (&*connection).read(&mut byte) {
+            Ok(0) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
+            Ok(_) => panic!("the daemon wrote to a connection that sent nothing"),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+            Err(error) => panic!("reading a silent connection: {error}"),
+        }
+    })
+}
+
+/// Whether a slot holder's answer to `daemon.nonesuch` (id 1) shows a data slot: its error
+/// -32601 (method not found) with that id does; a control slot's refusal (code 8 with a null id,
+/// as `serve.rs`'s `refusal` writes it) or a connection closed unanswered past
+/// every slot (an empty line) does not. Anything else fails the test, by the holder's number.
+fn holder_on_a_data_slot(line: &str, holder: usize) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    let answer: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
+    match (answer["error"]["code"].as_i64(), &answer["id"]) {
+        (Some(-32_601), id) if *id == 1 => return true,
+        (Some(8), id) if id.is_null() || *id == 1 => return false,
+        _ => {}
+    }
+    panic!(
+        "holder {holder}: daemon.nonesuch was answered with neither its error nor busy: {line:?}"
+    );
+}
+
+/// The two helpers of [`a_daemon_at_its_connection_limit_is_not_reported_absent`] (lane GATE of
+/// 0.11.2, ruling 1, rows 1 and 3): a pair is judged by what the daemon did to it whenever the
+/// answer came, before or after [`PAIR_LOOK`]; a holder's answer by its id and error code.
+#[test]
+fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
+    let now = std::time::Instant::now;
+    let pair = || {
+        let (one, one_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (two, two_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        ([one, two], [one_peer, two_peer])
+    };
+    // an early answer: looked at 4 s after the pair was made, both still open
+    let (silent, _peers) = pair();
+    let made = now().checked_sub(Duration::from_millis(3_900)).unwrap();
+    assert!(pair_open(&silent, made));
+    assert!(made.elapsed() >= PAIR_LOOK);
+    // a late answer: past the 4 s, looked at at once, both still open: still open
+    let (silent, _peers) = pair();
+    let made = now().checked_sub(Duration::from_millis(4_100)).unwrap();
+    let before = now();
+    assert!(pair_open(&silent, made));
+    assert!(before.elapsed() < Duration::from_secs(1));
+    // a silent connection the daemon closed: the attempt does not hold both control slots
+    let (silent, [first, _second]) = pair();
+    drop(first);
+    assert!(!pair_open(&silent, now().checked_sub(PAIR_LOOK).unwrap()));
+    // a holder's answer
+    let nonesuch = r#"{"id":1,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found: daemon.nonesuch"}}"#;
+    let busy = r#"{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}"#;
+    assert!(holder_on_a_data_slot(&format!("{nonesuch}\n"), 1));
+    assert!(!holder_on_a_data_slot(busy, 1));
+    assert!(!holder_on_a_data_slot(
+        &busy.replace(r#""id":null,"#, ""),
+        1
+    ));
+    assert!(!holder_on_a_data_slot("", 1));
+    for wrong in [
+        r#"{"id":1,"jsonrpc":"2.0","result":"method not found"}"#.to_owned(),
+        nonesuch.replace(r#""id":1"#, r#""id":2"#),
+        "not json".to_owned(),
+    ] {
+        let said = std::panic::catch_unwind(|| holder_on_a_data_slot(&wrong, 3))
+            .expect_err(&wrong)
+            .downcast::<String>()
+            .unwrap();
+        assert!(
+            said.starts_with("holder 3: daemon.nonesuch was answered with neither"),
+            "{said}"
+        );
+    }
+}
+
+/// Eight connections to the daemon at `sock`, each answered on a data slot, so every data slot is
+/// held; and when the first of them was answered.
+fn hold_every_data_slot(
+    sock: &std::path::Path,
+) -> (Vec<std::os::unix::net::UnixStream>, std::time::Instant) {
+    use std::io::{BufRead as _, Write as _};
+    // Eight connections, each answered on a data slot, so every data slot is held. A control
+    // slot answers health too, and closes after its one answer: so each proves its data slot
+    // with a method there is none of, which a data slot answers with its error (and stays open)
+    // and a control slot refuses as busy (and closes); then health on the same connection shows
+    // it still serves. A connection the daemon is still letting go of (the readiness checks'
+    // own: its worker ends after it reads the end of the stream) can hold a data slot when a
+    // holder comes; that holder is refused busy, or closed unanswered past every slot, and comes
+    // again, until [`SETTLE`] after the first holder was answered. (Before, a holder answered on
+    // a control slot was taken for one on a data slot, a data slot came free, and the health
+    // below was answered: lane GATE of 0.11.2, KI-331.)
+    let began = std::time::Instant::now();
+    let mut first_answered: Option<std::time::Instant> = None;
+    let mut holders = Vec::new();
+    while holders.len() < 8 {
+        let holder = holders.len() + 1;
+        let mut held = std::os::unix::net::UnixStream::connect(sock).unwrap();
+        held.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut ask = |line: &str, what: &str| {
+            let mut answer = String::new();
+            match writeln!(held, "{line}").and_then(|()| {
+                std::io::BufReader::new(held.try_clone().unwrap()).read_line(&mut answer)
+            }) {
+                Ok(_) => answer,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    String::new()
+                }
+                Err(error) => panic!("holder {holder}: {what} had no answer: {error}"),
+            }
+        };
+        let line = ask(r#"{"id":1,"method":"daemon.nonesuch"}"#, "daemon.nonesuch");
+        if !holder_on_a_data_slot(&line, holder) {
+            assert!(
+                first_answered.unwrap_or(began).elapsed() < SETTLE,
+                "a data slot was not given back in 20 s: holder {holder} read {line:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let again = ask(
+            r#"{"id":2,"method":"daemon.health"}"#,
+            "health on its data slot",
+        );
+        let served: serde_json::Value = serde_json::from_str(again.trim()).unwrap_or_default();
+        assert!(
+            served["id"] == 2 && served["result"]["status"] == "ok",
+            "holder {holder}: its data slot did not serve health after: {again:?}"
+        );
+        first_answered.get_or_insert_with(std::time::Instant::now);
+        holders.push(held);
+    }
+    (holders, first_answered.unwrap())
+}
+
 /// Bug hunt 2026-11-01: a daemon with every slot held closes a further connection unanswered,
 /// and the CLI says so (exit 6) instead of saying there is no daemon. Before, `daemon health` and
 /// `daemon stop` said "no daemon at" while it ran. Since DDF-HUNT-DAEMON-7 a daemon whose eight
@@ -304,7 +469,6 @@ fn a_daemon_this_user_may_not_use_is_not_reported_absent() {
 /// every slot here means the data slots and both control slots.
 #[test]
 fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
-    use std::io::{BufRead as _, Write as _};
     let (_scratch, sock) = temp_socket("at-limit");
     let path = sock.to_str().unwrap();
     let mut daemon = Daemon::spawn(path);
@@ -317,32 +481,50 @@ fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(ready, "the daemon never answered");
-    // Eight connections, each served once, so every data slot is held.
-    let mut holders = Vec::new();
-    for _ in 0..8 {
-        let mut held = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-        held.set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        writeln!(held, r#"{{"method":"daemon.health"}}"#).unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(held.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert!(line.contains("\"status\":\"ok\""), "{line}");
-        holders.push(held);
-    }
+    let (holders, first_answered) = hold_every_data_slot(&sock);
     // With only the data slots held, the control path answers health.
     let (code, stdout, stderr) = run(&["daemon", "health", "--socket", path]);
     assert_eq!(code, 0, "health at the data limit: {stderr}");
     assert!(stdout.contains("\"status\":\"ok\""), "{stdout}");
-    // Two silent connections take both control slots (each for up to 5 s).
-    let control: Vec<_> = (0..2)
-        .map(|_| std::os::unix::net::UnixStream::connect(&sock).unwrap())
-        .collect();
-    // Since S3.8.a only `daemon stop` is answered beyond every slot (serve.rs
-    // ten_idle_connections_do_not_delay_a_stop_past_one_second); health is closed unanswered.
-    let (code, stdout, stderr) = run(&["daemon", "health", "--socket", path]);
-    assert_eq!((code, stdout.as_str()), (6, ""), "health: {stderr}");
+    // Two silent connections take both control slots; the next is closed unanswered. One that
+    // comes while the health above still holds its control slot (its worker gives it back after
+    // its answer) is given no slot and is closed at once; the next is then answered on the control
+    // slot left free. An answer is judged by the silent pair whenever it came ([`pair_open`]):
+    // both open, it is against the daemon; one closed by the daemon, the attempt is inconclusive
+    // and made again (earlier inconclusive attempts are printed when the pair check fails or
+    // exhausts its retries), until [`SETTLE`] after the first holder was answered.
+    let mut inconclusive: Vec<String> = Vec::new();
+    let (control, code, stdout, stderr, seen) = loop {
+        assert!(
+            first_answered.elapsed() < SETTLE && inconclusive.len() < 10,
+            "inconclusive: no pair of silent connections held both control slots until health was judged, in {} attempts: {inconclusive:?}",
+            inconclusive.len()
+        );
+        let made = std::time::Instant::now();
+        let control: Vec<_> = (0..2)
+            .map(|_| std::os::unix::net::UnixStream::connect(&sock).unwrap())
+            .collect();
+        // Since S3.8.a only `daemon stop` is answered beyond every slot (serve.rs
+        // ten_idle_connections_do_not_delay_a_stop_past_one_second); health is closed
+        // unanswered.
+        let (code, stdout, stderr) = run(&["daemon", "health", "--socket", path]);
+        let seen = made.elapsed();
+        if code == 0 && !pair_open(&control, made) {
+            inconclusive.push(format!(
+                "attempt {}: health answered {:.2} s after the pair was made, and the daemon had closed a silent connection: {stdout}",
+                inconclusive.len() + 1,
+                seen.as_secs_f64()
+            ));
+            continue;
+        }
+        break (control, code, stdout, stderr, seen);
+    };
+    assert_eq!(
+        (code, stdout.as_str()),
+        (6, ""),
+        "health, {:.2} s after the silent pair was made (pair checked on successful health replies; inconclusive attempts before: {inconclusive:?}): {stderr}",
+        seen.as_secs_f64()
+    );
     assert!(
         stderr.contains("no answer from the daemon at")
             && stderr.contains("(it may be at its connection limit; retry)"),

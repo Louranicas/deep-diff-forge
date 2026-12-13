@@ -84,7 +84,7 @@ pub(crate) fn run(args: &[String]) {
         emitln!(
             "The policy {} at commit {} (sha256 {}) is already this project's accepted policy: nothing to accept, and nothing was written.",
             safe(&plan.name),
-            &plan.commit[..12],
+            crate::hook::short_id(&plan.commit, 12),
             plan.to
         );
         return;
@@ -96,7 +96,7 @@ pub(crate) fn run(args: &[String]) {
         for (commit, digest, name, _) in &plan.disagreements {
             emitln!(
                 "  disagreeing acceptance: sha256 {digest} (at commit {}), policy name {}",
-                &commit[..12],
+                crate::hook::short_id(commit, 12),
                 safe(name)
             );
         }
@@ -109,14 +109,14 @@ pub(crate) fn run(args: &[String]) {
     match &plan.from {
         Some((digest, at)) if !plan.disagreements.is_empty() => emitln!(
             "Policy reached before them: sha256 {digest} (the file at commit {})",
-            &at[..12]
+            crate::hook::short_id(at, 12)
         ),
         None if !plan.disagreements.is_empty() => {
             emitln!("Policy reached before them: none");
         }
         Some((digest, at)) => emitln!(
             "Accepted policy now: sha256 {digest} (the file at commit {})",
-            &at[..12]
+            crate::hook::short_id(at, 12)
         ),
         None => emitln!(
             "Accepted policy now: none (this project has no accepted policy yet: accepting this one supplies the first, and the diff below is the whole file)"
@@ -126,7 +126,7 @@ pub(crate) fn run(args: &[String]) {
         "Policy to accept:    sha256 {} ({} at commit {})",
         plan.to,
         safe(&plan.name),
-        &plan.commit[..12]
+        crate::hook::short_id(&plan.commit, 12)
     );
     emitln!("Producer pins: {}", plan.pins);
     if plan.disagreements.is_empty() {
@@ -138,7 +138,7 @@ pub(crate) fn run(args: &[String]) {
         for (commit, _, _, diff) in &plan.disagreements {
             emitln!(
                 "The whole diff of the policy file, the disagreeing acceptance at commit {} to policy to accept:",
-                &commit[..12]
+                crate::hook::short_id(commit, 12)
             );
             crate::emit(diff);
         }

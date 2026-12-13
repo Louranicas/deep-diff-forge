@@ -13,8 +13,29 @@
 # skipped (as `the_load_sensitive_list_names_tests_that_exist` reads it). Every listed test runs
 # in every gate: the step fails when the list is empty or names a test twice, and when the second
 # pass did not run each listed test exactly once. Exit status: 0 only when both passes passed.
+# The generated differential (crates/deep-diff-forge-patch/tests/generated_differential.rs) runs
+# its 8 fixed seeds; with DDF_GATE_FULL=1 (the release, scripts/ci_local.sh) it runs seeds 1 to 64,
+# and a DDF_DIFFERENTIAL_SEEDS the caller set is kept. A set smaller than 64 is said in the step's
+# last line, `skipped: …` (with the count of ignored tests, which that line would otherwise carry).
 # Usage: scripts/test_step.sh   (in the checkout; runs on bash 3.2)
 set -u
+reduced=
+if [ -n "${DDF_DIFFERENTIAL_SEEDS:-}" ]; then
+  echo "test step: the generated differential runs seeds 1 to $DDF_DIFFERENTIAL_SEEDS (DDF_DIFFERENTIAL_SEEDS)"
+  case $DDF_DIFFERENTIAL_SEEDS in
+  *[!0-9]*) ;;
+  *) [ "$DDF_DIFFERENTIAL_SEEDS" -ge 64 ] ||
+    reduced="$((64 - DDF_DIFFERENTIAL_SEEDS)) of the generated differential's 64 seeds (DDF_DIFFERENTIAL_SEEDS=$DDF_DIFFERENTIAL_SEEDS)" ;;
+  esac
+elif [ "${DDF_GATE_FULL:-}" = 1 ]; then
+  export DDF_DIFFERENTIAL_SEEDS=64
+  echo "test step: the generated differential runs seeds 1 to 64 (DDF_GATE_FULL=1)"
+else
+  echo "test step: the generated differential runs its 8 fixed seeds (DDF_GATE_FULL=1 runs seeds 1 to 64)"
+  reduced="56 of the generated differential's 64 seeds (its 8 fixed seeds ran; DDF_GATE_FULL=1 runs all 64)"
+fi
+log=$(mktemp "${TMPDIR:-/var/tmp}/test-step.XXXXXX") || exit 1
+trap 'rm -f -- "$log"' EXIT
 list=crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE
 [ -f "$list" ] || { echo "test_step.sh: no $list here"; exit 1; }
 names=()
@@ -31,8 +52,8 @@ skips=()
 for name in "${names[@]}"; do skips+=(--skip "$name"); done
 
 echo "test step, pass 1: the workspace's tests less the ${#names[@]} listed in $list"
-cargo test --workspace --locked --no-fail-fast -- --exact "${skips[@]}"
-first=$?
+cargo test --workspace --locked --no-fail-fast -- --exact "${skips[@]}" 2>&1 | tee "$log"
+first=${PIPESTATUS[0]}
 
 echo "test step, pass 2: the ${#names[@]} tests listed in $list, one at a time"
 out=$(cargo test --workspace --locked --no-fail-fast --tests -- --exact --test-threads=1 "${names[@]}" 2>&1)
@@ -48,4 +69,10 @@ if [ -n "$missing" ]; then
   second=1
 fi
 echo "test step: pass 1 rc=$first, pass 2 rc=$second"
+if [ -n "$reduced" ]; then
+  ignored=$({ cat "$log"; printf '%s\n' "$out"; } | sed -n 's/^test result: .* \([0-9][0-9]*\) ignored;.*/\1/p' |
+    awk '{ n += $1 } END { print n + 0 }')
+  if [ "$ignored" -gt 0 ]; then reduced="$ignored tests ignored; $reduced"; fi
+  echo "skipped: $reduced"
+fi
 [ "$first" -eq 0 ] && [ "$second" -eq 0 ]

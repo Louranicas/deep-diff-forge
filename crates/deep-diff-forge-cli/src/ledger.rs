@@ -70,7 +70,7 @@ pub(crate) struct Unit {
 /// What a session is to the ledger: 16 hex digits of the SHA-256 of its id, which the name of
 /// its state file begins with.
 fn session_key(session: &str) -> String {
-    deep_diff_forge_core::sha256_hex(session.as_bytes())[..16].to_owned()
+    crate::hook::short_id(&deep_diff_forge_core::sha256_hex(session.as_bytes()), 16)
 }
 
 /// Append one record per unit of a stop of `session` to the ledger in `own` (the hooks' own
@@ -157,7 +157,7 @@ fn checks_since(tail: &[Value], key: &str) -> (usize, usize) {
         .iter()
         .rposition(|record| of(record, "stop"))
         .map_or(0, |at| at + 1);
-    let checks = tail[from..].iter().filter(|record| of(record, "check"));
+    let checks = tail.iter().skip(from).filter(|record| of(record, "check"));
     let failed = checks
         .clone()
         .filter(|record| record["failed"] != 0)
@@ -167,7 +167,10 @@ fn checks_since(tail: &[Value], key: &str) -> (usize, usize) {
 
 /// `salt` and `digest` as a stop records an uncommitted patch: 32 hex digits.
 fn salted(salt: &str, digest: &str) -> String {
-    deep_diff_forge_core::sha256_hex(format!("{salt}\0tree\0{digest}").as_bytes())[..32].to_owned()
+    crate::hook::short_id(
+        &deep_diff_forge_core::sha256_hex(format!("{salt}\0tree\0{digest}").as_bytes()),
+        32,
+    )
 }
 
 /// Open the ledger in `own` for appending, take its lock, give `records` what is at its end and
@@ -435,7 +438,11 @@ pub(crate) fn frontier(own: &Path) -> Result<Frontier, String> {
                         .and_then(|unit| unit.strip_prefix("commit:"))
                         .is_some_and(is_commit_id) =>
             {
-                let id = record["unit"].as_str().unwrap_or_default()["commit:".len()..].to_owned();
+                let id = record["unit"]
+                    .as_str()
+                    .and_then(|unit| unit.strip_prefix("commit:"))
+                    .unwrap_or_default()
+                    .to_owned();
                 if record["class"] == "time.not_asked" {
                     out.waiting.insert(id);
                 } else {
@@ -746,12 +753,7 @@ fn verdict(
 fn verify_text(doc: &Value) -> String {
     let mut out = Vec::new();
     for commit in doc["commits"].as_array().into_iter().flatten() {
-        let id: String = commit["commit"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(12)
-            .collect();
+        let id = crate::hook::short_id(commit["commit"].as_str().unwrap_or_default(), 12);
         let mut line = format!("{id} {}", commit["outcome"].as_str().unwrap_or_default());
         if commit["cleared"] == true {
             line.push_str(", cleared by a clearance record (a convention, not a verdict)");
