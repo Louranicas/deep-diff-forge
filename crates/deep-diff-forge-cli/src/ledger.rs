@@ -44,15 +44,17 @@ pub(crate) enum Name {
     Stop,
 }
 
-/// The seals of the verdict a unit was judged with: the digests of the policy, the patch and
-/// the ranker it was sealed to, and of the verdict document. A tree's record keeps the policy's
-/// and the ranker's only: the others are digests of work that is not committed.
+/// The seals of a run of the judge for a unit: the digests of the policy, the patch and the
+/// ranker it was given, and, only when deep-diff-forge accepted the run's output as the verdict
+/// for those inputs, of that output ([`crate::hook::AcceptedVerdict`], register KI-434). A
+/// tree's record keeps the policy's and the ranker's only: the others are digests of work that
+/// is not committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Seals {
     pub(crate) policy: String,
     pub(crate) patch: String,
     pub(crate) ranker: String,
-    pub(crate) verdict: Option<String>,
+    pub(crate) verdict: Option<crate::hook::AcceptedVerdict>,
 }
 
 /// One record of a stop: a unit with its outcome (`pass`, `fail`, `fail_stands`, `hold`,
@@ -120,7 +122,11 @@ pub(crate) fn append_stop(
                         "policy_sha256": s.policy,
                         "ranker_sha256": s.ranker,
                         "patch_sha256": if tree { Value::Null } else { json!(s.patch) },
-                        "verdict_sha256": if tree { Value::Null } else { json!(s.verdict) },
+                        "verdict_sha256": if tree {
+                            Value::Null
+                        } else {
+                            json!(s.verdict.as_ref().map(crate::hook::AcceptedVerdict::sha256))
+                        },
                     })
                 });
                 let mut record = json!({
@@ -1078,7 +1084,8 @@ mod tests {
                     policy: "a".repeat(64),
                     patch: "b".repeat(64),
                     ranker: "c".repeat(64),
-                    verdict: (at % 2 == 0).then(|| "e".repeat(64)),
+                    verdict: (at % 2 == 0)
+                        .then(|| crate::hook::AcceptedVerdict::for_test("e".repeat(64))),
                 }),
                 blocked: *class == ReasonClass::FailNew
                     || (class.row().2 != "never" && at % 2 == 0),

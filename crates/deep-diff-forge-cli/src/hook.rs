@@ -1582,6 +1582,18 @@ pub(crate) fn judged(
     said: Option<&str>,
     sealed: Sealed,
 ) -> Judged {
+    base_judged(exit, verdict, said, sealed).0
+}
+
+/// [`judged`], with the proof that the base verdict validator ([`not_a_verdict`]) accepted the
+/// document for its exit and seals: present only from the arm where it did (register KI-434).
+fn base_judged(
+    exit: Option<i32>,
+    verdict: Option<&Value>,
+    said: Option<&str>,
+    sealed: Sealed,
+) -> (Judged, Option<Validation>) {
+    let validated = std::cell::Cell::new(false);
     let said = said.map(|words| format!(": {words}")).unwrap_or_default();
     let rules = |outcome: &str| -> Vec<RuleOutcome> {
         let list = verdict
@@ -1613,13 +1625,16 @@ pub(crate) fn judged(
     let verdict_of = |code: i32, outcome: &str, judged: &dyn Fn() -> Judged| match not_a_verdict(
         verdict, outcome, code, sealed,
     ) {
-        None => judged(),
+        None => {
+            validated.set(true);
+            judged()
+        }
         Some(why) => Judged::Unjudged {
             reason: format!("the judge exited {code} ({outcome}) but that is not a verdict: {why}"),
             class: ReasonClass::ChainNotAVerdict,
         },
     };
-    match exit {
+    let answer = match exit {
         Some(0) => verdict_of(0, "pass", &|| Judged::Pass),
         Some(8) => verdict_of(8, "hold", &|| Judged::Hold {
             rules: rules("hold"),
@@ -1651,6 +1666,67 @@ pub(crate) fn judged(
             reason: "the judge was stopped before it gave a verdict".to_owned(),
             class: ReasonClass::TimeJudgeStopped,
         },
+    };
+    (answer, validated.get().then_some(Validation(())))
+}
+
+/// The proof, private to this module, that [`not_a_verdict`] accepted a document for its run's
+/// exit and seals: made only in [`base_judged`]'s arm where it did.
+#[derive(Debug)]
+struct Validation(());
+
+/// The SHA-256 of a judge's standard output as it was collected whole (register KI-434):
+/// evidence of what the judge printed, never of a verdict. Only [`stop_judged_with`] turns it
+/// into a [`ValidatedVerdict`], when the base validator accepted the document it is the bytes of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Collected(String);
+
+impl Collected {
+    /// The digest of `stdout`, the exact bytes collected.
+    pub(crate) fn of(stdout: &[u8]) -> Self {
+        Self(deep_diff_forge_core::sha256_hex(stdout))
+    }
+}
+
+/// A [`Collected`] output that the base verdict validator accepted as the verdict for its
+/// run's exit and seals (register KI-434; Vesper, answer 1, Q1). It is provisional: in bound
+/// mode it is a verdict about the commit pair only when the verdict's claims name that pair, so
+/// it reaches the ledger only as an [`AcceptedVerdict`], through [`ValidatedVerdict::unbound`]
+/// or [`ValidatedVerdict::bound`]. Its field is private to this module.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedVerdict(String);
+
+impl ValidatedVerdict {
+    /// Accepted as it is: the run was not in bound mode.
+    pub(crate) fn unbound(self) -> AcceptedVerdict {
+        AcceptedVerdict(self.0)
+    }
+
+    /// In bound mode: accepted only when the verdict's claims name the pair it was asked about
+    /// (`named`, decided once by the caller's claims check); else dropped, also where the
+    /// stop keeps the judge's FAIL.
+    pub(crate) fn bound(self, named: bool) -> Option<AcceptedVerdict> {
+        named.then_some(AcceptedVerdict(self.0))
+    }
+}
+
+/// The SHA-256 of the exact collected standard output that deep-diff-forge accepted as the
+/// verdict for its run's exit, seals and, in bound mode, commit pair (register KI-434): the only
+/// value a ledger record's `verdict_sha256` is written from. Its field is private to this
+/// module: it is made only from a [`ValidatedVerdict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcceptedVerdict(String);
+
+impl AcceptedVerdict {
+    /// The digest, 64 lowercase hex digits.
+    pub(crate) fn sha256(&self) -> &str {
+        &self.0
+    }
+
+    /// A value for the ledger's own tests, which write records without a judge.
+    #[cfg(test)]
+    pub(crate) fn for_test(sha256: String) -> Self {
+        Self(sha256)
     }
 }
 
@@ -1687,14 +1763,34 @@ pub(crate) fn class_of(judged: &Judged, blocks: bool) -> ReasonClass {
 /// know, a document that is not whole or not sealed to the inputs) used to allow the stop as
 /// UNJUDGED. It is now a failure with no rule, which holds the stop once and then stands; what
 /// is said is why the document is not a verdict, bounded ([`SAID_CHARS`]). A pass or a hold is
-/// never taken from an exit code alone, and `agent doctor --gate` still needs a verdict.
+/// never taken from an exit code alone, and `agent doctor --gate` still needs a verdict. The stop
+/// itself asks [`stop_judged_with`], which also gives the accepted document's digest (KI-434).
+#[cfg(test)]
 pub(crate) fn stop_judged(
     exit: Option<i32>,
     verdict: Option<&Value>,
     said: Option<&str>,
     sealed: Sealed,
 ) -> Judged {
-    match judged(exit, verdict, said, sealed) {
+    stop_judged_with(exit, verdict, None, said, sealed).0
+}
+
+/// [`stop_judged`], with the [`ValidatedVerdict`] of `collected` (the digest of the exact
+/// output `verdict` was read from) when the base validator accepted that document for its exit
+/// and seals (register KI-434). The document is validated once, here; S3.21's FAIL of an exit 7
+/// whose document is no verdict, the final answer and the stop's block never make one.
+pub(crate) fn stop_judged_with(
+    exit: Option<i32>,
+    verdict: Option<&Value>,
+    collected: Option<Collected>,
+    said: Option<&str>,
+    sealed: Sealed,
+) -> (Judged, Option<ValidatedVerdict>) {
+    let (answer, validation) = base_judged(exit, verdict, said, sealed);
+    let validated = validation
+        .and(collected)
+        .map(|Collected(sha256)| ValidatedVerdict(sha256));
+    let answer = match answer {
         Judged::Unjudged { reason, .. } if exit == Some(7) => Judged::Fail {
             rules: Vec::new(),
             said: Vec::new(),
@@ -1716,7 +1812,8 @@ pub(crate) fn stop_judged(
             },
         },
         answer => answer,
-    }
+    };
+    (answer, validated)
 }
 
 /// A unit held as a fail with no rule and no verdict document, in `words`: a judge that exited 7
@@ -7648,6 +7745,126 @@ mod tests {
                 Some(why)
             );
         }
+    }
+
+    /// Register KI-434 (Vesper, answers 0 and 1): a verdict digest is made only from the exact
+    /// collected output of a document the base verdict validator accepted for its exit and
+    /// seals. Positive cases first, so that a reading that makes no digest for anything fails;
+    /// then every parsed JSON value it does not accept, at each exit, and the exits that are no
+    /// verdict: none makes one, and S3.21's FAIL of exit 7 stands without one.
+    #[test]
+    fn a_verdict_digest_is_made_only_from_output_the_base_validator_accepted() {
+        let bytes = |document: &Value| serde_json::to_vec(document).unwrap();
+        for (exit, outcome) in [(0, "pass"), (7, "fail"), (8, "hold")] {
+            for whole in [document(outcome), document_v3(outcome)] {
+                let plain = bytes(&whole);
+                // (a harmless whitespace variation: another digest, the same meaning)
+                let spaced = serde_json::to_vec_pretty(&whole).unwrap();
+                assert_ne!(plain, spaced);
+                for printed in [&plain, &spaced] {
+                    let (answer, validated) = stop_judged_with(
+                        Some(exit),
+                        Some(&whole),
+                        Some(Collected::of(printed)),
+                        None,
+                        SEALED,
+                    );
+                    assert_eq!(
+                        validated.map(ValidatedVerdict::unbound),
+                        Some(AcceptedVerdict(deep_diff_forge_core::sha256_hex(printed))),
+                        "an accepted {outcome} (exit {exit}) did not carry the digest of the exact bytes collected"
+                    );
+                    assert_eq!(answer, stop_judged(Some(exit), Some(&whole), None, SEALED));
+                }
+            }
+        }
+        let fail = || document("fail");
+        let mut schema = fail();
+        schema["schema"] = json!("forge-warden.verdict.v9");
+        let mut missing = fail();
+        missing.as_object_mut().unwrap().remove("summary");
+        let mut policy = fail();
+        policy["seals"]["policy_sha256"] = json!("0".repeat(64));
+        let mut patch = fail();
+        patch["seals"]["patch_sha256"] = json!("0".repeat(64));
+        let mut ranker = fail();
+        ranker["seals"]["ranked_by"]["sha256"] = json!("0".repeat(64));
+        let mut rules = fail();
+        rules["rules"] = json!([{"id": 1}]);
+        let unaccepted: [(&str, Value); 9] = [
+            ("{}", json!({})),
+            ("[]", json!([])),
+            ("an unknown schema", schema),
+            ("a document missing its summary", missing),
+            ("a wrong policy seal", policy),
+            ("a wrong patch seal", patch),
+            ("a wrong ranker seal", ranker),
+            ("a rule of a wrong shape", rules),
+            ("a pass document", document("pass")),
+        ];
+        for (what, value) in &unaccepted {
+            for exit in [Some(7), Some(8), Some(0), Some(4), Some(3), Some(1), None] {
+                if *what == "a pass document" && exit == Some(0) {
+                    continue; // (the positive case above)
+                }
+                let (answer, validated) = stop_judged_with(
+                    exit,
+                    Some(value),
+                    Some(Collected::of(&bytes(value))),
+                    None,
+                    SEALED,
+                );
+                assert!(
+                    validated.is_none(),
+                    "an unaccepted JSON value was given an accepted verdict digest: {what}, exit {exit:?}"
+                );
+                // (the decision is S3.21's and the validator's, as before)
+                assert_eq!(
+                    answer,
+                    stop_judged(exit, Some(value), None, SEALED),
+                    "{what}"
+                );
+                if exit == Some(7) {
+                    assert!(matches!(answer, Judged::Fail { .. }), "{what}: {answer:?}");
+                }
+            }
+        }
+        // a whole document at an exit that is no verdict, and no document at all
+        for exit in [Some(4), Some(3), Some(1), None] {
+            let whole = document("fail");
+            let (_, validated) = stop_judged_with(
+                exit,
+                Some(&whole),
+                Some(Collected::of(&bytes(&whole))),
+                None,
+                SEALED,
+            );
+            assert!(validated.is_none(), "exit {exit:?}");
+        }
+        let (answer, validated) =
+            stop_judged_with(Some(7), None, Some(Collected::of(b"{}")), None, SEALED);
+        assert!(validated.is_none() && matches!(answer, Judged::Fail { .. }));
+        // an accepted document whose bytes were not collected has no digest to carry
+        let whole = document("fail");
+        assert_eq!(
+            stop_judged_with(Some(7), Some(&whole), None, None, SEALED).1,
+            None
+        );
+    }
+
+    /// Register KI-434 (Vesper, answer 1, Q1): a validated verdict is provisional in bound mode;
+    /// it is accepted only when its claims name the pair, and dropped otherwise, also where the
+    /// FAIL stands.
+    #[test]
+    fn a_validated_verdict_is_accepted_in_bound_mode_only_when_its_claims_name_the_pair() {
+        let validated = || ValidatedVerdict("a".repeat(64));
+        assert_eq!(
+            validated().bound(true),
+            Some(AcceptedVerdict("a".repeat(64)))
+        );
+        assert_eq!(validated().bound(false), None);
+        assert_eq!(validated().unbound(), AcceptedVerdict("a".repeat(64)));
+        assert_eq!(validated().unbound().sha256(), "a".repeat(64));
     }
 
     /// Point (c) of S3.21: exit 7 is the judge's fail, and a fail holds the stop even when its
