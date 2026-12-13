@@ -255,12 +255,13 @@ pub fn config_count_set(
                 None => format!(
                     "{shown} is set and GIT_CONFIG_COUNT is absent or empty, so {starts} no \
                      Git with \
-                     it: unset {shown}, or set GIT_CONFIG_COUNT with every pair below it"
+                     it: unset all GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> variables, or \
+                     set GIT_CONFIG_COUNT with every pair below it"
                 ),
                 Some((count, _)) => format!(
-                    "{shown} is set beside GIT_CONFIG_COUNT={count}, which Git does not read it \
-                     under, so {starts} no Git with it: set GIT_CONFIG_COUNT with exactly \
-                     the pairs below it"
+                    "{shown} is set beside GIT_CONFIG_COUNT={count}, outside the numbered \
+                     pairs Git reads for that count, so {starts} no Git with it: set \
+                     GIT_CONFIG_COUNT with exactly the pairs below it"
                 ),
             });
         }
@@ -452,7 +453,7 @@ mod tests {
             ),
             (
                 vec![("GIT_CONFIG_KEY_0", "a.b"), ("GIT_CONFIG_VALUE_0", "v")],
-                "GIT_CONFIG_KEY_0 is set and GIT_CONFIG_COUNT is absent or empty, so the hooks start no Git with it: unset GIT_CONFIG_KEY_0, or set GIT_CONFIG_COUNT with every pair below it",
+                "GIT_CONFIG_KEY_0 is set and GIT_CONFIG_COUNT is absent or empty, so the hooks start no Git with it: unset all GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> variables, or set GIT_CONFIG_COUNT with every pair below it",
             ),
             (
                 vec![
@@ -461,7 +462,7 @@ mod tests {
                     ("GIT_CONFIG_VALUE_0", "v"),
                     ("GIT_CONFIG_KEY_1", "c.d"),
                 ],
-                "GIT_CONFIG_KEY_1 is set beside GIT_CONFIG_COUNT=1, which Git does not read it under, so the hooks start no Git with it: set GIT_CONFIG_COUNT with exactly the pairs below it",
+                "GIT_CONFIG_KEY_1 is set beside GIT_CONFIG_COUNT=1, outside the numbered pairs Git reads for that count, so the hooks start no Git with it: set GIT_CONFIG_COUNT with exactly the pairs below it",
             ),
             (
                 vec![("GIT_CONFIG_COUNT", "1")],

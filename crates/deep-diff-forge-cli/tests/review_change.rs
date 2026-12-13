@@ -1395,7 +1395,7 @@ fn socket_at(path: &Path) {
 /// repository with a regular file, or an empty directory, named `reftable` in its Git directory
 /// is read, as 0.11.1 reads it (only a directory with Git's `tables.list` is the reftable
 /// storage). `hooks` as a link to a directory outside the roots, and links inside a real
-/// `hooks`, are answered and no hook runs (round 2 answered them; the closing ruling took that
+/// `hooks`, are answered and the hook files there do not run (round 2 answered them; the closing ruling took that
 /// exemption out and refused them; lane C2.9 of 0.11.3, KI-033, answers them again).
 /// Row 3 (Vesper M1): a socket is let through: at `index` Git fails and the answer is Git's
 /// failure in DDF's words, no outside byte; elsewhere the repository is read. Row 13
@@ -1437,7 +1437,7 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
     });
     // (rule 4: closing ruling row 1 of C2 took round 2's `hooks` exemption out and refused these
     // two with the link sentence; 0.11.1 answered them, 0.11.2 refused them. Lane C2.9 of
-    // 0.11.3, KI-033: answered again, the links not followed, no hook run; Vesper's answers 0
+    // 0.11.3, KI-033: answered again, the links not followed, their hook files not run; Vesper's answers 0
     // and 1. A link deeper in `hooks`, a FIFO or a device there still refuses:
     // `tolerated_hook_links_are_answered_and_nothing_else_in_hooks_is`)
     answered("hooks as a link outside the roots", &|r| {

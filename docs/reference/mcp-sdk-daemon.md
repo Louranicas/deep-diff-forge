@@ -43,13 +43,22 @@ compares. A shorter checkout can help when the full path is too long; the refusa
 assume-unchanged has become a directory whose Git metadata leads outside the allowed roots. Even if
 the tracked comparison skips that path, Git’s untracked listing can inspect it. (L2h.) The directory
 check can skip a directory the server cannot search. If Git lists a child whose metadata the server
-cannot inspect, a working-tree review that includes untracked files still refuses. (L2f.) A
-symbolic link at a Git or common directory's `hooks`, or directly inside a real `hooks` there, is
-accepted and not followed (0.11.1 answered it, 0.11.2 refused it); a Git or common directory the
-repository names through such a link is refused, and every other link, FIFO or device under the
-Git directory still refuses (`SECURITY.md`, L2b). A malformed inherited `GIT_CONFIG_COUNT` set is
-refused before any Git starts, and `GIT_CONFIG_PARAMETERS` does not reach Git. Every tool
-declares an
+cannot inspect, a working-tree review that includes untracked files still refuses. (L2f.)
+
+The server's directory walk skips a symbolic link at a Git or common directory's own `hooks` entry
+if its link count is one. It also skips symbolic links directly inside a real `hooks` directory
+there. It refuses deeper links, other links under those directories, FIFOs and devices. A
+repository cannot name its Git or common directory through an otherwise eligible hook link. Git
+can still follow configuration-directed paths through such links (see `SECURITY.md`, L2a and
+L2b). 0.11.1 answered these hook-link layouts and 0.11.2 refused them.
+
+If the server reports a symbolic link, FIFO or device, check the Git and common directories,
+including subdirectories of `hooks`. For a link below the first level of `hooks`, use a checkout
+with a regular file at that position or ask the hook manager's maintainer for a layout that meets
+these rules.
+
+A malformed inherited `GIT_CONFIG_COUNT` set is refused before any Git starts, and
+`GIT_CONFIG_PARAMETERS` does not reach Git. Every tool declares an
 `outputSchema`. The patch tools' results always carry `schema`, `input_sha256` and `tool`, so an
 agent can check which bytes an answer is about. A full result arrives twice, as
 `structuredContent` and as a text copy, because the MCP specification asks servers to keep the

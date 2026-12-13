@@ -73,16 +73,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - **Answered again: a symbolic link at a Git or common directory's `hooks`, or directly inside a
   real `hooks` directory there** (register KI-033). 0.11.1 answered these layouts; 0.11.2 refused
   them with "the repository's Git directory holds a symbolic link (as `git-new-workdir` makes), a
-  FIFO or a device, which this server does not read through". The link is accepted and not
-  followed, whatever its target (missing, itself, a file, a directory or a FIFO outside the roots,
-  a device), and no hook runs (`core.hooksPath=/dev/null` on every Git call); the answers do not
-  change when the target does (`a_tolerated_hook_link_is_answered_whatever_its_target`). The hook
-  entry is the one the file system resolves for `<D>/hooks`, by identity, never by name (on a
-  case-insensitive file system an on-disk `Hooks` it resolves to is that entry). Still refused
-  with the link sentence: a link deeper in `hooks` (`hooks/pre-commit.d/<link>`), a FIFO or a
-  device anywhere (`hooks` included), a link at `refs/hooks/<ref>` or in another directory named
-  `hooks`, a hard link to the hook link, and a link in an absorbed submodule's
-  `.git/modules/<name>/hooks` when the superproject is read (`SECURITY.md`, L2b). Which tools
+  FIFO or a device, which this server does not read through". The server's directory walk skips
+  the target of an eligible hook link. Changing the target did not change the answers in
+  `a_tolerated_hook_link_is_answered_whatever_its_target`. Git can still read a file named through
+  that link by configuration (SECURITY.md, L2a). DDF sets `core.hooksPath=/dev/null` on its Git
+  commands. The walk identifies the entry the filesystem resolves for `<D>/hooks` by identity,
+  including an on-disk `Hooks` where those names resolve to the same entry. If that entry is a
+  symlink, it must have exactly one hard-link name. This link-count condition does not apply to a
+  symlink directly inside a real `hooks` directory. The walk still refuses deeper links, links at
+  `refs/hooks/<ref>` or in unrelated directories named `hooks`, FIFOs and devices. A link in an
+  absorbed submodule's `.git/modules/<name>/hooks` still prevents review of the superproject. Which tools
   make these layouts was not established: none was found among the 353 `.git` entries of the
   lane's machine.
 - **Security: a Git or common directory named through such a link is refused**, with "repo …: a
@@ -91,35 +91,58 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   component at a time and refused at a tolerated link before anything after it is applied: the
   top level's `.git` file and `commondir` (all three selections), a submodule's `.git` and
   `commondir` (a working-tree read), an untracked nested repository's `.git` and `commondir` (a
-  read with untracked files). A spelling through a real `hooks` directory is answered as before.
-  The submodule look reads every spelling twice, the second time against every Git and common
-  directory it found, before any directory is walked; any difference refuses.
+  read with untracked files). Passing through a real `hooks` directory does not by itself cause
+  refusal. Before walking the submodule directories, the server checks the top-level paths and each
+  submodule found on the first pass again against the full set of known Git and common
+  directories. It refuses a failed recheck or a change in the resolved paths or directory
+  identities.
 - **New refusals (changed behaviour):** a working-tree read of a superproject whose submodule's Git
   directory lies under its real `hooks` and holds a `reftable/tables.list` entry is refused with
   the submodule sentence (the lane's base took that directory as covered by the superproject's
-  look and answered); a top level whose `commondir` Git reads and the system does not, or whose
-  `commondir` or `.git` file this server does not read whole, is refused in every selection as not
-  looked through ("the repository's Git directory could not be looked through within this
-  server's bounds …"). The lane's base answered the three measured forms: a `commondir` of
-  `c/config/..` (Git strips `config/..` by its text; the kernel refuses a file's `..`) and a NUL
-  byte in a `commondir` or a `.git` file (Git reads the name before it)
-  (`a_top_level_spelling_the_system_does_not_read_as_git_does_is_refused`). By reading
-  `exact_name`, a `commondir` over 1 MiB is refused the same way; Git reads one of any length.
+  look and answered). The server checks the top-level `.git` file and `commondir` before walking
+  the directories. In all three selections it refuses a NUL in either file and a `commondir` of
+  `c/config/..` where `config` is a regular file. Git accepted these three forms in the Linux
+  controls. The server reports that it could not inspect the Git directory within its bounds. The
+  lane's base answered these three forms
+  (`a_top_level_spelling_the_system_does_not_read_as_git_does_is_refused`). The server also
+  rejects a `commondir` file larger than 1 MiB at this check (by reading `exact_name`). A
+  symbolic link at `.git/hooks` with a second hard-link name is refused with the link sentence in
+  every selection: after `cp -al` copied such a repository beside itself (as hard-link backup
+  schemes do), the original and the copy were both refused, where 0.11.1 answered both and the
+  lane's base refused both. A link directly inside a real `hooks`, with such a copy beside it, was
+  answered, as 0.11.1 answered it (`probes/cp_al.py`, `logs/cp-al-low2.log` in the lane's
+  directory).
 - **One rule for the inherited Git configuration at every launcher** (`review_change`, the command
   line's `--git-*` input, `deploy doctor`, the council's storage; the hooks have had it since
-  lane HOOKS-ENV, above): `GIT_CONFIG_PARAMETERS` is discarded, a well-formed `GIT_CONFIG_COUNT` set reaches Git
-  unchanged (before DDF's own entries, which come after it), and a malformed set is refused by
-  name before any Git starts ("GIT_CONFIG_COUNT must contain unsigned decimal digits and fit the
-  platform count, so deep-diff-forge starts no Git with it: …"). `safe.directory` or another
+  lane HOOKS-ENV, above): `GIT_CONFIG_PARAMETERS` is discarded, and a malformed
+  `GIT_CONFIG_COUNT` set is refused by name before any Git starts ("GIT_CONFIG_COUNT must contain
+  unsigned decimal digits and fit the platform count, so deep-diff-forge starts no Git with it:
+  …"). DDF preserves the caller's well-formed numbered pairs and appends its own entries where
+  needed, updating the count. `safe.directory` or another
   setting supplied only through `GIT_CONFIG_PARAMETERS` no longer applies to review_change,
   command-line Git input, doctor or council storage; use a well-formed `GIT_CONFIG_COUNT` set
   instead. Measured on the lane's base (`integrate/0.11.3` at `d8acb3f7`), a malformed set was
-  passed to Git there (Git refused it with its own words, or answered): now `review_change` answers code 3 with these words, the command line exits 2
-  ("invalid Git selection: …"), `deploy doctor` reports Git as a warning with them, and the
-  council stops with exit 4 (its display shortens the middle of the words). The base answered
+  passed to Git there (Git refused it with its own words, or answered). For malformed inherited
+  sets, `review_change` reports code 3. The command line's Git inputs exit 2. The CLI error
+  includes `invalid Git selection: `, and the Git check in `deploy doctor --json` starts its
+  detail with that prefix. Doctor reported a Git warning and exited 0 in these checks. Council
+  preparation stopped at its Git stage with exit 4. Its display can shorten long messages in the
+  middle. The base answered
   three of these sets at every one of those launchers and they are refused now:
   `GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` with no `GIT_CONFIG_COUNT`, a count written `+1`, and a
-  stray `GIT_CONFIG_KEY_1` beside a count of 1 (`cli/tests/git_config_env.rs`).
+  stray `GIT_CONFIG_KEY_1` beside a count of 1 (`cli/tests/git_config_env.rs`). Three more sets
+  that the base and 0.11.1 answered at those launchers are refused now: a `GIT_CONFIG_KEY_0` beside
+  `GIT_CONFIG_COUNT=0`, a pair beside an empty `GIT_CONFIG_COUNT`, and a `GIT_CONFIG_KEY_00`
+  beside a well-formed `GIT_CONFIG_COUNT=2`; that is, any `GIT_CONFIG_KEY_<n>` or
+  `GIT_CONFIG_VALUE_<n>` Git does not read under the count, an empty or zero count and a
+  non-canonical number such as `00` included. The hooks refused these three on the base too;
+  0.11.1's hooks judged with them (`probes/env_table.py`, `logs/env-table-low4.log` in the lane's
+  directory).
+- **Two of the set's refusal messages say more of what to do** (Astra's words, at every launcher
+  and in the hooks): with no count, "unset all GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>
+  variables, or set GIT_CONFIG_COUNT with every pair below it" (it named only the first variable
+  found, which left its mate set); for a pair the count does not cover, "… is set beside
+  GIT_CONFIG_COUNT=<n>, outside the numbered pairs Git reads for that count, …".
 
 ### Changed (lane HOOKS-2: the silent stop, and commits that already have a verdict)
 

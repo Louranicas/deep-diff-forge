@@ -1,8 +1,9 @@
 //! Lane C2.9 of 0.11.3 (register KI-033): `review.change` answers a repository whose Git or common
 //! directory `D` holds a symbolic link at `D/hooks`, or directly inside a real `D/hooks`, as 0.11.1
-//! answered it and 0.11.2 refused it. The link is accepted and not followed: nothing of its target
-//! is looked at, and no hook runs (`core.hooksPath=/dev/null` on every Git call). Every other
-//! link, FIFO or device under `D` still refuses. The conditions are Vesper's answers 0 and 1 (the
+//! answered it and 0.11.2 refused it. The link is accepted and not followed: the server's
+//! directory walk skips its target (Git can still read a file the configuration names through it,
+//! `SECURITY.md` L2a). DDF sets `core.hooksPath=/dev/null` on its Git commands; the canaries here
+//! are hook files in a hooks directory. Every other link, FIFO or device under `D` still refuses. The conditions are Vesper's answers 0 and 1 (the
 //! lane's review folder `c29-review/`), each member named after hers.
 #![expect(
     clippy::disallowed_methods,
@@ -198,8 +199,9 @@ impl Position {
 /// missing, is the link itself, is a file, a directory or a FIFO outside the roots, or is a device
 /// (`/dev/null`), is answered in all three selections, and the answers do not change when the
 /// target is changed (made, rewritten, given an entry, replaced by a file): its target is not part
-/// of the answer. A hook outside, where a link at `hooks` leads, never runs while a stat-dirty
-/// working-tree read refreshes the index. Whether the target is touched at all is shown outside
+/// of the answer. A hook file outside, in the directory a link at `hooks` leads to, does not run
+/// while a stat-dirty working-tree read refreshes the index (a hook the configuration defines is
+/// not what this member puts: register KI-429). Whether the target is touched at all is shown outside
 /// the suite (the lane's trace probe, `probes/c29_trace.py`, and the unit member
 /// `a_tolerated_links_target_is_not_opened`).
 #[test]
@@ -518,7 +520,7 @@ fn a_submodule_git_directory_at_or_under_hooks_is_walked_by_itself() {
         &engine,
         &json!({"repo": sup.0, "selection": "working_tree"}),
     )
-    .unwrap_err();
+    .expect_err("a submodule Git directory under hooks with reftable/tables.list was answered");
     assert_eq!(
         refused.message,
         submodule_refusal(&sup.0),

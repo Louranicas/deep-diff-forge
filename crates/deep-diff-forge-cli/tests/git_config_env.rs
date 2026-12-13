@@ -501,7 +501,7 @@ fn a_malformed_config_count_set_starts_no_git_at_any_launcher() {
                 ("GIT_CONFIG_VALUE_0", "secret-value"),
                 ("GIT_CONFIG_KEY_1", "c.d"),
             ],
-            "GIT_CONFIG_KEY_1 is set beside GIT_CONFIG_COUNT=1, which Git does not read it under, so deep-diff-forge starts no Git with it",
+            "GIT_CONFIG_KEY_1 is set beside GIT_CONFIG_COUNT=1, outside the numbered pairs Git reads for that count, so deep-diff-forge starts no Git with it",
         ),
         (
             vec![
@@ -622,9 +622,10 @@ fn attributes_by_config_count_still_change_the_answer() {
 /// "Fixed controls still win with multiple values": with `core.hooksPath` naming the outside
 /// canary's directory twice in a well-formed set, once in `GIT_CONFIG_PARAMETERS` and once in the
 /// repository's own configuration, every Git call of every launcher (the hooks' among them) has
-/// `/dev/null` as its effective `core.hooksPath`, and the canary `post-index-change` runs zero
-/// times, while the working-tree read rewrites the index. Positive control: plain Git, without the
-/// product's options and with the same environment, runs the canary on the same refresh.
+/// `/dev/null` as its effective `core.hooksPath`, and the canary `post-index-change` (a hook file
+/// in a hooks directory) runs zero times, while the working-tree read rewrites the index.
+/// Positive control: plain Git, without the product's options and with the same environment, runs
+/// the canary on the same refresh.
 #[test]
 fn the_fixed_hooks_path_wins_over_every_inherited_value() {
     let p = Probe::new("fixed-controls");
