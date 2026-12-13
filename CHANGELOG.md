@@ -105,13 +105,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   controls. The server reports that it could not inspect the Git directory within its bounds. The
   lane's base answered these three forms
   (`a_top_level_spelling_the_system_does_not_read_as_git_does_is_refused`). The server also
-  rejects a `commondir` file larger than 1 MiB at this check (by reading `exact_name`). A
-  symbolic link at `.git/hooks` with a second hard-link name is refused with the link sentence in
-  every selection: after `cp -al` copied such a repository beside itself (as hard-link backup
-  schemes do), the original and the copy were both refused, where 0.11.1 answered both and the
-  lane's base refused both. A link directly inside a real `hooks`, with such a copy beside it, was
-  answered, as 0.11.1 answered it (`probes/cp_al.py`, `logs/cp-al-low2.log` in the lane's
-  directory).
+  rejects a `commondir` file larger than 1 MiB at this check (by reading `exact_name`). In the
+  Linux check, copying a repository with `cp -al` gave the symbolic link a second hard-link name.
+  When the link was `.git/hooks` itself, the server answered before the copy and refused both
+  repositories afterwards. When the link was `.git/hooks/pre-commit` inside a real directory, the
+  server answered before the copy and for both repositories afterwards. All three selections
+  agreed. After copying, 0.11.1 answered both repositories in both layouts and the development base
+  refused both repositories in both layouts (`probes/cp_al.py`, `logs/cp-al-low2.log`).
 - **One rule for the inherited Git configuration at every launcher** (`review_change`, the command
   line's `--git-*` input, `deploy doctor`, the council's storage; the hooks have had it since
   lane HOOKS-ENV, above): `GIT_CONFIG_PARAMETERS` is discarded, and a malformed
@@ -127,17 +127,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   includes `invalid Git selection: `, and the Git check in `deploy doctor --json` starts its
   detail with that prefix. Doctor reported a Git warning and exited 0 in these checks. Council
   preparation stopped at its Git stage with exit 4. Its display can shorten long messages in the
-  middle. The base answered
-  three of these sets at every one of those launchers and they are refused now:
-  `GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` with no `GIT_CONFIG_COUNT`, a count written `+1`, and a
-  stray `GIT_CONFIG_KEY_1` beside a count of 1 (`cli/tests/git_config_env.rs`). Three more sets
-  that the base and 0.11.1 answered at those launchers are refused now: a `GIT_CONFIG_KEY_0` beside
-  `GIT_CONFIG_COUNT=0`, a pair beside an empty `GIT_CONFIG_COUNT`, and a `GIT_CONFIG_KEY_00`
-  beside a well-formed `GIT_CONFIG_COUNT=2`; that is, any `GIT_CONFIG_KEY_<n>` or
-  `GIT_CONFIG_VALUE_<n>` Git does not read under the count, an empty or zero count and a
-  non-canonical number such as `00` included. The hooks refused these three on the base too;
-  0.11.1's hooks judged with them (`probes/env_table.py`, `logs/env-table-low4.log` in the lane's
-  directory).
+  middle. Three sets that passed the Git stage on the development base are now refused by
+  `review_change`, command-line Git input, doctor’s Git check and council preparation. They were a
+  `GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` pair without `GIT_CONFIG_COUNT`, the same pair with a
+  count of `+1`, and a complete pair for a count of 1 with an extra `GIT_CONFIG_KEY_1`
+  (`cli/tests/git_config_env.rs`).
+
+  Three more sets passed that stage on both 0.11.1 and the development base and are now refused
+  there. The checks used a pair numbered 0 with `GIT_CONFIG_COUNT=0`, the same pair with an empty
+  `GIT_CONFIG_COUNT`, and complete pairs numbered 0 and 1 with `GIT_CONFIG_COUNT=2` and an extra
+  `GIT_CONFIG_KEY_00`. For these three sets, `agent check` on 0.11.1 sent the same patch as the
+  clean control to the judge, which exited 3. On the development base and this build, `agent
+  check` reported the configuration error without starting the judge. All three builds reported
+  `UNJUDGED` (`probes/env_table.py`, `logs/env-table-low4.log`).
 - **Two of the set's refusal messages say more of what to do** (Astra's words, at every launcher
   and in the hooks): with no count, "unset all GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>
   variables, or set GIT_CONFIG_COUNT with every pair below it" (it named only the first variable

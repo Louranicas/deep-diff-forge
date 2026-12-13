@@ -976,7 +976,16 @@ fn a_top_level_spelling_the_system_does_not_read_as_git_does_is_refused() {
         ("u-nul", &b"c\0junk"[..]),
     ] {
         let r = case(name, spelled);
-        refused_with(&r.0, &r.0, name, &unlooked(&r.0));
+        // (the refusal is asserted here, in the member's body: ruling 3 of lane C2.9, Vesper's row 1)
+        for (n, answer) in every_selection(&r.0, &r.0).into_iter().enumerate() {
+            assert!(answer.is_err(), "{name}: selection {n} was answered");
+            let error = answer.unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (INVALID_PARAMS, unlooked(&r.0).as_str()),
+                "{name}: selection {n}"
+            );
+        }
     }
     let gitfile = |name: &str, spelled: &[u8]| -> Dir {
         let r = two_commits(name);
