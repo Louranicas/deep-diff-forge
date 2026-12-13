@@ -18796,85 +18796,6 @@ fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
     })
 }
 
-/// Why the test `name` that `LOAD_SENSITIVE` marks `linux: ` does not agree with its marker, or
-/// `None` (lane LIST, rulings 1 to 4). A Linux-only mark is for an integration test of this crate
-/// only: `name` must be unqualified (no `::`) and a test function of `sources` (the integration
-/// tests' text), and one of its own attributes must be `cfg_attr(not(target_os = "linux"),
-/// ignore …)` (white space aside). Its own attributes are the attribute lines (beginning `#[`
-/// after white space, each read to its closing `]`) among the lines above its `fn` up to a blank
-/// line or the end of the item before; comments, doc comments among them, are not read.
-///
-/// This source check looks for the expected attribute spelling above the first matching function
-/// name. It can accept an unmarked test or refuse a correctly marked one. The gate checks the run
-/// count on each platform. (`a_linux_only_mark_is_for_an_integration_test_only` holds the cases
-/// it was tried on.) A marked unit test (by its module path) is refused: which unit test a source reader resolves is not what the
-/// compiled test binary runs (Astra's R3 findings: conditional modules, non-ASCII text).
-fn marked_test_disagrees(sources: &str, name: &str) -> Option<String> {
-    if name.contains("::") {
-        return Some(format!(
-            "{name}: a Linux-only mark is for an integration test of this crate, by its name; a unit test cannot carry it yet"
-        ));
-    }
-    let Some(at) = sources.find(&format!("fn {name}()")) else {
-        return Some(format!("{name} is not here"));
-    };
-    let ignored = own_attributes(sources, at).iter().any(|attribute| {
-        let bare: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
-        bare.starts_with("#[cfg_attr(not(target_os=\"linux\"),ignore")
-    });
-    (!ignored).then(|| format!("{name} is not ignored off Linux by its own attribute"))
-}
-
-/// The attributes of the item whose line holds `at` in `text` ([`marked_test_disagrees`]): the
-/// lines above it up to a blank line or a line that ends an item (`}`, `;`, `{`), and of them the
-/// attribute lines, each `#[` read with the lines after it to its closing `]` (brackets in a
-/// quoted string not counted), white space at each line's ends trimmed.
-fn own_attributes(text: &str, at: usize) -> Vec<String> {
-    let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
-    let above: Vec<&str> = text[..line].lines().collect();
-    let mut first = above.len();
-    while first > 0 {
-        let previous = above[first - 1].trim();
-        if previous.is_empty()
-            || previous.ends_with('}')
-            || previous.ends_with(';')
-            || previous.ends_with('{')
-        {
-            break;
-        }
-        first -= 1;
-    }
-    let mut attributes = Vec::new();
-    let mut open: Option<(String, i64)> = None;
-    for line in &above[first..] {
-        let line = line.trim();
-        let (mut attribute, mut depth) = match open.take() {
-            Some(open) => open,
-            None if line.starts_with("#[") => (String::new(), 0),
-            None => continue,
-        };
-        let mut quoted = false;
-        let mut escaped = false;
-        for c in line.chars() {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' if quoted => escaped = true,
-                '"' => quoted = !quoted,
-                '[' if !quoted => depth += 1,
-                ']' if !quoted => depth -= 1,
-                _ => {}
-            }
-        }
-        attribute.push_str(line);
-        if depth > 0 {
-            open = Some((attribute, depth));
-        } else {
-            attributes.push(attribute);
-        }
-    }
-    attributes
-}
-
 /// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
 /// so a renamed or removed test leaves no stale name for a run that skips the list: a test
 /// function of this directory by its name, a unit test of a library by its path in it
@@ -18896,23 +18817,14 @@ fn the_load_sensitive_list_names_tests_that_exist() {
         .filter_map(|line| line.split('#').next().map(str::trim))
         .filter(|name| !name.is_empty())
         .collect();
-    // (a line is a test's name, or `linux: ` and a test's name: a test that runs on Linux only,
-    // ignored elsewhere by its own `cfg_attr`, which the step requires to run nowhere else)
+    // (a line is a test's name, or `linux: ` and a test's name: a test that runs on Linux only;
+    // whether its test target ignores it off Linux is checked by scripts/test_step.sh against
+    // the compiled targets' own lists, not here: lane TESTS-1, KI-396)
     let names: Vec<&str> = lines
         .iter()
         .map(|line| line.strip_prefix("linux: ").unwrap_or(line))
         .collect();
     assert!(!names.is_empty(), "LOAD_SENSITIVE names no test");
-    for line in &lines {
-        if let Some(name) = line.strip_prefix("linux: ") {
-            let disagrees = marked_test_disagrees(&sources, name);
-            assert!(
-                disagrees.is_none(),
-                "LOAD_SENSITIVE marks a test for Linux: {}",
-                disagrees.unwrap_or_default()
-            );
-        }
-    }
     let unknown: Vec<&&str> = names
         .iter()
         .filter(|name| match name.rsplit_once("::") {
@@ -18950,99 +18862,6 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     once.sort_unstable();
     once.dedup();
     assert_eq!(once.len(), names.len(), "LOAD_SENSITIVE names a test twice");
-}
-
-/// Lane LIST, ruling 4: a Linux-only mark is for an integration test of this crate only. The
-/// reading of a marked entry (`marked_test_disagrees`) refuses a marked unit test by its module
-/// path in its own words, takes the list's real marked entry, and holds the cases it was tried
-/// on: the unmarked ones refused (the condition quoted in a doc comment, a line comment or a block
-/// comment, or a condition and an `#[ignore]` in two attributes: the Claude reviewer's finding 1
-/// on `43c4d4fd`) and a correctly marked one written otherwise (a comment inside the attribute)
-/// refused. This source check looks for the expected attribute spelling above the first matching
-/// function name. It can accept an unmarked test or refuse a correctly marked one. The gate checks
-/// the run count on each platform. (The step's own refusal of such a line, before any runner
-/// call, is held in `repo_scripts.rs`.)
-#[test]
-fn a_linux_only_mark_is_for_an_integration_test_only() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let mut sources = String::new();
-    for entry in std::fs::read_dir(&tests).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|extension| extension == "rs") {
-            sources.push_str(&std::fs::read_to_string(&path).unwrap());
-        }
-    }
-    let refused = marked_test_disagrees(&sources, "m::tests::three");
-    assert!(
-        refused.as_deref().is_some_and(
-            |why| why.contains("a Linux-only mark is for an integration test of this crate")
-        ),
-        "a marked unit test by its module path was taken: {refused:?}"
-    );
-    assert_eq!(
-        marked_test_disagrees(
-            &sources,
-            "a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole"
-        ),
-        None,
-        "the list's marked integration test was refused"
-    );
-    let condition = "cfg_attr(not(target_os = \"linux\"), ignore)";
-    for (case, text) in [
-        ("with no attribute", "}\n\n#[test]\nfn three() {}\n".to_owned()),
-        (
-            "the condition quoted in a doc comment",
-            format!("}}\n\n/// It is `{condition}` off Linux.\n#[test]\nfn three() {{}}\n"),
-        ),
-        (
-            "the condition in a line comment",
-            format!("}}\n\n#[test]\n// {condition}\nfn three() {{}}\n"),
-        ),
-        (
-            "the condition in a block comment",
-            format!("}}\n\n#[test]\n/* {condition} */\nfn three() {{}}\n"),
-        ),
-        (
-            "the condition and ignore in two attributes",
-            "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), should_panic)]\n#[ignore]\nfn three() {}\n"
-                .to_owned(),
-        ),
-    ] {
-        assert!(
-            marked_test_disagrees(&text, "three").is_some(),
-            "an integration test not marked ({case}) was taken"
-        );
-    }
-    for (case, mark) in [
-        (
-            "one line",
-            "#[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n",
-        ),
-        (
-            "lines of its own, a bracket in the reason",
-            "#[cfg_attr(\n    not(target_os = \"linux\"),\n    ignore = \"Linux only [here]\"\n)]\n",
-        ),
-    ] {
-        for text in [
-            format!("}}\n\n#[test]\n{mark}fn three() {{}}\n"),
-            format!("}}\n\n{mark}#[test]\npub(crate) fn three() {{}}\n"),
-        ] {
-            assert_eq!(
-                marked_test_disagrees(&text, "three"),
-                None,
-                "(control) a marked integration test ({case}) was refused"
-            );
-        }
-    }
-    // a correct mark with a comment inside it is refused
-    assert!(
-        marked_test_disagrees(
-            "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), /* why */ ignore)]\nfn three() {}\n",
-            "three"
-        )
-        .is_some(),
-        "the limit is not as stated: a mark with a comment inside it was read"
-    );
 }
 
 // ---- Release 0.11.1, P5c: the session's lock is taken wherever the state is written ----

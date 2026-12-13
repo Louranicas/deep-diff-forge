@@ -23,9 +23,9 @@
 # (`cargo test --tests -- --list --format terse`, then with `--ignored`; lane TESTS-1, KI-396); a
 # listing that fails fails the step. Before either execution pass, the script requires each name
 # to occur exactly once in the all-tests listing. A Linux-only name must occur zero times in the
-# ignored listing on Linux and once elsewhere. Preflight accepts unit-test paths. Until the source
-# check in agent_hook.rs is removed, pass one can still fail for a marked unit test or an
-# equivalent attribute spelling that the source check does not recognize.
+# ignored listing on Linux and once elsewhere. Preflight accepts unit-test paths. These listings
+# are the only check of a marked name's attribute: the source check that agent_hook.rs ran
+# beside them is removed (lane TESTS-2, KI-396's last part).
 # Exit status: 0 only when both passes passed.
 # The generated differential (crates/deep-diff-forge-patch/tests/generated_differential.rs) runs
 # its 8 fixed seeds; with DDF_GATE_FULL=1 (the release, scripts/ci_local.sh) it runs seeds 1 to 64,
