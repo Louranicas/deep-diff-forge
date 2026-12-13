@@ -805,6 +805,21 @@ changes (register KI-362, its six items of 2026-12-06).
   says "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or
   just ci)". The `--json` form, which has no such words, is unchanged.
 
+### Dependencies (lane DEPS-4: serde 1.0.229 was yanked)
+
+- **`serde`, `serde_core` and `serde_derive` 1.0.229 to 1.0.230**: the three 1.0.229 releases
+  were yanked on crates.io on 2026-12-08 at 22:55 UTC (the registry's record of each version), and
+  `cargo audit --deny warnings` and `cargo deny --locked check` refuse a yanked crate. On
+  `9dc1d28f`, both cargo-audit checks and both cargo-deny checks failed when run separately. The
+  review crate's exact pin moves to `=1.0.230`; both lock files move by the three crates' version
+  and checksum lines only. The regenerated SBOM updates the three package entries, the
+  relationship references to their SPDX IDs, the creation timestamp and the document namespace.
+  After it, both audits and both cargo-deny runs pass, and `cargo +1.88.0 check --workspace
+  --all-targets --locked` passes. Compared with the build of `9dc1d28f`, this build produced
+  identical standard output, standard error and exit status for all 7,715 corpus patches supplied
+  via `--stdin-patch` in each of four forms (`--json`, `--rank --json`, `--diagnostics --json`,
+  `--diagnostics`), giving 0 differences in 30,860 paired comparisons (lane DEPS-4)
+
 ## [0.11.2] - 2026-12-08
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,
