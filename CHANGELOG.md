@@ -29,7 +29,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   warning. These models cover common terminal-width conventions, not every terminal and font. A
   terminal whose width table or glyph rendering matches none of them can still make rows look
   alike without this warning, so absence of the note is not proof that every terminal will
-  distinguish the source. The cockpit reuses completed decisions. For a fresh comparison it
+  distinguish the source. The cockpit reuses stable completed answers: a look-alike result, a
+  differ result and the width-undecided result. A geometry or budget undecided result and a pair
+  the frame warning counts are computed again. For a fresh comparison it
   applies the released reading first and keeps every look-alike result from it. TUI-W budgets only
   the CJK and renderer-model comparisons it adds. Its bounded admission counter charges the
   display-safe, tab-expanded bytes and renderer cells it admits and stops once a pair or frame

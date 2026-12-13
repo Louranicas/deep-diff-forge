@@ -173,8 +173,10 @@ code-point tokens. A visible ASCII difference can settle all three readings at o
 unresolved pair gets a note or is counted in the frame warning. These models cover common
 terminal-width conventions, not every terminal and font. A terminal whose width table or glyph
 rendering matches none of them can still make rows look alike without this warning, so absence of
-the note is not proof that every terminal will distinguish the source. The cockpit reuses
-completed decisions. For a fresh comparison it applies the released reading first and keeps every
+the note is not proof that every terminal will distinguish the source. The cockpit reuses stable
+completed answers: a look-alike result, a differ result and the width-undecided result. A geometry
+or budget undecided result and a pair the frame warning counts are computed again. For a fresh
+comparison it applies the released reading first and keeps every
 look-alike result from it. TUI-W budgets only the CJK and renderer-model comparisons it adds. Its
 bounded admission counter charges the display-safe, tab-expanded bytes and renderer cells it
 admits and stops once a pair or frame limit is known to be exceeded. If the admission counter
