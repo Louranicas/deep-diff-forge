@@ -76,6 +76,12 @@ pub(crate) fn run(args: &[String]) {
             true,
         )
     });
+    // Lane CFGHOOK of 0.11.2 (Vesper's answer 4, item 1): the door-wide configuration listing
+    // before the policy record, the commit or the ledger is read.
+    if let Err(refused) = crate::hook_run::door_listed(&dir) {
+        eprintln!("error: policy-accept accepted nothing: {}", refused.words());
+        std::process::exit(exit::IO);
+    }
     let name = crate::flag_value(args, "--policy");
     let plan = crate::hook_run::policy_accept_plan(&dir, &commit, name.as_deref(), args)
         .unwrap_or_else(|(code, why)| refused_as(code, &why, true));

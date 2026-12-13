@@ -532,6 +532,66 @@ pub(crate) fn held_at(dirs: &[PathBuf]) -> Option<Hold> {
     None
 }
 
+/// Why a door that answers from repository data refused at its door-wide listing ([`door_listed`]).
+pub(crate) enum DoorRefused {
+    /// The version is not admitted, or the listing found a hook definition or was not in Git's
+    /// form.
+    Hold(Hold),
+    /// The repository could not be identified, or its configuration could not be listed (over
+    /// the listing's budget, out of time, Git failed): Git's words, or the product's.
+    Unlisted(String),
+}
+
+impl DoorRefused {
+    /// What the door says on its error stream, after `error: `, its own name first.
+    pub(crate) fn words(&self) -> String {
+        match self {
+            Self::Hold(hold) => {
+                let words = hold.stop_words();
+                format!(
+                    "HOLD: {}",
+                    words.trim_start_matches("HOLD (this stop is blocked): ")
+                )
+            }
+            Self::Unlisted(why) => format!(
+                "the effective Git configuration could not be listed, so a hook it may define cannot be ruled out: {}",
+                deep_diff_forge_core::display_safe(why)
+            ),
+        }
+    }
+}
+
+/// The door-wide listing of an answer-producing repository door that is not a hook (lane CFGHOOK
+/// of 0.11.2, Vesper's answer 4, item 1: `agent verify-branch`): the Git version's admission, the
+/// repository's discovery (`git rev-parse`, in the audited non-event-capable set), then one bounded
+/// effective-configuration listing as every later Git of the door runs it, before any later
+/// repository data is read. Unlike [`held_at`], every failure of the listing refuses: the door has
+/// no later listing that would say it. A directory in no repository lists nothing here: the door's
+/// own reading says so and reads no repository data.
+pub(crate) fn door_listed(dir: &Path) -> Result<(), DoorRefused> {
+    let mut options = Deadline::after(HOLD_LOOK_LIMIT).git();
+    // Git's words are read below, so they must be the ones it was written with.
+    options
+        .env
+        .push((OsString::from("LC_ALL"), OsString::from("C")));
+    let refused = |error: &GitAcquireError| {
+        Hold::found_first(error).map_or_else(
+            || DoorRefused::Unlisted(git_words(error)),
+            DoorRefused::Hold,
+        )
+    };
+    let dirs = match repository_dirs(dir, &options) {
+        Ok(dirs) => dirs,
+        Err(GitAcquireError::CommandFailed { stderr, .. }) if stderr.contains(NO_REPOSITORY) => {
+            return Ok(());
+        }
+        Err(error) => return Err(refused(&error)),
+    };
+    deep_diff_forge_patch::configuration_listed(&dirs, &options)
+        .map(drop)
+        .map_err(|error| refused(&error))
+}
+
 /// Where a hook works: a working tree's top level, and the hooks' own directory under the
 /// repository's Git common directory.
 #[derive(Debug, Clone)]

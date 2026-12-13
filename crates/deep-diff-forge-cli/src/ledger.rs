@@ -643,6 +643,15 @@ pub(crate) fn verify_branch(args: &[String]) {
         "accepted_policy": null, "cannot_know": CANNOT_KNOW,
     });
     let class = deep_diff_forge_core::exit::refusal("branch_unverified");
+    // Lane CFGHOOK of 0.11.2 (Vesper's answer 4, item 1): the door-wide configuration listing,
+    // after the admission and the discovery and before the range, the ledger or the policy is
+    // read; a hook definition, a refused Git or a listing that cannot be read verifies nothing
+    // and exits 3.
+    if let Ok(dir) = std::env::current_dir()
+        && let Err(refused) = crate::hook_run::door_listed(&dir)
+    {
+        unlisted(&refused);
+    }
     let read = std::env::current_dir()
         .map_err(|e| format!("the current directory cannot be read: {e}"))
         .and_then(|dir| {
@@ -696,12 +705,27 @@ pub(crate) fn verify_branch(args: &[String]) {
             }
         }
     }
+    // a hook definition or a refused Git a later command's listing met (none of the door's
+    // commands is classed as able to run a hook today; a later one is listed around)
+    if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
+        .as_ref()
+        .and_then(crate::hook_run::Hold::met_on_the_way)
+    {
+        unlisted(&crate::hook_run::DoorRefused::Hold(hold));
+    }
     if args.iter().any(|a| a == "--json") {
         crate::emit_pretty_json(&doc);
     } else {
         emitln!("{}", verify_text(&doc));
     }
     crate::refusal::finish();
+}
+
+/// `agent verify-branch` refused at its configuration listing: its words on the error stream,
+/// nothing verified and no document, exit 3.
+fn unlisted(refused: &crate::hook_run::DoorRefused) -> ! {
+    eprintln!("error: verify-branch verified nothing: {}", refused.words());
+    std::process::exit(deep_diff_forge_core::exit::IO);
 }
 
 /// What the ledger says of the commit `id`: `cleared` by a clearance record (a convention), else

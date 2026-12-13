@@ -441,6 +441,15 @@ fn doctor(args: &[String]) {
             eprintln!("error: cannot find the current directory: {e}");
             std::process::exit(exit::IO);
         });
+        // Lane CFGHOOK of 0.11.2 (Vesper's answer 4, item 1): the door-wide configuration
+        // listing before the policy, the ledger or any other repository data is read.
+        if let Err(refused) = crate::hook_run::door_listed(&cwd) {
+            eprintln!(
+                "error: agent doctor --gate checked nothing: {}",
+                refused.words()
+            );
+            std::process::exit(exit::IO);
+        }
         checks.extend(
             crate::hook_run::gate(&cwd, args)
                 .into_iter()
