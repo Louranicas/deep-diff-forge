@@ -26,9 +26,8 @@
 //! 6. A keycap, an emoji modifier or a regional indicator that no model found alike: undecided
 //!    (no declared model gives such a sequence a reliable width).
 //!
-//! Stable completed answers are kept per thread ([`Memo`]) and per document ([`Kept`]): alike,
-//! differ and a width's undecided result (lane TUI-W2, Vesper's answer 5); a budget's or a
-//! geometry's undecided result and a skipped pair never are ([`StableVerdict`]).
+//! The thread memo and the document cache can retain `Alike`, `Differ` and width uncertainty across
+//! frames. Geometry uncertainty, budget refusals and skipped comparisons stay in the current frame.
 
 use super::{
     Col, RowOptions, base_reading, chunk_count, inline_row, inline_row_chunk, inline_text_cells,
@@ -179,8 +178,7 @@ pub(crate) struct FrameJudge {
     exhausted: bool,
     skipped: usize,
     decided: HashMap<(usize, usize), Verdict>,
-    /// The document and frame geometry this frame belongs to, when its stable completed answers
-    /// are kept for the next frame of the same ([`Kept`]).
+    /// The document and geometry used for cross-frame lookup.
     document: Option<Document>,
 }
 
@@ -195,8 +193,8 @@ pub(crate) struct Document {
 }
 
 impl FrameJudge {
-    /// A frame of `document`: stable completed answers of earlier frames of the same document,
-    /// geometry and palette are read again, and this frame's are kept.
+    /// Start a frame for this document. Reuse retained results for matching geometry and palette,
+    /// and store eligible results up to the document limit.
     pub(crate) fn of(document: Document) -> Self {
         Self {
             document: Some(document),
@@ -257,9 +255,8 @@ impl FrameJudge {
         self.skipped_when_spent().map(long_summary)
     }
 
-    /// The judgement itself, with its readings given (the base's, the quick proof, the renderer's):
-    /// the memo's answer if it holds one, else [`Self::decide`]'s, kept in the memo when it is a
-    /// stable completed answer ([`StableVerdict::of`]).
+    /// Equal texts return `Differ` directly. Otherwise consult the memo, then decide a miss and
+    /// offer any stable result to the memo.
     fn judge_with(
         &mut self,
         (old, new): (&PatchLine, &PatchLine),
@@ -271,10 +268,8 @@ impl FrameJudge {
         if old.text == new.text {
             return Verdict::Differ;
         }
-        // The memo is read with the texts borrowed; they are copied only into a kept answer. A
-        // kept answer is returned before the budget's admission, as every stable completed answer
-        // is: it takes no work of this frame, so it is never counted as skipped (Vesper's answer
-        // 5, condition 4).
+        // Look up borrowed texts before budget admission. A hit spends no comparison budget and
+        // adds no skipped pair. On a stable miss, copy the texts to build the memo key.
         let probe = Probe {
             old: &old.text,
             new: &new.text,
@@ -359,8 +354,8 @@ impl FrameJudge {
 /// TUI-W2; Vesper's answer 5, condition 1). Alike, differ, and a width's undecided result (all
 /// three readings completed and differed, the renderer's geometry was sound, and a sequence no
 /// declared model gives a reliable width remains: a function of the pair and its view, not of
-/// any budget or frame order). Never a budget's or a geometry's undecided result or a skipped
-/// pair: those depend on the frame and are computed again.
+/// any budget or frame order). Geometry uncertainty, budget refusals and skipped comparisons are
+/// excluded from both cross-frame stores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StableVerdict {
     Alike,
@@ -972,8 +967,9 @@ impl<'t> std::borrow::Borrow<dyn Key + 't> for Identity {
     }
 }
 
-/// The stable completed answers ([`StableVerdict`]) made on this thread, for one palette, at most
-/// [`MEMO_BYTES`] of entries and [`MEMO_ENTRIES`] of them (emptied when either would pass).
+/// One palette per thread. Charge both text lengths plus 128 bytes per entry. Reject a single entry
+/// over `MEMO_BYTES`. For an admissible insertion, reset on a palette change or if either the byte
+/// allowance or `MEMO_ENTRIES` would be exceeded.
 #[derive(Default)]
 struct Memo {
     palette: Option<Palette>,
@@ -1034,29 +1030,21 @@ impl Memo {
 
 // ===== the document's kept answers =====
 
-/// The stable completed answers ([`StableVerdict`]) of one document's frames, by the places of each pair's two lines (lane
-/// TUI-W fix round, row 3; the Claude reviewer's M2, his first repair): a frame walks the whole
-/// document, so on a document with more pairs than the memo holds every frame emptied it and redid
-/// every reading (300,001 pairs: 223 CPU ticks a key press against the base's 30). Kept for one
-/// document, frame geometry and palette at a time (a frame of another empties it), only stable
-/// completed answers (alike, differ, a width's undecided result: never a budget's, a skipped
-/// pair's or a geometry's), at most
-/// [`KEPT_PAIRS`] of them (a pair past that is not kept). The lines' places identify the pairs
-/// because the app's content is never changed while it lives and a clone is another document
-/// ([`crate::state::DocumentId`]).
+/// Keep at most `KEPT_PAIRS` stable results by line-address pair for one document, geometry and
+/// palette per thread. A lookup for a different combination misses. Its first stable insertion
+/// replaces the previous table. The lines' places identify the pairs because the app's content is
+/// never changed while it lives and a clone is another document ([`crate::state::DocumentId`]).
 #[derive(Default)]
 struct Kept {
     of: Option<(Document, Palette)>,
     verdicts: HashMap<(usize, usize), StableVerdict>,
 }
 
-/// The most pairs a document keeps: 524,288. An entry is 24 bytes (two addresses and the one-byte
-/// answer, padded to eight) and one control byte; at the bound the table has 1,048,576 buckets,
-/// since the hash table keeps an eighth of its buckets empty, so about 25 MiB (lane TUI-W2, row 3;
-/// the Claude reviewer's N3). The patch's 1,000,000-line budget does not keep a document under
-/// this bound: side by side, a context pair is judged and kept as well, and a patch of 900,003
-/// lines (300,000 changed pairs, each followed by one context line) fills it. A pair past the bound
-/// is not kept for the document; the memo may still answer it.
+/// Keep up to 524,288 pairs per document. On the measured 64-bit build an entry occupies 24 bytes.
+/// With one control byte per bucket and 1,048,576 buckets at this limit, the table occupies about
+/// 25 MiB. The million-line patch limit does not prevent filling it. In the 900,003-line fixture,
+/// 300,000 changed pairs each followed by a context line filled the table side by side because
+/// context pairs also counted. Further pairs can still hit the thread memo.
 const KEPT_PAIRS: usize = 1 << 19;
 
 thread_local! {
