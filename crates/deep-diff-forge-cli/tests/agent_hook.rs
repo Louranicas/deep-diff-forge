@@ -22742,8 +22742,10 @@ fn a_record_of_the_refs_that_cannot_be_made_costs_the_session_nothing_else() {
             "no time was left for it at the session's start",
         ];
         assert!(
-            causes.iter().any(|cause| reason
-                .contains(&format!("The standing line is not available: {cause}."))),
+            causes
+                .iter()
+                .any(|cause| reason
+                    .contains(&format!("The standing line is not available: {cause}."))),
             "{case}: {reason}"
         );
         let second = allowed(&stop_from(&root, "s", &script)).to_owned();
