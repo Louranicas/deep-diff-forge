@@ -722,8 +722,8 @@ changes (register KI-362, its six items of 2026-12-06).
 
 ### Dependencies (lane DEPS-4: serde 1.0.229 was yanked)
 
-- **`serde`, `serde_core` and `serde_derive` 1.0.229 to 1.0.230**: crates.io yanked the three
-  1.0.229 releases on 2026-12-08 at 22:55 UTC (the registry's record of each version), and
+- **`serde`, `serde_core` and `serde_derive` 1.0.229 to 1.0.230**: the three 1.0.229 releases
+  were yanked on crates.io on 2026-12-08 at 22:55 UTC (the registry's record of each version), and
   `cargo audit --deny warnings` and `cargo deny --locked check` refuse a yanked crate. On
   `9dc1d28f`, both cargo-audit checks and both cargo-deny checks failed when run separately. The
   review crate's exact pin moves to `=1.0.230`; both lock files move by the three crates' version
