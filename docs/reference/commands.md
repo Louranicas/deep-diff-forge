@@ -216,6 +216,14 @@ The rendering checks used cockpit frames and `review --probe`. The tmux run meas
 time. Terminal font and glyph rendering were not tested. A note's title
 reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
+Large patches can still be expensive to redraw. In two tmux runs at 80×20 with 300,000 keycap pairs
+inline, the first `j` press used 114 CPU ticks and the next five used 30–34 each, compared with 1–2
+per press before TUI-W. With 20,000 flag pairs, `j` used 2–3 ticks inline at 80×20 and 15–16 side by
+side at 100×20, compared with 1–2 in either view before TUI-W. On a separate 300,001-pair patch at
+80×20, toggling wrap used 232–301 ticks per press and switching layouts used 233–240, compared with
+30–56 and 27–34 respectively before TUI-W. These figures measure the cockpit's CPU use per key
+press. Elapsed response time depends on the machine and its load.
+
 ## Source files
 
 ```bash
