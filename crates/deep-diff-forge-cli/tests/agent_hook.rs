@@ -10148,9 +10148,8 @@ fn a_repository_the_user_hides_with_a_ceiling_stays_hidden() {
     assert_eq!(shown(&log), Vec::<String>::new());
 }
 
-/// A stop that let the agent stop and named the one thing not judged: the directory `pruned`,
-/// no longer a working tree, where a failure stands. Panics with what the stop said otherwise
-/// (a stop that ran out of time says so, and is not this).
+/// Require an allowed stop whose message starts with one unjudged directory and ends with the
+/// standing-failure text for a path ending in /pruned.
 fn pruned_stands(decision: &Value) {
     let said = allowed(decision);
     assert!(
@@ -10162,7 +10161,7 @@ fn pruned_stands(decision: &Value) {
     );
 }
 
-/// A stop that let the agent stop and said nothing: everything it was given was judged clean.
+/// Require a null stop answer after the tree is listed again.
 fn said_nothing(decision: &Value) {
     assert_eq!(decision, &Value::Null, "{decision}{}", what_the_hooks_did());
 }
@@ -10217,10 +10216,9 @@ fn a_tree_no_longer_listed_stands_while_its_directory_does() {
         shown(&log)
     );
 
-    // `both` is gone: what blocked there is forgotten. Each stop below is asserted to have
-    // judged what it was given and to say what it said on a quiet machine (lane TESTS-2 of
-    // 0.11.3: a stop that ran out of time was dropped here, and a later assertion went red
-    // without its words), so a red here names the stop's own words.
+    // After both is removed its failure is forgotten. The old test discarded four stop answers
+    // and a later state assertion failed without them. Check each answer against the quiet runs
+    // and retain the state checks.
     std::fs::remove_dir_all(&both).unwrap();
     pruned_stands(&stop_from(&root, "s", &script));
     let left = remembered_lines();
