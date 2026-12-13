@@ -14,9 +14,9 @@
 # on Linux and once elsewhere, or the step fails before anything runs. That check is the only one
 # of a marked name's attribute: nothing reads it in Rust source since lane TESTS-2 of 0.11.3 (the
 # last part of KI-396), so a marked unit test is taken as a marked integration test is.
-# The attribute itself is seen only off Linux (the macOS job): on Linux the listing shows only
-# that the test is not ignored, so a mark on a test with no `cfg_attr` passes a Linux gate and is
-# refused by the macOS job before anything runs.
+# Neither job reads the attribute itself. For a test listed once and marked Linux-only,
+# preflight checks that it is not ignored on Linux and is ignored on macOS. A test that
+# runs on both systems passes this check on Linux and fails it on macOS before either pass.
 #
 # Who reads it: the gate's test step, scripts/test_step.sh (the step `test` of ci.yml's job `gate`
 # and of scripts/ci_local.sh, and the step `test on macOS` of the job `macos`). It runs the
