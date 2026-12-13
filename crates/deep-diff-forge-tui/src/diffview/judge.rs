@@ -26,8 +26,8 @@
 //! 6. A keycap, an emoji modifier or a regional indicator that no model found alike: undecided
 //!    (no declared model gives such a sequence a reliable width).
 //!
-//! Complete answers are kept per thread ([`Memo`]); a budget's or a geometry's undecided result
-//! never is.
+//! The thread memo and the document cache can retain `Alike`, `Differ` and width uncertainty across
+//! frames. Geometry uncertainty, budget refusals and skipped comparisons stay in the current frame.
 
 use super::{
     Col, RowOptions, base_reading, chunk_count, inline_row, inline_row_chunk, inline_text_cells,
@@ -178,8 +178,7 @@ pub(crate) struct FrameJudge {
     exhausted: bool,
     skipped: usize,
     decided: HashMap<(usize, usize), Verdict>,
-    /// The document and frame geometry this frame belongs to, when its complete answers are kept
-    /// for the next frame of the same ([`Kept`]).
+    /// The document and geometry used for cross-frame lookup.
     document: Option<Document>,
 }
 
@@ -194,8 +193,8 @@ pub(crate) struct Document {
 }
 
 impl FrameJudge {
-    /// A frame of `document`: complete answers of earlier frames of the same document, geometry
-    /// and palette are read again, and this frame's are kept.
+    /// Start a frame for this document. Reuse retained results for matching geometry and palette,
+    /// and store eligible results up to the document limit.
     pub(crate) fn of(document: Document) -> Self {
         Self {
             document: Some(document),
@@ -238,8 +237,8 @@ impl FrameJudge {
         }
         let verdict = self.judge_with((old, new), lang, palette, mode, readings);
         self.decided.insert(key, verdict);
-        if let (Some(doc), Verdict::Alike | Verdict::Differ) = (self.document, verdict) {
-            Kept::keep(doc, palette, key, verdict);
+        if let (Some(doc), Some(stable)) = (self.document, StableVerdict::of(verdict)) {
+            Kept::keep(doc, palette, key, stable);
         }
         verdict
     }
@@ -256,7 +255,8 @@ impl FrameJudge {
         self.skipped_when_spent().map(long_summary)
     }
 
-    /// The judgement itself, with its readings given (the base's, the quick proof, the renderer's).
+    /// Equal texts return `Differ` directly. Otherwise consult the memo, then decide a miss and
+    /// offer any stable result to the memo.
     fn judge_with(
         &mut self,
         (old, new): (&PatchLine, &PatchLine),
@@ -268,8 +268,8 @@ impl FrameJudge {
         if old.text == new.text {
             return Verdict::Differ;
         }
-        let (painted, wrap) = mode.painted();
-        // The memo is read with the texts borrowed; they are copied only into a kept answer.
+        // Look up borrowed texts before budget admission. A hit spends no comparison budget and
+        // adds no skipped pair. On a stable miss, copy the texts to build the memo key.
         let probe = Probe {
             old: &old.text,
             new: &new.text,
@@ -279,17 +279,35 @@ impl FrameJudge {
         if let Some(kept) = Memo::get(palette, &probe) {
             return kept;
         }
-        let identity = || Identity::of(&old.text, &new.text, lang, mode);
+        let verdict = self.decide((old, new), lang, palette, mode, readings);
+        if let Some(stable) = StableVerdict::of(verdict) {
+            Memo::keep(
+                palette,
+                Identity::of(&old.text, &new.text, lang, mode),
+                stable,
+            );
+        }
+        verdict
+    }
+
+    /// The readings, in order, for a pair the memo holds no answer for.
+    fn decide(
+        &mut self,
+        (old, new): (&PatchLine, &PatchLine),
+        lang: Language,
+        palette: &Palette,
+        mode: Mode,
+        readings: Readings,
+    ) -> Verdict {
+        let (painted, wrap) = mode.painted();
         // 1. The base's reading, to its end: the floor.
         let base = (readings.base)(&old.text, &new.text, painted, wrap);
         self.spent = self.spent.saturating_add(old.text.len() + new.text.len());
         if base.alike {
-            Memo::keep(palette, identity(), Verdict::Alike);
             return Verdict::Alike;
         }
         // 2. The quick proof, on the base's witness.
         if (readings.quick)(&old.text, &new.text, base, painted, wrap) {
-            Memo::keep(palette, identity(), Verdict::Differ);
             return Verdict::Differ;
         }
         // 3. The added budget, admitted by a counter that stops once a limit is passed.
@@ -314,24 +332,56 @@ impl FrameJudge {
         ADDED_RAN.with(|ran| ran.set(ran.get() + 1));
         // 4. unicode-width's CJK reading.
         if painted > 0 && reads_alike(&old.text, &new.text, painted, wrap, cjk_width) {
-            Memo::keep(palette, identity(), Verdict::Alike);
             return Verdict::Alike;
         }
         // 5. The renderer's model, from its own buffer.
         match (readings.drawn)((old, new), lang, palette, mode) {
-            Drawn::Alike => {
-                Memo::keep(palette, identity(), Verdict::Alike);
-                return Verdict::Alike;
-            }
+            Drawn::Alike => return Verdict::Alike,
             Drawn::Broken => return Verdict::Undecided(Why::Geometry),
             Drawn::Differ => {}
         }
-        // 6. A sequence no model gives a reliable width.
+        // 6. A sequence no model gives a reliable width: reached only here, after the admission
+        // and both added readings completed and the renderer's said "differ" (Vesper's answer 5,
+        // condition 2).
         if uncovered(&old.text) || uncovered(&new.text) {
             return Verdict::Undecided(Why::Width);
         }
-        Memo::keep(palette, identity(), Verdict::Differ);
         Verdict::Differ
+    }
+}
+
+/// A stable completed answer: the only results the memo and a document's kept answers hold (lane
+/// TUI-W2; Vesper's answer 5, condition 1). Alike, differ, and a width's undecided result (all
+/// three readings completed and differed, the renderer's geometry was sound, and a sequence no
+/// declared model gives a reliable width remains: a function of the pair and its view, not of
+/// any budget or frame order). Geometry uncertainty, budget refusals and skipped comparisons are
+/// excluded from both cross-frame stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StableVerdict {
+    Alike,
+    Differ,
+    Width,
+}
+
+impl StableVerdict {
+    /// The stable completed answer `verdict` is, if it is one. Every result is named: a new one
+    /// is kept only by a change here.
+    fn of(verdict: Verdict) -> Option<Self> {
+        match verdict {
+            Verdict::Alike => Some(Self::Alike),
+            Verdict::Differ => Some(Self::Differ),
+            Verdict::Undecided(Why::Width) => Some(Self::Width),
+            Verdict::Undecided(Why::Geometry | Why::Budget) | Verdict::Skipped => None,
+        }
+    }
+
+    /// The verdict a kept answer gives: its own note with it ([`Verdict::note`]).
+    fn verdict(self) -> Verdict {
+        match self {
+            Self::Alike => Verdict::Alike,
+            Self::Differ => Verdict::Differ,
+            Self::Width => Verdict::Undecided(Why::Width),
+        }
     }
 }
 
@@ -917,12 +967,13 @@ impl<'t> std::borrow::Borrow<dyn Key + 't> for Identity {
     }
 }
 
-/// The complete answers made on this thread, for one palette, at most [`MEMO_BYTES`] of entries
-/// and [`MEMO_ENTRIES`] of them (emptied when either would pass).
+/// One palette per thread. Charge both text lengths plus 128 bytes per entry. Reject a single entry
+/// over `MEMO_BYTES`. For an admissible insertion, reset on a palette change or if either the byte
+/// allowance or `MEMO_ENTRIES` would be exceeded.
 #[derive(Default)]
 struct Memo {
     palette: Option<Palette>,
-    kept: HashMap<Identity, Verdict>,
+    kept: HashMap<Identity, StableVerdict>,
     bytes: usize,
 }
 
@@ -939,12 +990,12 @@ impl Memo {
             (memo.palette == Some(*palette))
                 .then(|| memo.kept.get(probe as &dyn Key).copied())
                 .flatten()
+                .map(StableVerdict::verdict)
         })
     }
 
-    /// Keeps a complete answer (never a budget's or a geometry's).
-    fn keep(palette: &Palette, identity: Identity, verdict: Verdict) {
-        debug_assert!(matches!(verdict, Verdict::Alike | Verdict::Differ));
+    /// Keeps a stable completed answer.
+    fn keep(palette: &Palette, identity: Identity, verdict: StableVerdict) {
         let cost = identity.cost();
         if cost > MEMO_BYTES {
             return;
@@ -979,22 +1030,21 @@ impl Memo {
 
 // ===== the document's kept answers =====
 
-/// The complete answers of one document's frames, by the places of each pair's two lines (lane
-/// TUI-W fix round, row 3; the Claude reviewer's M2, his first repair): a frame walks the whole
-/// document, so on a document with more pairs than the memo holds every frame emptied it and redid
-/// every reading (300,001 pairs: 223 CPU ticks a key press against the base's 30). Kept for one
-/// document, frame geometry and palette at a time (a frame of another empties it), only complete
-/// answers (alike, differ: never a budget's, a skipped pair's, a geometry's or a width's), at most
-/// [`KEPT_PAIRS`] of them (a pair past that is not kept). The lines' places identify the pairs
-/// because the app's content is never changed while it lives and a clone is another document
-/// ([`crate::state::DocumentId`]).
+/// Keep at most `KEPT_PAIRS` stable results by line-address pair for one document, geometry and
+/// palette per thread. A lookup for a different combination misses. Its first stable insertion
+/// replaces the previous table. The lines' places identify the pairs because the app's content is
+/// never changed while it lives and a clone is another document ([`crate::state::DocumentId`]).
 #[derive(Default)]
 struct Kept {
     of: Option<(Document, Palette)>,
-    verdicts: HashMap<(usize, usize), Verdict>,
+    verdicts: HashMap<(usize, usize), StableVerdict>,
 }
 
-/// The most pairs a document keeps: 524,288 (two bytes of answer and sixteen of key each).
+/// Keep up to 524,288 pairs per document. On the measured 64-bit build an entry occupies 24 bytes.
+/// With one control byte per bucket and 1,048,576 buckets at this limit, the table occupies about
+/// 25 MiB. The million-line patch limit does not prevent filling it. In the 900,003-line fixture,
+/// 300,000 changed pairs each followed by a context line filled the table side by side because
+/// context pairs also counted. Further pairs can still hit the thread memo.
 const KEPT_PAIRS: usize = 1 << 19;
 
 thread_local! {
@@ -1007,11 +1057,11 @@ impl Kept {
             (kept.of == Some((document, *palette)))
                 .then(|| kept.verdicts.get(&pair).copied())
                 .flatten()
+                .map(StableVerdict::verdict)
         })
     }
 
-    fn keep(document: Document, palette: &Palette, pair: (usize, usize), verdict: Verdict) {
-        debug_assert!(matches!(verdict, Verdict::Alike | Verdict::Differ));
+    fn keep(document: Document, palette: &Palette, pair: (usize, usize), verdict: StableVerdict) {
         KEPT.with_borrow_mut(|kept| {
             if kept.of != Some((document, *palette)) {
                 *kept = Kept {
@@ -1722,7 +1772,7 @@ mod tests {
         };
         let pal = palette();
         for k in 0..KEPT_PAIRS + 10 {
-            Kept::keep(doc, &pal, (k, k), Verdict::Differ);
+            Kept::keep(doc, &pal, (k, k), StableVerdict::Differ);
         }
         assert_eq!(Kept::len(), KEPT_PAIRS);
         assert_eq!(Kept::get(doc, &pal, (KEPT_PAIRS + 5, KEPT_PAIRS + 5)), None);
@@ -1731,7 +1781,7 @@ mod tests {
             id: u64::MAX - 1,
             ..doc
         };
-        Kept::keep(other, &pal, (1, 1), Verdict::Alike);
+        Kept::keep(other, &pal, (1, 1), StableVerdict::Alike);
         assert_eq!(Kept::len(), 1);
         assert_eq!(Kept::get(doc, &pal, (7, 7)), None);
     }
@@ -1840,12 +1890,263 @@ mod tests {
         );
     }
 
-    /// Lane TUI-W fix round, row 9 (L3): only complete answers are kept, in the memo and in the
-    /// document's kept answers: a width-undecided pair (a keycap) and a geometry-undecided pair (a
-    /// renderer's reading given "Broken" through the readings) leave both empty; a complete one is
-    /// kept in both.
+    /// A renderer's reading as [`Readings`] holds it.
+    type DrawnReading = fn((&PatchLine, &PatchLine), Language, &Palette, Mode) -> Drawn;
+
+    /// A context that stops a pair before its answer: its name, the renderer's reading, the
+    /// budgets, and the result it gives.
+    type Stopped = (&'static str, DrawnReading, Option<(usize, usize)>, Verdict);
+
+    /// A removed line and its added pair.
+    fn pair(old: &str, new: &str) -> (PatchLine, PatchLine) {
+        (
+            line(PatchLineKind::Removed, old),
+            line(PatchLineKind::Added, new),
+        )
+    }
+
+    /// The added readings run since the counters were reset.
+    fn added_ran() -> usize {
+        ADDED_RAN.with(std::cell::Cell::get)
+    }
+
+    /// A keycap pair and a regional-indicator pair modeled on N1. In this view all three readings
+    /// distinguish each pair and the width check remains undecided.
+    const WIDTH_PAIRS: [(&str, &str); 2] = [
+        ("k = 1\u{FE0F}\u{20E3}", "k = 2\u{FE0F}\u{20E3}"),
+        ("\u{1F1E6}\u{1F1FA} flag", "\u{1F1E6}\u{1F1F9} flag"),
+    ];
+
+    /// Lane TUI-W2, row 1 (Vesper's answer 5, her first member): a real keycap or
+    /// regional-indicator width answer, made once by the public `judge` with the real readings, is
+    /// kept in both bounded stores: a second document has it from the memo with no added reading;
+    /// with the memo emptied, a later frame of that document has it from its kept answers with no
+    /// added reading, and with the same note.
     #[test]
-    fn geometry_and_width_answers_are_never_kept() {
+    fn width_undecided_is_kept_in_both_bounded_stores() {
+        let mode = inline(100, false);
+        let pal = palette();
+        let doc = Document {
+            id: u64::MAX - 11,
+            width: 100,
+            side: false,
+            wrap: false,
+        };
+        let other = Document {
+            id: u64::MAX - 12,
+            ..doc
+        };
+        let width = Verdict::Undecided(Why::Width);
+        for (old, new) in WIDTH_PAIRS {
+            let first = pair(old, new);
+            Memo::clear();
+            reset_counters();
+            let verdict =
+                FrameJudge::of(doc).judge(&first.0, &first.1, Language::Unsupported, &pal, mode);
+            assert_eq!(verdict, width, "{old:?}");
+            assert_eq!(verdict.note(), Some(UNDECIDED_WIDTH), "{old:?}");
+            assert_eq!(added_ran(), 1, "{old:?}: the added readings did not run");
+            // Another document, other lines with the same texts: the memo answers.
+            let second = pair(old, new);
+            reset_counters();
+            let verdict = FrameJudge::of(other).judge(
+                &second.0,
+                &second.1,
+                Language::Unsupported,
+                &pal,
+                mode,
+            );
+            assert_eq!(verdict, width, "{old:?}");
+            assert_eq!(
+                added_ran(),
+                0,
+                "{old:?}: the memo did not answer the width result for another document"
+            );
+            // The memo emptied: the document's next frame has it from its kept answers.
+            Memo::clear();
+            reset_counters();
+            let verdict = FrameJudge::of(other).judge(
+                &second.0,
+                &second.1,
+                Language::Unsupported,
+                &pal,
+                mode,
+            );
+            assert_eq!(
+                added_ran(),
+                0,
+                "{old:?}: the kept answers did not answer the width result for the document's next frame"
+            );
+            assert_eq!(verdict, width, "{old:?}");
+            assert_eq!(verdict.note(), Some(UNDECIDED_WIDTH), "{old:?}");
+        }
+    }
+
+    /// Lane TUI-W2, row 1 (Vesper's answer 5, her second member). Vary the memo's text, language,
+    /// layout, width, gutter, wrap and palette. With the memo cleared, vary the document identity,
+    /// width, layout, wrap and palette used for document lookup. Each change requires a new
+    /// reading. An unchanged key reuses the answer.
+    #[test]
+    fn width_cache_key_covers_every_reading_input() {
+        the_memo_s_key_covers_every_reading_input();
+        the_kept_answers_key_covers_their_frame();
+    }
+
+    /// The memo's part of [`width_cache_key_covers_every_reading_input`]: no document, so only
+    /// the memo can answer.
+    fn the_memo_s_key_covers_every_reading_input() {
+        fn gutter(gutter: usize) -> Mode {
+            Mode::Inline(RowOptions {
+                fold: true,
+                side: false,
+                width: 100,
+                wrap_lines: false,
+                gutter,
+            })
+        }
+        let (old, new) = WIDTH_PAIRS[0];
+        let (dark, mono) = (palette(), ThemeKind::Mono.palette());
+        let base = (
+            pair(old, new),
+            Language::Unsupported,
+            inline(100, false),
+            dark,
+        );
+        let width = Verdict::Undecided(Why::Width);
+        // The memo: no document, so only the memo can answer.
+        let memo =
+            |(lines, lang, mode, pal): &((PatchLine, PatchLine), Language, Mode, Palette)| {
+                reset_counters();
+                let verdict = FrameJudge::default().judge(&lines.0, &lines.1, *lang, pal, *mode);
+                (verdict, added_ran())
+            };
+        let changes = [
+            (
+                "text",
+                (
+                    pair(old, "k = 3\u{FE0F}\u{20E3}"),
+                    Language::Unsupported,
+                    inline(100, false),
+                    dark,
+                ),
+            ),
+            (
+                "language",
+                (pair(old, new), Language::Rust, inline(100, false), dark),
+            ),
+            (
+                "layout",
+                (
+                    pair(old, new),
+                    Language::Unsupported,
+                    side(100, false),
+                    dark,
+                ),
+            ),
+            (
+                "width",
+                (
+                    pair(old, new),
+                    Language::Unsupported,
+                    inline(101, false),
+                    dark,
+                ),
+            ),
+            (
+                "gutter",
+                (pair(old, new), Language::Unsupported, gutter(7), dark),
+            ),
+            (
+                "wrap",
+                (
+                    pair(old, new),
+                    Language::Unsupported,
+                    inline(100, true),
+                    dark,
+                ),
+            ),
+            (
+                "palette",
+                (
+                    pair(old, new),
+                    Language::Unsupported,
+                    inline(100, false),
+                    mono,
+                ),
+            ),
+        ];
+        for (name, changed) in &changes {
+            Memo::clear();
+            assert_eq!(memo(&base), (width, 1), "{name}: the first reading");
+            assert_eq!(
+                memo(&base),
+                (width, 0),
+                "{name}: the memo did not answer its own key"
+            );
+            assert_eq!(
+                memo(changed).1,
+                1,
+                "the memo answered across a change of {name}"
+            );
+        }
+    }
+
+    /// The document store's part of [`width_cache_key_covers_every_reading_input`]: the memo
+    /// emptied before each frame, so only the kept answers can answer.
+    fn the_kept_answers_key_covers_their_frame() {
+        let (old, new) = WIDTH_PAIRS[0];
+        let (dark, mono) = (palette(), ThemeKind::Mono.palette());
+        let width = Verdict::Undecided(Why::Width);
+        let doc = Document {
+            id: u64::MAX - 13,
+            width: 100,
+            side: false,
+            wrap: false,
+        };
+        let (lines, mode) = (pair(old, new), inline(100, false));
+        let kept = |doc: Document, pal: &Palette| {
+            Memo::clear();
+            reset_counters();
+            let verdict =
+                FrameJudge::of(doc).judge(&lines.0, &lines.1, Language::Unsupported, pal, mode);
+            (verdict, added_ran())
+        };
+        let others = [
+            (
+                "document",
+                Document {
+                    id: u64::MAX - 14,
+                    ..doc
+                },
+                dark,
+            ),
+            ("width", Document { width: 101, ..doc }, dark),
+            ("layout", Document { side: true, ..doc }, dark),
+            ("wrap", Document { wrap: true, ..doc }, dark),
+            ("palette", doc, mono),
+        ];
+        for (name, changed, pal) in &others {
+            kept(doc, &dark);
+            assert_eq!(
+                kept(doc, &dark),
+                (width, 0),
+                "{name}: the kept answers did not answer their own key"
+            );
+            assert_eq!(
+                kept(*changed, pal).1,
+                1,
+                "the kept answers answered across a change of {name}"
+            );
+        }
+    }
+
+    /// Lane TUI-W2, row 1 (Vesper's answer 5, her third member; the geometry half of lane TUI-W's
+    /// `geometry_and_width_answers_are_never_kept`). A broken geometry, pair-budget refusal or
+    /// frame skip leaves no cached answer for this pair. The memo stays empty and the document
+    /// table has one entry. With normal readings and budgets the pair is read again. A completed
+    /// `Differ` result can enter both stores.
+    #[test]
+    fn contextual_undecided_results_are_never_kept() {
         fn broken(_: (&PatchLine, &PatchLine), _: Language, _: &Palette, _: Mode) -> Drawn {
             Drawn::Broken
         }
@@ -1857,46 +2158,178 @@ mod tests {
         };
         let mode = inline(100, false);
         let pal = palette();
-        let pair = |old: &str, new: &str| {
+        let (old, new) = WIDTH_PAIRS[0];
+        let keycap = pair(old, new);
+        let base = old.len() + new.len();
+        let stopped: [Stopped; 3] = [
+            ("geometry", broken, None, Verdict::Undecided(Why::Geometry)),
             (
-                line(PatchLineKind::Removed, old),
-                line(PatchLineKind::Added, new),
-            )
-        };
-        let keycap = pair("1\u{20E3}", "2\u{20E3}");
-        let geometry = pair("\u{e9}x", "\u{e9}y");
-        let complete = pair("\u{e9}p", "\u{e9}q");
-        Memo::clear();
-        let mut frame = FrameJudge::of(doc);
-        Kept::keep(Document { id: 1, ..doc }, &pal, (0, 0), Verdict::Differ);
-        assert_eq!(
-            frame.judge(&keycap.0, &keycap.1, Language::Unsupported, &pal, mode),
-            Verdict::Undecided(Why::Width)
-        );
-        assert_eq!(
-            frame.judge_using(
-                (&geometry.0, &geometry.1),
+                "the pair's budget",
+                Readings::RELEASED.drawn,
+                Some((1, usize::MAX)),
+                Verdict::Undecided(Why::Budget),
+            ),
+            (
+                "the frame's budget",
+                Readings::RELEASED.drawn,
+                Some((usize::MAX, base)),
+                Verdict::Skipped,
+            ),
+        ];
+        for (name, drawn, budgets, expected) in stopped {
+            Memo::clear();
+            // Another document's one kept answer: the document's store is untouched while it
+            // still holds it.
+            Kept::keep(
+                Document { id: 1, ..doc },
+                &pal,
+                (0, 0),
+                StableVerdict::Differ,
+            );
+            TEST_BUDGETS.with(|b| b.set(budgets));
+            let mut frame = FrameJudge::of(doc);
+            let verdict = frame.judge_using(
+                (&keycap.0, &keycap.1),
                 Language::Unsupported,
                 &pal,
                 mode,
                 Readings {
-                    drawn: broken,
+                    drawn,
                     ..Readings::RELEASED
-                }
-            ),
-            Verdict::Undecided(Why::Geometry)
+                },
+            );
+            TEST_BUDGETS.with(|b| b.set(None));
+            assert_eq!(verdict, expected, "{name}");
+            assert_eq!(
+                Memo::len(),
+                0,
+                "{name}: expected an empty memo after the contextual result"
+            );
+            assert_eq!(
+                Kept::len(),
+                1,
+                "{name}: expected one document entry after the contextual result"
+            );
+            reset_counters();
+            let verdict =
+                FrameJudge::of(doc).judge(&keycap.0, &keycap.1, Language::Unsupported, &pal, mode);
+            assert_eq!(
+                (verdict, added_ran()),
+                (Verdict::Undecided(Why::Width), 1),
+                "{name}: the pair was not read again"
+            );
+        }
+        let complete = pair("\u{e9}p", "\u{e9}q");
+        Memo::clear();
+        Kept::keep(
+            Document { id: 1, ..doc },
+            &pal,
+            (0, 0),
+            StableVerdict::Differ,
         );
-        assert_eq!(Memo::len(), 0, "an undecided answer was kept in the memo");
         assert_eq!(
-            Kept::len(),
-            1,
-            "an undecided answer was kept for the document"
-        );
-        assert_eq!(
-            frame.judge(&complete.0, &complete.1, Language::Unsupported, &pal, mode),
+            FrameJudge::of(doc).judge(&complete.0, &complete.1, Language::Unsupported, &pal, mode),
             Verdict::Differ
         );
         assert_eq!((Memo::len(), Kept::len()), (1, 1));
+    }
+
+    /// Lane TUI-W2, row 1 (Vesper's answer 5, her fourth member): a kept width answer in a frame
+    /// whose added budget is spent is still the width answer with its note, runs no added reading
+    /// and changes neither the skipped count nor the frame's warning, from the memo and from the
+    /// document's kept answers alike; an uncached pair after it is counted. In a whole frame
+    /// (`diff_window`), the next frame of a document whose budget runs out on a heavy pair shows
+    /// the kept pair's note and the same warning.
+    #[test]
+    fn kept_width_does_not_become_a_base_only_pair() {
+        let mode = inline(100, false);
+        let pal = palette();
+        let doc = Document {
+            id: u64::MAX - 15,
+            width: 100,
+            side: false,
+            wrap: false,
+        };
+        let other = Document {
+            id: u64::MAX - 16,
+            ..doc
+        };
+        let (old, new) = WIDTH_PAIRS[0];
+        let keycap = pair(old, new);
+        let heavy = pair("a\u{e9}", "b\u{e9}");
+        let control = pair("k = 3\u{FE0F}\u{20E3}", "k = 4\u{FE0F}\u{20E3}");
+        Memo::clear();
+        assert_eq!(
+            FrameJudge::of(doc).judge(&keycap.0, &keycap.1, Language::Unsupported, &pal, mode),
+            Verdict::Undecided(Why::Width)
+        );
+        // From the memo (another document), then from the kept answers (the memo emptied).
+        for (source, clear) in [("the memo", false), ("the kept answers", true)] {
+            if clear {
+                Memo::clear();
+            }
+            TEST_BUDGETS.with(|b| b.set(Some((usize::MAX, 1))));
+            let mut frame = FrameJudge::of(other);
+            let judge = |frame: &mut FrameJudge, lines: &(PatchLine, PatchLine)| {
+                frame.judge(&lines.0, &lines.1, Language::Unsupported, &pal, mode)
+            };
+            assert_eq!(judge(&mut frame, &heavy), Verdict::Skipped, "{source}");
+            assert_eq!(frame.summary(), Some(long_summary(1)), "{source}");
+            reset_counters();
+            let verdict = judge(&mut frame, &keycap);
+            assert_eq!(
+                (frame.skipped, frame.summary()),
+                (1, Some(long_summary(1))),
+                "{source}: a kept width answer was counted as a base-only pair"
+            );
+            assert_eq!(verdict, Verdict::Undecided(Why::Width), "{source}");
+            assert_eq!(verdict.note(), Some(UNDECIDED_WIDTH), "{source}");
+            assert_eq!(added_ran(), 0, "{source}: an added reading ran");
+            assert!(frame.exhausted, "{source}");
+            assert_eq!(judge(&mut frame, &control), Verdict::Skipped, "{source}");
+            assert_eq!(
+                (frame.skipped, frame.summary()),
+                (2, Some(long_summary(2))),
+                "{source}: the uncached control was not counted by the frame warning"
+            );
+            TEST_BUDGETS.with(|b| b.set(None));
+        }
+        // A whole frame: the keycap, a heavy pair whose released reading alone passes the frame's
+        // budget, the uncached control. The first frame decides the keycap and counts the other
+        // two; the next (the memo emptied) has the keycap kept and counts the same two.
+        let heavy_text = "\u{e9}".repeat(2000);
+        let patch = format!(
+            "--- a/x.txt\n+++ b/x.txt\n@@ -1,3 +1,3 @@\n-{old}\n-a{heavy_text}\n-k = 3\u{FE0F}\u{20E3}\n+{new}\n+b{heavy_text}\n+k = 4\u{FE0F}\u{20E3}\n"
+        );
+        let app = ReviewApp::from_review(&parse(&patch).unwrap());
+        let (width, height) = (160, 40);
+        TEST_BUDGETS.with(|b| b.set(Some((usize::MAX, 4000))));
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            Memo::clear();
+            reset_counters();
+            let window = super::super::diff_window(&app, &pal, width, 0, height);
+            let notes = window
+                .lines
+                .iter()
+                .filter(|row| {
+                    row.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                        .contains("judgement undecided because terminal cell width")
+                })
+                .count();
+            frames.push((added_ran(), notes, window.footer));
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+        let footer = Some(super::super::footer_for(2, width, height));
+        assert_eq!(frames[0], (1, 1, footer.clone()), "the first frame");
+        assert_eq!(
+            frames[1],
+            (0, 1, footer),
+            "the next frame: the kept width answer's note, no added reading, the same warning"
+        );
     }
 
     /// Lane TUI-W fix round, row 9 (L3): the memo's bounds. Its bytes: the texts and a 128-byte
@@ -1913,7 +2346,7 @@ mod tests {
             Memo::keep(
                 &pal,
                 Identity::of(old, new, Language::Unsupported, mode),
-                Verdict::Differ,
+                StableVerdict::Differ,
             );
         };
         Memo::clear();
@@ -1959,7 +2392,7 @@ mod tests {
         Memo::keep(
             &pal,
             Identity::of(old, new, Language::Unsupported, mode),
-            Verdict::Alike,
+            StableVerdict::Alike,
         );
         let (o, n) = (
             line(PatchLineKind::Removed, old),
