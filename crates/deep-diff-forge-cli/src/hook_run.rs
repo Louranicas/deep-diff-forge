@@ -351,16 +351,185 @@ pub(crate) fn run(args: &[String]) {
     }
     let said = hook::parse_input(event, &text)
         .map_err(|reason| Why::new(ReasonClass::InputRefused, reason))
-        .and_then(|input| match event {
-            Event::SessionStart => Ok(session_start(&input, args)),
-            Event::PostTool => Ok(post_tool(&input, args)),
-            Event::Stop => stop(&input, args),
+        .and_then(|input| {
+            // A Git hold (lane CFGHOOK of 0.11.2): looked for before the session's state is
+            // read or anything is written, and after the event, where a launcher met one on
+            // the way ([`deep_diff_forge_patch::configuration_refusal_met`]).
+            if let Some(hold) = held_at(&hold_dirs(&input)) {
+                return Ok(Some(held_output(event, &client, &input, &hold)));
+            }
+            let said = match event {
+                Event::SessionStart => Ok(session_start(&input, args)),
+                Event::PostTool => Ok(post_tool(&input, args)),
+                Event::Stop => stop(&input, args),
+            };
+            match deep_diff_forge_patch::configuration_refusal_met()
+                .as_ref()
+                .and_then(Hold::met_on_the_way)
+            {
+                Some(hold) => Ok(Some(held_output(event, &client, &input, &hold))),
+                None => said,
+            }
         });
     match said {
         Ok(Some(out)) => emitln!("{out}"),
         Ok(None) => {}
         Err(why) => did_not_run(&why.text),
     }
+}
+
+/// Why the hooks hold (lane CFGHOOK of 0.11.2, register KI-429; Vesper's answers 1 to 3): a
+/// cause no stop can repair, which blocks every stop while it stands and is never UNJUDGED nor a
+/// pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// The effective Git configuration defines a hook (or its listing cannot be read for one),
+    /// found before any answer-producing repository command or judge ran.
+    Configuration,
+    /// The same, met during the event's reading: a hook may already have run, and what the
+    /// event read before it was met may be recorded (never as a pass).
+    ConfigurationOnTheWay,
+    /// The Git version is not admitted for hook-free repository reads.
+    Version(deep_diff_forge_core::git_admission::Refusal),
+}
+
+/// Vesper's words for a stop held by a hook in the configuration (answer 2, item 3), verbatim.
+const HOLD_CONFIGURATION: &str = "HOLD (this stop is blocked): the effective Git configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.";
+
+/// Vesper's words for the second response of a verified halt (answer 3, item 2), verbatim.
+const HALTED: &str = "DDF halted this agent turn because the repository cannot be judged safely: the previously reported Git configuration/version hold still stands. No pass was recorded. An operator must resolve the hold before a later turn can be judged.";
+
+impl Hold {
+    /// The hold a refusal met on the way stands for.
+    pub(crate) fn met_on_the_way(error: &GitAcquireError) -> Option<Self> {
+        match error {
+            GitAcquireError::ConfigurationHook { .. }
+            | GitAcquireError::ConfigurationUnreadable => Some(Self::ConfigurationOnTheWay),
+            GitAcquireError::GitNotAdmitted(refusal) => Some(Self::Version(refusal.clone())),
+            _ => None,
+        }
+    }
+
+    /// The hold a refusal found by [`held_at`] stands for.
+    fn found_first(error: &GitAcquireError) -> Option<Self> {
+        match error {
+            GitAcquireError::ConfigurationHook { .. }
+            | GitAcquireError::ConfigurationUnreadable => Some(Self::Configuration),
+            GitAcquireError::GitNotAdmitted(refusal) => Some(Self::Version(refusal.clone())),
+            _ => None,
+        }
+    }
+
+    /// What a held stop says (Vesper's answer 2, item 3: her words for the configuration and for
+    /// a newer minor; for 2.54, the same shape in the lane's words; for another refused line and
+    /// for a hook met on the way, the lane's words, for a reader's wording).
+    pub(crate) fn stop_words(&self) -> String {
+        use deep_diff_forge_core::git_admission::Refusal;
+        match self {
+            Self::Configuration => HOLD_CONFIGURATION.to_owned(),
+            Self::ConfigurationOnTheWay => "HOLD (this stop is blocked): the effective Git configuration defined a hook during this stop's reading, so a hook may already have run and nothing this stop read is judged. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.".to_owned(),
+            Self::Version(Refusal::Newer { major, minor, .. }) => format!(
+                "HOLD (this stop is blocked): Git {major}.{minor} is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git {major}.{minor}, or use an audited Git version."
+            ),
+            Self::Version(Refusal::Gap { shown }) => format!(
+                "HOLD (this stop is blocked): Git {shown} implements configuration hooks without an event-wide disable mechanism this DDF release admits. No repository-dependent Git command or judge ran. Use an audited Git version."
+            ),
+            Self::Version(refusal) => format!(
+                "HOLD (this stop is blocked): {refusal}. No repository-dependent Git command or judge ran."
+            ),
+        }
+    }
+}
+
+/// The clients whose halt response DDF has verified at a real client (Vesper's answer 3, item 2;
+/// ruling 1 of lane CFGHOOK, row 6). With `false`, every stop under a hold is blocked; a client is
+/// switched to `true` only by a commit that cites its real-client receipt. The installer supports
+/// one client, `claude` ([`run`] refuses every other).
+const HALT_VERIFIED: &[(&str, bool)] = &[("claude", false)];
+
+/// THE stop's decision under a [`Hold`] (ruling 0 of lane CFGHOOK, row 6; ruling 1): on a client
+/// whose halt is not verified, a block, at every stop while the cause stands; on a verified one,
+/// a block at the first stop and, at a stop that follows a block (`stop_hook_active`), the halt
+/// (`"continue": false` with Vesper's second-response words), never an allow or a pass beside it.
+/// Nothing is written: the caller returns before the session's state is read.
+pub(crate) fn held_stop(client: &str, stop_hook_active: bool, hold: &Hold) -> String {
+    held_stop_by(HALT_VERIFIED, client, stop_hook_active, hold)
+}
+
+/// [`held_stop`] by the table `verified_halts` (a test gives one with a client switched on).
+fn held_stop_by(
+    verified_halts: &[(&str, bool)],
+    client: &str,
+    stop_hook_active: bool,
+    hold: &Hold,
+) -> String {
+    let verified = verified_halts
+        .iter()
+        .any(|(named, verified)| *named == client && *verified);
+    if verified && stop_hook_active {
+        return json!({"continue": false, "stopReason": HALTED}).to_string();
+    }
+    let reason = hold.stop_words();
+    hook::stop_output(&StopDecision::Block { reason })
+        .unwrap_or_else(|| json!({"decision": "block", "reason": HOLD_CONFIGURATION}).to_string())
+}
+
+/// What a hook says under a [`Hold`]: the stop's decision ([`held_stop`]); at a session's start
+/// and after a tool, a message (the lane's words, for a reader's wording), with nothing recorded.
+fn held_output(event: Event, client: &str, input: &Input, hold: &Hold) -> String {
+    match event {
+        Event::Stop => held_stop(client, input.stop_hook_active, hold),
+        Event::SessionStart | Event::PostTool => {
+            let cause = hold
+                .stop_words()
+                .trim_start_matches("HOLD (this stop is blocked): ")
+                .to_owned();
+            json!({"systemMessage": format!(
+                "deep-diff-forge: HOLD. {cause} This hook recorded nothing, and no stop of this session passes while the cause stands."
+            )})
+            .to_string()
+        }
+    }
+}
+
+/// The directories a hook of `input` reads: the client's project directory and the directory
+/// it works in.
+fn hold_dirs(input: &Input) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = client_project_dir().into_iter().collect();
+    let cwd = PathBuf::from(&input.cwd);
+    if cwd.is_absolute() && !dirs.contains(&cwd) {
+        dirs.push(cwd);
+    }
+    dirs
+}
+
+/// How long [`held_at`] may take for all of its directories.
+const HOLD_LOOK_LIMIT: Duration = Duration::from_secs(20);
+
+/// The [`Hold`] that stands for `dirs`, before anything of a hook is read or written: the Git
+/// version's admission, then for each directory in a repository the effective configuration's
+/// listing (`deep_diff_forge_patch::configuration_listed`), as every Git of the hook will run it.
+/// A directory in no repository, or one Git fails on otherwise, holds nothing here: the hook's
+/// own reading says it.
+pub(crate) fn held_at(dirs: &[PathBuf]) -> Option<Hold> {
+    let options = Deadline::after(HOLD_LOOK_LIMIT).git();
+    for dir in dirs.iter().filter(|dir| dir.is_dir()) {
+        match repository_dirs(dir, &options) {
+            Ok(found) => {
+                if let Err(error) = deep_diff_forge_patch::configuration_listed(&found, &options)
+                    && let Some(hold) = Hold::found_first(&error)
+                {
+                    return Some(hold);
+                }
+            }
+            Err(error) => {
+                if let Some(hold) = Hold::found_first(&error) {
+                    return Some(hold);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Where a hook works: a working tree's top level, and the hooks' own directory under the
@@ -20841,6 +21010,55 @@ mod tests {
                 ("3".to_owned(), "fail.new"),
                 ("1".to_owned(), "chain.judge_exit"),
             ]
+        );
+    }
+
+    /// Ruling 1 of lane CFGHOOK, row 6 (Vesper's answer 3, item 2): with no client's halt
+    /// verified, every stop under a hold is blocked, the first and every one that follows a
+    /// block; with a client switched on, the first blocks and one that follows a block halts with
+    /// her words, with no decision beside it; the next turn's first stop blocks again.
+    #[test]
+    fn a_held_stop_blocks_every_stop_unless_the_clients_halt_is_verified() {
+        use deep_diff_forge_core::git_admission::Refusal;
+        let holds = [
+            Hold::Configuration,
+            Hold::ConfigurationOnTheWay,
+            Hold::Version(Refusal::Newer {
+                shown: "2.57.0".to_owned(),
+                major: 2,
+                minor: 57,
+            }),
+        ];
+        assert_eq!(HALT_VERIFIED, &[("claude", false)], "a client switched on");
+        for hold in &holds {
+            for active in [false, true] {
+                let said: Value = serde_json::from_str(&held_stop("claude", active, hold)).unwrap();
+                assert_eq!(said["decision"], "block", "{hold:?} {active}: {said}");
+                assert_eq!(said["reason"], hold.stop_words().as_str());
+                assert!(said.get("continue").is_none(), "{said}");
+            }
+            let on = [("claude", true)];
+            let first: Value =
+                serde_json::from_str(&held_stop_by(&on, "claude", false, hold)).unwrap();
+            assert_eq!(first["decision"], "block", "{first}");
+            let second: Value =
+                serde_json::from_str(&held_stop_by(&on, "claude", true, hold)).unwrap();
+            assert_eq!(
+                second,
+                json!({"continue": false, "stopReason": HALTED}),
+                "{hold:?}"
+            );
+            let next_turn: Value =
+                serde_json::from_str(&held_stop_by(&on, "claude", false, hold)).unwrap();
+            assert_eq!(next_turn["decision"], "block");
+        }
+        assert_eq!(
+            Hold::Configuration.stop_words(),
+            "HOLD (this stop is blocked): the effective Git configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration."
+        );
+        assert_eq!(
+            holds[2].stop_words(),
+            "HOLD (this stop is blocked): Git 2.57 is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git 2.57, or use an audited Git version."
         );
     }
 }

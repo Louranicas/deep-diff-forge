@@ -599,7 +599,9 @@ impl Runner<'_> {
         let left = time_left(self.deadline);
         match require_within(&self.options.git_program, &self.options.env, left) {
             Ok(_) => Ok(()),
-            Err(NotAdmitted::Refused(refusal)) => Err(GitAcquireError::GitNotAdmitted(refusal)),
+            Err(NotAdmitted::Refused(refusal)) => {
+                Err(met(GitAcquireError::GitNotAdmitted(refusal)))
+            }
             Err(NotAdmitted::Launch {
                 timed_out: true, ..
             }) => Err(GitAcquireError::TimedOut {
@@ -632,8 +634,8 @@ impl Runner<'_> {
             .stdout;
         match hook_scan(&listing) {
             HookScan::Clear => Ok(listing),
-            HookScan::Hook => Err(GitAcquireError::ConfigurationHook { after }),
-            HookScan::Unreadable => Err(GitAcquireError::ConfigurationUnreadable),
+            HookScan::Hook => Err(met(GitAcquireError::ConfigurationHook { after })),
+            HookScan::Unreadable => Err(met(GitAcquireError::ConfigurationUnreadable)),
         }
     }
 
@@ -2926,6 +2928,33 @@ pub fn acquire_within(
     allowed: &dyn Fn(&Path) -> bool,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
     checked_at(dirs, selection, options, Some(allowed), None)
+}
+
+/// The first refusal of this process that says a hook may run or the Git is not admitted
+/// ([`GitAcquireError::ConfigurationHook`], [`GitAcquireError::ConfigurationUnreadable`],
+/// [`GitAcquireError::GitNotAdmitted`]), wherever a launcher of this crate met it (lane CFGHOOK of
+/// 0.11.2): the hooks read it after an event, so a refusal that a caller turned into other words
+/// still holds the stop.
+static MET: std::sync::Mutex<Option<GitAcquireError>> = std::sync::Mutex::new(None);
+
+/// Keep `error` as [`MET`]'s, when none is kept yet; `error` as it was.
+fn met(error: GitAcquireError) -> GitAcquireError {
+    let mut kept = MET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if kept.is_none() {
+        *kept = Some(error.clone());
+    }
+    error
+}
+
+/// The first refusal of this process that says a hook may run or the Git is not admitted, if one
+/// was met (kept in `MET`).
+#[must_use]
+pub fn configuration_refusal_met() -> Option<GitAcquireError> {
+    MET.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// The configuration of a checked repository ([`repository_dirs`], [`look_inside`]), listed once

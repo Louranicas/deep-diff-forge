@@ -13057,12 +13057,21 @@ fn look_record_fault(record: &str) -> Option<String> {
         .map(|(place, _)| format!("the look at the project's tree ran in another place: {place}"))
 }
 
+/// The hold's own look, before a stop reads anything (lane CFGHOOK of 0.11.2: `held_at`): the
+/// Git version from `/`, the stop's own tree's directories and its configuration listing, then
+/// the project's tree's directories (the same repository: listed once).
+const HOLD_LOOK: &str = "other other\nlinked other\nlinked look-config\nproject other\n";
+
 /// The checks of test 2 on [`look_recorder`]'s record of one stop, which is then emptied for
-/// the next stop.
+/// the next stop: the record begins with the hold's look ([`HOLD_LOOK`]), and the rest is read
+/// by [`look_record_fault`].
 fn look_began_in_the_project(record: &Path) {
-    let text = std::fs::read_to_string(record).unwrap_or_default();
+    let whole = std::fs::read_to_string(record).unwrap_or_default();
     std::fs::write(record, "").unwrap();
-    if let Some(fault) = look_record_fault(&text) {
+    let text = whole.strip_prefix(HOLD_LOOK).unwrap_or_else(|| {
+        panic!("the record does not begin with the hold's look; the record:\n{whole}")
+    });
+    if let Some(fault) = look_record_fault(text) {
         panic!("{fault}; the record:\n{text}");
     }
 }
@@ -18514,11 +18523,16 @@ fn an_advice_hook_writes_no_state_through_a_link_put_at_the_state_directory() {
     )
     .unwrap();
     let (armed, waiting) = (scratch.join("armed"), scratch.join("waiting"));
+    // (it waits at the hook's first Git call after the hold's look, which reads no state: the
+    // Git version, the directories and the configuration listing, three calls; lane CFGHOOK of
+    // 0.11.2, `held_at`)
+    let count = scratch.join("calls");
     let first = git_with(
         &scratch,
         "git-waits",
         &format!(
-            "if [ -e '{armed}' ] && [ ! -e '{waiting}' ]; then : > '{waiting}'; while [ -e '{armed}' ]; do sleep 0.05; done; fi",
+            "n=$(cat '{count}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{count}'; if [ $n -eq 4 ] && [ -e '{armed}' ] && [ ! -e '{waiting}' ]; then : > '{waiting}'; while [ -e '{armed}' ]; do sleep 0.05; done; fi",
+            count = count.display(),
             armed = armed.display(),
             waiting = waiting.display()
         ),

@@ -59,7 +59,19 @@ pub(crate) fn run(args: &[String]) {
     if session.is_some() && base.is_some() {
         refuse("--session and --base exclude each other: a session names its own base");
     }
+    // A Git hold (lane CFGHOOK of 0.11.2): the check judges nothing and exits 3, before anything
+    // is read, and where a launcher met one on the way.
+    let here = std::env::current_dir().unwrap_or_default();
+    if let Some(hold) = crate::hook_run::held_at(&[here]) {
+        held(&hold);
+    }
     let document = check(session.as_deref(), base.as_deref(), args);
+    if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
+        .as_ref()
+        .and_then(crate::hook_run::Hold::met_on_the_way)
+    {
+        held(&hold);
+    }
     // --require-pass: decided before the document is written, so a closed or full stdout keeps it.
     // Exit 0 needs a unit, every unit a pass, and none of the differences the check tracks between
     // itself and a stop of the session (each a line of `stop.differences`). It is no promise of
@@ -94,6 +106,14 @@ pub(crate) fn run(args: &[String]) {
         emitln!("{}", text(&document));
     }
     crate::refusal::finish();
+}
+
+/// The check under a Git hold: the hold's words on stderr, nothing judged, exit 3.
+fn held(hold: &crate::hook_run::Hold) -> ! {
+    let words = hold.stop_words();
+    let cause = words.trim_start_matches("HOLD (this stop is blocked): ");
+    eprintln!("error: the check judged nothing: HOLD: {cause}");
+    std::process::exit(exit::IO);
 }
 
 fn refuse(why: &str) -> ! {

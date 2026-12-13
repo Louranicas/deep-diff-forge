@@ -40,8 +40,8 @@ pub use git_acquire::{
     ConfigurationListed, GitAcquireOptions, GitAcquisition, GitSelection, INDEX_KEPT_MOST,
     INDEX_RECORD_MOST, Indirection, LOOK_DEPTH, LOOK_ENTRIES, NESTED_DIRS, RepositoryDirs, SeamAt,
     acquire as acquire_git, acquire_checked, acquire_within, acquire_within_listed,
-    configuration_listed, diff_files, git_version, look_at_submodules, look_inside,
-    repository_dirs,
+    configuration_listed, configuration_refusal_met, diff_files, git_version, look_at_submodules,
+    look_inside, repository_dirs,
 };
 pub use git_raw::{
     CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNREADABLE, GitAcquireError,
