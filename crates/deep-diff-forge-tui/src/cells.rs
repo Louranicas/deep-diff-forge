@@ -103,6 +103,9 @@ pub(crate) struct DrawnChunks<'a> {
     pending: Option<&'a str>,
     given: usize,
     done: bool,
+    /// The rows so far ended inside a code-point token (lane TUI-W fix round, row 8): the next
+    /// row opens it again, so a token wrapped over three or more rows keeps its style on each.
+    inside: bool,
 }
 
 impl<'a> DrawnChunks<'a> {
@@ -113,6 +116,7 @@ impl<'a> DrawnChunks<'a> {
             pending: None,
             given: 0,
             done: false,
+            inside: false,
         }
     }
 }
@@ -132,19 +136,24 @@ impl Iterator for DrawnChunks<'_> {
         if self.done {
             return None;
         }
+        // A row that begins inside a token opens it again: the mark paints no cell.
         let mut row = String::new();
+        if self.inside {
+            row.push(TOKEN_OPEN);
+        }
+        let mut filled = false;
         let mut used = 0;
         loop {
             let Some(grapheme) = self.pending.take().or_else(|| self.graphemes.next()) else {
                 self.done = true;
                 // The last row, or the one empty row of an empty text.
-                return (!row.is_empty() || self.given == 0).then(|| {
+                return (filled || self.given == 0).then(|| {
                     self.given += 1;
                     row
                 });
             };
             let cells = grapheme_cells(grapheme);
-            if used + cells > self.width && !row.is_empty() {
+            if used + cells > self.width && filled {
                 self.pending = Some(grapheme);
                 self.given += 1;
                 return Some(row);
@@ -155,6 +164,12 @@ impl Iterator for DrawnChunks<'_> {
             } else {
                 row.push_str(grapheme);
                 used += cells;
+            }
+            filled = true;
+            match grapheme.chars().next() {
+                Some(TOKEN_OPEN) => self.inside = true,
+                Some(TOKEN_CLOSE) => self.inside = false,
+                _ => {}
             }
         }
     }
@@ -957,6 +972,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Lane TUI-W fix round, row 8 (the Claude reviewer's L1): a token wrapped over three or more
+    /// rows keeps its style on every row. (1) For a line of two lone U+0301 and `abc` wrapped at 1
+    /// to 12 cells, every character of every row's spans is in the token style exactly where it is
+    /// part of a token. (2) His frame: side by side, wrap on, 60 columns, a nine-digit gutter
+    /// (a hunk at line 100,000,000): the middle row `{0301` is drawn reversed.
+    #[test]
+    fn a_token_wrapped_over_three_rows_keeps_its_style() {
+        let palette = crate::theme::ThemeKind::Dark.palette();
+        let base = ratatui::style::Style::default();
+        let raw = "\u{301}\u{301}abc";
+        let text = row_text(raw);
+        // Each shown character and whether it is part of a token.
+        let mut expected = Vec::new();
+        let mut inside = false;
+        for c in text.chars() {
+            match c {
+                TOKEN_OPEN => inside = true,
+                TOKEN_CLOSE => inside = false,
+                c => expected.push((c, inside)),
+            }
+        }
+        for width in 1..=12 {
+            let mut got = Vec::new();
+            for row in DrawnChunks::new(&text, width) {
+                for span in crate::paint::row_spans(
+                    deep_diff_forge_syntax::Language::Unsupported,
+                    &row,
+                    false,
+                    &palette,
+                    base,
+                ) {
+                    let token = span.style == crate::paint::token_style(&palette);
+                    got.extend(span.content.chars().map(|c| (c, token)));
+                }
+            }
+            assert_eq!(got, expected, "at {width}");
+        }
+        let patch = "--- a/x.txt\n+++ b/x.txt\n@@ -100000000,3 +100000000,3 @@\n ctx\n-\u{301}\u{301}abc\n+\u{600}abc\n ctx2\n";
+        let mut app = ReviewApp::from_review(&parse(patch).unwrap());
+        app.handle(AppEvent::ToggleLayout);
+        app.handle(AppEvent::ToggleWrap);
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
+        terminal.draw(|out| crate::ui::render(out, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut middle = 0;
+        for y in 0..30 {
+            let row: Vec<&ratatui::buffer::Cell> = (0..60).map(|x| &buf[(x, y)]).collect();
+            let text: String = row.iter().map(|c| c.symbol()).collect();
+            if let Some(at) = text.find("{0301") {
+                let start = text[..at].chars().count();
+                assert!(
+                    row[start..start + 5]
+                        .iter()
+                        .all(|c| c.modifier.contains(Modifier::REVERSED)),
+                    "row {y}: {text}"
+                );
+                middle += 1;
+            }
+        }
+        assert!(middle >= 1, "no row holds the token's middle");
     }
 
     /// The token marks never reach a cell and count no width.
