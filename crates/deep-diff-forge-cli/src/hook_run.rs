@@ -20873,39 +20873,54 @@ mod tests {
     /// and made again before it is opened again. Each time the lock is taken, in the directory as
     /// it is now.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the times of one lock attempt, read by the test's own clock"
+    )]
     fn a_lock_file_that_is_not_there_for_a_moment_is_looked_for_again() {
         use lock::Phase;
+        use std::time::Instant;
         let scratch = deep_diff_forge_testkit::Scratch::new("hook-lock-again");
         let dir = scratch.join("hooks");
         let lock_file = state_file(&dir, "s").with_extension("lock");
         let wait = Duration::from_secs(2);
-        for (phase, what) in [
-            (Phase::Directory, "the directory's open"),
-            (Phase::LockFile, "the lock file's open"),
-            (Phase::Reopen, "the open again after the name check"),
+        for (phase, what, refused) in [
+            (
+                Phase::Directory,
+                "the directory's open",
+                "the state directory ",
+            ),
+            (
+                Phase::LockFile,
+                "the lock file's open",
+                "the session's lock file ",
+            ),
+            (
+                Phase::Reopen,
+                "the open again after the name check",
+                "the session's lock file ",
+            ),
         ] {
-            // An attempt whose wait was already spent when the moment was made tests no look
-            // again: what is not there then ends the wait as it should (lane TESTS-2 of 0.11.3,
-            // KI-406: red once beside other builds; the time is the test's own deadline, made
-            // before the wait's, so it is never less than what the wait had spent). Such an
-            // attempt is made again, three at most; three such attempts are red, with their times.
+            // Start timing at the first Directory callback, after the lock wait starts. Retry only the expected missing-path refusal when at least the full wait has elapsed since that callback before removal begins. Three such refusals fail the test.
             let mut spent_before = Vec::new();
             loop {
                 let (once, taken_away) = (std::cell::Cell::new(true), std::cell::Cell::new(false));
-                let made_at = std::cell::Cell::new(None);
-                let clock = Deadline::after(Duration::from_secs(60));
-                let began = || Duration::from_secs(60).saturating_sub(clock.left());
+                let (first, lower) = (std::cell::Cell::new(None), std::cell::Cell::new(None));
+                let called = Instant::now();
                 let turn = lock::lock_in(
                     &Ok(dir.clone()),
                     "s",
                     wait,
                     |at| {
+                        if at == Phase::Directory && first.get().is_none() {
+                            first.set(Some(Instant::now()));
+                        }
                         if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true)
                         {
                             std::fs::remove_file(&lock_file).unwrap();
                         }
                         if at == phase && once.replace(false) {
-                            made_at.set(Some(began()));
+                            lower.set(first.get().map(|first: Instant| first.elapsed()));
                             std::fs::remove_dir(&dir).unwrap();
                             if phase != Phase::Directory {
                                 std::fs::create_dir(&dir).unwrap();
@@ -20914,25 +20929,27 @@ mod tests {
                     },
                     lock::exclusive,
                 );
-                let took = began();
+                let took = called.elapsed();
                 assert!(!once.get(), "{what}: the moment was never reached");
-                let made_at = made_at.get().unwrap();
+                let lower: Duration = lower.get().unwrap();
                 if matches!(turn, Turn::Mine(_)) && lock_file.is_file() {
                     // (the times, for a run with `--nocapture`)
                     eprintln!(
-                        "{what}: taken; the moment was made {made_at:?} into the {wait:?} wait, which ended after {took:?}"
+                        "{what}: lock taken and file present. Removal began {lower:?} after the first directory callback. The call took {took:?}."
                     );
                     break;
                 }
+                let missing = matches!(&turn, Turn::Unlockable(why)
+                    if why.starts_with(refused) && why.contains("(os error 2)"));
                 assert!(
-                    made_at >= wait,
-                    "{what}: a lock file or directory that was not there for a moment was not looked for again (the moment was made {made_at:?} into the {wait:?} wait; the wait ended after {took:?}): {}",
+                    missing && lower >= wait,
+                    "{what}: expected the lock and its file after removal. Removal began {lower:?} after the first directory callback (wait {wait:?}, call {took:?}). Got {}",
                     turn_words(&turn)
                 );
-                spent_before.push(made_at);
+                spent_before.push(lower);
                 assert!(
                     spent_before.len() < 3,
-                    "{what}: in each of three attempts the {wait:?} wait was spent before the moment was made ({spent_before:?}): the look again was not tested"
+                    "{what}: in all three attempts at least {wait:?} elapsed from the first directory callback to the start of removal ({spent_before:?}). No timely retry was demonstrated."
                 );
             }
         }
