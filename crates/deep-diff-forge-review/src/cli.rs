@@ -127,7 +127,10 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
         require(
             inherited.is_empty(),
             format!(
-                "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them"
+                "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them [KI-410 measurement (CI-only, lane TESTS-2): the controller that re-started this one: {}; this one lists {:?} in /dev/fd; each left open: {}]",
+                std::env::var("DDF_KI410_PARENT").unwrap_or_else(|_| "(not said)".to_owned()),
+                listed_raw(),
+                ki410_described(&inherited)
             ),
         )?;
         return Ok(None);
@@ -153,6 +156,15 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
         .collect::<Result<Vec<_>>>()?;
     env.push(c_string(
         format!("{RESTARTED_BY}={}", nix::unistd::getpid()).into_bytes(),
+    )?);
+    // (KI-410 measurement, CI-only: what this controller listed, kept and closes, and what each is)
+    env.push(c_string(
+        format!(
+            "DDF_KI410_PARENT=listed {:?}, kept and closed {inherited:?}: {}",
+            listed_raw(),
+            ki410_described(&inherited)
+        )
+        .into_bytes(),
     )?);
     let mut actions = PosixSpawnFileActions::init().map_err(spawn_failure)?;
     for descriptor in &inherited {
@@ -193,6 +205,56 @@ fn inherited_descriptors() -> Result<Vec<std::os::fd::RawFd>> {
                     .is_ok()
         })
         .collect())
+}
+/// KI-410 measurement (CI-only, lane TESTS-2): every number `/dev/fd` lists, unfiltered.
+fn listed_raw() -> Vec<String> {
+    std::fs::read_dir("/dev/fd").map_or_else(
+        |error| vec![format!("(cannot list: {error})")],
+        |entries| {
+            entries
+                .filter_map(|entry| {
+                    entry
+                        .ok()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                })
+                .collect()
+        },
+    )
+}
+/// KI-410 measurement (CI-only, lane TESTS-2): what each descriptor is: the mode of what
+/// `/dev/fd/N` names (stat, which reads the open file there), and its path by `F_GETPATH` on an
+/// open of it (macOS) or the link (elsewhere).
+fn ki410_described(descriptors: &[std::os::fd::RawFd]) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    descriptors
+        .iter()
+        .map(|fd| {
+            let path = format!("/dev/fd/{fd}");
+            let mode = std::fs::metadata(&path).map_or_else(
+                |error| format!("stat: {error}"),
+                |meta| format!("mode {:o}", meta.mode()),
+            );
+            #[cfg(target_vendor = "apple")]
+            let named = std::fs::File::open(&path).map_or_else(
+                |error| format!("open: {error}"),
+                |file| {
+                    let mut named = std::path::PathBuf::new();
+                    nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETPATH(&mut named))
+                        .map_or_else(
+                            |error| format!("F_GETPATH: {error}"),
+                            |_| format!("path {}", named.display()),
+                        )
+                },
+            );
+            #[cfg(not(target_vendor = "apple"))]
+            let named = std::fs::read_link(&path).map_or_else(
+                |error| format!("link: {error}"),
+                |to| format!("path {}", to.display()),
+            );
+            format!("{fd} ({mode}, {named})")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 fn spawn_failure(error: nix::errno::Errno) -> ReviewFailure {
     ReviewFailure(format!(

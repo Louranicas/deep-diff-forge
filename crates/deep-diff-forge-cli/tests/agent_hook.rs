@@ -19148,6 +19148,11 @@ fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, abo
         let (both, times) =
             two_first_stops_timed(scratch, root, script, "first", || home_is(&race_home));
         if times.at_once() && !times.held_to_its_cap() {
+            // (CI-only, lane TESTS-2: every conclusive attempt's times)
+            eprintln!(
+                "KI386-TIMES {above:?}: conclusive after {} inconclusive: {times:?}",
+                inconclusive.len()
+            );
             break (both, times);
         }
         eprintln!(

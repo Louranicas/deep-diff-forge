@@ -108,6 +108,43 @@ jobs:
       - name: test on macOS
         run: scripts/test_step.sh
 
+  # CI-only (lane TESTS-2 of 0.11.3, ruling 0, row 5 and F3): the three macOS members of the
+  # test repairs, 50 rounds each; KI-410's measurement is in the council's own refusal words.
+  ki-measure:
+    name: macOS KI measure (${{ matrix.member }})
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        member: [council-ki410, daemon-ki409, hook-ki386]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: 1.99.1
+      - name: 50 rounds
+        env:
+          MEMBER: ${{ matrix.member }}
+        run: |
+          case $MEMBER in
+            council-ki410) args=(--test council) ;;
+            daemon-ki409) args=(--test daemon) ;;
+            hook-ki386) args=(--test agent_hook -- --exact a_git_directory_above_the_state_directory_changes_nothing_of_the_lock --nocapture) ;;
+          esac
+          cargo test -p deep-diff-forge-cli --locked --no-run
+          red=0
+          for round in $(seq 50); do
+            start=$(date +%s)
+            out=$(cargo test -p deep-diff-forge-cli --locked "${args[@]}" 2>&1); rc=$?
+            [ "$rc" = 0 ] || red=$((red + 1))
+            echo "KI-MEASURE $MEMBER round $round rc=$rc secs=$(( $(date +%s) - start )) $(echo "$out" | grep '^test result' | tail -1)"
+            echo "$out" | grep -E '^test .* FAILED$|panicked at|stayed open|KI-410 measurement|inconclusive|KI386-TIMES|close was seen|close of a dropped end|two first stops' | sed "s/^/KI-MEASURE $MEMBER round $round: /" | cut -c1-4000
+          done
+          echo "KI-MEASURE $MEMBER: $red of 50 rounds red"
+
   # Linux arm64 binaries ship from release.yml (since 2026-10-31, built and run on
   # ubuntu-22.04-arm, the image the release builds on: on ubuntu-24.04-arm the binary needed
   # GLIBC_2.39, over the declared 2.34 floor, measured in PR #79), so the suite runs there on every event
