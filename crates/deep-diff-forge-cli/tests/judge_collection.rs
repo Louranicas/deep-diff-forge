@@ -27,6 +27,10 @@ const ISOLATE: [(&str, &str); 2] = [
 /// judge has (30 seconds), so the run's deadline has passed when the hook is continued.
 const STALL: &str = "31";
 
+/// How long the hook is held stopped from the moment it has reaped the judge (the reviewer's
+/// shape of register KI-424's M1: Vesper, answer 4, item 1): far past the 250 ms of collection.
+const REAP_STALL: &str = "2";
+
 /// The stand-in judge. Its directory holds `mode` and `code`; it writes a verdict document of
 /// forge-warden's form for the patch, sealed to its inputs (FAIL of the rule `no-secrets` with
 /// code 7, else a pass), into `doc`, then by `mode`:
@@ -37,12 +41,16 @@ const STALL: &str = "31";
 ///   session is its own) holds its output;
 /// - `stall`: has its parent, the hook, stopped by a helper outside its group for [`STALL`]
 ///   seconds, waits until the hook is stopped, leaves a `sleep` of its own group holding its
-///   output, and prints it: all while the hook cannot run.
+///   output, and prints it: all while the hook cannot run;
+/// - `reapstall`: leaves a process outside its group (`setsid`) holding its output for 0.15 s,
+///   and a helper outside its group that waits, busy, until the judge's `/proc` entry is gone
+///   (the hook has reaped it) and then stops the hook for [`REAP_STALL`] seconds (once a case);
+///   then prints it.
 ///
 /// A patch that is not a stop's change (the probe a session's start asks about) is passed whole.
-/// It logs `ASKED` (with its parent's name, the patch's digest, files and arguments), `STOPPED`,
-/// `ANSWERED` and `CONTINUED` with the system's uptime to `judge.log`, and the pid of each
-/// holder to `holders`.
+/// It logs `ASKED` (with its parent's name, the patch's digest, files and arguments), `STOPPED`
+/// (`STOPPED-AFTER-REAP` in `reapstall`), `ANSWERED` and `CONTINUED` with the system's uptime to
+/// `judge.log`, and the pid of each holder to `holders`.
 const JUDGE: &str = r#"#!/bin/sh
 if [ "$1" = check ] && [ "$2" = --help ]; then exit 0; fi
 here="$(dirname "$0")"
@@ -79,6 +87,14 @@ stall)
   i=0
   until grep -q '^State:[[:space:]]*T' "/proc/$hook/status"; do i=$((i + 1)); [ "$i" -gt 500 ] && break; sleep 0.02; done
   sleep 95 & echo "$!" >> "$here/holders" ;;
+reapstall)
+  [ -e "$here/reapstalled" ] && { cat "$here/doc"; exit "$code"; }
+  : > "$here/reapstalled"
+  setsid sleep 0.15 & h=$!; echo "$h" >> "$here/holders"
+  i=0
+  until [ "$(cut -d' ' -f6 "/proc/$h/stat" 2>/dev/null)" = "$h" ]; do i=$((i + 1)); [ "$i" -gt 500 ] && break; sleep 0.01; done
+  hook=$PPID; me=$$
+  setsid sh -c "while [ -e /proc/$me ]; do :; done; kill -STOP $hook; echo \"STOPPED-AFTER-REAP \$(cut -d' ' -f1 /proc/uptime)\" >> '$here/judge.log'; sleep @REAP_STALL@; echo \"CONTINUED \$(cut -d' ' -f1 /proc/uptime)\" >> '$here/judge.log'; kill -CONT $hook" </dev/null >/dev/null 2>&1 & ;;
 esac
 cat "$here/doc"
 echo "ANSWERED $(now) exit $code" >> "$here/judge.log"
@@ -144,7 +160,12 @@ impl Case {
             .stdin
             .take()
             .unwrap()
-            .write_all(JUDGE.replace("@STALL@", STALL).as_bytes())
+            .write_all(
+                JUDGE
+                    .replace("@STALL@", STALL)
+                    .replace("@REAP_STALL@", REAP_STALL)
+                    .as_bytes(),
+            )
             .unwrap();
         assert!(writer.wait().unwrap().success());
         Self {
@@ -194,6 +215,27 @@ impl Case {
         git(&self.root, &["commit", "--quiet", "-m", "key"]);
         let id = git(&self.root, &["rev-parse", "HEAD"]).trim().to_owned();
         (self.stop(), id)
+    }
+
+    /// `agent check`, in text or in JSON, in the repository: its exit code and standard output.
+    fn check(&self, json: bool) -> (i32, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .current_dir(&self.root)
+            .envs(ISOLATE)
+            .env("HOME", &self.home)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .args(["agent", "check", "--judge"])
+            .arg(&self.judge)
+            .args(json.then_some("--json"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
     }
 
     fn stop(&self) -> Value {
@@ -410,4 +452,193 @@ fn a_post_exit_drain_never_turns_partial_or_malformed_output_into_a_verdict() {
             && !said.contains("commit keeps its turn"),
         "{said}"
     );
+}
+
+/// The hook is stopped the moment it has reaped the judge, for [`REAP_STALL`] seconds, while a
+/// process outside the judge's group still holds its output (for 0.15 s, well inside the 250
+/// ms): the shape the Claude reviewer reproduced (register KI-424, his M1). Collection is charged
+/// only by the hook's own progress (Vesper, answer 4, item 1), so the stop does not use it up:
+/// exit 7's complete FAIL names its rule and keeps its `verdict_sha256`, and exit 0 keeps its
+/// complete pass. (At `1d5dd01a`, whose 250 ms were counted by the clock from the reap, both were
+/// lost in the reviewer's runs: FAIL with no rule, and UNJUDGED.)
+#[test]
+fn a_stop_of_the_hook_after_the_reap_does_not_use_up_the_collection() {
+    let scratch = Scratch::new("judge-collection-reapstall");
+    for code in ["7", "0"] {
+        let case = Case::new(&scratch, &format!("reapstall-{code}"), "reapstall", code);
+        assert_eq!(case.hook("session-start", "SessionStart").0, 0);
+        std::fs::write(case.root.join("key.rs"), "const KEY: &str = \"SECRET\";\n").unwrap();
+        git(&case.root, &["add", "--all"]);
+        git(&case.root, &["commit", "--quiet", "-m", "key"]);
+        let id = git(&case.root, &["rev-parse", "HEAD"]).trim().to_owned();
+        let (status, stdout) = case.hook("stop", "Stop");
+        let log = case.log();
+        case.holders_alive();
+        assert_eq!(status, 0, "{stdout}");
+        // the control: the hook was stopped after the judge answered, for the whole stall
+        let (answered, stopped, continued) = (
+            at(&log, "ANSWERED "),
+            at(&log, "STOPPED-AFTER-REAP "),
+            at(&log, "CONTINUED "),
+        );
+        assert!(
+            answered <= stopped && continued - stopped >= 1.9,
+            "the hook was not stopped after the reap: {log}"
+        );
+        let doc = std::fs::read(case.dir.join("doc")).unwrap();
+        let record = case.record(&id);
+        if code == "7" {
+            let decision: Value = serde_json::from_str(&stdout).unwrap();
+            let reason = words(&decision);
+            assert!(
+                decision["decision"] == "block"
+                    && reason.contains(&format!("Commit {}: FAIL", &id[..12]))
+                    && reason.contains("no-secrets"),
+                "a stop of the hook after the reap lost the FAIL's rule: {decision}\n{log}"
+            );
+            assert_eq!(record["outcome"], "fail", "{record}");
+        } else {
+            assert!(
+                !stdout.contains("UNJUDGED") && !stdout.contains("block"),
+                "a stop of the hook after the reap lost the pass: {stdout}\n{log}"
+            );
+            assert_eq!(record["outcome"], "pass", "{record}");
+        }
+        assert_eq!(
+            record["seals"]["verdict_sha256"],
+            deep_diff_forge_core::sha256_hex(&doc),
+            "a stop of the hook after the reap lost the verdict's digest: {record}\n{log}"
+        );
+    }
+}
+
+/// Exit 7 with no verdict document proves a failure, not which rule (Astra's A-M1 as Vesper
+/// amended it, answer 3, item 1): the whole stop, for a commit and a working tree's change, for
+/// output not collected and for a document collected whole that is not one. Each says its cause
+/// in deep-diff-forge's own sentence, asks a person to run the check again, and never says that
+/// no rule failed or that its diagnostic is the judge's own words. (On `1d5dd01a`: "No rule of
+/// the change failed: … is not repaired by editing the change", and the diagnostic under "The
+/// judge also names this, which is not a rule (its own words …)".)
+#[test]
+fn exit_7_without_a_verdict_document_is_said_whole_at_a_stop() {
+    let scratch = Scratch::new("judge-collection-envelope");
+    let ask = "The judge exited 7. DDF could not record a verdict document, so it cannot say which rules failed. Tell a person and run the check again.\n";
+    let collect = "DDF could not collect the judge's output.";
+    let read = "DDF could not read a verdict document from the judge's output.";
+    let malformed = "exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: the judge exited 7 (fail) but that is not a verdict: it printed no verdict document that can be read";
+    // The whole reason: the opening with the stop's range (its words are 0.11.2's, the session's
+    // base commit in them), then everything after the range, word for word.
+    let whole = |reason: &str, base: &str, after: &str, what: &str| {
+        let opening = format!(
+            "deep-diff-forge: the judge fails this change (changes measured from commit {}, where this session began",
+            &base[..7]
+        );
+        let (range, rest) = reason
+            .split_once("). The judge exited 7.")
+            .unwrap_or_else(|| panic!("{what}: no request to run the check again: {reason}"));
+        assert!(range.starts_with(&opening), "{what}: {reason}");
+        assert_eq!(
+            format!("The judge exited 7.{rest}"),
+            format!("{ask}{after}"),
+            "{what}: exit 7 with no verdict document was said otherwise"
+        );
+        assert!(
+            !reason.contains("No rule of the change failed")
+                && !reason.contains("The judge also names")
+                && !reason.contains("no-secrets"),
+            "{what}: {reason}"
+        );
+    };
+    for (mode, intro, cause) in [
+        ("escape", collect, None),
+        ("partial", read, Some(malformed)),
+    ] {
+        // a commit
+        let case = Case::new(&scratch, &format!("{mode}-commit"), mode, "7");
+        let base = git(&case.root, &["rev-parse", "HEAD"]).trim().to_owned();
+        let (decision, id) = case.commit_and_stop();
+        case.holders_alive();
+        assert_eq!(decision["decision"], "block", "{mode}: {decision}");
+        let detail = cause.unwrap_or(
+            "judge exited; output was not fully collected in 250 ms after exit was observed; exit 7 holds stop; no verdict document; failed rules unknown",
+        );
+        whole(
+            words(&decision),
+            &base,
+            &format!("Commit {}: FAIL\n{intro}\n- {detail}\n", &id[..12]),
+            &format!("{mode}, a commit"),
+        );
+        // a working tree's change
+        let case = Case::new(&scratch, &format!("{mode}-tree"), mode, "7");
+        let base = git(&case.root, &["rev-parse", "HEAD"]).trim().to_owned();
+        assert_eq!(case.hook("session-start", "SessionStart").0, 0);
+        std::fs::write(case.root.join("key.rs"), "const KEY: &str = \"SECRET\";\n").unwrap();
+        let decision = case.stop();
+        case.holders_alive();
+        assert_eq!(decision["decision"], "block", "{mode}: {decision}");
+        let detail = cause.unwrap_or(
+            "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed; exit 7 holds this stop, but no verdict document was recorded and which rules failed is not known",
+        );
+        whole(
+            words(&decision),
+            &base,
+            // (one unit, which the message does not name)
+            &format!("{intro}\n- {detail}\n"),
+            &format!("{mode}, a working tree"),
+        );
+    }
+}
+
+/// `agent check` says why exit 7 has no verdict document beside FAIL, in its `reason`, and
+/// counts no note of the judge's (Astra's A-M2; Vesper, answer 3, item 2): in text and in JSON,
+/// FAIL, no rule, the cause, no `note` code. (On `1d5dd01a`: `reason` null, `judge_notes` 1,
+/// `judge_note_codes` `["note"]`, and in text "the judge also named 1 thing(s) that are not rules
+/// (note)".) The control: a whole FAIL names its rule and has no reason.
+#[test]
+fn agent_check_says_why_exit_7_has_no_verdict_document() {
+    let scratch = Scratch::new("judge-collection-check");
+    let collection = "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed; exit 7 is the judge's fail, but no verdict document was recorded and which rules failed is not known";
+    let malformed = "exit 7 is the judge's fail, but its output could not be read as a verdict document, so no verdict document was recorded and which rules failed is not known: the judge exited 7 (fail) but that is not a verdict: it printed no verdict document that can be read";
+    for (mode, reason) in [
+        ("escape", Some(collection)),
+        ("partial", Some(malformed)),
+        ("whole", None),
+    ] {
+        let case = Case::new(&scratch, &format!("check-{mode}"), mode, "7");
+        std::fs::write(case.root.join("key.rs"), "const KEY: &str = \"SECRET\";\n").unwrap();
+        let (status, text) = case.check(false);
+        case.holders_alive();
+        let (json_status, json) = case.check(true);
+        case.holders_alive();
+        let doc: Value = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+        let unit = &doc["units"][0];
+        assert_eq!((status, json_status), (0, 0), "{mode}: {text}\n{json}");
+        assert_eq!(unit["outcome"], "fail", "{mode}: {unit}");
+        assert_eq!(unit["reason"], json!(reason), "{mode}: {unit}");
+        match reason {
+            Some(reason) => {
+                assert_eq!(
+                    (
+                        unit["rules"].clone(),
+                        unit["judge_notes"].clone(),
+                        unit["judge_note_codes"].clone()
+                    ),
+                    (json!([]), json!(0), json!([])),
+                    "{mode}: {unit}"
+                );
+                assert!(
+                    text.contains(&format!("The uncommitted change: FAIL: {reason}\n"))
+                        && !text.contains("the judge also named")
+                        && !text.contains("the judge named no rule"),
+                    "{mode}: {text}"
+                );
+            }
+            None => assert!(
+                unit["rules"][0]["id"] == "no-secrets"
+                    && text.contains("The uncommitted change: FAIL\n")
+                    && text.contains("fails no-secrets"),
+                "{mode}: {text}\n{unit}"
+            ),
+        }
+    }
 }

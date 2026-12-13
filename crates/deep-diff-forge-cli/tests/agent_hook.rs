@@ -12637,7 +12637,7 @@ fn the_tests_readers_take_whole_counts_and_paths_cut_in_the_middle() {
     );
     let linked = "/var/q\\\"-x…/linked";
     let timing = format!(
-        "deep-diff-forge: UNJUDGED.\nUncommitted changes in \"{linked}\": UNJUDGED\n  not judged: the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded (this run had 20.0 seconds in all, including its output-collection reserve, of the 26.0 seconds that were left of the stop's judging: the rest is kept for what is judged after it).\nUncommitted changes in \"/var/q\\\"-x…/repo\": FAIL\n"
+        "deep-diff-forge: UNJUDGED.\nUncommitted changes in \"{linked}\": UNJUDGED\n  not judged: the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded (this run had 20.0 seconds in all, including its output-collection reserve, of the 26.0 seconds left for judging, the remainder was reserved for later work).\nUncommitted changes in \"/var/q\\\"-x…/repo\": FAIL\n"
     );
     // a backslash in a directory's name, and a path that ends in one: since lane ESC the hook
     // writes `\` as `\\`, so `…\\"` is a backslash and then the closing quote
@@ -13398,11 +13398,12 @@ fn the_look_recorder_survives_any_byte_of_a_directory_s_name() {
 
 /// What a stop says a run of the judge that it stopped had ([`own_run_had`]).
 enum RunHad {
-    /// `had` of the `left` seconds that were left of the stop's judging.
+    /// `had` of the `left` seconds left for judging.
     Of { had: f64, left: f64 },
     /// The most one run of the judge has (30 seconds).
     Most,
-    /// All that was left, `had` seconds: what is kept back would have left it under three.
+    /// All that was left, `had` seconds: what is kept back would have left it under three, or
+    /// earlier work used the rest.
     All { had: f64 },
 }
 
@@ -13423,11 +13424,6 @@ fn own_run_had(said: &str, last: &str) -> RunHad {
         .chain(lines.take_while(|line| line.starts_with(' ')))
         .collect::<Vec<_>>()
         .join(" ");
-    // (under three seconds left: "the stop had 2.1 seconds left for this run of the judge")
-    if let Some((_, rest)) = line.split_once("(the stop had ") {
-        let had = rest.split_once(' ').unwrap().0.parse().unwrap();
-        return RunHad::All { had };
-    }
     let (_, rest) = line
         .split_once("(this run had ")
         .unwrap_or_else(|| panic!("the run on {unit} was not stopped: {said}"));
@@ -13443,7 +13439,10 @@ fn own_run_had(said: &str, last: &str) -> RunHad {
         RunHad::Of { had, left }
     } else if rest.starts_with(": the most one run of the judge has") {
         RunHad::Most
-    } else if rest.starts_with(": all that was left") {
+    } else if rest.starts_with(": all the time left for judging")
+        // (under three seconds left: Astra's A-M3)
+        || rest.starts_with(", after earlier work used the rest")
+    {
         RunHad::All { had }
     } else {
         panic!("what the run on {unit} had is not said in a known form: {said}")

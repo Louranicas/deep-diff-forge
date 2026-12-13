@@ -4751,6 +4751,8 @@ fn halted(judged: Judged, halt: &Halt, unit: Asked, share: Option<(Duration, Dur
 /// What a run that had `time` said it had, when `left` was left of the stop's judging as it began:
 /// the run's whole share ([`IN_ALL`]), and why it was no more. Either the stop had little left,
 /// or the run had its part of what was left and the rest is kept for what is judged after it.
+/// The words do not call what judged a stop: `agent check` has them too (Astra's A-M3, her three
+/// continuations; the cap's words stay).
 fn share_words(time: Duration, left: Duration) -> String {
     let had = hook::seconds(f64::from(time.min(JUDGE_TIME).as_secs_f32()));
     if time >= JUDGE_TIME {
@@ -4760,18 +4762,16 @@ fn share_words(time: Duration, left: Duration) -> String {
         format!("this run had {had} seconds {IN_ALL}: the most one run of the judge has")
     } else if time < left {
         format!(
-            "this run had {had} seconds {IN_ALL}, of the {} seconds that were left of the stop's judging: the rest is kept for what is judged after it",
+            "this run had {had} seconds {IN_ALL}, of the {} seconds left for judging, the remainder was reserved for later work",
             hook::seconds(f64::from(left.as_secs_f32()))
         )
     } else if time < COMMIT_FLOOR {
-        format!(
-            "the stop had {had} seconds left for this run of the judge, {IN_ALL}: what came before took its time"
-        )
+        format!("this run had {had} seconds {IN_ALL}, after earlier work used the rest")
     } else {
         // (a run that had all that was left, three seconds or more, was written with no time:
         // "with the time it had" was not true of it, eleventh independent review of the hooks,
         // HR11-L-6)
-        format!("this run had {had} seconds {IN_ALL}: all that was left of the stop's judging")
+        format!("this run had {had} seconds {IN_ALL}: all the time left for judging")
     }
 }
 
@@ -5121,8 +5121,14 @@ impl<'a> Bench<'a> {
                 break;
             };
             ran = true;
-            let ((code, verdict, said, digest, halt), refused) =
-                self.run_bound(&patch_file, ranker, bound, time, (after, part));
+            // (the time shown of a run is the time of the run whose answer is shown: a run made
+            // again without bound mode has its own; Astra's A-M3, Vesper's answer 3, item 3)
+            let Made {
+                run: (code, verdict, said, digest, halt),
+                refused,
+                time,
+                left,
+            } = self.run_bound(&patch_file, ranker, bound, (time, left), (after, part));
             *self.sealed.borrow_mut() = Some(crate::ledger::Seals {
                 policy: self.policy_sha256.clone(),
                 patch: patch_sha256.clone(),
@@ -5147,10 +5153,9 @@ impl<'a> Bench<'a> {
                     (false, After::Asks(_)) => Asked::Commit,
                     (false, After::Trees(_)) => Asked::Tree,
                 };
-                if unit == Asked::Commit {
-                    self.brief.set(halt.brief(time));
-                }
-                last = halted(last, halt, unit, Some((time, left)));
+                let (judged, brief) = shown_halt(last, halt, unit, (time, left));
+                last = judged;
+                self.brief.set(brief);
             }
             // Exit 4: the policy does not admit this ranker. Another may be admitted.
             if code != Some(4) {
@@ -5201,10 +5206,18 @@ fn with_unread(judged: Judged, patch: &[u8]) -> Judged {
             said,
             unread,
         },
-        Judged::Fail { rules, said, .. } => Judged::Fail {
+        // (a fail with no verdict document keeps saying so beside the files: KI-424)
+        Judged::Fail {
             rules,
             said,
-            unread,
+            unread: before,
+        } => Judged::Fail {
+            rules,
+            said,
+            unread: hook::NotRead {
+                no_document: before.no_document,
+                ..unread
+            },
         },
         other => other,
     }
@@ -5230,6 +5243,7 @@ fn unread_in(patch: &[u8]) -> hook::NotRead {
                 files: unread.len(),
                 unknown: None,
                 judge_passed: false,
+                no_document: None,
             }
         }
         Err(error) => hook::NotRead {
@@ -5239,6 +5253,7 @@ fn unread_in(patch: &[u8]) -> hook::NotRead {
                 "the change could not be read again by the command line's reading ({error})"
             )),
             judge_passed: false,
+            no_document: None,
         },
     }
 }
@@ -5253,7 +5268,8 @@ impl Bench<'_> {
         })
     }
 
-    /// One run of the judge on a commit, in bound mode where `bound` names it. When forge-warden
+    /// One run of the judge on a commit, in bound mode where `bound` names it, with `share` (the
+    /// time it has, and what was left of the stop's judging as it began). When forge-warden
     /// refuses bound mode for it (exit 3: a repository it does not admit; exit 4: the patch is
     /// not the diff it made, or the ranker is not admitted), the commit is run again without
     /// `--repo`, as before, in the time that is left; the words that say so come back with it
@@ -5266,38 +5282,93 @@ impl Bench<'_> {
         patch_file: &Path,
         ranker: &Path,
         bound: Option<&Bound>,
-        time: Duration,
+        share: (Duration, Duration),
         (after, part): (After, Part),
-    ) -> (Run, Option<String>) {
-        let first = run_judge(
-            &self.program,
-            &self.policy_file,
-            patch_file,
-            ranker,
-            bound,
-            time,
-        );
-        if bound.is_none() || !matches!(first.0, Some(3 | 4)) {
-            return (first, None);
-        }
-        let Some(time) = run_part(self.deadline.left(), after, part) else {
-            return (first, None);
-        };
-        let words = format!(
-            "the judge refused bound mode for this commit (exit {}: {}), so it was judged without --repo, as before",
-            first.0.unwrap_or_default(),
-            first.2.as_deref().unwrap_or("it said nothing")
-        );
-        let again = run_judge(
-            &self.program,
-            &self.policy_file,
-            patch_file,
-            ranker,
-            None,
-            time,
-        );
-        (again, Some(words))
+    ) -> Made {
+        made_with_fallback(
+            bound.is_some(),
+            share,
+            || {
+                let left = self.deadline.left();
+                run_part(left, after, part).map(|time| (time, left))
+            },
+            |bound_mode, time| {
+                run_judge(
+                    &self.program,
+                    &self.policy_file,
+                    patch_file,
+                    ranker,
+                    bound.filter(|_| bound_mode),
+                    time,
+                )
+            },
+        )
     }
+}
+
+/// A run of the judge as it was made: its answer, the words of a bound mode the judge refused
+/// before it ([`Bench::run_bound`]), and the time it had with what was left of the stop's judging
+/// as it began. The three are of one run, so what is shown of its bound is the bound it ran
+/// under (Astra's A-M3; Vesper, answer 3, item 3: a run made again without bound mode never
+/// shows the first run's allocation).
+#[derive(Debug)]
+struct Made {
+    run: Run,
+    refused: Option<String>,
+    time: Duration,
+    left: Duration,
+}
+
+/// [`Bench::run_bound`]'s rule, with the run and the clock as parameters: `run(bound_mode, time)`
+/// runs the judge once; `again` is the share of a run made again without bound mode, taken when
+/// the first in bound mode is refused (exit 3 or 4), none when no time is left for it.
+fn made_with_fallback(
+    bound: bool,
+    (time, left): (Duration, Duration),
+    again: impl FnOnce() -> Option<(Duration, Duration)>,
+    mut run: impl FnMut(bool, Duration) -> Run,
+) -> Made {
+    let first = run(bound, time);
+    let alone = |run: Run| Made {
+        run,
+        refused: None,
+        time,
+        left,
+    };
+    if !bound || !matches!(first.0, Some(3 | 4)) {
+        return alone(first);
+    }
+    let Some((again_time, again_left)) = again() else {
+        return alone(first);
+    };
+    let words = format!(
+        "the judge refused bound mode for this commit (exit {}: {}), so it was judged without --repo, as before",
+        first.0.unwrap_or_default(),
+        first.2.as_deref().unwrap_or("it said nothing")
+    );
+    Made {
+        run: run(false, again_time),
+        refused: Some(words),
+        time: again_time,
+        left: again_left,
+    }
+}
+
+/// What is shown of a run of the judge on `unit` that `halt` stopped, which had `share` (its
+/// time, and what was left as it began: [`Made`]): the unit's answer in full words ([`halted`]),
+/// and the compact words of a commit's line ([`Halt::brief`]); both from the one share.
+fn shown_halt(
+    judged: Judged,
+    halt: &Halt,
+    unit: Asked,
+    (time, left): (Duration, Duration),
+) -> (Judged, Option<hook::Brief>) {
+    let brief = if unit == Asked::Commit {
+        halt.brief(time)
+    } else {
+        None
+    };
+    (halted(judged, halt, unit, Some((time, left))), brief)
 }
 
 /// The answer of a run on a commit: in bound mode it is about the pair only when its claims
@@ -8788,6 +8859,7 @@ fn kept_unread(class: ReasonClass) -> hook::NotRead {
         files: 0,
         unknown: None,
         judge_passed: class == ReasonClass::HoldUnread,
+        no_document: None,
     }
 }
 
@@ -15638,7 +15710,7 @@ mod tests {
         let (timed, halt) = answer(&program("runs", "#!/bin/sh\nexec sleep 30\n"));
         assert_eq!(halt, Halt::Time);
         let runtime = format!(
-            "{JUDGE_TIMED_OUT} (this run had 1.0 seconds {IN_ALL}, of the 9.0 seconds that were left of the stop's judging: the rest is kept for what is judged after it)"
+            "{JUDGE_TIMED_OUT} (this run had 1.0 seconds {IN_ALL}, of the 9.0 seconds left for judging, the remainder was reserved for later work)"
         );
         assert_eq!(
             timed,
@@ -15690,13 +15762,18 @@ mod tests {
         let held_words = format!(
             "{opening}; exit 7 holds this stop, but no verdict document was recorded and which rules failed is not known"
         );
+        // (deep-diff-forge's cause, never a note of the judge's: Astra's A-M1)
+        let no_document = |words: String| Judged::Fail {
+            rules: Vec::new(),
+            said: Vec::new(),
+            unread: hook::NotRead {
+                no_document: Some(hook::NoDocument::Collection(words)),
+                ..hook::NotRead::default()
+            },
+        };
         assert_eq!(
             failed,
-            Judged::Fail {
-                rules: Vec::new(),
-                said: vec!["judge exited; output was not fully collected in 250 ms after exit was observed; exit 7 holds stop; no verdict document; failed rules unknown".to_owned()],
-                unread: hook::NotRead::default(),
-            }
+            no_document("judge exited; output was not fully collected in 250 ms after exit was observed; exit 7 holds stop; no verdict document; failed rules unknown".to_owned())
         );
         // the compact words of the line of commits, chosen from the cause: the run's share in
         // all and its reserve for a run still running; none for exit 7, which holds
@@ -15758,21 +15835,13 @@ mod tests {
         }
         assert_eq!(
             halted(stopped("; after"), &collection(Some(7)), Asked::Tree, None),
-            Judged::Fail {
-                rules: Vec::new(),
-                said: vec![format!("{held_words}; after")],
-                unread: hook::NotRead::default(),
-            }
+            no_document(format!("{held_words}; after"))
         );
         assert_eq!(
             halted(stopped(""), &collection(Some(7)), Asked::Check, None),
-            Judged::Fail {
-                rules: Vec::new(),
-                said: vec![format!(
-                    "{opening}; exit 7 is the judge's fail, but no verdict document was recorded and which rules failed is not known"
-                )],
-                unread: hook::NotRead::default(),
-            }
+            no_document(format!(
+                "{opening}; exit 7 is the judge's fail, but no verdict document was recorded and which rules failed is not known"
+            ))
         );
         // the gate's probe has no share: the runtime opening alone
         assert_eq!(
@@ -15781,6 +15850,90 @@ mod tests {
                 reason: JUDGE_TIMED_OUT.to_owned(),
                 class: ReasonClass::TimeJudgeStopped,
             }
+        );
+    }
+
+    /// A run made again without bound mode, after the judge refused it (exit 3 or 4), shows its
+    /// own allocation, never the first run's: the run whose answer is shown, the time it had and
+    /// what was left as it began are one ([`Made`]), and both the compact words of a commit's line
+    /// and the full words come from them (Astra's A-M3; Vesper, answer 3, item 3). Before, a
+    /// fallback that ran out of time was said to have had the first run's share.
+    #[test]
+    fn a_run_made_again_without_bound_mode_shows_its_own_allocation() {
+        let (first, again) = (
+            (Duration::from_secs(12), Duration::from_secs(20)),
+            (Duration::from_secs(7), Duration::from_secs(16)),
+        );
+        let mut asked = Vec::new();
+        let made = made_with_fallback(
+            true,
+            first,
+            || Some(again),
+            |bound_mode, time| {
+                asked.push((bound_mode, time));
+                if bound_mode {
+                    (Some(3), None, Some("not admitted".to_owned()), None, None)
+                } else {
+                    (None, None, None, None, Some(Halt::Time))
+                }
+            },
+        );
+        // the control: two runs, the first in bound mode with its share, the second without
+        assert_eq!(asked, [(true, first.0), (false, again.0)]);
+        assert_eq!(
+            (made.time, made.left),
+            again,
+            "the run made again kept the first share"
+        );
+        assert_eq!(
+            made.refused.as_deref(),
+            Some(
+                "the judge refused bound mode for this commit (exit 3: not admitted), so it was judged without --repo, as before"
+            )
+        );
+        let halt = made.run.4.clone().expect("the run made again was stopped");
+        let judged = bound_answer(
+            Judged::Unjudged {
+                reason: JUDGE_STOPPED.to_owned(),
+                class: ReasonClass::TimeJudgeStopped,
+            },
+            None,
+            None,
+            made.refused.clone(),
+        );
+        let (full, brief) = shown_halt(judged, &halt, Asked::Commit, (made.time, made.left));
+        let Judged::Unjudged { reason, .. } = full else {
+            panic!("a run stopped by time was not UNJUDGED: {full:?}")
+        };
+        assert!(
+            reason.contains(&format!(
+                "(this run had 7.0 seconds {IN_ALL}, of the 16.0 seconds left for judging, the remainder was reserved for later work)"
+            )) && !reason.contains("12.0")
+                && !reason.contains("20.0"),
+            "the full words did not show the run made again's own share: {reason}"
+        );
+        let compact = brief
+            .expect("a commit stopped by time has compact words")
+            .words();
+        assert_eq!(
+            compact,
+            "judge exceeded its child-running time; it was stopped; no verdict (run: 7.0 s total; 0.25 s reserved for output)",
+            "the compact words did not show the run made again's own share"
+        );
+        // a run that is not refused keeps its own share, and is made once
+        let mut runs = 0;
+        let alone = made_with_fallback(
+            true,
+            first,
+            || panic!("a run that was not refused was made again"),
+            |_, _| {
+                runs += 1;
+                (Some(7), None, None, None, None)
+            },
+        );
+        assert_eq!(
+            (runs, alone.time, alone.left, alone.refused),
+            (1, first.0, first.1, None)
         );
     }
 
