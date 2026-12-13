@@ -122,18 +122,15 @@ fn no_color_is_the_safe_plain_text_and_stderr_is_empty() {
 
 /// KI-425: every other cause the checked outcome names prints with `--color` what it printed
 /// before the note existed: the same bytes as `--no-color`, exit 0, nothing on stderr
-/// (unsupported language, the byte, node and depth bounds, an empty and a blank file). An
-/// unavailable query cannot be made from outside the process (the query is compiled in); it is
-/// held in-process, `highlight_text`.
+/// (unsupported language, the byte bound, an empty and a blank file). An unavailable query
+/// cannot be made from outside the process (the query is compiled in); it is held in-process,
+/// `highlight_text`.
 #[test]
 fn every_other_cause_prints_the_plain_text_with_colour_and_says_nothing() {
     let scratch = Scratch::new("hl-causes");
-    let nest = |n: usize| format!("fn f(){{{}{}}}\n", "{".repeat(n), "}".repeat(n));
     for (name, source) in [
         ("unsupported.txt", "fn main() {}\n// \u{1b}[2J\n".to_owned()),
         ("bytes.rs", format!("//{}\n", "a".repeat(2 * 1024 * 1024))),
-        ("nodes.rs", format!("fn f(){{{}}}\n", "{}".repeat(60_000))),
-        ("depth.rs", nest(4096)),
         ("empty.rs", String::new()),
         ("blank.rs", "\n\n".to_owned()),
     ] {

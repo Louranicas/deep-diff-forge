@@ -143,7 +143,8 @@ pub enum HighlightOutcome {
     UnsupportedLanguage,
     /// The source is larger than the byte budget; it was not parsed.
     ByteBudgetExceeded,
-    /// The parse was cut by its wall-clock backstop.
+    /// The parser stopped at a progress check because the reported elapsed time exceeded the
+    /// parse budget.
     TimeBudgetExceeded,
     /// The tree has more nodes than the node budget; it was not queried.
     NodeBudgetExceeded,
@@ -172,25 +173,25 @@ impl HighlightOutcome {
 
 /// Compute non-overlapping, sorted highlight spans for `source` in `language`.
 ///
-/// Returns an empty vector for an unsupported language or unparsable input
-/// (highlighting is best-effort and never an error). [`highlight_checked`] says why.
+/// Returns an empty vector when highlighting is unavailable or the query yields no spans. A tree
+/// with syntax errors can still yield spans. See [`highlight_checked`] to distinguish the outcomes.
 #[must_use]
 pub fn highlight(language: Language, source: &str) -> Vec<HighlightSpan> {
     highlight_checked(language, source).into_spans()
 }
 
-/// [`highlight`] with the reason when there are no spans to give.
+/// Return highlight spans, which may be empty, or the reason highlighting was unavailable.
 #[must_use]
 pub fn highlight_checked(language: Language, source: &str) -> HighlightOutcome {
     checked(language, source, crate::parse_bounded)
 }
 
-/// [`highlight_checked`] with the parse's clock supplied by the caller: `elapsed` gives the time
-/// since the parse began and is read only at tree-sitter's progress checks (about every 100
-/// parser operations; a source too small to reach one is never cut). The deadline is the same
-/// wall-clock backstop. A test uses it to cut a parse without waiting on the real clock.
+/// Test-only clock seam for deterministic cooperative parse cancellation. It is crate-private
+/// because a caller-controlled clock can disable the parser's wall-time backstop; byte, node and
+/// depth limits remain independent, but the latter two are checked only after parsing returns.
+#[cfg(test)]
 #[must_use]
-pub fn highlight_checked_with_clock(
+pub(crate) fn highlight_checked_with_clock(
     language: Language,
     source: &str,
     elapsed: &mut dyn FnMut() -> std::time::Duration,
@@ -735,12 +736,22 @@ mod tests {
                 HighlightOutcome::Highlighted(Vec::new()),
             ),
         ] {
-            let outcome = highlight_checked(language, &source);
+            let reads = std::cell::Cell::new(0);
+            let outcome = highlight_checked_with_clock(
+                language,
+                &source,
+                &mut fixed_clock(&reads, std::time::Duration::ZERO),
+            );
             assert_eq!(outcome, expected, "{} bytes", source.len());
             assert_ne!(outcome, HighlightOutcome::TimeBudgetExceeded);
         }
+        let reads = std::cell::Cell::new(0);
         assert!(matches!(
-            highlight_checked(Language::Rust, &at_budget),
+            highlight_checked_with_clock(
+                Language::Rust,
+                &at_budget,
+                &mut fixed_clock(&reads, std::time::Duration::ZERO),
+            ),
             HighlightOutcome::Highlighted(spans) if spans.len() == 1
         ));
         for (language, source, expected) in [
@@ -766,8 +777,13 @@ mod tests {
 
         let _reset = ResetQuery;
         RUST_QUERY.with(|cell| *cell.borrow_mut() = QueryState::Unavailable);
+        let reads = std::cell::Cell::new(0);
         assert_eq!(
-            highlight_checked(Language::Rust, &ordinary_source()),
+            highlight_checked_with_clock(
+                Language::Rust,
+                &ordinary_source(),
+                &mut fixed_clock(&reads, std::time::Duration::ZERO),
+            ),
             HighlightOutcome::QueryUnavailable
         );
         assert_eq!(highlight(Language::Rust, &ordinary_source()).len(), 0);

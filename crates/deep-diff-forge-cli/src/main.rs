@@ -1499,9 +1499,10 @@ fn highlight_cmd(opts: &[String]) {
         color,
         deep_diff_forge_syntax::highlight_checked,
     );
-    emit(&text);
-    if let Some(note) = note {
-        eprintln!("{note}");
+    if let Err(err) =
+        highlight_text::write(&text, note, &mut std::io::stdout(), &mut std::io::stderr())
+    {
+        refusal::stdout_failed(&err);
     }
 }
 
