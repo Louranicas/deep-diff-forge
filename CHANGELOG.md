@@ -27,6 +27,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   alike without this warning, so absence of the note is not proof that every terminal will
   distinguish the source. The released reading runs first and its note is never lost. Three
   undecided notes and one frame warning are new: see `docs/reference/commands.md`.
+- **The cockpit's look-alike note has new words.** It read `\ differs from its pair only in bytes
+  shown alike`, as the layout printers' note does; it now reads `\ different bytes look alike
+  under at least one width model for this view`, for every look-alike result, the released
+  reading's included, because a reading can find two rows alike that the renderer shows
+  different. The layout printers' note is unchanged.
 - **A character painted in no cell is shown as its code point** (register KI-299). A combining
   mark with no base before it, a Hangul vowel or final with no initial, and a `Prepend` code point
   joined to the next character's cell are shown as `\u{0301}` and the like, in the cockpit's

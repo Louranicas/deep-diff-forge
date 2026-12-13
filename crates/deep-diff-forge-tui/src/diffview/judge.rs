@@ -37,7 +37,7 @@ use super::{
 use crate::cells::{DrawnChunks, displayed_len, drawn_rows_at_most, row_text};
 use crate::theme::Palette;
 use deep_diff_forge_core::{PatchLine, display_safe};
-use deep_diff_forge_projection::{RENDERS_ALIKE, expand_tabs};
+use deep_diff_forge_projection::expand_tabs;
 use deep_diff_forge_syntax::Language;
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
@@ -49,6 +49,13 @@ use std::collections::HashMap;
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
+/// The cockpit's look-alike note, for every alike answer, the base reading's too (lane TUI-W fix
+/// round, row 4; Astra's report, A-H1, verbatim; Vesper: as written). The layout printers keep
+/// their own (`projection::RENDERS_ALIKE`): the CJK reading can find two rows alike that the
+/// renderer shows different, so the cockpit's note says what each reading found, not that the
+/// rows are shown alike.
+pub(crate) const COCKPIT_ALIKE: &str =
+    "\\ different bytes look alike under at least one width model for this view";
 /// Undecided: the drawn cells were not where the cockpit's builders put them (Vesper, answer 1,
 /// row 2, verbatim).
 pub(super) const UNDECIDED_GEOMETRY: &str = "\\ cockpit did not compare this pair: drawn-cell geometry was inconsistent; no look-alike judgement was made";
@@ -103,7 +110,7 @@ impl Verdict {
     /// The note row a verdict gives, if any.
     pub(crate) fn note(self) -> Option<&'static str> {
         match self {
-            Self::Alike => Some(RENDERS_ALIKE),
+            Self::Alike => Some(COCKPIT_ALIKE),
             Self::Undecided(Why::Geometry) => Some(UNDECIDED_GEOMETRY),
             Self::Undecided(Why::Width) => Some(UNDECIDED_WIDTH),
             Self::Undecided(Why::Budget) => Some(UNDECIDED_BUDGET),
@@ -1070,6 +1077,68 @@ mod tests {
         }
     }
 
+    /// Lane TUI-W fix round, row 4, Vesper's two controls on the new wording: (1) every pair the
+    /// base reading finds alike still gets the cockpit's note (every pair of texts over an
+    /// alphabet of blanks, tabs, marks, wide, U+FF9E and look-alike characters, three widths, both
+    /// layouts, wrap off and on); (2) a pair only an added model finds alike can show different
+    /// cells (Astra's dots: the CJK reading alike, the renderer's reading "differ", the base
+    /// "differ") and its note stays true: it says a width model finds the bytes alike.
+    #[test]
+    fn every_base_look_alike_still_warns_and_an_added_one_says_what_it_found() {
+        let units = [
+            "a", " ", "\t", "\u{b7}", "\u{301}", "界", "\u{FF9E}", "\u{a0}", "x",
+        ];
+        let mut texts = vec![String::new()];
+        for a in units {
+            for b in units {
+                texts.push(format!("{a}{b}"));
+                texts.push(format!("q{a}{b}"));
+            }
+        }
+        let mut alike = 0;
+        for width in [44_usize, 47, 60] {
+            for mode in [
+                inline(width, false),
+                inline(width, true),
+                side(width, false),
+                side(width, true),
+            ] {
+                let (painted, wrap) = mode.painted();
+                for old in &texts {
+                    for new in &texts {
+                        if old == new || !base_reading(old, new, painted, wrap).alike {
+                            continue;
+                        }
+                        alike += 1;
+                        Memo::clear();
+                        assert_eq!(
+                            judge(old, new, mode).note(),
+                            Some(COCKPIT_ALIKE),
+                            "{old:?} {new:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(alike > 100, "only {alike} base look-alikes");
+        let dots = "\u{b7}".repeat(36);
+        let (old, new) = (format!("{dots}X"), format!("{dots}Y"));
+        let mode = inline(100 - 25, false);
+        let (painted, wrap) = mode.painted();
+        assert!(!base_reading(&old, &new, painted, wrap).alike);
+        assert!(reads_alike(&old, &new, painted, wrap, cjk_width));
+        let (o, n) = (
+            line(PatchLineKind::Removed, &old),
+            line(PatchLineKind::Added, &new),
+        );
+        assert_eq!(
+            drawn_reading((&o, &n), Language::Unsupported, &palette(), mode),
+            Drawn::Differ
+        );
+        Memo::clear();
+        assert_eq!(judge(&old, &new, mode).note(), Some(COCKPIT_ALIKE));
+    }
+
     /// Vesper, answers 2 and 3: the quick proof answers only where the base, the CJK reading and
     /// the renderer's reading all say "differ" (every pair over a small alphabet, three widths,
     /// both layouts, wrap off and on).
@@ -1216,7 +1285,7 @@ mod tests {
             Memo::clear();
             for mode in [inline(40, false), side(80, false)] {
                 let verdict = judge(&old, &new, mode);
-                assert_eq!(verdict.note(), Some(RENDERS_ALIKE), "budgets {budgets:?}");
+                assert_eq!(verdict.note(), Some(COCKPIT_ALIKE), "budgets {budgets:?}");
             }
         }
         TEST_BUDGETS.with(|b| b.set(None));
@@ -1586,7 +1655,7 @@ mod tests {
             );
             assert!(!screen.contains("did not compare this pair"), "side {side}");
             assert!(
-                screen.contains("differs from its pair"),
+                screen.contains("different bytes look alike"),
                 "side {side}: a later base note is gone"
             );
         }
@@ -1649,7 +1718,7 @@ mod tests {
             for mode in modes() {
                 assert_eq!(
                     judge(old, new, mode).note(),
-                    Some(RENDERS_ALIKE),
+                    Some(COCKPIT_ALIKE),
                     "{old:?} / {new:?}"
                 );
             }
@@ -1669,7 +1738,7 @@ mod tests {
         assert!(!base_reading(&format!("{pre}A"), &format!("{pre}B"), painted, false).alike);
         assert_eq!(
             judge(&format!("{pre}A"), &format!("{pre}B"), mode).note(),
-            Some(RENDERS_ALIKE)
+            Some(COCKPIT_ALIKE)
         );
         // Controls: different glyphs differ.
         for mode in modes() {
@@ -1707,7 +1776,7 @@ mod tests {
             assert_eq!(mode.painted().0, painted);
             assert_eq!(
                 judge(old, new, mode).note(),
-                Some(RENDERS_ALIKE),
+                Some(COCKPIT_ALIKE),
                 "the CJK reading's note: {old}"
             );
         }

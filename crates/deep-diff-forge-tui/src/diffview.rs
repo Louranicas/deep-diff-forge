@@ -1429,6 +1429,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::judge::COCKPIT_ALIKE;
     use super::*;
     use crate::state::{AppEvent, ReviewApp};
     use crate::theme::ThemeKind;
@@ -2168,19 +2169,38 @@ mod tests {
             .unwrap();
             let mut app = ReviewApp::from_review(&files);
             // Wide enough that no note wraps (a wrapped note's later rows are not `\` rows).
-            let inline = render(&app, 160);
-            let printed = note_texts(&render_inline(&files));
+            let inline = render(&app, 200);
+            // The cockpit's look-alike note is its own text (lane TUI-W fix round, row 4); the
+            // printers' is theirs: each surface is read with its own.
+            let cockpit = |notes: Vec<String>| -> Vec<String> {
+                notes
+                    .into_iter()
+                    .map(|n| {
+                        if n == RENDERS_ALIKE {
+                            COCKPIT_ALIKE.to_string()
+                        } else {
+                            n
+                        }
+                    })
+                    .collect()
+            };
+            let printed = cockpit(note_texts(&render_inline(&files)));
             assert_eq!(note_texts(&inline), printed, "{name}, inline:\n{inline}");
             app.handle(AppEvent::ToggleLayout);
-            let side = render(&app, 160);
-            let printed_side = note_texts(&render_side_by_side(&files, 60));
+            let side = render(&app, 200);
+            let printed_side = cockpit(note_texts(&render_side_by_side(&files, 60)));
             assert_eq!(
                 note_texts(&side),
                 printed_side,
                 "{name}, side by side:\n{side}"
             );
             // Each case shows the notes it is about, so a layout that lost one cannot pass.
-            for note in expected {
+            for &note in expected {
+                let note = if note == RENDERS_ALIKE {
+                    COCKPIT_ALIKE
+                } else {
+                    note
+                };
                 assert!(
                     note_texts(&inline).iter().any(|n| n == note),
                     "{name}: {inline}"
@@ -2199,11 +2219,11 @@ mod tests {
         // so prints no note there; side by side it shows four spaces and notes it too).
         let files = parse("--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-\tx\n+    x\n").unwrap();
         let mut app = ReviewApp::from_review(&files);
-        assert_eq!(note_texts(&render(&app, 160)), [RENDERS_ALIKE]);
+        assert_eq!(note_texts(&render(&app, 200)), [COCKPIT_ALIKE]);
         app.handle(AppEvent::ToggleLayout);
         assert_eq!(
-            note_texts(&render(&app, 160)),
-            [RENDERS_ALIKE, RENDERS_ALIKE]
+            note_texts(&render(&app, 200)),
+            [COCKPIT_ALIKE, COCKPIT_ALIKE]
         );
         assert_eq!(
             note_texts(&render_side_by_side(&files, 60)),
@@ -2220,15 +2240,15 @@ mod tests {
         let patch = format!("--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-{long}a\n+{long}b\n");
         let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
         for side in [false, true] {
-            let notes = note_texts(&render(&app, 160));
+            let notes = note_texts(&render(&app, 200));
             assert_eq!(
                 notes,
-                [RENDERS_ALIKE].repeat(1 + usize::from(side)),
+                [COCKPIT_ALIKE].repeat(1 + usize::from(side)),
                 "side {side}"
             );
             app.handle(AppEvent::ToggleWrap);
             assert_eq!(
-                note_texts(&render(&app, 160)).len(),
+                note_texts(&render(&app, 200)).len(),
                 0,
                 "side {side}, wrapped"
             );
@@ -2533,7 +2553,7 @@ mod tests {
             // wrap in the narrow column).
             let notes = lines
                 .iter()
-                .filter(|l| text(l).contains("\\ differs from its pair"))
+                .filter(|l| text(l).contains("\\ different bytes"))
                 .count();
             (lines, notes)
         };
@@ -2632,13 +2652,15 @@ mod tests {
     fn the_look_alike_note_is_judged_by_each_surfaces_own_cells() {
         use deep_diff_forge_projection::{render_inline, render_side_by_side};
         // Notes started (a side-by-side note can wrap in the cockpit's narrow column).
+        // Each surface's own note (lane TUI-W fix round, row 4).
         let count = |out: &str| out.matches("\\ differs from its pair").count();
+        let count_cockpit = |out: &str| out.matches("\\ different bytes").count();
         let surfaces = |patch: &str| {
             let files = parse(patch).unwrap();
             let mut app = ReviewApp::from_review(&files);
-            let cockpit_inline = count(&render(&app, 100));
+            let cockpit_inline = count_cockpit(&render(&app, 100));
             app.handle(AppEvent::ToggleLayout);
-            let cockpit_side = count(&render(&app, 100));
+            let cockpit_side = count_cockpit(&render(&app, 100));
             (
                 count(&render_inline(&files)),
                 cockpit_inline,
@@ -2711,6 +2733,40 @@ mod tests {
             .join(" ")
     }
 
+    /// Lane TUI-W fix round, row 4 (Astra's report, A-H1, her two fixtures): a pair the CJK reading
+    /// finds alike while the renderer shows its differing letters gets the cockpit's own note,
+    /// which says that a width model finds the bytes alike, and both letters stay visible: 36
+    /// U+00B7 then X against Y, inline at 100 by 42; 16 U+00B7, side by side.
+    #[test]
+    fn astra_s_dots_get_the_cockpit_s_note_and_both_letters_show() {
+        let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (dots, side) in [(36, false), (16, true)] {
+            let dots = "\u{b7}".repeat(dots);
+            let patch = format!("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-{dots}X\n+{dots}Y\n");
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let pane = pane_rows(&app, 100, 42);
+            let what = format!("side {side}: {pane:#?}");
+            assert!(
+                pane.iter().any(|r| r.contains(&format!("{dots}X"))),
+                "{what}"
+            );
+            assert!(
+                pane.iter().any(|r| r.contains(&format!("{dots}Y"))),
+                "{what}"
+            );
+            if side {
+                assert!(side_text(&pane, false).contains(COCKPIT_ALIKE), "{what}");
+                assert!(side_text(&pane, true).contains(COCKPIT_ALIKE), "{what}");
+            } else {
+                assert!(normal(&pane.join(" ")).contains(COCKPIT_ALIKE), "{what}");
+            }
+            assert!(!pane.join(" ").contains("differs from its pair"), "{what}");
+        }
+    }
+
     /// Lane TUI closing, row 1 (A-H2, TUI-CL-M2): at the narrowest panes, with line numbers so
     /// wide that the gutter leaves no text cell, the look-alike judgement uses the cells really
     /// painted (none), and a per-line note gets a row readable inside the pane. Members, read
@@ -2750,7 +2806,7 @@ mod tests {
         let shows = |pane: &[String], marks: [&str; 2]| {
             let all = normal(&pane.join(" "));
             marks.iter().all(|m| pane.iter().any(|row| row.contains(m)))
-                || all.contains(RENDERS_ALIKE)
+                || all.contains(COCKPIT_ALIKE)
         };
         let inline_min = "--- a/x.txt\n+++ b/x.txt\n@@ -1000000000,3 +1000000000,3 @@\n before\n-u\n+v\n after\n";
         let base = "x".repeat(90);
@@ -2789,7 +2845,7 @@ mod tests {
                 let (left, right) = (side_text(&pane, false), side_text(&pane, true));
                 assert!(
                     right.contains('Y')
-                        || (left.contains(RENDERS_ALIKE) && right.contains(RENDERS_ALIKE)),
+                        || (left.contains(COCKPIT_ALIKE) && right.contains(COCKPIT_ALIKE)),
                     "side, {digits} digits at {cols}: {pane:#?}"
                 );
             }
@@ -2960,8 +3016,8 @@ mod tests {
                     (
                         painted_payload(&pane, '-', marker_at, lead, Some((0, col))),
                         painted_payload(&pane, '+', marker_at, lead, Some((col + 3, col))),
-                        side_text(&pane, false).contains(RENDERS_ALIKE)
-                            && side_text(&pane, true).contains(RENDERS_ALIKE),
+                        side_text(&pane, false).contains(COCKPIT_ALIKE)
+                            && side_text(&pane, true).contains(COCKPIT_ALIKE),
                     )
                 } else {
                     let num = gutter.max(5);
@@ -2969,7 +3025,7 @@ mod tests {
                     (
                         painted_payload(&pane, '-', marker_at, lead, None),
                         painted_payload(&pane, '+', marker_at, lead, None),
-                        normal(&pane.join(" ")).contains(RENDERS_ALIKE),
+                        normal(&pane.join(" ")).contains(COCKPIT_ALIKE),
                     )
                 };
                 if old_rows == new_rows {
@@ -3054,10 +3110,10 @@ mod tests {
             }
             let pane = pane_rows(&app, cols, 40);
             let readable = if side {
-                side_text(&pane, false).contains(RENDERS_ALIKE)
-                    && side_text(&pane, true).contains(RENDERS_ALIKE)
+                side_text(&pane, false).contains(COCKPIT_ALIKE)
+                    && side_text(&pane, true).contains(COCKPIT_ALIKE)
             } else {
-                normal(&pane.join(" ")).contains(RENDERS_ALIKE)
+                normal(&pane.join(" ")).contains(COCKPIT_ALIKE)
             };
             assert!(
                 readable,
@@ -3087,7 +3143,10 @@ mod tests {
                 let what = format!("side {side}, wrap {wrap}: {pane:#?}");
                 assert!(pane.iter().any(|r| r.contains("- \\u{0301}X")), "{what}");
                 assert!(pane.iter().any(|r| r.contains("+ \\u{0300}X")), "{what}");
-                assert!(!pane.iter().any(|r| r.contains("\\ differs")), "{what}");
+                assert!(
+                    !pane.iter().any(|r| r.contains("\\ different bytes")),
+                    "{what}"
+                );
             }
         }
     }
@@ -3214,7 +3273,10 @@ mod tests {
             );
             let first = pane.iter().take(15).cloned().collect::<Vec<_>>().join(" ");
             let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(first.contains("\\ differs"), "side {side}: {pane:#?}");
+            assert!(
+                first.contains("\\ different bytes"),
+                "side {side}: {pane:#?}"
+            );
         }
     }
 
