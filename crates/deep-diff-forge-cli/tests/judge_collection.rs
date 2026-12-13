@@ -599,7 +599,7 @@ fn exit_7_without_a_verdict_document_is_said_whole_at_a_stop() {
 fn agent_check_says_why_exit_7_has_no_verdict_document() {
     let scratch = Scratch::new("judge-collection-check");
     let collection = "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed; exit 7 is the judge's fail, but no verdict document was recorded and which rules failed is not known";
-    let malformed = "exit 7 is the judge's fail, but its output could not be read as a verdict document, so no verdict document was recorded and which rules failed is not known: the judge exited 7 (fail) but that is not a verdict: it printed no verdict document that can be read";
+    let malformed = "DDF could not accept a verdict for these inputs. Failed rules are unknown. Details: the judge exited 7 (fail) but that is not a verdict: it printed no verdict document that can be read";
     for (mode, reason) in [
         ("escape", Some(collection)),
         ("partial", Some(malformed)),

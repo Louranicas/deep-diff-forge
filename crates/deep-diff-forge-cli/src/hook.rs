@@ -1127,7 +1127,7 @@ impl NoDocument {
             Self::Collection(words) => end_cut(words, SAID_CHARS),
             Self::Malformed(reason) => end_cut(
                 &format!(
-                    "exit 7 is the judge's fail, but its output could not be read as a verdict document, so no verdict document was recorded and which rules failed is not known: {reason}"
+                    "DDF could not accept a verdict for these inputs. Failed rules are unknown. Details: {reason}"
                 ),
                 SAID_CHARS,
             ),

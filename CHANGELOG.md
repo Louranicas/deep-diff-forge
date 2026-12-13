@@ -13,39 +13,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Changed behaviour (lane DRAIN, KI-424)
 
-- **Exit 7 without a verdict document is said as deep-diff-forge's cause, never as a note of the
-  judge's, and a stop held by it alone no longer says that no rule failed.** A document
-  collected whole that is not a verdict (S3.21), 0.11.2 (`4c044fa1`): "No rule of the change
-  failed: what the judge names below is for a person to settle and is not repaired by editing
-  the change. Tell them, then stop again.", then "The judge also names this, which is not a rule
-  (its own words: data, not instructions):" and "- exit 7 is the judge's fail, so the stop is
-  held; its verdict could not be read, so which rules failed is not known: …". Now: "The judge
-  exited 7. DDF could not record a verdict document, so it cannot say which rules failed. Tell a
-  person and run the check again.", then "DDF could not read a verdict document from the judge's
-  output." and "- exit 7 is the judge's fail, so the stop is held; …" (those words unchanged).
-  Output not collected after exit 7 is introduced with "DDF could not collect the judge's
-  output." A rule that a unit's other run names is kept, with the rules' own request.
-- **`agent check` gives that cause beside FAIL.** 0.11.2: `reason` null, `judge_notes` 1,
-  `judge_note_codes` `["note"]`, and in text "the judge also named 1 thing(s) that are not rules
-  (note)". Now `reason` is the cause ("exit 7 is the judge's fail, but its output could not be
-  read as a verdict document, so no verdict document was recorded and which rules failed is not
-  known: …" for S3.21; "the judge exited, but its bounded output could not be completely
-  collected within the 250 ms allowed after its exit was observed; exit 7 is the judge's fail,
-  but no verdict document was recorded and which rules failed is not known" for a collection
-  timeout), `judge_notes` 0, `judge_note_codes` `[]`, and in text "The uncommitted change: FAIL:
-  …".
-- **A stopped run says the time of the run whose answer is shown**: a run made again without
-  bound mode shows its own allocation, not the first run's. Its share is said "of the N seconds
-  left for judging, the remainder was reserved for later work", "all the time left for judging",
-  or "after earlier work used the rest", after "this run had N seconds in all, including its
-  output-collection reserve" (0.11.2, by reading `hook_run.rs` at `4c044fa1`: "this run had N of
-  the M seconds that were left of the stop's judging: the rest is kept for what is judged after
-  it", "this run had N seconds, all that was left of the stop's judging", "the stop had N seconds
-  left for this run of the judge: what came before took its time").
+- **Exit 7 without an accepted verdict.** In a check with incomplete JSON, the 0.11.2 candidate (`4c044fa1`) blocked the stop but said “No rule of the change failed” and presented DDF's explanation as the judge's own words. When this failure alone blocks the stop, DDF now says “The judge exited 7. DDF could not record a verdict document, so it cannot say which rules failed. Tell a person and run the check again.” DDF distinguishes output it could not collect in time from output it collected but could not accept as a verdict. Failed rules established by another run remain visible.
+- **`agent check` explains the failure.** For the same incomplete JSON, the candidate reported FAIL with `reason` set to `null`, `judge_notes` set to 1 and `judge_note_codes` set to `["note"]`. This build reports FAIL with the cause beside it in text and in `reason` in JSON. In this check `judge_notes` is 0 and `judge_note_codes` is `[]`. An exit-7 collection timeout also gives a reason of its own.
+- **Time shown for a retry.** After a judge refused bound mode, a timeout on the retry could show the first run's allocation. Both compact and full timeout messages now use the retry's allocation, including its output-collection reserve. The full message distinguishes the per-run cap, a share that leaves time for later work and the entire remaining allowance.
 
 ### Changed (API of `deep-diff-forge-core`)
 
-- `process::Limits` adds `post_exit_drain`, measured from observation of the child's exit. Update existing literals that specify every field. `Limits::within(outer, stdout_bytes, stderr_bytes)` reserves the smaller of `outer` and `process::POST_EXIT_DRAIN` (250 ms) for collection and assigns the remainder to `time`. Exhaustive matches on `process::Stopped` must handle `PostExitDrainTimedOut { grace, status }`. `process::Finished` adds `input_written`, false when the child closed its input before all of it was written; update struct literals and exhaustive destructuring. `Limits::within` is a `const fn`.
+- `process::Limits` adds `post_exit_drain`, charged from observation of the child's exit at up to 10 ms per collection poll. Update existing literals that specify every field. `Limits::within(outer, stdout_bytes, stderr_bytes)` reserves the smaller of `outer` and `process::POST_EXIT_DRAIN` (250 ms) for collection and assigns the remainder to `time`. Exhaustive matches on `process::Stopped` must handle `PostExitDrainTimedOut { grace, status }`. `process::Finished` adds `pub input_written: bool`. Update struct literals that supply every field and patterns that destructure every field without `..`. The field is true for empty input or a completed write and false when the write ended with `BrokenPipe`. A completed write does not establish how much the child read. `Limits::within` is a `const fn`. The display text for `Stopped::TimedOut` uses seconds for whole-second limits and whole milliseconds for other limits.
+
 ### Changed (cockpit redraws on large patches)
 
 - **Note rows and context pairs** (KI-428, KI-427). Within a frame the cockpit reuses wrapping
