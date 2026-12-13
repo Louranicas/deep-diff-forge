@@ -244,6 +244,11 @@ Stated limits by row:
   repository's index, as a plain `git diff` does ("Repository reads are opt-in", below). A
   staged read can update the modification time of a shared split-index file (contents
   unchanged; measured on 0.11.1, the lane's base and this build).
+  With a sparse index, a `working_tree` review over RPC, MCP or the daemon socket can update
+  existing tree objects' modification times and write a new tree object into the repository's
+  object store. The new object was observed in the changed fixture with Git 2.56.1 on Linux at the
+  lane base and on the 0.11.2 candidate. This sparse-index effect was not measured on 0.11.1, on
+  macOS or with another Git version (KI-412).
 - **L2e** (row 2): a FIFO (or another file that blocks on open) at a `.gitattributes` or
   `.gitignore` inside the repository can hold a read until the 30-second Git limit when its
   input does not arrive, and the read then ends in the time-out error; nothing outside the roots
@@ -1107,8 +1112,17 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   compares resolved paths; a case-folding directory or a bind mount that names an inside
   directory another way was not measured. A process of the same user
   can still write it (threat table, row 8), and the scratch repository still borrows the
-  repository's object store through its alternates file. The repository's object store and
-  configuration are only read, and no command of DDF's stages content in its index. Stated: the
+  repository's object store through its alternates file. The repository's configuration is only
+  read, and no command of DDF's stages content in its index. When the hooks stage content in their
+  scratch repository, Git can update the modification time of existing objects in the project's
+  object store through the scratch repository's alternates file (L6a). With a sparse index, the
+  combined run of the session-start, post-tool and stop hooks also recorded a separate write by
+  `git ls-files` in the project repository. It updated existing tree objects' modification times in
+  all three sparse cases and wrote a new tree object under `.git/objects` in the case with a
+  modified tracked file, a staged new file and an untracked file. The same sparse object writes
+  were observed during server working-tree reviews (L2d). These sparse-index measurements used Git
+  2.56.1 on Linux at the lane base (`ce91a2b4`) and on the 0.11.2 candidate (`w112DEPS3-1`);
+  0.11.1, macOS and other Git versions were not measured (KI-412). Stated: the
   listing of intent-to-add entries (`git diff --name-only`, the index against the working
   tree), run by the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have Git refresh the timestamp cache in
   the repository's index when a tracked file's time changed and its content did not, as a
@@ -1791,6 +1805,14 @@ says when it closed:
   the lock). With a split index, staged reads and untracked listings can also update the shared
   index file's modification time, and a refresh then also writes `sharedindex.*` files
   (measured with Git 2.56.1; threat table, L2d).
+  With a sparse index, a `working_tree` read of `review_change` over RPC, MCP or the daemon socket
+  runs `git ls-files --stage`. In the measured cases, with and without untracked files requested,
+  that listing updated existing tree objects' modification times in all three sparse states and
+  wrote a new tree object under `.git/objects` in the state with a modified tracked file, a staged
+  new file and an untracked file. The CLI's `--git-working-tree` made no such stage listing or
+  object-store write in those cases. These measurements used Git 2.56.1 on Linux at the lane base
+  (`ce91a2b4`) and on the 0.11.2 candidate (`w112DEPS3-1`); 0.11.1, macOS and other Git versions
+  were not measured (L2d, KI-412).
   Stated: the server checks a repository once, before Git reads it: where it lies, and which
   filters its configuration defines. A process that can write under an allowed root while a
   call runs can change what Git then reads: a filter written into the repository's
