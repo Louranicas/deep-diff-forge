@@ -720,6 +720,19 @@ changes (register KI-362, its six items of 2026-12-06).
   says "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or
   just ci)". The `--json` form, which has no such words, is unchanged.
 
+### Dependencies (lane DEPS-4: serde 1.0.229 was yanked)
+
+- **`serde`, `serde_core` and `serde_derive` 1.0.229 to 1.0.230**: crates.io yanked the three
+  1.0.229 releases on 2026-12-08 at 22:55 UTC (the registry's record of each version), and
+  `cargo audit --deny warnings` and `cargo deny --locked check` refuse a yanked crate, so those
+  steps were red over both lock files. The review crate's exact pin moves to `=1.0.230`; both lock
+  files move by the three crates' version and checksum lines only, and the SBOM by their entries.
+  After it, both audits and both cargo-deny runs pass, and `cargo +1.88.0 check --workspace
+  --all-targets --locked` passes. The product's output is unchanged: a build of this change against
+  a build of the commit before it, on the comparison corpus's 7,715 patches in four forms
+  (`--json`, `--rank --json`, `--diagnostics --json`, `--diagnostics`), gave the same standard
+  output, standard error and exit status in all 30,860 runs (lane DEPS-4)
+
 ## [0.11.2] - 2026-12-08
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,
