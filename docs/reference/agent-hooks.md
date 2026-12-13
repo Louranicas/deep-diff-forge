@@ -1973,7 +1973,8 @@ recorded with the class their kept words say; a reason kept with no words this b
 
 `time.judge_stopped` is the code of every run of the judge that gave no exit code, except a
 judge that exited but whose output could not be completely collected after its exit was
-observed: that is `time.judge_output_collection` (since 0.11.3), held when the judge exited 7. The ledger
+observed: that unit is UNJUDGED with the code `time.judge_output_collection` (since 0.11.3),
+unless the judge exited 7, which holds it as a fail with no rule, recorded as a fail. The ledger
 does not preserve which no-exit-code cause occurred: timeout, output limit, spawn/I/O failure
 and signal share `time.judge_stopped`; only the contemporaneous stop message distinguishes them
 (since 0.11.3), and consumers must not infer a cause from the ledger. Each such commit is
