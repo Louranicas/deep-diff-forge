@@ -2339,8 +2339,8 @@ The advisory's payload of 400 and of 1,000 layers on the standard input of `rpc`
 ended with exit status 0; in the same run the lane's control program built with `raw_value` ended by SIGABRT on
 both sizes and the one without it parsed both.
 
-**serde 1.0.229 was yanked after the release tip was prepared; lane DEPS-4 (2026-12-13).** crates.io yanked
-`serde`, `serde_core` and `serde_derive` 1.0.229 on 2026-12-08 between 22:55:19 and 22:55:23 UTC (the registry
+**serde 1.0.229 was yanked after the release tip was prepared; lane DEPS-4 (2026-12-13).** `serde`,
+`serde_core` and `serde_derive` 1.0.229 were yanked on crates.io on 2026-12-08 between 22:55:19 and 22:55:23 UTC (the registry
 API's `audit_actions` for each version, read 2026-12-13 18:24 AEDT); 1.0.230 was published at 22:29 UTC the same
 day and is not yanked. In a scratch clone of `4c044fa1` on 2026-12-13, the workspace and fuzz audits each
 reported three denied warnings, all for the yanked crates. On both manifests cargo-deny reported "advisories
