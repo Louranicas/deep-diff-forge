@@ -212,6 +212,19 @@ impl FrameJudge {
         palette: &Palette,
         mode: Mode,
     ) -> Verdict {
+        self.judge_using((old, new), lang, palette, mode, Readings::RELEASED)
+    }
+
+    /// [`Self::judge`] with the readings given, so a test can give others; the product passes the
+    /// real ones ([`Readings::RELEASED`]).
+    fn judge_using(
+        &mut self,
+        (old, new): (&PatchLine, &PatchLine),
+        lang: Language,
+        palette: &Palette,
+        mode: Mode,
+        readings: Readings,
+    ) -> Verdict {
         let key = (
             std::ptr::from_ref(old) as usize,
             std::ptr::from_ref(new) as usize,
@@ -223,16 +236,7 @@ impl FrameJudge {
             self.decided.insert(key, verdict);
             return verdict;
         }
-        let verdict = self.judge_with(
-            (old, new),
-            lang,
-            palette,
-            mode,
-            Readings {
-                base: base_reading,
-                quick: quick_proof,
-            },
-        );
+        let verdict = self.judge_with((old, new), lang, palette, mode, readings);
         self.decided.insert(key, verdict);
         if let (Some(doc), Verdict::Alike | Verdict::Differ) = (self.document, verdict) {
             Kept::keep(doc, palette, key, verdict);
@@ -252,8 +256,7 @@ impl FrameJudge {
         self.skipped_when_spent().map(long_summary)
     }
 
-    /// [`Self::judge`] with its two first readings given (the base's and the quick proof), so a
-    /// test can give others; the product passes the real ones.
+    /// The judgement itself, with its readings given (the base's, the quick proof, the renderer's).
     fn judge_with(
         &mut self,
         (old, new): (&PatchLine, &PatchLine),
@@ -315,7 +318,7 @@ impl FrameJudge {
             return Verdict::Alike;
         }
         // 5. The renderer's model, from its own buffer.
-        match drawn_reading((old, new), lang, palette, mode) {
+        match (readings.drawn)((old, new), lang, palette, mode) {
             Drawn::Alike => {
                 Memo::keep(palette, identity(), Verdict::Alike);
                 return Verdict::Alike;
@@ -366,11 +369,21 @@ pub(crate) fn compact_summary(skipped: usize) -> Vec<String> {
     vec![COMPACT_HEAD.to_string(), format!("{COMPACT_COUNT}{count}")]
 }
 
-/// The two first readings of [`FrameJudge::judge_with`].
+/// The readings of [`FrameJudge::judge_with`].
 #[derive(Clone, Copy)]
 struct Readings {
     base: fn(&str, &str, usize, bool) -> super::BaseAnswer,
     quick: fn(&str, &str, super::BaseAnswer, usize, bool) -> bool,
+    drawn: fn((&PatchLine, &PatchLine), Language, &Palette, Mode) -> Drawn,
+}
+
+impl Readings {
+    /// The product's readings.
+    const RELEASED: Self = Self {
+        base: base_reading,
+        quick: quick_proof,
+        drawn: drawn_reading,
+    };
 }
 
 /// unicode-width 0.2.3's CJK reading of a grapheme: East-Asian ambiguous characters two cells,
@@ -657,8 +670,23 @@ fn drawn_inline(
     let wraps = options.wrap_lines && inline_text_cells(options) > 0;
     let (old_safe, new_safe) = (wrapped_text(old, wraps), wrapped_text(new, wraps));
     let (old_text, new_text) = (expand_tabs(&old_safe), expand_tabs(&new_safe));
-    let mut old_rows = inline_line_rows(old, &old_text, lang, palette, options);
-    let mut new_rows = inline_line_rows(new, &new_text, lang, palette, options);
+    let old_rows = inline_line_rows(old, &old_text, lang, palette, options);
+    let new_rows = inline_line_rows(new, &new_text, lang, palette, options);
+    compare_inline((old_rows, new_rows), palette, width, (marker, text))
+}
+
+/// Draws inline rows a batch at a time, the removed line's against the added line's, and
+/// compares each row's text cells; each row's bar and marker must stand where the builder put
+/// them.
+fn compare_inline<'t>(
+    (mut old_rows, mut new_rows): (
+        Box<dyn Iterator<Item = Line<'static>> + 't>,
+        Box<dyn Iterator<Item = Line<'static>> + 't>,
+    ),
+    palette: &Palette,
+    width: usize,
+    (marker, text): (usize, Range<usize>),
+) -> Drawn {
     let batch = batch_rows(width);
     loop {
         let a: Vec<Line<'static>> = old_rows.by_ref().take(batch).collect();
@@ -1105,6 +1133,7 @@ mod tests {
                 Readings {
                     base: base_alike,
                     quick: quick_never,
+                    ..Readings::RELEASED
                 },
             );
             assert_eq!(
@@ -1769,6 +1798,162 @@ mod tests {
         ));
         assert!(!compare(red, blue, "x"));
         assert!(!compare(red, red.add_modifier(Modifier::UNDERLINED), " "));
+    }
+
+    /// Lane TUI-W fix round, row 9 (the Claude reviewer's L3): an inline drawn row whose bar or
+    /// marker is not where the builder put it is undecided ("Broken"), never "differ": rows with
+    /// no bar, and rows whose marker is the other side's.
+    #[test]
+    fn a_misplaced_inline_marker_is_never_differ() {
+        let rows = |text: &'static str| -> Box<dyn Iterator<Item = Line<'static>>> {
+            Box::new(std::iter::once(Line::from(text)))
+        };
+        let (marker, text) = (13, 15..60);
+        let no_bar = "this row holds no bar and no marker, anywhere at all";
+        assert_eq!(
+            compare_inline(
+                (rows(no_bar), rows(no_bar)),
+                &palette(),
+                60,
+                (marker, text.clone())
+            ),
+            Drawn::Broken
+        );
+        let plus = "▌            + same text";
+        assert_eq!(
+            compare_inline((rows(plus), rows(plus)), &palette(), 60, (marker, text)),
+            Drawn::Broken
+        );
+    }
+
+    /// Lane TUI-W fix round, row 9 (L3): only complete answers are kept, in the memo and in the
+    /// document's kept answers: a width-undecided pair (a keycap) and a geometry-undecided pair (a
+    /// renderer's reading given "Broken" through the readings) leave both empty; a complete one is
+    /// kept in both.
+    #[test]
+    fn geometry_and_width_answers_are_never_kept() {
+        fn broken(_: (&PatchLine, &PatchLine), _: Language, _: &Palette, _: Mode) -> Drawn {
+            Drawn::Broken
+        }
+        let doc = Document {
+            id: u64::MAX - 7,
+            width: 100,
+            side: false,
+            wrap: false,
+        };
+        let mode = inline(100, false);
+        let pal = palette();
+        let pair = |old: &str, new: &str| {
+            (
+                line(PatchLineKind::Removed, old),
+                line(PatchLineKind::Added, new),
+            )
+        };
+        let keycap = pair("1\u{20E3}", "2\u{20E3}");
+        let geometry = pair("\u{e9}x", "\u{e9}y");
+        let complete = pair("\u{e9}p", "\u{e9}q");
+        Memo::clear();
+        let mut frame = FrameJudge::of(doc);
+        Kept::keep(Document { id: 1, ..doc }, &pal, (0, 0), Verdict::Differ);
+        assert_eq!(
+            frame.judge(&keycap.0, &keycap.1, Language::Unsupported, &pal, mode),
+            Verdict::Undecided(Why::Width)
+        );
+        assert_eq!(
+            frame.judge_using(
+                (&geometry.0, &geometry.1),
+                Language::Unsupported,
+                &pal,
+                mode,
+                Readings {
+                    drawn: broken,
+                    ..Readings::RELEASED
+                }
+            ),
+            Verdict::Undecided(Why::Geometry)
+        );
+        assert_eq!(Memo::len(), 0, "an undecided answer was kept in the memo");
+        assert_eq!(
+            Kept::len(),
+            1,
+            "an undecided answer was kept for the document"
+        );
+        assert_eq!(
+            frame.judge(&complete.0, &complete.1, Language::Unsupported, &pal, mode),
+            Verdict::Differ
+        );
+        assert_eq!((Memo::len(), Kept::len()), (1, 1));
+    }
+
+    /// Lane TUI-W fix round, row 9 (L3): the memo's bounds. Its bytes: the texts and a 128-byte
+    /// allowance an answer, at most [`MEMO_BYTES`]; the answer that would pass them empties it
+    /// whole first (answers of 137 bytes: it holds 61,230 and the next empties it). Its entries:
+    /// at most [`MEMO_ENTRIES`], a bound the bytes reach first (8 MiB holds at most 65,536 answers
+    /// of 128 bytes or more), so it binds nothing. An answer larger than the whole memo is not
+    /// kept.
+    #[test]
+    fn the_memo_s_bounds() {
+        let pal = palette();
+        let mode = inline(100, false);
+        let keep = |old: &str, new: &str| {
+            Memo::keep(
+                &pal,
+                Identity::of(old, new, Language::Unsupported, mode),
+                Verdict::Differ,
+            );
+        };
+        Memo::clear();
+        let mut peak = 0;
+        for k in 0..100_000 {
+            keep(&format!("{k:08}"), "n");
+            let len = Memo::len();
+            if len < peak {
+                break;
+            }
+            peak = len;
+        }
+        let cost = 8 + 1 + 128;
+        assert_eq!(
+            peak,
+            MEMO_BYTES / cost,
+            "the memo held {peak} answers of {cost} bytes"
+        );
+        assert_eq!(Memo::len(), 1, "full by bytes, not emptied whole");
+        const { assert!(MEMO_BYTES / 128 < MEMO_ENTRIES) };
+        Memo::clear();
+        let big = "x".repeat(1 << 20);
+        for k in 0..3 {
+            keep(&format!("{k}{big}"), &big);
+        }
+        assert_eq!(Memo::len(), 3);
+        keep(&format!("3{big}"), &big);
+        assert_eq!(Memo::len(), 1, "full by bytes, not emptied");
+        let huge = "y".repeat(5 << 20);
+        keep(&huge, &huge);
+        assert_eq!(Memo::len(), 1, "an answer larger than the memo was kept");
+    }
+
+    /// Lane TUI-W fix round, row 9 (L3): the memo's key holds the language: an answer kept for one
+    /// language does not answer for another. (A planted contrary answer for Unsupported answers
+    /// for Unsupported and not for Rust.)
+    #[test]
+    fn the_memo_s_key_holds_the_language() {
+        let pal = palette();
+        let mode = inline(100, false);
+        let (old, new) = ("\u{e9}let a = 1;", "\u{e9}let b = 1;");
+        Memo::clear();
+        Memo::keep(
+            &pal,
+            Identity::of(old, new, Language::Unsupported, mode),
+            Verdict::Alike,
+        );
+        let (o, n) = (
+            line(PatchLineKind::Removed, old),
+            line(PatchLineKind::Added, new),
+        );
+        let judge = |lang| FrameJudge::default().judge(&o, &n, lang, &pal, mode);
+        assert_eq!(judge(Language::Unsupported), Verdict::Alike, "the plant");
+        assert_eq!(judge(Language::Rust), Verdict::Differ);
     }
 
     /// Vesper, answer 1, rows 2 and 4: a drawn row whose divider is not where the builder put it

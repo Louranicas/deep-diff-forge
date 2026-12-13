@@ -1036,6 +1036,36 @@ mod tests {
         assert!(middle >= 1, "no row holds the token's middle");
     }
 
+    /// Lane TUI-W fix round, row 9 (L3; Vesper's answer 1, §4): marks and tokens after a
+    /// highlighted token and at a span boundary, in a highlighted language (`x.rs`), both layouts:
+    /// a mark after a number that ends a highlight span is drawn in its base's cell; a mark after a
+    /// string literal's closing quote too; a Prepend joined to the character after a keyword is
+    /// shown as its token.
+    #[test]
+    fn tokens_and_marks_after_a_highlight_boundary() {
+        for side in [false, true] {
+            for (old, new, with_base) in [
+                ("let x = 1;", "let x = 1\u{301};", "1\u{301}"),
+                ("let s = \"a\";", "let s = \"a\"\u{301};", "\"\u{301}"),
+            ] {
+                let cells = cells_of(old, new, "x.rs", side);
+                assert!(
+                    cells.iter().any(|(s, _)| s == with_base),
+                    "side {side}: {new:?}"
+                );
+                assert!(
+                    !cells.iter().any(|(_, m)| m.contains(Modifier::REVERSED)),
+                    "side {side}: {new:?}"
+                );
+            }
+            let cells = cells_of("fn x() {}", "fn \u{600}x() {}", "x.rs", side);
+            assert!(
+                shows_token(&cells, "\\u{0600}"),
+                "side {side}: after a keyword"
+            );
+        }
+    }
+
     /// The token marks never reach a cell and count no width.
     #[test]
     fn token_marks_are_no_cells() {
