@@ -6,6 +6,36 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed (lane DRAIN: a verdict written before the stop could run is read)
+
+- **A FAIL the judge wrote whole is no longer thrown away** (register KI-424). The judge's
+  output was collected by the deadline the judge ran under. When the hook could not run past
+  that deadline (stopped by a signal, or starved on a loaded machine), a FAIL the judge had
+  written whole and exited 7 with was thrown away, and the stop let the agent stop as UNJUDGED
+  ("the judge was stopped before it gave a verdict"). Now a run's time holds two limits: the
+  judge runs for all of it but 250 ms, and from when its exit is observed what it left in its
+  process group is killed and its output is collected within those 250 ms. That FAIL blocks
+  the stop that asked for it.
+- **A judge stopped by its time and one whose output was not collected say different
+  things.** "the judge did not exit within the child-running time allotted to this run; it was
+  stopped and no verdict was recorded (this run had N seconds in all, including its
+  output-collection reserve …)"; and "the judge exited, but its bounded output could not be
+  completely collected within the 250 ms allowed after its exit was observed", with a new
+  ledger code `time.judge_output_collection`. That judge's output is not read as a verdict:
+  with exit 7 the unit is held with no rule and no verdict document, with any other exit it is
+  UNJUDGED. Before, a judge whose leftover process outside its group held its output was
+  UNJUDGED when the run's whole time had passed, whatever its exit code. The line of the
+  commits with no verdict shows such a commit in shorter words, whole. The helper that hashes
+  the rankers says its cause: "the rankers could not be listed and hashed (…)".
+
+### Changed (API of `deep-diff-forge-core`)
+
+- `process::Limits` has a new field, `post_exit_drain`: the time in which an exited child's
+  output is collected, from when its exit is observed; a literal `Limits { … }` must name it.
+  `Limits::within(outer, stdout_bytes, stderr_bytes)` divides one outer time into the two
+  limits (`process::POST_EXIT_DRAIN`, 250 ms, at most). `process::Stopped` has a new variant,
+  `PostExitDrainTimedOut { grace, status }`, which an exhaustive match must handle.
+
 ### Changed (lane TUI-W: the cockpit's one width and its look-alike judgement)
 
 - **One width: the renderer's** (register KI-300). The cockpit measured its rows with

@@ -1266,16 +1266,27 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left and never more. Two
   steps also have a shorter limit of their own inside it: one run of the judge has at most 30
-  seconds, and the helper that lists and hashes the rankers at most 8 seconds. A judge that
-  exited in time while a process outside its process group still held its output at the end of
-  its run's time is said to have had that time, as a judge stopped by it is: the bounded run
-  gives the two one answer, and the hook cannot tell them apart.
+  seconds, and the helper that lists and hashes the rankers at most 8 seconds. A run's time
+  holds both of its bounds (since 0.11.3, register KI-424): the judge may run for all of it but
+  250 ms, and once its exit is observed what it left in its process group is killed and its
+  output is collected within those 250 ms. A judge still running at the end of its time is
+  stopped: "the judge did not exit within the child-running time allotted to this run; it was
+  stopped and no verdict was recorded (this run had N seconds in all, including its
+  output-collection reserve …)". A judge that exited while a process outside its group still
+  held its output 250 ms later is said so: "the judge exited, but its bounded output could not
+  be completely collected within the 250 ms allowed after its exit was observed", code
+  `time.judge_output_collection`; what it wrote is not read as a verdict, and with exit 7 the
+  unit is held with no rule and no verdict document, as exit 7 with a document that cannot be
+  read is; with any other exit it is UNJUDGED. The line that counts the commits with no verdict
+  shows such a commit in shorter words, whole ("judge exceeded its child-running time; it was
+  stopped; no verdict (run: N s total; 0.25 s reserved for output)", "judge exited; output was
+  not fully collected in 250 ms after exit was observed; …").
   When the shared monotonic clock can be read, the helper stops hashing up to half a second before
   the parent's kill (immediately when less than half a second remains); otherwise the parent's
   unchanged kill is the bound. The helper records each candidate it could not hash in time. The
   judge receives only hashed candidates. If the stop gets no verdict, its reason can name the last
   candidate refusal it reached. If the helper fails to return a usable list, the stop is UNJUDGED
-  ("the rankers could not be listed and hashed in the time a hook has (…)"). A blocked filesystem
+  ("the rankers could not be listed and hashed (…)", with the cause). A blocked filesystem
   read can outlast the requested hashing deadline. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
@@ -1733,8 +1744,10 @@ Stated limits, which the judge on the pull request covers:
   2.1.330 ends a timed-out hook's descendants, those in their own group or session too
   (measured 2026-11-22); one that detaches from them is ended by no one. The judge is the
   program the person who installed the hooks named. A judge that exits while a process it
-  detached from its group still holds its output is not read: the stop is UNJUDGED when the
-  limit passes, whatever the judge's exit code was; forge-warden starts no such process.
+  detached from its group still holds its output is not read: 250 ms after its exit is observed
+  the unit is held with no rule when the judge exited 7, and is UNJUDGED otherwise (since 0.11.3;
+  before, it was UNJUDGED when the run's limit passed, whatever the exit code); forge-warden
+  starts no such process.
 - **Under a policy that requires verified claims only a commit with one parent can pass**
   (S3.25.b, above), and only with a judge that takes bound mode: an uncommitted or staged
   change, a root commit and a merge commit still hold, and with a judge that does not take
@@ -1958,7 +1971,9 @@ a stop that judged nothing), it writes the code now. The commits a stop says "fr
 recorded with the class their kept words say; a reason kept with no words this build wrote is
 `chain.judge_exit`.
 
-`time.judge_stopped` is the code of every run of the judge that gave no exit code. The ledger
+`time.judge_stopped` is the code of every run of the judge that gave no exit code, except a
+judge that exited but whose output could not be completely collected after its exit was
+observed: that is `time.judge_output_collection` (since 0.11.3), held when the judge exited 7. The ledger
 does not preserve which no-exit-code cause occurred: timeout, output limit, spawn/I/O failure
 and signal share `time.judge_stopped`; only the contemporaneous stop message distinguishes them
 (since 0.11.3), and consumers must not infer a cause from the ledger. Each such commit is
