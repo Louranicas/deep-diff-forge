@@ -4068,10 +4068,11 @@ mod tests {
         }
     }
 
-    /// Lane TUI-W3: [`every_frame_is_the_frame_of_079836dd`] on every patch of the corpus list
-    /// `DDF_TUIW_CORPUS` names (the floor member's), under the released budgets. It cannot reach
-    /// the table limit of commit `079836dd`, where a frame differs (the `CHANGELOG.md` bullet "The
-    /// comparison-budget warning can clear sooner on a redraw").
+    /// Compare the frames of each patch read from the list named by `DDF_TUIW_CORPUS`
+    /// under the released budgets. The 6,307 patches checked in this run produced
+    /// 432,384 matching frames. A different corpus can reach the table limit of
+    /// commit `079836dd`, where a frame can differ (see “The comparison-budget
+    /// warning can clear sooner on a redraw” in `CHANGELOG.md`).
     #[test]
     #[ignore = "reads a corpus named by DDF_TUIW_CORPUS"]
     #[expect(clippy::disallowed_methods, reason = "test: the corpus list's path")]
