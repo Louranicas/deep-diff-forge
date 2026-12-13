@@ -17,7 +17,7 @@
 //! A call has two bounds, both in [`Limits`]: [`Limits::time`], how long the child may run, and
 //! [`Limits::post_exit_drain`], how much of the caller's own progress its output may take to be
 //! collected once the caller has observed that it exited. The second starts at that observation
-//! and is charged only by time the caller is seen running (at most [`CHARGE_CAP`] for one poll),
+//! and is charged only by time the caller is seen running (at most 10 ms for one poll),
 //! so a caller that could not run, before the exit or after it (stopped by a signal, or not
 //! scheduled), still collects the complete output of a child that exited (register KI-424: a
 //! judge's FAIL, written and exited while the stop hook was stopped, was reported as a judge
@@ -58,7 +58,7 @@ pub struct Limits {
     pub time: Duration,
     /// The caller's progress, from when it observes that the child exited, in which the child's
     /// output must be read to the end and its input written ([`POST_EXIT_DRAIN`] in the product):
-    /// each poll charges the time since the poll before, at most [`CHARGE_CAP`], so time in which
+    /// each poll charges the time since the poll before, at most 10 ms, so time in which
     /// the caller could not run does not use it up, and nothing gives back what was charged. It is
     /// not taken out of [`Limits::time`]: a caller with one allowance for both uses
     /// [`Limits::within`].
@@ -170,7 +170,7 @@ impl std::error::Error for Stopped {}
 /// gives an exit code (the child exited by itself between the last look and the kill: it is then
 /// collected as below). Once the caller observes that the child exited, its group is killed and
 /// the readers and the writer have [`Limits::post_exit_drain`] of the caller's progress to finish
-/// (each poll charges at most [`CHARGE_CAP`]); they are joined only then, and detached when it is
+/// (each poll charges at most 10 ms); they are joined only then, and detached when it is
 /// used up: a process that left the group can hold the pipes open, and joining would wait for it
 /// (bug hunt 2026-10-28, H1-03, and S3.17a). A child whose output was not read to the end in it is
 /// [`Stopped::PostExitDrainTimedOut`]; one byte over [`Limits::stdout_bytes`] is
