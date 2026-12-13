@@ -1056,7 +1056,7 @@ const LEARN_ECHO_BYTES: usize = 1024;
 /// "; nothing was recorded" when the call was a write, else empty.
 fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &str) -> String {
     use deep_diff_forge_learning::store::{
-        MAX_RECEIPTS, StoreRefusal, learning_dir, receipts_path, store_refusal,
+        MAX_RECEIPTS, StoreRefusal, learning_dir, read_refusal_words, receipts_path, store_refusal,
     };
     let Some(why) = store_refusal(err) else {
         return deep_diff_forge_core::display_safe_bounded_ends(&err.to_string(), LEARN_ECHO_BYTES);
@@ -1069,10 +1069,6 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
             )
         })
         .unwrap_or_default();
-    let to_read = format!(
-        "Deep-Diff-Forge never trims it: remove complete receipts until the store is within its \
-         budgets ({MAX_RECEIPTS} receipts, 64 MiB), or move the file aside to start an empty store."
-    );
     let to_write = format!(
         "Deep-Diff-Forge never trims it: to record more, the store needs fewer than \
          {MAX_RECEIPTS} receipts and room for the record; remove complete receipts from it, or \
@@ -1094,21 +1090,11 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
              newline this receipt needs would take that line over{nothing}. Deep-Diff-Forge never \
              trims it: remove that line yourself, or move the file aside to start an empty store."
         ),
-        StoreRefusal::RecordsOver => format!(
-            "holds more than {MAX_RECEIPTS} receipts, its record budget, and cannot be read \
-             (0.11.1 and earlier could write past the budget){nothing}. {to_read}"
-        ),
-        StoreRefusal::BytesOver => format!(
-            "is larger than its 64 MiB size budget and cannot be read (two writers of 0.11.1 or \
-             earlier at once could write past it){nothing}. Deep-Diff-Forge never trims it: \
-             remove lines from it (complete receipts, or blank lines) until it is within 64 MiB, \
-             or move the file aside to start an empty store."
-        ),
-        StoreRefusal::LineOver => format!(
-            "holds a line longer than the 1 MiB per-record budget and cannot be read{nothing}. \
-             Deep-Diff-Forge never trims it: remove that line yourself, or move the file aside to \
-             start an empty store."
-        ),
+        // A store that cannot be read: the learning crate's sentences, which the cockpit's
+        // learning panel shows too (lane TUI-W row 7, KI-332).
+        StoreRefusal::RecordsOver | StoreRefusal::BytesOver | StoreRefusal::LineOver => {
+            read_refusal_words(&why, nothing).unwrap_or_default()
+        }
         StoreRefusal::WriteFailed {
             write,
             restore: None,

@@ -352,10 +352,7 @@ fn learning_output() -> CommandOutput {
         Err(err) => {
             return CommandOutput {
                 title,
-                lines: vec![
-                    format!("no readable learning store: {err}"),
-                    "feed it with `deep-diff-forge learn record --stdin`.".to_string(),
-                ],
+                lines: store_error_lines(&err),
             };
         }
     };
@@ -382,6 +379,26 @@ fn learning_output() -> CommandOutput {
         ));
     }
     CommandOutput { title, lines }
+}
+
+/// What the learning panel says of a store it cannot read (lane TUI-W row 7, register KI-332):
+/// for a store over one of its budgets, the learning crate's own sentence (the one `learn status`
+/// prints): the file, the cause and what its user can do; for any other error, the error and
+/// where to read its cause. Never "feed it with `learn record`": recording into a store that
+/// cannot be read is refused.
+fn store_error_lines(err: &deep_diff_forge_learning::LearningError) -> Vec<String> {
+    if let Some(words) =
+        store::store_refusal(err).and_then(|why| store::read_refusal_words(&why, ""))
+    {
+        let file = store::learning_dir()
+            .map(|dir| format!(" {:?}", store::receipts_path(&dir).to_string_lossy()))
+            .unwrap_or_default();
+        return vec![format!("the learning store{file} {words}")];
+    }
+    vec![
+        format!("no readable learning store: {err}"),
+        "`deep-diff-forge learn status` names the cause.".to_string(),
+    ]
 }
 
 fn maturity_output() -> CommandOutput {
@@ -535,6 +552,40 @@ mod tests {
         let out = run(Command::Learning, &app());
         assert!(out.title.contains("learning"));
         assert_ne!(out.lines.len(), 0);
+    }
+
+    /// Register KI-332 (lane TUI-W row 7): a store the readers refuse gets the learning crate's
+    /// own sentence (the cause and what its user can do, as `learn status` prints it), never
+    /// "feed it with `learn record`" (which such a store refuses); any other error names where
+    /// its cause is read.
+    #[test]
+    fn an_over_budget_store_gets_its_remedy_not_feed_it() {
+        use deep_diff_forge_learning::LearningError;
+        use deep_diff_forge_learning::store::StoreRefusal;
+        for (why, words) in [
+            (
+                StoreRefusal::RecordsOver,
+                "remove complete receipts until the store is within its budgets",
+            ),
+            (
+                StoreRefusal::BytesOver,
+                "remove lines from it (complete receipts, or blank lines) until it is within 64 MiB",
+            ),
+            (
+                StoreRefusal::LineOver,
+                "remove that line yourself, or move the file aside",
+            ),
+        ] {
+            let err: LearningError =
+                std::io::Error::new(std::io::ErrorKind::InvalidData, why).into();
+            let lines = store_error_lines(&err).join("\n");
+            assert!(lines.contains(words), "{lines}");
+            assert!(lines.starts_with("the learning store"), "{lines}");
+            assert!(!lines.contains("feed it"), "{lines}");
+        }
+        let lines = store_error_lines(&LearningError::NoStateDir).join("\n");
+        assert!(lines.contains("learn status` names the cause"), "{lines}");
+        assert!(!lines.contains("feed it"), "{lines}");
     }
 
     #[test]
