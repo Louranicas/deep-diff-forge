@@ -1155,7 +1155,10 @@ fn acquire_change(
             "repo {sent}: the directory above this server's root holds a `:`, which Git's ceiling list (GIT_CEILING_DIRECTORIES) cannot name, so Git's search for the repository cannot be stopped at the root; name a root whose parent directory has no `:`"
         ))
     })?);
-    let dirs = refuse_foreign_git_dirs(&canonical, allowed, &options).map_err(|why| match why {
+    // (lane PIDX, C1: what the look kept, the Git directory held open and the identities of its
+    // `index` and `sharedindex.*`, is held for the whole read; the private index of a later step
+    // is bound to it)
+    let (dirs, looked) = refuse_foreign_git_dirs(&canonical, allowed, &options).map_err(|why| match why {
         Foreign::Outside(what) => refused(&format!(": the repository's {what} is outside")),
         Foreign::Borrows => RpcError::invalid_params(
             "the repository borrows objects from another (objects/info/alternates), which this server does not read",
@@ -1188,6 +1191,7 @@ fn acquire_change(
     let acquisition = deep_diff_forge_patch::acquire_within(&dirs, &selection, &options, &within)
         .map_err(|e| acquire_error(e, wording))?
         .map_err(|why| inside_refusal(&sent, why))?;
+    drop(looked);
     crate::deadline::check()?;
     let top = dirs.top;
     let captured = acquisition
@@ -1281,7 +1285,13 @@ fn refuse_foreign_git_dirs(
     repo: &std::path::Path,
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
-) -> Result<deep_diff_forge_patch::RepositoryDirs, Foreign> {
+) -> Result<
+    (
+        deep_diff_forge_patch::RepositoryDirs,
+        deep_diff_forge_patch::Looked,
+    ),
+    Foreign,
+> {
     let dirs =
         deep_diff_forge_patch::repository_dirs(repo, options).map_err(|_| Foreign::Undiscovered)?;
     for (what, dir) in [
@@ -1297,11 +1307,11 @@ fn refuse_foreign_git_dirs(
     // depend on a file outside the roots (review of C2 part one, C2-CL-L1). (`has_alternates`
     // was taken by `repository_dirs` with one `stat` through such a link; no answer uses it
     // before the look.)
-    deep_diff_forge_patch::look_inside(&dirs, options).map_err(Foreign::Inside)?;
+    let looked = deep_diff_forge_patch::look_inside(&dirs, options).map_err(Foreign::Inside)?;
     if dirs.has_alternates {
         return Err(Foreign::Borrows);
     }
-    Ok(dirs)
+    Ok((dirs, looked))
 }
 
 /// The `selection` of a `review.change` request (and its `range`).

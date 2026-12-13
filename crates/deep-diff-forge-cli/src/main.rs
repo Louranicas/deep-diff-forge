@@ -22,6 +22,7 @@ mod eval;
 mod fail_on;
 mod file_pair;
 mod git_input;
+mod limiter;
 mod mcp;
 mod refusal;
 mod regular;
@@ -115,6 +116,12 @@ fn read_capped_bytes_or_exit(reader: impl std::io::Read, what: &str) -> Vec<u8> 
 }
 
 fn main() {
+    // The internal limited-Git role is taken before any argument is decoded or read (lane PIDX,
+    // L1): argument 1 exactly its name ([`limiter`]).
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if limiter::requested(&raw) {
+        limiter::run(&raw);
+    }
     let args = argv_or_exit();
     let command = args.first().map(String::as_str);
     let rest = args.get(1..).unwrap_or_default();

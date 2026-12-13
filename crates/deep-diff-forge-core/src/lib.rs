@@ -7,6 +7,9 @@ pub mod file;
 pub mod git;
 pub mod process;
 mod release;
+#[cfg(feature = "workspace-internal")]
+#[doc(hidden)]
+pub mod scratch;
 mod seal;
 mod util;
 

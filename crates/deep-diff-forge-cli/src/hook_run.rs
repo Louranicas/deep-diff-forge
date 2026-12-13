@@ -49,6 +49,9 @@ use crate::hook::{
 };
 use deep_diff_forge_core::PatchLineKind;
 use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
+use deep_diff_forge_core::scratch::{
+    ChildRead, DirTurn, HeldDir, MadeDir, ReadFailure, classify_for_reading, no_locks_here,
+};
 use deep_diff_forge_patch::{
     CommitAndParent, GitAcquireError, GitAcquireOptions, GitEnvironment, HeadState, InputGuards,
     JudgePatchError, Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
@@ -708,9 +711,10 @@ fn not_own_words(dir: &Path) -> String {
 /// processes that are gone.
 const STALE_LOOKED_AT: usize = 4096;
 
-/// The name of a scratch directory this build makes: `tmp-r` and 16 hex digits drawn at random
-/// ([`random_hex`]). A process id named it before 0.11.0, and a process id says nothing across
-/// PID namespaces (F3.a).
+/// The name a scratch directory this build makes begins with, for the tests: `tmp-r`, then 16 hex
+/// digits drawn at random (`deep_diff_forge_core::scratch::MadeDir`, lane PIDX C2). A process id
+/// named it before 0.11.0, and a process id says nothing across PID namespaces (F3.a).
+#[cfg(test)]
 const SCRATCH_PREFIX: &str = "tmp-r";
 
 /// Remove the scratch directories that hooks which were killed left behind, directly under
@@ -754,40 +758,6 @@ fn clear_stale(own: &Path) {
     }
 }
 
-/// [`clear_stale`] through the open directory `at` (lane HOOKS-ENV, register KI-366): its entries
-/// are listed, locked and removed through it, never by its name, so what is cleared is cleared in
-/// the directory that was checked, whatever its name names by then.
-fn clear_stale_at(at: &At) {
-    let Ok(names) = at.names(STALE_LOOKED_AT) else {
-        return;
-    };
-    let proc = Path::new("/proc/self").exists();
-    for (name, is_dir) in names {
-        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("tmp-")) else {
-            continue;
-        };
-        if !is_dir {
-            continue;
-        }
-        let ours = rest.strip_prefix('r').is_some_and(|hex| {
-            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        });
-        let name = Path::new(&name);
-        if ours {
-            if let Ok(lock) = at.lock_dir(name) {
-                let _ = at.remove_tree(name);
-                drop(lock);
-            }
-        } else if proc
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-            && !Path::new("/proc").join(rest).exists()
-        {
-            let _ = at.remove_tree(name);
-        }
-    }
-}
-
 /// Take the lock of the directory at `dir` without waiting, never through a link.
 fn lock_directory(dir: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, nix::errno::Errno> {
     use nix::fcntl::{Flock, FlockArg};
@@ -812,15 +782,12 @@ pub(crate) fn random_hex() -> String {
 /// A directory of this process, of mode 0700, removed when the hook is done, and locked while it
 /// is used (the lock, where the file system has locks), in the hooks' scratch directory
 /// ([`scratch_base_at`]). A hook that was killed leaves its directory behind, unlocked; the next
-/// hook removes it ([`clear_stale`]), whichever repository it judges.
-struct Scratch(
-    PathBuf,
-    #[expect(dead_code, reason = "held for its lock")] Option<nix::fcntl::Flock<std::fs::File>>,
-    /// The scratch directory it was made in, held open, and its own name there: it is removed
-    /// through that directory, whatever the name of the directory names by then (lane HOOKS-ENV,
-    /// register KI-366).
-    Option<(At, PathBuf)>,
-);
+/// hook removes it, whichever repository it judges. The directory is made, locked and removed
+/// through the scratch directory held open (lane HOOKS-ENV, register KI-366), by
+/// `deep_diff_forge_core::scratch::MadeDir` since lane PIDX (C2); the path is what the hook gives
+/// Git and the judge, by name, as before (`MadeDir::path_for_exec`: no check that it still names
+/// the directory is made before they run, register KI-417).
+struct Scratch(PathBuf, MadeDir);
 
 impl Scratch {
     /// A scratch directory of this process for a hook of the project at `place` (a stop's
@@ -852,13 +819,11 @@ impl Scratch {
     ) -> Result<Self, String> {
         let at = scratch_base_at(place, cwd, named, euid, between)?;
         let made = Self::new_at(at)?;
-        let replaced = made.2.as_ref().is_some_and(|(at, _)| !at.still_named());
-        if replaced {
-            let shown_at = made.2.as_ref().map(|(at, _)| shown(&at.name));
+        if !made.1.parent_still_named() {
+            let shown_at = shown(made.1.parent_name_for_messages_only());
             drop(made);
             return Err(format!(
-                "the hooks' scratch directory {} was replaced while it was being made ready (another process moved it or put another at its name); nothing was judged in the one now there. Retry; if it happens again, find what replaces it",
-                shown_at.unwrap_or_default()
+                "the hooks' scratch directory {shown_at} was replaced while it was being made ready (another process moved it or put another at its name); nothing was judged in the one now there. Retry; if it happens again, find what replaces it"
             ));
         }
         Ok(made)
@@ -874,43 +839,12 @@ impl Scratch {
     }
 
     /// A scratch directory of this process in the open directory `at`: the stale entries of
-    /// killed hooks cleared ([`clear_stale_at`]) and the new directory made, locked and
-    /// checked, all through `at`.
+    /// killed hooks cleared and the new directory made, locked and checked, all through `at`
+    /// (`MadeDir::make_in`).
     fn new_at(at: At) -> Result<Self, String> {
-        use nix::errno::Errno;
-        use std::os::unix::fs::MetadataExt as _;
-        clear_stale_at(&at);
-        let made =
-            |e: &dyn std::fmt::Display| format!("its scratch directory could not be made: {e}");
-        for _ in 0..8 {
-            let name = PathBuf::from(format!("{SCRATCH_PREFIX}{}", random_hex()));
-            // `mkdirat`, not `create_dir_all`: a name that is taken is never used again, and a
-            // link standing there is not followed. Mode 0700: the user's alone.
-            match at.make_dir(&name) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(made(&e)),
-            }
-            let dir = at.path(&name);
-            match at.lock_dir(&name) {
-                // The directory locked must be the one at the name: a hook clearing what was
-                // left may have taken the lock between the making and here, and removed it.
-                Ok(lock)
-                    if at.identity_of(&name).is_ok_and(|there| {
-                        lock.metadata().is_ok_and(|held| {
-                            (i128::from(held.dev()), i128::from(held.ino())) == there
-                        })
-                    }) =>
-                {
-                    return Ok(Self(dir, Some(lock), Some((at, name))));
-                }
-                Ok(_) | Err(Errno::EWOULDBLOCK | Errno::ENOENT) => {}
-                // a file system with no locks: as before 0.11.0, with no owner to tell
-                Err(errno) if no_locks_here(errno) => return Ok(Self(dir, None, Some((at, name)))),
-                Err(errno) => return Err(made(&errno)),
-            }
-        }
-        Err(made(&"every name drawn was taken"))
+        let made = MadeDir::make_in(at.0)
+            .map_err(|e| format!("its scratch directory could not be made: {e}"))?;
+        Ok(Self(made.path_for_exec().to_path_buf(), made))
     }
 
     /// A new, empty directory inside the scratch directory.
@@ -919,19 +853,6 @@ impl Scratch {
         std::fs::create_dir(&dir)
             .map_err(|e| format!("its scratch directory could not be made: {e}"))?;
         Ok(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        match &self.2 {
-            Some((at, name)) => {
-                let _ = at.remove_tree(name);
-            }
-            None => {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
     }
 }
 
@@ -1152,22 +1073,20 @@ const CHMOD_REMEDY: &str = "if this is a real directory you own and trust, remov
 /// `mode`, writable by neither its group nor others; `Err` with the words where it is not (lane
 /// HOOKS-ENV, register KI-366: read from the handle that is then written through, not by name).
 fn alone_at(at: &At, euid: u32, mode: bool, what: &str) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let found = at
-        .dir
-        .metadata()
-        .map_err(|e| format!("{what} {} could not be read: {e}", shown(&at.name)))?;
+    let (uid, found_mode) =
+        at.0.owner_and_mode()
+            .map_err(|e| format!("{what} {} could not be read: {e}", shown(at.name())))?;
     // (another account owns it: `chmod go-w` cannot give it to the hook user)
-    if found.uid() != euid {
+    if uid != euid {
         return Err(format!(
             "{what} {} is not the user's alone (another account owns it, so it could put another scratch directory in it): {FRESH_STATE_REMEDY}",
-            shown(&at.name)
+            shown(at.name())
         ));
     }
-    if mode && found.mode() & 0o022 != 0 {
+    if mode && found_mode & 0o022 != 0 {
         return Err(format!(
             "{what} {} is not the user's alone (its group or others can write it, so another account could put another scratch directory in it): {CHMOD_REMEDY}",
-            shown(&at.name)
+            shown(at.name())
         ));
     }
     Ok(())
@@ -1867,7 +1786,11 @@ fn hook_key(
     random: impl FnOnce() -> std::io::Result<[u8; 32]>,
 ) -> Result<([u8; 32], bool), String> {
     let path = dir.join(KEY_FILE);
-    key_in(&path, read_unfollowed(&path), random)
+    key_in(
+        &path,
+        read_unfollowed(&path).map(classify_for_reading),
+        random,
+    )
 }
 
 /// Open `path` to read it, following no link at its last name and not waiting on a FIFO.
@@ -1879,15 +1802,19 @@ fn read_unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// [`hook_key`] of the key file `path`, as `opened` opened it.
+/// [`hook_key`] of the key file `path`, as `opened` opened and classified it
+/// (`deep_diff_forge_core::scratch::ChildRead`, lane PIDX C2: a file that is not regular gives
+/// nothing to read with; one that grew after it was classified is not taken).
 fn key_in(
     path: &Path,
-    opened: std::io::Result<std::fs::File>,
+    opened: std::io::Result<ChildRead>,
     random: impl FnOnce() -> std::io::Result<[u8; 32]>,
 ) -> Result<([u8; 32], bool), String> {
     let refused = |why: String| format!("the hooks' key file {} {why}", shown(path));
-    let mut file = match opened {
-        Ok(file) => file,
+    let read = match opened {
+        Ok(ChildRead::Regular(read)) => read,
+        Ok(ChildRead::Unclassified(e)) => return Err(refused(format!("cannot be read ({e})"))),
+        Ok(ChildRead::NotRegular(_)) => return Err(refused("is not a regular file".to_owned())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let key = random()
                 .map_err(|e| format!("no key could be made for the hooks' digests: {e}"))?;
@@ -1895,18 +1822,16 @@ fn key_in(
         }
         Err(error) => return Err(refused(format!("cannot be opened ({error})"))),
     };
-    let found = file
-        .metadata()
-        .map_err(|e| refused(format!("cannot be read ({e})")))?;
-    if !found.is_file() {
-        return Err(refused("is not a regular file".to_owned()));
-    }
-    if found.len() != 32 {
-        return Err(refused("is not 32 bytes long".to_owned()));
-    }
-    let mut key = [0_u8; 32];
-    file.read_exact(&mut key)
-        .map_err(|e| refused(format!("cannot be read ({e})")))?;
+    let wrong_length = || refused("is not 32 bytes long".to_owned());
+    let bytes = read
+        .read_exact_length(32)
+        .map_err(|failure| match failure {
+            ReadFailure::WrongLength { .. } | ReadFailure::TooLarge { .. } => wrong_length(),
+            ReadFailure::ChangedOrLonger | ReadFailure::Io(_) => {
+                refused(format!("cannot be read ({failure})"))
+            }
+        })?;
+    let key = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| wrong_length())?;
     Ok((key, false))
 }
 
@@ -1932,7 +1857,7 @@ fn keep_key_at(at: &At, key: &[u8; 32]) -> Result<[u8; 32], String> {
     use std::io::Write as _;
     let partial = PathBuf::from(format!("{KEY_FILE}.{}.partial", random_hex()));
     let made = at
-        .file(&partial, At::NEW)
+        .create_new(&partial)
         .and_then(|mut file| file.write_all(key))
         .and_then(|()| at.link(&partial, Path::new(KEY_FILE)));
     let _ = at.remove(&partial);
@@ -1940,7 +1865,7 @@ fn keep_key_at(at: &At, key: &[u8; 32]) -> Result<[u8; 32], String> {
         Ok(()) => Ok(*key),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => key_in(
             &at.path(Path::new(KEY_FILE)),
-            at.file(Path::new(KEY_FILE), At::READ),
+            at.open_for_reading(Path::new(KEY_FILE)),
             || Err(std::io::Error::other("the key file went away")),
         )
         .map(|(there, _)| there),
@@ -2034,7 +1959,7 @@ fn publish_ignore_text(
     }
     let partial = PathBuf::from(format!("{IGNORE_FILE}.{}.partial", random_hex()));
     let published = at
-        .file(&partial, At::NEW)
+        .create_new(&partial)
         .and_then(|mut file| {
             write(&mut file, text)?;
             let written = file.metadata()?.len();
@@ -2058,16 +1983,18 @@ fn publish_ignore_text(
 }
 
 /// Remove from `at` the partial files of [`publish_ignore`] that hooks which were killed left
-/// (directly in it, by their name only; at most [`STALE_LOOKED_AT`] entries looked at). One of a
-/// hook still at work is removed too: its link then fails, and the name it would have made is
-/// there already. The directory is listed by its name, which the caller found still names it;
-/// what is removed is removed through `at`.
+/// (directly in it, by their name only; at most [`STALE_LOOKED_AT`] entries read without error
+/// looked at, an entry that cannot be read passed over). One of a hook still at work is removed
+/// too: its link then fails, and the name it would have made is there already. The directory is
+/// listed through `at`, never by its name, and what is removed is removed through `at` (lane PIDX
+/// C2, register KI-416: it was listed by its name, so a process that put another directory at the
+/// name chose which partial names were looked for); a listing that cannot be begun leaves the
+/// sweep undone and the hook's answer as it is.
 fn clear_stale_ignores(at: &At) {
-    let Ok(entries) = std::fs::read_dir(at.path(Path::new("."))) else {
+    let Ok(names) = at.0.list_names(STALE_LOOKED_AT) else {
         return;
     };
-    for entry in entries.filter_map(Result::ok).take(STALE_LOOKED_AT) {
-        let name = entry.file_name();
+    for name in names {
         let stale = name
             .to_str()
             .and_then(|name| name.strip_prefix(".gitignore."))
@@ -2081,6 +2008,10 @@ fn clear_stale_ignores(at: &At) {
     }
 }
 
+#[cfg(test)]
+#[path = "hook_run_held_members.rs"]
+mod held_members;
+
 /// An open directory of the hooks (release 0.11.1, review of P5c, V1): what is made, moved,
 /// linked and removed through it is made, moved, linked and removed in that directory,
 /// whatever its name names by then. The session's lock is taken through one and keeps it
@@ -2088,196 +2019,78 @@ fn clear_stale_ignores(at: &At) {
 /// moves the state directory away and puts another at its name while a hook holds the lock
 /// gets nothing written into the other. (The writes went by the directory's name, so they
 /// went into the other, while the lock stayed in the one moved away.)
+///
+/// Since lane PIDX (C2) the directory is `deep_diff_forge_core::scratch::HeldDir`, the one
+/// implementation the hooks and the servers share; this is the hooks' name for it and their
+/// choices on it (which of its two openings a hook takes, the write turn's wait).
 #[derive(Debug)]
-pub(crate) struct At {
-    dir: std::fs::File,
-    /// The name it was opened by: for what is said, and for [`At::still_named`].
-    name: PathBuf,
-    /// Whether a symbolic link at that name was followed.
-    follow: bool,
-    /// Its device and inode.
-    id: (u64, u64),
-}
+pub(crate) struct At(HeldDir);
 
 impl At {
-    /// How a file is made new: write only, refused where any name stands, mode 0600.
-    const NEW: (nix::fcntl::OFlag, nix::sys::stat::Mode) = (
-        nix::fcntl::OFlag::O_WRONLY
-            .union(nix::fcntl::OFlag::O_CREAT)
-            .union(nix::fcntl::OFlag::O_EXCL),
-        nix::sys::stat::Mode::S_IRUSR.union(nix::sys::stat::Mode::S_IWUSR),
-    );
-    /// How a file is read: without waiting on a FIFO.
-    const READ: (nix::fcntl::OFlag, nix::sys::stat::Mode) = (
-        nix::fcntl::OFlag::O_RDONLY.union(nix::fcntl::OFlag::O_NONBLOCK),
-        nix::sys::stat::Mode::empty(),
-    );
-
     /// Open the directory `name`; a symbolic link at its last name is followed only with
     /// `follow`.
     fn open(name: &Path, follow: bool) -> std::io::Result<Self> {
-        use nix::fcntl::OFlag;
-        use std::os::unix::fs::MetadataExt as _;
-        let mut flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-        if !follow {
-            flags |= OFlag::O_NOFOLLOW;
+        if follow {
+            HeldDir::open_following_final_link(name).map(Self)
+        } else {
+            HeldDir::open_refusing_final_link(name).map(Self)
         }
-        let dir = std::fs::File::from(nix::fcntl::open(
-            name,
-            flags,
-            nix::sys::stat::Mode::empty(),
-        )?);
-        let found = dir.metadata()?;
-        Ok(Self {
-            dir,
-            name: name.to_owned(),
-            follow,
-            id: (found.dev(), found.ino()),
-        })
+    }
+
+    /// The name it was opened by: for what is said.
+    fn name(&self) -> &Path {
+        self.0.name_for_messages_only()
     }
 
     /// The path of `file` in it, as it was named: for what is said.
     fn path(&self, file: &Path) -> PathBuf {
-        self.name.join(file)
+        self.0.child_name_for_messages_only(file)
     }
 
     /// Open the directory `name` in it, no link followed at `name` (lane HOOKS-ENV).
     fn open_in(&self, name: &Path) -> std::io::Result<Self> {
-        use nix::fcntl::OFlag;
-        use std::os::unix::fs::MetadataExt as _;
-        let dir = std::fs::File::from(nix::fcntl::openat(
-            &self.dir,
-            name,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )?);
-        let found = dir.metadata()?;
-        Ok(Self {
-            dir,
-            name: self.name.join(name),
-            follow: false,
-            id: (found.dev(), found.ino()),
-        })
+        self.0.open_child_dir(name).map(Self)
     }
 
     /// Make the directory `name` in it, mode 0700; refused where any name stands.
     fn make_dir(&self, name: &Path) -> std::io::Result<()> {
-        Ok(nix::sys::stat::mkdirat(
-            &self.dir,
-            name,
-            nix::sys::stat::Mode::S_IRWXU,
-        )?)
-    }
-
-    /// Take the lock of the directory `name` in it without waiting, no link followed.
-    fn lock_dir(&self, name: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, nix::errno::Errno> {
-        use nix::fcntl::{Flock, FlockArg, OFlag};
-        let file = std::fs::File::from(nix::fcntl::openat(
-            &self.dir,
-            name,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )?);
-        Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| errno)
-    }
-
-    /// Its entries (at most `most`), each with whether it is a directory (a link is not), listed
-    /// through it.
-    fn names(&self, most: usize) -> std::io::Result<Vec<(std::ffi::OsString, bool)>> {
-        use nix::fcntl::OFlag;
-        use std::os::unix::ffi::OsStrExt as _;
-        let mut dir = nix::dir::Dir::openat(
-            &self.dir,
-            ".",
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )?;
-        let mut names = Vec::new();
-        for entry in dir.iter().take(most.saturating_add(2)) {
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            let name = std::ffi::OsStr::from_bytes(name).to_os_string();
-            let is_dir = match entry.file_type() {
-                Some(kind) => kind == nix::dir::Type::Directory,
-                None => self.is_dir(Path::new(&name)),
-            };
-            names.push((name, is_dir));
-            if names.len() == most {
-                break;
-            }
-        }
-        Ok(names)
-    }
-
-    /// Whether `name` in it is a directory (a link is not).
-    fn is_dir(&self, name: &Path) -> bool {
-        nix::sys::stat::fstatat(&self.dir, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
-            .is_ok_and(|found| {
-                nix::sys::stat::SFlag::from_bits_truncate(found.st_mode)
-                    .contains(nix::sys::stat::SFlag::S_IFDIR)
-            })
-    }
-
-    /// Remove the directory `name` in it with all it holds, through it and the directories
-    /// opened under it (no link followed; [`remove_tree_at`]).
-    fn remove_tree(&self, name: &Path) -> std::io::Result<()> {
-        remove_tree_at(&self.dir, name)
+        self.0.make_private_dir(name)
     }
 
     /// Whether its name still names it.
     fn still_named(&self) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let there = if self.follow {
-            std::fs::metadata(&self.name)
-        } else {
-            std::fs::symlink_metadata(&self.name)
-        };
-        there.is_ok_and(|there| (there.dev(), there.ino()) == self.id)
+        self.0.still_named()
     }
 
-    /// Open `file` in it with `how` ([`At::NEW`], [`At::READ`], or other flags and a mode),
-    /// following no link at its name and closed at an exec.
-    fn file(
-        &self,
-        file: &Path,
-        (flags, mode): (nix::fcntl::OFlag, nix::sys::stat::Mode),
-    ) -> std::io::Result<std::fs::File> {
-        use nix::fcntl::OFlag;
-        Ok(nix::fcntl::openat(
-            &self.dir,
-            file,
-            flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            mode,
-        )?
-        .into())
+    /// Make the file `file` in it for writing: mode 0600, refused where any name stands.
+    fn create_new(&self, file: &Path) -> std::io::Result<std::fs::File> {
+        self.0.create_new_private_file(file)
+    }
+
+    /// Open `file` in it to read it, without following a link at its name or waiting on a FIFO,
+    /// classified ([`ChildRead`]).
+    fn open_for_reading(&self, file: &Path) -> std::io::Result<ChildRead> {
+        self.0.open_child_for_reading(file)
+    }
+
+    /// Open the session's lock file `file` in it, made where it is not there (mode 0600).
+    fn open_lock_file(&self, file: &Path) -> std::io::Result<std::fs::File> {
+        self.0.open_or_create_lock_file(file)
     }
 
     /// Move `from` to `to`, both in it; what stands at `to` is replaced.
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        Ok(nix::fcntl::renameat(&self.dir, from, &self.dir, to)?)
+        self.0.rename_within(from, to)
     }
 
     /// Link `from` as `to`, both in it, following no link; refused where `to` stands.
     fn link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        Ok(nix::unistd::linkat(
-            &self.dir,
-            from,
-            &self.dir,
-            to,
-            nix::fcntl::AtFlags::empty(),
-        )?)
+        self.0.link_within(from, to)
     }
 
     /// Remove the file `file` from it.
     fn remove(&self, file: &Path) -> std::io::Result<()> {
-        Ok(nix::unistd::unlinkat(
-            &self.dir,
-            file,
-            nix::unistd::UnlinkatFlags::NoRemoveDir,
-        )?)
+        self.0.remove_file(file)
     }
 
     /// The directory's write turn (P5e, V2): an exclusive `flock` on the directory itself, waited
@@ -2291,19 +2104,15 @@ impl At {
         clippy::disallowed_methods,
         reason = "the write turn: a hook waits a bounded time, in short sleeps, for another hook's write"
     )]
-    fn write_turn(
-        &self,
-        wait: Duration,
-    ) -> Result<Option<nix::fcntl::Flock<std::fs::File>>, String> {
+    fn write_turn(&self, wait: Duration) -> Result<Option<DirTurn>, String> {
         use nix::errno::Errno;
-        use nix::fcntl::{Flock, FlockArg};
         let until = Deadline::after(wait);
         let cannot = |cause: &dyn std::fmt::Display| {
             format!("the state directory's write turn cannot be had ({cause}); nothing was written")
         };
-        let mut dir = self.dir.try_clone().map_err(|e| cannot(&e))?;
+        let mut dir = self.0.self_lock().map_err(|e| cannot(&e))?;
         loop {
-            match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
+            match dir.try_lock_self_nonblocking() {
                 Ok(turn) => return Ok(Some(turn)),
                 Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) if !until.left().is_zero() => {
                     dir = back;
@@ -2322,106 +2131,20 @@ impl At {
 
     /// Whether it was opened through a symbolic link at its name.
     fn through_link(&self) -> bool {
-        self.follow
+        self.0.followed_final_link()
     }
 
     /// The device and inode of what stands at `file` in it, a link not followed (as
     /// `symlink_metadata` gives them, whatever its mode lets this user do with it).
     fn identity_of(&self, file: &Path) -> std::io::Result<(i128, i128)> {
-        let found =
-            nix::sys::stat::fstatat(&self.dir, file, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
-        Ok((i128::from(found.st_dev), i128::from(found.st_ino)))
+        self.0.child_identity(file)
     }
 
     /// Whether anything stands at `file` in it (a name that cannot be looked at counts as
     /// standing).
     fn has(&self, file: &Path) -> bool {
-        !matches!(
-            nix::sys::stat::fstatat(&self.dir, file, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW),
-            Err(nix::errno::Errno::ENOENT)
-        )
+        self.0.has_child(file)
     }
-}
-
-/// One directory of a tree being removed by [`remove_tree_at`]: its handle, its name in the one
-/// above it, and the entries of it not yet removed.
-struct Level {
-    dir: std::fs::File,
-    name: std::ffi::OsString,
-    left: Vec<(std::ffi::OsString, bool)>,
-}
-
-/// Open the directory `name` in `parent` (no link followed) and list its entries, each with
-/// whether it is a directory (a link is not).
-fn level_at(parent: &impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> std::io::Result<Level> {
-    use nix::fcntl::OFlag;
-    use std::os::unix::ffi::OsStrExt as _;
-    let dir = std::fs::File::from(nix::fcntl::openat(
-        parent,
-        Path::new(name),
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    )?);
-    let mut listing = nix::dir::Dir::openat(
-        &dir,
-        ".",
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    )?;
-    let mut left = Vec::new();
-    for entry in listing.iter() {
-        let entry = entry?;
-        let bytes = entry.file_name().to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        let entry_name = std::ffi::OsStr::from_bytes(bytes).to_os_string();
-        let is_dir = match entry.file_type() {
-            Some(kind) => kind == nix::dir::Type::Directory,
-            None => nix::sys::stat::fstatat(
-                &dir,
-                Path::new(&entry_name),
-                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-            )
-            .is_ok_and(|found| {
-                nix::sys::stat::SFlag::from_bits_truncate(found.st_mode)
-                    .contains(nix::sys::stat::SFlag::S_IFDIR)
-            }),
-        };
-        left.push((entry_name, is_dir));
-    }
-    Ok(Level {
-        dir,
-        name: name.to_os_string(),
-        left,
-    })
-}
-
-/// Remove the directory `name` in the open directory `parent`, with all it holds: each entry
-/// through the directory opened above it, no link followed (a link is removed as a file), with no
-/// bound on the depth (ruling 1 of lane HOOKS-ENV, the Claude reviewer's finding 7: a bound of 64
-/// left a deeper stale entry for good). It walks down holding one handle per level it is in,
-/// iteratively, and removes each directory once it is empty.
-fn remove_tree_at(parent: &std::fs::File, name: &Path) -> std::io::Result<()> {
-    use nix::unistd::UnlinkatFlags;
-    let mut levels = vec![level_at(parent, name.as_os_str())?];
-    while let Some(top) = levels.last_mut() {
-        match top.left.pop() {
-            Some((entry, true)) => {
-                let below = level_at(&top.dir, &entry)?;
-                levels.push(below);
-            }
-            Some((entry, false)) => {
-                nix::unistd::unlinkat(&top.dir, Path::new(&entry), UnlinkatFlags::NoRemoveDir)?;
-            }
-            None => {
-                let done = levels.pop().expect("a level is there");
-                let above: &std::fs::File = levels.last().map_or(parent, |level| &level.dir);
-                nix::unistd::unlinkat(above, Path::new(&done.name), UnlinkatFlags::RemoveDir)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The member `trees` of a state ([`State::trees`]): an object whose keys are trees as
@@ -2478,37 +2201,40 @@ fn load(path: &Path) -> Result<Option<State>, String> {
 /// checked before anything is read (review V4, VD4-M-1). With the state, whether the file is
 /// of an older schema ([`state_read`]).
 fn load_read(path: &Path) -> Result<Option<(State, bool)>, StateRefusal> {
-    state_in(read_unfollowed(path))
+    state_in(read_unfollowed(path).map(classify_for_reading))
 }
 
 /// [`load_read`] of the state file `file` in the open directory `at`.
 fn load_read_at(at: &At, file: &Path) -> Result<Option<(State, bool)>, StateRefusal> {
-    state_in(at.file(file, At::READ))
+    state_in(at.open_for_reading(file))
 }
 
 /// [`load_read`] of a state file as `opened` opened it.
-fn state_in(opened: std::io::Result<std::fs::File>) -> Result<Option<(State, bool)>, StateRefusal> {
+fn state_in(opened: std::io::Result<ChildRead>) -> Result<Option<(State, bool)>, StateRefusal> {
     let damaged = StateRefusal::Damaged;
-    let file = match opened {
-        Ok(file) => file,
+    let read = match opened {
+        Ok(ChildRead::Regular(read)) => read,
+        Ok(ChildRead::Unclassified(e)) => {
+            return Err(damaged(format!("it cannot be read ({e})")));
+        }
+        Ok(ChildRead::NotRegular(_)) => {
+            return Err(damaged("it is not a regular file".to_owned()));
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(damaged(format!("it cannot be opened ({error})"))),
     };
-    let found = file
-        .metadata()
-        .map_err(|e| damaged(format!("it cannot be read ({e})")))?;
-    if !found.is_file() {
-        return Err(damaged("it is not a regular file".to_owned()));
-    }
-    if found.len() > STATE_CAP {
-        return Err(damaged(
-            "it is larger than any state the hooks write".to_owned(),
-        ));
-    }
-    let mut text = String::new();
-    file.take(STATE_CAP)
-        .read_to_string(&mut text)
-        .map_err(|e| damaged(format!("it cannot be read ({e})")))?;
+    // (no more than the length it had when it was classified is read: one that grew after is
+    // not taken; lane PIDX C2)
+    let text = read
+        .read_text_at_most(STATE_CAP)
+        .map_err(|failure| match failure {
+            ReadFailure::TooLarge { .. } | ReadFailure::WrongLength { .. } => {
+                damaged("it is larger than any state the hooks write".to_owned())
+            }
+            ReadFailure::ChangedOrLonger | ReadFailure::Io(_) => {
+                damaged(format!("it cannot be read ({failure})"))
+            }
+        })?;
     state_read(&text).map(Some)
 }
 
@@ -2579,7 +2305,7 @@ fn write_private_unless_at(
     // A name drawn at random: one taken from the process id removed what a writer with the
     // same id in another PID namespace had half written (F3.a).
     let partial = file.with_extension(format!("{}.partial", random_hex()));
-    at.file(&partial, At::NEW)
+    at.create_new(&partial)
         .and_then(|mut made| made.write_all(text.as_bytes()))
         .and_then(|()| refuse())
         .and_then(|()| at.rename(&partial, file))
@@ -12127,7 +11853,6 @@ mod lock {
         flock: impl Fn(std::fs::File) -> Flocked,
     ) -> Turn {
         use nix::errno::Errno;
-        use nix::fcntl::OFlag;
         let until = Deadline::after(wait);
         let pause = || std::thread::sleep(Duration::from_millis(25));
         let gone = |error: &std::io::Error| {
@@ -12161,15 +11886,7 @@ mod lock {
             let state = state_file(&dir, session);
             let name = |path: &Path| PathBuf::from(path.file_name().unwrap_or_default());
             let (file, state_name) = (name(&state.with_extension("lock")), name(&state));
-            let open = || {
-                at.file(
-                    &file,
-                    (
-                        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NONBLOCK,
-                        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-                    ),
-                )
-            };
+            let open = || at.open_lock_file(&file);
             let unopened = |error: std::io::Error| {
                 Turn::Unlockable(format!(
                     "the session's lock file {} cannot be opened ({error})",
@@ -12267,20 +11984,6 @@ mod lock {
     }
 }
 use lock::{Turn, Writable, session_lock};
-
-/// Whether `flock` answered `errno` because the file system has no locks (P5e, L1): NFS
-/// without a lock manager (ENOLCK), a file system that does not support them (EOPNOTSUPP; on
-/// macOS also ENOTSUP, another number there), a FUSE file system (the document portal answers
-/// ENOSYS, measured). Any other answer is a refusal, not a file system without locks.
-fn no_locks_here(errno: nix::errno::Errno) -> bool {
-    use nix::errno::Errno;
-    // (on Linux ENOTSUP is EOPNOTSUPP)
-    #[cfg(target_vendor = "apple")]
-    if errno == Errno::ENOTSUP {
-        return true;
-    }
-    matches!(errno, Errno::ENOLCK | Errno::EOPNOTSUPP | Errno::ENOSYS)
-}
 
 /// How long [`Session::keep`] waits at most for the state directory's write turn
 /// ([`At::write_turn`]): another hook holds it for the milliseconds of its write.
