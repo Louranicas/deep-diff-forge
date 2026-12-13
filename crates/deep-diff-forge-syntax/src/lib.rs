@@ -49,8 +49,29 @@ fn parse_within(
     deadline: std::time::Duration,
 ) -> Option<tree_sitter::Tree> {
     let start = std::time::Instant::now();
+    parse_within_clock(parser, source, deadline, &mut || start.elapsed())
+}
+
+/// [`parse_bounded`] with the clock supplied by the caller (KI-425): `elapsed` gives the time
+/// since the parse began. The deadline is the same backstop.
+fn parse_bounded_clock(
+    parser: &mut tree_sitter::Parser,
+    source: &str,
+    elapsed: &mut dyn FnMut() -> std::time::Duration,
+) -> Option<tree_sitter::Tree> {
+    parse_within_clock(parser, source, backstop_for(source.len()), elapsed)
+}
+
+/// The parse under `deadline`, with `elapsed` read at each of tree-sitter's progress checks
+/// (about every 100 parser operations) and nowhere else. The clock sees nothing of the source.
+fn parse_within_clock(
+    parser: &mut tree_sitter::Parser,
+    source: &str,
+    deadline: std::time::Duration,
+    elapsed: &mut dyn FnMut() -> std::time::Duration,
+) -> Option<tree_sitter::Tree> {
     // `checked_sub` is `None` exactly when more than `deadline` has elapsed; `Break` cancels.
-    let mut cancel = |_: &tree_sitter::ParseState| match deadline.checked_sub(start.elapsed()) {
+    let mut cancel = |_: &tree_sitter::ParseState| match deadline.checked_sub(elapsed()) {
         Some(_) => std::ops::ControlFlow::Continue(()),
         None => std::ops::ControlFlow::Break(()),
     };
@@ -69,7 +90,8 @@ mod structural;
 
 pub use analyze::{SemanticAnalysis, SyntaxOptions, analyze, analyze_language, enclosing_symbol};
 pub use highlight::{
-    HighlightClass, HighlightSpan, display_safe_lines, highlight, highlight_to_ansi, to_ansi,
+    HighlightClass, HighlightOutcome, HighlightSpan, display_safe_lines, highlight,
+    highlight_checked, highlight_checked_with_clock, highlight_to_ansi, to_ansi,
 };
 pub use language::{Language, detect_language};
 pub use structural::{

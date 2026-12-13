@@ -131,40 +131,104 @@ pub struct HighlightSpan {
     pub class: HighlightClass,
 }
 
+/// What a checked highlight gave (KI-425): the spans, or why there are none. Each cause has its
+/// own variant, so a cut parse is not read from the same empty vector as a source with nothing
+/// to colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HighlightOutcome {
+    /// The source was parsed and queried; the spans may be legitimately empty (an empty file,
+    /// a file of blank lines).
+    Highlighted(Vec<HighlightSpan>),
+    /// No grammar for the language, or the grammar could not be loaded.
+    UnsupportedLanguage,
+    /// The source is larger than the byte budget; it was not parsed.
+    ByteBudgetExceeded,
+    /// The parse was cut by its wall-clock backstop.
+    TimeBudgetExceeded,
+    /// The tree has more nodes than the node budget; it was not queried.
+    NodeBudgetExceeded,
+    /// The tree nests deeper than the highlight depth limit; it was not queried.
+    DepthLimitExceeded,
+    /// The grammar's highlight query could not be compiled.
+    QueryUnavailable,
+}
+
+impl HighlightOutcome {
+    /// The spans, or none for every outcome but [`HighlightOutcome::Highlighted`]: the
+    /// best-effort reading [`highlight`] gives.
+    #[must_use]
+    pub fn into_spans(self) -> Vec<HighlightSpan> {
+        match self {
+            Self::Highlighted(spans) => spans,
+            Self::UnsupportedLanguage
+            | Self::ByteBudgetExceeded
+            | Self::TimeBudgetExceeded
+            | Self::NodeBudgetExceeded
+            | Self::DepthLimitExceeded
+            | Self::QueryUnavailable => Vec::new(),
+        }
+    }
+}
+
 /// Compute non-overlapping, sorted highlight spans for `source` in `language`.
 ///
 /// Returns an empty vector for an unsupported language or unparsable input
-/// (highlighting is best-effort and never an error).
+/// (highlighting is best-effort and never an error). [`highlight_checked`] says why.
 #[must_use]
 pub fn highlight(language: Language, source: &str) -> Vec<HighlightSpan> {
-    if language != Language::Rust {
-        return Vec::new();
-    }
-    highlight_rust(source)
+    highlight_checked(language, source).into_spans()
 }
 
-fn highlight_rust(source: &str) -> Vec<HighlightSpan> {
+/// [`highlight`] with the reason when there are no spans to give.
+#[must_use]
+pub fn highlight_checked(language: Language, source: &str) -> HighlightOutcome {
+    checked(language, source, crate::parse_bounded)
+}
+
+/// [`highlight_checked`] with the parse's clock supplied by the caller: `elapsed` gives the time
+/// since the parse began and is read only at tree-sitter's progress checks (about every 100
+/// parser operations; a source too small to reach one is never cut). The deadline is the same
+/// wall-clock backstop. A test uses it to cut a parse without waiting on the real clock.
+#[must_use]
+pub fn highlight_checked_with_clock(
+    language: Language,
+    source: &str,
+    elapsed: &mut dyn FnMut() -> std::time::Duration,
+) -> HighlightOutcome {
+    checked(language, source, |parser, source| {
+        crate::parse_bounded_clock(parser, source, elapsed)
+    })
+}
+
+fn checked(
+    language: Language,
+    source: &str,
+    parse: impl FnOnce(&mut tree_sitter::Parser, &str) -> Option<tree_sitter::Tree>,
+) -> HighlightOutcome {
+    if language != Language::Rust {
+        return HighlightOutcome::UnsupportedLanguage;
+    }
     // Guard against unbounded parse cost; mirrors the byte_budget in analyze().
     if source.len() > crate::analyze::DEFAULT_BYTE_BUDGET {
-        return Vec::new();
+        return HighlightOutcome::ByteBudgetExceeded;
     }
     let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
     let mut parser = tree_sitter::Parser::new();
     if parser.set_language(&language).is_err() {
-        return Vec::new();
+        return HighlightOutcome::UnsupportedLanguage;
     }
-    let Some(tree) = crate::parse_bounded(&mut parser, source) else {
-        return Vec::new();
+    let Some(tree) = parse(&mut parser, source) else {
+        return HighlightOutcome::TimeBudgetExceeded;
     };
     // The highlight query's cost grows with nesting depth, not size: 240,010 nodes laid out flat
     // highlight in 0.14 s, nested 60,000 deep in 20 s (release build, bug hunt H4-04). Bound
     // both, as `semantic` bounds nodes, and fall back to plain text past either.
-    if exceeds_bounds(
+    if let Some(refusal) = bound_exceeded(
         &tree,
         crate::analyze::DEFAULT_NODE_BUDGET,
         MAX_HIGHLIGHT_DEPTH,
     ) {
-        return Vec::new();
+        return refusal;
     }
     RUST_QUERY.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -176,7 +240,7 @@ fn highlight_rust(source: &str) -> Vec<HighlightSpan> {
             };
         }
         let QueryState::Ready(query) = &*slot else {
-            return Vec::new();
+            return HighlightOutcome::QueryUnavailable;
         };
         let names = query.capture_names();
         let mut raw: Vec<HighlightSpan> = Vec::new();
@@ -197,7 +261,7 @@ fn highlight_rust(source: &str) -> Vec<HighlightSpan> {
                 class,
             });
         }
-        flatten(raw)
+        HighlightOutcome::Highlighted(flatten(raw))
     })
 }
 
@@ -205,9 +269,20 @@ fn highlight_rust(source: &str) -> Vec<HighlightSpan> {
 /// levels highlight in about 25 ms, and the cost climbs steeply past that.
 const MAX_HIGHLIGHT_DEPTH: usize = 4096;
 
-/// Whether `tree` has more than `node_budget` nodes or nests more than `depth_limit` levels.
-fn exceeds_bounds(tree: &tree_sitter::Tree, node_budget: usize, depth_limit: usize) -> bool {
-    tree.root_node().descendant_count() > node_budget || deeper_than(tree, depth_limit)
+/// The bound `tree` passes, if any: more than `node_budget` nodes (checked first), or more than
+/// `depth_limit` levels.
+fn bound_exceeded(
+    tree: &tree_sitter::Tree,
+    node_budget: usize,
+    depth_limit: usize,
+) -> Option<HighlightOutcome> {
+    if tree.root_node().descendant_count() > node_budget {
+        Some(HighlightOutcome::NodeBudgetExceeded)
+    } else if deeper_than(tree, depth_limit) {
+        Some(HighlightOutcome::DepthLimitExceeded)
+    } else {
+        None
+    }
 }
 
 /// Whether any node of `tree` lies more than `limit` levels below the root. An explicit stack
@@ -469,11 +544,21 @@ mod tests {
         assert!(!deeper_than(&tree, 3));
         assert!(deeper_than(&tree, 2));
         assert!(!deeper_than(&parse(""), 0));
-        // The node budget is a strict bound too.
+        // The node budget is a strict bound too, and each bound names itself.
         let nodes = tree.root_node().descendant_count();
-        assert!(!exceeds_bounds(&tree, nodes, 3));
-        assert!(exceeds_bounds(&tree, nodes - 1, 3));
-        assert!(exceeds_bounds(&tree, nodes, 2));
+        assert_eq!(bound_exceeded(&tree, nodes, 3), None);
+        assert_eq!(
+            bound_exceeded(&tree, nodes - 1, 3),
+            Some(HighlightOutcome::NodeBudgetExceeded)
+        );
+        assert_eq!(
+            bound_exceeded(&tree, nodes, 2),
+            Some(HighlightOutcome::DepthLimitExceeded)
+        );
+        assert_eq!(
+            bound_exceeded(&tree, nodes - 1, 2),
+            Some(HighlightOutcome::NodeBudgetExceeded)
+        );
     }
 
     /// Bug hunt 2026-10-28, H4-04: a 60,000-deep nest took 20 s (release) to highlight. Past
@@ -552,6 +637,164 @@ mod tests {
             class: HighlightClass::Keyword,
         };
         assert_eq!(flatten(vec![span(0, 0), span(0, 3)]), [span(0, 3)]);
+    }
+
+    /// Ordinary Rust long enough to reach several of tree-sitter's progress checks.
+    fn ordinary_source() -> String {
+        "fn f() { let x = 1; }\n".repeat(50)
+    }
+
+    /// A clock that gives `elapsed` at every reading and counts its readings in `reads`.
+    fn fixed_clock(
+        reads: &std::cell::Cell<u32>,
+        elapsed: std::time::Duration,
+    ) -> impl FnMut() -> std::time::Duration + '_ {
+        move || {
+            reads.set(reads.get() + 1);
+            elapsed
+        }
+    }
+
+    /// KI-425: a parse cut by its wall-clock backstop is `TimeBudgetExceeded`, not an empty span
+    /// vector. The clock is injected: it reads as if the process had been stopped past every
+    /// deadline (`Duration::MAX`), and it is read (the count) only at the parse's progress
+    /// checks. The control in the same test: a clock that never advances gives spans.
+    #[test]
+    fn a_parse_cut_by_its_time_budget_is_time_budget_exceeded() {
+        let source = ordinary_source();
+        let reads = std::cell::Cell::new(0);
+        let outcome = highlight_checked_with_clock(
+            Language::Rust,
+            &source,
+            &mut fixed_clock(&reads, std::time::Duration::MAX),
+        );
+        assert_eq!(outcome, HighlightOutcome::TimeBudgetExceeded);
+        assert!(reads.get() > 0, "the stalled clock was never read");
+        assert_eq!(outcome.into_spans().len(), 0);
+
+        let control_reads = std::cell::Cell::new(0);
+        let control = highlight_checked_with_clock(
+            Language::Rust,
+            &source,
+            &mut fixed_clock(&control_reads, std::time::Duration::ZERO),
+        );
+        assert!(control_reads.get() > 0, "the control clock was never read");
+        assert!(
+            matches!(&control, HighlightOutcome::Highlighted(spans) if !spans.is_empty()),
+            "{control:?}"
+        );
+        assert_eq!(control.into_spans(), highlight(Language::Rust, &source));
+    }
+
+    /// Puts this thread's compiled query back to untried when dropped, so a member that marks
+    /// it unavailable leaves no trace on a thread the harness may reuse.
+    struct ResetQuery;
+
+    impl Drop for ResetQuery {
+        fn drop(&mut self) {
+            RUST_QUERY.with(|cell| *cell.borrow_mut() = QueryState::Untried);
+        }
+    }
+
+    /// KI-425: unsupported language, the byte, node and depth bounds, an unavailable query and a
+    /// legitimately empty result each have their own outcome, and none of them is
+    /// `TimeBudgetExceeded`. Under a clock stalled past every deadline the language and byte
+    /// refusals come first and never read it.
+    #[test]
+    fn each_other_cause_has_its_own_outcome_and_none_is_a_timeout() {
+        let budget = crate::analyze::DEFAULT_BYTE_BUDGET;
+        let at_budget = format!("//{}", "a".repeat(budget - 2));
+        let over_budget = format!("{at_budget}a");
+        let nest = |n: usize| format!("fn f(){{{}{}}}", "{".repeat(n), "}".repeat(n));
+        let flat = format!("fn f(){{{}}}", "{}".repeat(60_000));
+        for (language, source, expected) in [
+            (
+                Language::Unsupported,
+                ordinary_source(),
+                HighlightOutcome::UnsupportedLanguage,
+            ),
+            (
+                Language::Rust,
+                over_budget.clone(),
+                HighlightOutcome::ByteBudgetExceeded,
+            ),
+            (Language::Rust, flat, HighlightOutcome::NodeBudgetExceeded),
+            (
+                Language::Rust,
+                nest(MAX_HIGHLIGHT_DEPTH),
+                HighlightOutcome::DepthLimitExceeded,
+            ),
+            (
+                Language::Rust,
+                String::new(),
+                HighlightOutcome::Highlighted(Vec::new()),
+            ),
+            (
+                Language::Rust,
+                "\n\n".to_owned(),
+                HighlightOutcome::Highlighted(Vec::new()),
+            ),
+        ] {
+            let outcome = highlight_checked(language, &source);
+            assert_eq!(outcome, expected, "{} bytes", source.len());
+            assert_ne!(outcome, HighlightOutcome::TimeBudgetExceeded);
+        }
+        assert!(matches!(
+            highlight_checked(Language::Rust, &at_budget),
+            HighlightOutcome::Highlighted(spans) if spans.len() == 1
+        ));
+        for (language, source, expected) in [
+            (
+                Language::Unsupported,
+                ordinary_source(),
+                HighlightOutcome::UnsupportedLanguage,
+            ),
+            (
+                Language::Rust,
+                over_budget,
+                HighlightOutcome::ByteBudgetExceeded,
+            ),
+        ] {
+            let reads = std::cell::Cell::new(0);
+            let outcome = highlight_checked_with_clock(
+                language,
+                &source,
+                &mut fixed_clock(&reads, std::time::Duration::MAX),
+            );
+            assert_eq!((outcome, reads.get()), (expected, 0));
+        }
+
+        let _reset = ResetQuery;
+        RUST_QUERY.with(|cell| *cell.borrow_mut() = QueryState::Unavailable);
+        assert_eq!(
+            highlight_checked(Language::Rust, &ordinary_source()),
+            HighlightOutcome::QueryUnavailable
+        );
+        assert_eq!(highlight(Language::Rust, &ordinary_source()).len(), 0);
+    }
+
+    /// The best-effort reading: every outcome but `Highlighted` gives no spans.
+    #[test]
+    fn only_a_highlighted_outcome_gives_spans() {
+        let span = HighlightSpan {
+            start: 0,
+            end: 2,
+            class: HighlightClass::Keyword,
+        };
+        assert_eq!(
+            HighlightOutcome::Highlighted(vec![span]).into_spans(),
+            [span]
+        );
+        for outcome in [
+            HighlightOutcome::UnsupportedLanguage,
+            HighlightOutcome::ByteBudgetExceeded,
+            HighlightOutcome::TimeBudgetExceeded,
+            HighlightOutcome::NodeBudgetExceeded,
+            HighlightOutcome::DepthLimitExceeded,
+            HighlightOutcome::QueryUnavailable,
+        ] {
+            assert_eq!(outcome.into_spans().len(), 0);
+        }
     }
 
     /// The byte budget is inclusive: a source of exactly `DEFAULT_BYTE_BUDGET` bytes is
