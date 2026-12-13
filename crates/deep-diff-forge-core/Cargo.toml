@@ -12,7 +12,13 @@ description = "Core review-model vocabulary for Deep-Diff-Forge: patch/semantic 
 
 [dependencies]
 # killpg for the bounded-process door (process.rs); the version the review crate already pins.
-nix = { version = "=0.32.0", default-features = false, features = ["signal"] }
+# `dir` (which enables `fs`) for the workspace-internal held directories (scratch.rs, lane PIDX C2).
+nix = { version = "=0.32.0", default-features = false, features = ["signal", "dir"] }
+
+[features]
+# The held directories of the hooks and the servers (`scratch`): workspace plumbing, unsupported
+# for downstream use, compiled only where a crate of the workspace asks for it by name.
+workspace-internal = []
 
 [lints]
 workspace = true

@@ -252,6 +252,30 @@ pub fn hooks_environment(
     Ok(kept)
 }
 
+/// The internal role of the product's own executable that starts Git with a per-file write limit
+/// (lane PIDX, L1; Vesper's answer 3: "a separate, minimal internal exec role"). Argument 1 of the
+/// executable is exactly this name, argument 2 the absolute path of the Git program, and the
+/// rest are Git's own arguments. The role is dispatched before any other argument is read; it
+/// sets the limit ([`PRIVATE_FILE_MOST`]) and then executes Git, and it does nothing else.
+pub const LIMITED_GIT_ROLE: &str = "__ddf-limited-git";
+
+/// The most bytes any single regular file may reach that a Git started through
+/// [`LIMITED_GIT_ROLE`], or a process it starts, writes: its `RLIMIT_FSIZE`, soft and hard
+/// (1 GiB). A compiled constant: no option, variable, configuration or request sets it. The
+/// operating system's limit is per file, not per directory.
+pub const PRIVATE_FILE_MOST: u64 = 1 << 30;
+
+/// The exit status of [`LIMITED_GIT_ROLE`] when its arguments are not what the product gives it,
+/// or the limit cannot be set, or Git cannot be executed. It is internal between the product's own
+/// processes and is not a documented exit code of a command (not in [`crate::exit`]'s registry);
+/// Git itself exits 0, 1, 128, 129, or with a signal.
+pub const LIMITED_GIT_FAILED: i32 = 122;
+
+/// The one line [`LIMITED_GIT_ROLE`] writes to its standard error when it exits with
+/// [`LIMITED_GIT_FAILED`]. It names none of its arguments.
+pub const LIMITED_GIT_FAILED_WORDS: &str =
+    "deep-diff-forge: the internal limited-Git role could not limit or start Git";
+
 #[cfg(test)]
 mod tests {
     use super::*;
