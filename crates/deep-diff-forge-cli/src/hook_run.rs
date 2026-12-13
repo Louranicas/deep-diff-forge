@@ -15948,7 +15948,11 @@ mod tests {
         let held = "#!/bin/sh\nsetsid sleep 3 2>/dev/null &\nprintf '{'\nexit ";
         let opening = "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed";
         let (uncollected, halt) = answer(&program("exits-0", &format!("{held}0\n")));
-        assert_eq!(halt, collection(Some(0)));
+        assert_eq!(
+            halt,
+            collection(Some(0)),
+            "an exited judge whose output was not collected was given another cause"
+        );
         let words = format!(
             "{opening}; no verdict was recorded; the commit keeps its turn and will be asked again"
         );
@@ -15975,7 +15979,11 @@ mod tests {
         // exited 7, its output not collected: held as a fail with no rule and no document; a
         // commit's words are the compact ones of the line of commits (Vesper, answer 2)
         let (failed, halt) = answer(&program("exits-7", &format!("{held}7\n")));
-        assert_eq!(halt, collection(Some(7)));
+        assert_eq!(
+            halt,
+            collection(Some(7)),
+            "the reaped exit 7 of a judge whose output was not collected was lost"
+        );
         let held_words = format!(
             "{opening}; exit 7 holds this stop, but no verdict document was recorded and which rules failed is not known"
         );

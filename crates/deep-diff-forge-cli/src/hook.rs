@@ -5777,18 +5777,29 @@ mod tests {
                 "judge exited; output was not fully collected in 250 ms after exit was observed; exit 7 holds stop; no verdict document; failed rules unknown",
             ),
         ];
+        // the line shows the time form whole, with the run's share and its reserve
+        let at_time = shown(Some(time));
+        assert!(
+            at_time.contains("30.0 s total") && at_time.contains("0.25 s reserved for output"),
+            "the commit line lost the run's share or its reserve: {at_time}"
+        );
+        assert_eq!(
+            at_time, forms[0].1,
+            "the commit line did not show the whole compact time form"
+        );
+        let held = &forms[2].0;
+        assert!(
+            held.contains("holds stop")
+                && held.contains("no verdict document")
+                && held.contains("failed rules unknown")
+                && !held.contains("keeps its turn"),
+            "exit 7 not collected is not said as a hold: {held}"
+        );
         for (made, exact) in &forms {
             assert_eq!(made, exact);
             assert!(exact.chars().count() <= REASON_CHARS / 2, "{exact}");
             assert!(exact.is_ascii() && !exact.ends_with('…'), "{exact}");
         }
-        // the line shows them whole, with the time and the reserve
-        let at_time = shown(Some(time));
-        assert_eq!(at_time, forms[0].1);
-        assert!(
-            at_time.contains("30.0 s total") && at_time.contains("0.25 s reserved for output"),
-            "{at_time}"
-        );
         let measured = Brief::Time {
             total: Duration::from_millis(25_200),
             reserve: grace,
@@ -5799,14 +5810,6 @@ mod tests {
         assert!(
             not_collected.contains("keeps its turn") && !not_collected.contains("holds stop"),
             "{not_collected}"
-        );
-        let held = &forms[2].1;
-        assert!(
-            held.contains("holds stop")
-                && held.contains("no verdict document")
-                && held.contains("failed rules unknown")
-                && !held.contains("keeps its turn"),
-            "{held}"
         );
         // the control: with no compact words the reason is shown, cut, as before
         let cut = shown(None);
