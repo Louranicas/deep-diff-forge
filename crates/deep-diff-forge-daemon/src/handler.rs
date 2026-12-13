@@ -1108,7 +1108,6 @@ fn acquire_change(
     held: &crate::roots::AllowedRoots,
     wording: Wording,
 ) -> Result<(deep_diff_forge_patch::SealedReview, Value), RpcError> {
-    use deep_diff_forge_patch::GitSelection;
     let repo = std::path::PathBuf::from(str_param(params, "repo")?);
     if held.is_empty() {
         return Err(no_repositories());
@@ -1189,24 +1188,19 @@ fn acquire_change(
     // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
     // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8).
     // (lane C2.9: the homes that look learned guard the nested look's spellings)
-    let known = if selection == GitSelection::WorkingTree {
-        let known = refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
-        crate::deadline::check()?;
-        Some(known)
-    } else {
-        None
-    };
+    let known = refuse_foreign_submodules(&dirs, &selection, allowed, &options, (&sent, wording))?;
     // Every Git command of the acquisition runs with the Git directory and the top level the
     // check approved, and finds nothing again from the path asked for (lane C2 of 0.11.2, C2.2):
     // the top level is the checked one, under a root. Before the diff, the directories on the way
     // to every path it compares are looked at (lane C2.10 of 0.11.2, KI-297).
     let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
-    let acquisition = match &known {
-        Some(known) => {
-            deep_diff_forge_patch::acquire_within_known(&dirs, &selection, &options, &within, known)
-        }
-        None => deep_diff_forge_patch::acquire_within(&dirs, &selection, &options, &within),
-    }
+    let acquisition = deep_diff_forge_patch::acquire_within_known(
+        &dirs,
+        &selection,
+        &options,
+        &within,
+        known.as_ref(),
+    )
     .map_err(|e| acquire_error(e, wording))?
     .map_err(|why| inside_refusal(&sent, why))?;
     drop(looked);
@@ -1351,18 +1345,27 @@ fn git_selection_param(params: &Value) -> Result<deep_diff_forge_patch::GitSelec
 
 /// Before a working-tree read: refused where a checked-out submodule's Git directory lies outside
 /// the roots, or the look at it does not pass ([`deep_diff_forge_patch::look_at_submodules`],
-/// lane C2 of 0.11.2, C2.8). `said`: the path as sent, and how Git's failures are worded.
+/// lane C2 of 0.11.2, C2.8). `said`: the path as sent, and how Git's failures are worded. The
+/// homes the look learned, for a working-tree read; `None` for another selection, which is not
+/// looked at here (lane C2.9 of 0.11.3).
 fn refuse_foreign_submodules(
     dirs: &deep_diff_forge_patch::RepositoryDirs,
+    selection: &deep_diff_forge_patch::GitSelection,
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
     (sent, wording): (&str, Wording),
-) -> Result<deep_diff_forge_patch::KnownHomes, RpcError> {
+) -> Result<Option<deep_diff_forge_patch::KnownHomes>, RpcError> {
+    if *selection != deep_diff_forge_patch::GitSelection::WorkingTree {
+        return Ok(None);
+    }
     let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
     match deep_diff_forge_patch::look_at_submodules_known(dirs, options, &within)
         .map_err(|e| acquire_error(e, wording))?
     {
-        Ok(known) => Ok(known),
+        Ok(known) => {
+            crate::deadline::check()?;
+            Ok(Some(known))
+        }
         Err(
             why @ (deep_diff_forge_patch::Indirection::NameTooLong
             | deep_diff_forge_patch::Indirection::HookLinkSpelling),

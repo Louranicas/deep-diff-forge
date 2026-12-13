@@ -3761,7 +3761,8 @@ pub fn acquire_within(
 
 /// [`acquire_within`] for a working-tree read after [`look_at_submodules_known`]: the nested look
 /// guards an untracked repository's spellings against every home `known` holds, the
-/// submodules' too (lane C2.9 of 0.11.3; Vesper's answer 1 §4).
+/// submodules' too (lane C2.9 of 0.11.3; Vesper's answer 1 §4). With no `known`, as
+/// [`acquire_within`].
 ///
 /// # Errors
 /// As [`acquire_within`].
@@ -3770,9 +3771,12 @@ pub fn acquire_within_known(
     selection: &GitSelection,
     options: &GitAcquireOptions,
     allowed: &dyn Fn(&Path) -> bool,
-    known: &KnownHomes,
+    known: Option<&KnownHomes>,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
-    checked_at(dirs, selection, options, Some((allowed, &known.0)))
+    match known {
+        Some(known) => checked_at(dirs, selection, options, Some((allowed, &known.0))),
+        None => acquire_within(dirs, selection, options, allowed),
+    }
 }
 
 /// The allowed-root test of [`acquire_within`] and the homes its nested look checks spellings
