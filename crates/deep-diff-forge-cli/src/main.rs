@@ -2257,7 +2257,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "highlight",
         "deep-diff-forge highlight <path> [--color|--no-color]",
-        "Print a source file with terminal-safe syntax highlighting.",
+        "Print terminal-safe source. Colour defaults to terminal stdout. --no-color wins and skips parsing.",
     ),
     (
         "council",

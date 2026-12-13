@@ -249,14 +249,22 @@ deep-diff-forge highlight <path> [--color|--no-color]
 deep-diff-forge structural <old> <new> [--json]   # token-level, reformat-aware (structural.v0)
 ```
 
-Rust is supported today. Other extensions degrade explicitly to `fallback:UnsupportedLanguage`,
-never to a guess. Parsing is byte- and node-budgeted, and a malformed file reports
-`parsed_with_errors:N` instead of failing. Highlighting is **terminal-injection-safe**: source
-text passes through a control-character sanitiser, so the only raw escapes are fixed colour codes.
-With colour on (`--color`, or a terminal on stdout and no `--no-color`), a file whose parse exceeds
-its time budget is printed uncoloured, still exit 0, and stderr gets one line that names no path and
-no source text: `note: syntax highlighting was unavailable (parse time budget exceeded); showing
-terminal-safe uncoloured text`.
+Rust (`.rs`) is supported. In its text output, `semantic` reports `fallback:UnsupportedLanguage` for
+an unsupported extension and `parsed_with_errors:N` when the parser returns a tree with errors.
+`structural` refuses unsupported languages. Parsing has byte and node limits.
+
+`highlight` selects colour by default when stdout is a terminal. Use `--color` to request colour
+even through a pipe. `--no-color` takes precedence over `--color` and skips parsing. The command
+escapes control characters in the source, preserves line breaks and uses only fixed escape sequences
+for colour.
+
+If a parser progress check stops highlighting for exceeding its time budget, `highlight` prints
+terminal-safe uncoloured text to stdout, exits 0 and writes this one line to stderr.
+
+    note: syntax highlighting was unavailable (parse time budget exceeded); showing terminal-safe uncoloured text
+
+Unsupported languages, the byte, node and depth limits, an unavailable highlight query and a
+successful query with no spans also give uncoloured text. None of these produces the timeout note.
 
 ## Machine surfaces
 

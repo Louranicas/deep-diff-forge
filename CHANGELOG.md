@@ -8,14 +8,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Changed (`highlight`: a note when a cut parse leaves the text uncoloured)
 
-- **`highlight` now says on stderr when colour was on and the parse was cut by its time budget**
-  (KI-425). Before, `highlight FILE --color` (or `highlight FILE` with a terminal on stdout) printed
-  the file uncoloured, exit 0, with no word. The output and the exit status are unchanged; stderr now
-  gets one line, `note: syntax highlighting was unavailable (parse time budget exceeded); showing
-  terminal-safe uncoloured text`, which names no path and no source text. A script that treats any
-  stderr output from an exit-0 run as a failure will see this line. `--no-color` neither parses
-  nor prints the note. Every other reason for uncoloured output (an unsupported language, the byte,
-  node and depth bounds) prints what it printed before, with no note.
+- **`highlight` now reports a parse timeout on stderr** (KI-425). Colour is on by default when
+  stdout is a terminal. `--color` also enables it through a pipe. `--no-color` wins over either
+  setting and skips parsing. When a progress check cancels the parse, stdout still contains
+  terminal-safe uncoloured text and the command still exits 0. Previously stderr was empty. It now
+  contains one line, `note: syntax highlighting was unavailable (parse time budget exceeded);
+  showing terminal-safe uncoloured text`. The note contains no path or source text. Scripts that
+  treat any stderr output as failure may now reject a successful fallback. Check the exit status for
+  command failure and handle this note separately if colour is required. Other plain-text fallbacks
+  remain silent.
 
 ### Changed (cockpit redraws on large patches)
 
