@@ -6,6 +6,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed (KI-434, the ledger's verdict digest)
+
+- Repaired writers no longer qualify unaccepted output as an accepted verdict digest. In 0.11.1 and the 0.11.2 candidate (`4c044fa1`), a stop record's `seals.verdict_sha256` was the SHA-256 of any judge output that parsed as JSON, also where DDF did not accept it as the verdict: `{}`, `[]`, an unknown schema, a missing member, a wrong policy, patch or ranker seal, a verdict that is not the exit's, a rule of a wrong shape, a judge killed after it printed, and in bound mode a verdict whose claims name another commit pair. A commit's record now carries the digest only of the exact collected output DDF accepted as the verdict for the run's exit and inputs and, in bound mode, whose claims name the commit and its parent. A new member `seals.verdict_sha256_status` says `accepted` (with the digest), `no_accepted_verdict` (with null) or `omitted_for_tree`. Records stay `v` 1. The stop's decisions are unchanged.
+
+### Changed behaviour (lane LEDGER-V, KI-434)
+
+- **Wholeness readers refuse inconsistent newly qualified pairs.** `agent verify-branch` refuses a ledger with a record whose `verdict_sha256_status` disagrees with its digest or its unit, or is not one this build writes, as it refuses any record that is not whole, and names the line. A record with no status, as every earlier build wrote, is read as before. Older binaries ignore the member and cannot detect that damage. The stop's frontier reads the recorded outcome as before.
+
 ### Fixed (KI-424, collecting a judge's output after exit)
 
 - Previously a delayed hook could discard a complete FAIL after the judge exited 7 and report UNJUDGED. DDF now checks once more for exit before stopping a judge at its runtime limit. When it observes exit, it starts a separate collection allowance of up to 250 ms. A complete, accepted FAIL can then block the stop even if the previous deadline has passed.
