@@ -49,7 +49,9 @@ fn a_listing_passes_over_an_entry_that_cannot_be_read_and_takes_the_later_names(
             Ok(".gitignore.0123456789abcdef.partial"),
             Err(Errno::EIO),
             Ok(".."),
-            Err(Errno::EUCLEAN),
+            // a second, different error (one that nix names on Linux and macOS alike): names_read
+            // has one arm for every error
+            Err(Errno::EOVERFLOW),
             Ok(".gitignore.fedcba9876543210.partial"),
         ],
         4096,
