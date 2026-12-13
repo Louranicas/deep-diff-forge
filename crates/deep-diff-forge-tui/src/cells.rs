@@ -238,31 +238,140 @@ fn push_token(out: &mut String, c: char) {
 /// A mark on a base that paints is left as it is. Width, cutting, wrapping, the rows and the
 /// drawn comparison all read this text.
 pub(crate) fn row_text(raw: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(test)]
+    ROW_TEXT_CALLS.with(|calls| calls.set(calls.get() + 1));
     let safe = deep_diff_forge_core::display_safe(raw);
     if !needs_tokens(&safe) {
         return safe;
     }
     let mut out = String::with_capacity(safe.len() + 16);
     for grapheme in safe.graphemes(true) {
-        if grapheme.contains(char::is_control) {
-            out.push_str(grapheme);
-            continue;
-        }
-        if grapheme_cells(grapheme) == 0 {
-            grapheme.chars().for_each(|c| push_token(&mut out, c));
-            continue;
-        }
-        let mut rest = grapheme;
-        while let Some(c) = rest.chars().next().filter(|&c| is_prepend(c)) {
-            if rest.len() == c.len_utf8() {
-                break;
-            }
-            push_token(&mut out, c);
-            rest = &rest[c.len_utf8()..];
-        }
-        out.push_str(rest);
+        row_pieces(grapheme, |piece| out.push_str(piece));
     }
     std::borrow::Cow::Owned(out)
+}
+
+// How many times `row_text` ran on this thread (lane TUI-W fix round, row 1: the budget's
+// admission builds no row text; its member counts the calls).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROW_TEXT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pieces [`row_text`] writes for one grapheme of display-safe text, in order: the grapheme,
+/// or its characters as tokens, or its leading `Prepend` characters as tokens and the rest.
+fn row_pieces(grapheme: &str, mut push: impl FnMut(&str)) {
+    let mut token = String::new();
+    let mut push_one = |c: char, push: &mut dyn FnMut(&str)| {
+        token.clear();
+        push_token(&mut token, c);
+        push(&token);
+    };
+    if grapheme.contains(char::is_control) {
+        push(grapheme);
+        return;
+    }
+    if grapheme_cells(grapheme) == 0 {
+        grapheme.chars().for_each(|c| push_one(c, &mut push));
+        return;
+    }
+    let mut rest = grapheme;
+    while let Some(c) = rest.chars().next().filter(|&c| is_prepend(c)) {
+        if rest.len() == c.len_utf8() {
+            break;
+        }
+        push_one(c, &mut push);
+        rest = &rest[c.len_utf8()..];
+    }
+    push(rest);
+}
+
+/// The bytes one source character becomes after `display_safe` and tab expansion, the text the
+/// base's and the CJK reading read (lane TUI-W fix round, row 1; Vesper's report, M1): a tab four
+/// spaces, another control character its `\xNN` escape, a bidi, invisible or separator character
+/// its `\u{…}` escape, every other character itself. Held against `display_safe` and `expand_tabs`
+/// on every scalar value by its member.
+pub(crate) fn displayed_len(c: char) -> usize {
+    if c.is_control() {
+        // A tab's four spaces, or `\xNN` (every control character is at most U+009F).
+        4
+    } else if deep_diff_forge_core::is_unsafe_in_untrusted_text(c) {
+        // `\u{`, at least four hexadecimal digits, `}`.
+        4 + format!("{:x}", u32::from(c)).len().max(4)
+    } else {
+        c.len_utf8()
+    }
+}
+
+/// How many rows [`DrawnChunks`] makes of `expand_tabs(row_text(raw))` at `width`, where `safe`
+/// is `display_safe(raw)`, counted as they stream and without building the row text: exact up to
+/// `most`; past it, `most + 1`, and the count stops there (lane TUI-W fix round, row 1). The
+/// pieces of each grapheme are joined into a window that keeps only the last grapheme open, so a
+/// piece that joins the grapheme before it (a space of an expanded tab and a spacing mark) is
+/// segmented as the whole text segments it. Held against [`drawn_row_count`] by its member.
+pub(crate) fn drawn_rows_at_most(safe: &str, width: usize, most: usize) -> usize {
+    let width = width.max(1);
+    if safe.is_ascii() {
+        let cells = safe
+            .bytes()
+            .map(|b| match b {
+                b'\t' => 4,
+                b if b.is_ascii_control() => 0,
+                _ => 1,
+            })
+            .fold(0_usize, usize::saturating_add);
+        return cells.div_ceil(width).max(1).min(most.saturating_add(1));
+    }
+    let mut wrap = RowWrap {
+        width,
+        used: 0,
+        open: false,
+        rows: 0,
+    };
+    let mut window = String::new();
+    for grapheme in safe.graphemes(true) {
+        row_pieces(grapheme, |piece| window.push_str(&expand_tabs(piece)));
+        let mut graphemes = window.grapheme_indices(true).peekable();
+        let mut keep = 0;
+        while let Some((at, g)) = graphemes.next() {
+            if graphemes.peek().is_none() {
+                keep = at;
+                break;
+            }
+            wrap.take(g);
+        }
+        window.drain(..keep);
+        if wrap.rows > most {
+            return most.saturating_add(1);
+        }
+    }
+    let window_graphemes: Vec<&str> = window.graphemes(true).collect();
+    for g in window_graphemes {
+        wrap.take(g);
+    }
+    (wrap.rows + usize::from(wrap.open || wrap.rows == 0)).min(most.saturating_add(1))
+}
+
+/// [`DrawnChunks`]'s wrap, counting rows instead of making them.
+struct RowWrap {
+    width: usize,
+    used: usize,
+    /// The current row holds something (a zero-cell grapheme too).
+    open: bool,
+    /// Rows finished.
+    rows: usize,
+}
+
+impl RowWrap {
+    fn take(&mut self, grapheme: &str) {
+        let cells = grapheme_cells(grapheme);
+        if self.used + cells > self.width && self.open {
+            self.rows += 1;
+            self.used = 0;
+        }
+        self.used += if cells > self.width { 1 } else { cells };
+        self.open = true;
+    }
 }
 
 #[cfg(test)]
@@ -589,6 +698,73 @@ mod tests {
 
     /// The `Prepend` list is the library's: a scalar before `X` makes one grapheme with it
     /// exactly when it is in the list (every scalar value; a version move fails here).
+    /// Lane TUI-W fix round, row 1: the bytes the admission charges for a character are the bytes
+    /// `display_safe` and `expand_tabs` make of it, on every scalar value.
+    #[test]
+    fn displayed_len_is_what_display_safe_and_tab_expansion_make() {
+        let mut checked = 0;
+        for c in (0..=0x10_FFFF_u32).filter_map(char::from_u32) {
+            let made = expand_tabs(&deep_diff_forge_core::display_safe(
+                c.encode_utf8(&mut [0; 4]),
+            ))
+            .len();
+            assert_eq!(displayed_len(c), made, "{c:?}");
+            checked += 1;
+        }
+        assert_eq!(checked, 0x11_0000 - 0x800);
+    }
+
+    /// Lane TUI-W fix round, row 1: the admission's streamed row count is the row count of the row
+    /// text it does not build, and past its limit it says one more than the limit: every text of
+    /// up to three units over an alphabet with the joins a piece can make (a tab's space before a
+    /// spacing mark, a Prepend before a tab, tokens, wide, U+FF9E, regional indicators), widths 1
+    /// to 12.
+    #[test]
+    fn the_streamed_row_count_is_the_row_texts() {
+        let units = [
+            "a",
+            "\t",
+            "\u{903}",
+            "\u{600}",
+            "\u{301}",
+            "界",
+            "\u{FF9E}",
+            "\u{1F1E6}",
+            "\u{1F3FB}",
+            "\u{200d}",
+            "\u{1100}",
+            "\u{1161}",
+            "e\u{301}",
+            "\u{7}",
+            "\u{202e}",
+            "\u{AC00}",
+        ];
+        let mut texts = vec![String::new()];
+        for a in units {
+            for b in units {
+                for c in units {
+                    texts.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        texts.push("x".repeat(30));
+        texts.push(format!("{}\u{903}", "\t".repeat(7)));
+        for raw in &texts {
+            let safe = deep_diff_forge_core::display_safe(raw);
+            for width in 1..=12 {
+                let rows = drawn_row_count(&row_text(raw), width);
+                assert_eq!(
+                    drawn_rows_at_most(&safe, width, usize::MAX - 1),
+                    rows,
+                    "{raw:?} at {width}"
+                );
+                for most in 0..rows {
+                    assert_eq!(drawn_rows_at_most(&safe, width, most), most + 1, "{raw:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_prepend_list_is_the_librarys() {
         let mut found = Vec::new();

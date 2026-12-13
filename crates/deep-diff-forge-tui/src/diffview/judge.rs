@@ -11,9 +11,12 @@
 //!    (display-safe printable ASCII through the byte after the first difference, inside the
 //!    compared cells): one cell in every declared model, a glyph against another cell, so every
 //!    model differs; a completed decision.
-//! 3. **The added budget**: a pair whose added readings would pass [`PAIR_ADDED_BUDGET`] is
-//!    undecided; once the frame has spent [`FRAME_ADDED_BUDGET`] (the base's work counted), later
-//!    pairs get only the base's reading and the frame shows one summary.
+//! 3. **The added budget**: a counter admits the added readings' work before either runs (the
+//!    bytes the CJK reading reads after `display_safe` and tab expansion, the cells the renderer's
+//!    reading draws) and stops once it passes what the pair or the frame has left. A pair whose
+//!    added readings would pass [`PAIR_ADDED_BUDGET`] is undecided; once the frame's
+//!    [`FRAME_ADDED_BUDGET`] (the base's source bytes counted) would be passed, that pair and every
+//!    later one get only the base's reading and the frame shows one summary.
 //! 4. **The second model**: unicode-width's CJK reading ([`cjk_width`]), a string reading as the
 //!    base's. Alike: the note.
 //! 5. **The third model, the renderer's own**: the pair's rows built by the pane's own builders and
@@ -31,7 +34,7 @@ use super::{
     inline_text_width, needs_escaping, reads_alike, side_row, side_text_cells, side_text_width,
     side_wrapped_row,
 };
-use crate::cells::{DrawnChunks, row_text};
+use crate::cells::{DrawnChunks, displayed_len, drawn_rows_at_most, row_text};
 use crate::theme::Palette;
 use deep_diff_forge_core::{PatchLine, display_safe};
 use deep_diff_forge_projection::{RENDERS_ALIKE, expand_tabs};
@@ -239,18 +242,26 @@ impl FrameJudge {
             Memo::keep(palette, identity, Verdict::Differ);
             return Verdict::Differ;
         }
-        // 3. The added budget.
-        let cost = added_cost((old, new), mode);
-        let (pair_budget, frame_budget) = budgets();
-        if cost > pair_budget {
-            return Verdict::Undecided(Why::Budget);
+        // 3. The added budget, admitted by a counter that stops once a limit is passed.
+        if self.exhausted {
+            self.skipped = (self.skipped + 1).min(SKIPPED_SHOWN_AT_MOST);
+            return Verdict::Skipped;
         }
-        if self.exhausted || self.spent.saturating_add(cost) > frame_budget {
+        let (pair_budget, frame_budget) = budgets();
+        let frame_left = frame_budget.saturating_sub(self.spent);
+        let most = pair_budget.min(frame_left);
+        let cost = admitted_cost((old, new), mode, most);
+        if cost > most {
+            if cost > pair_budget {
+                return Verdict::Undecided(Why::Budget);
+            }
             self.exhausted = true;
             self.skipped = (self.skipped + 1).min(SKIPPED_SHOWN_AT_MOST);
             return Verdict::Skipped;
         }
         self.spent += cost;
+        #[cfg(test)]
+        ADDED_RAN.with(|ran| ran.set(ran.get() + 1));
         // 4. unicode-width's CJK reading.
         if painted > 0 && reads_alike(&old.text, &new.text, painted, wrap, cjk_width) {
             Memo::keep(palette, identity, Verdict::Alike);
@@ -316,30 +327,71 @@ fn uncovered(text: &str) -> bool {
     })
 }
 
-/// The added readings' work for a pair, decided before either runs: the bytes the CJK reading
-/// reads and the cells the renderer's reading draws.
-fn added_cost((old, new): (&PatchLine, &PatchLine), mode: Mode) -> usize {
-    let bytes = old.text.len() + new.text.len();
-    let rows_of = |line: &PatchLine, width: usize, wraps: bool| {
+/// The added readings' work for a pair, decided before either runs and counted only until it
+/// passes `most` (lane TUI-W fix round, row 1; Vesper's report, M1): the bytes the CJK reading
+/// reads (both lines after `display_safe` and tab expansion, [`displayed_len`]), then the cells the
+/// renderer's reading draws (its rows, each the drawn row's width). Exact up to `most`; past it,
+/// `most + 1`. The count reads each line's characters once, stops at the first that passes `most`,
+/// and builds no row text: a wrapped line's rows are counted from its display-safe text (built only
+/// once its bytes are admitted) and stop where the cells pass `most`.
+fn admitted_cost((old, new): (&PatchLine, &PatchLine), mode: Mode, most: usize) -> usize {
+    let over = most.saturating_add(1);
+    let mut spent = 0_usize;
+    for c in old.text.chars().chain(new.text.chars()) {
+        #[cfg(test)]
+        ADMIT_CHARS.with(|read| read.set(read.get() + 1));
+        spent += displayed_len(c);
+        if spent > most {
+            return over;
+        }
+    }
+    // The rows of a line, at most `rows_left`, or past it.
+    let rows_of = |line: &PatchLine, width: usize, wraps: bool, rows_left: usize| {
         if wraps {
-            chunk_count(&row_text(&line.text), width)
+            drawn_rows_at_most(&display_safe(&line.text), width, rows_left)
         } else {
             1
         }
     };
-    let cells = match mode {
+    match mode {
         Mode::Inline(o) => {
             let wraps = o.wrap_lines && inline_text_cells(o) > 0;
-            let w = inline_text_width(o);
-            (rows_of(old, w, wraps) + rows_of(new, w, wraps)) * o.width
+            let (w, row_cells) = (inline_text_width(o), o.width.max(1));
+            for line in [old, new] {
+                let rows = rows_of(line, w, wraps, (most - spent) / row_cells);
+                spent = spent.saturating_add(rows.saturating_mul(row_cells));
+                if spent > most {
+                    return over;
+                }
+            }
         }
         Mode::Side(col, wrap) => {
             let wraps = wrap && side_text_cells(col) > 0;
-            let w = side_text_width(col);
-            rows_of(old, w, wraps).max(rows_of(new, w, wraps)) * (2 * col.cells + 3)
+            let (w, row_cells) = (side_text_width(col), 2 * col.cells + 3);
+            let rows_left = (most - spent) / row_cells;
+            let rows = rows_of(old, w, wraps, rows_left);
+            let rows = if rows > rows_left {
+                rows
+            } else {
+                rows.max(rows_of(new, w, wraps, rows_left))
+            };
+            spent = spent.saturating_add(rows.saturating_mul(row_cells));
+            if spent > most {
+                return over;
+            }
         }
-    };
-    bytes.saturating_add(cells)
+    }
+    spent
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The source characters the admission read on this thread.
+    pub(super) static ADMIT_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The pairs whose added readings were admitted to run on this thread.
+    pub(super) static ADDED_RAN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The cells the renderer's reading drew on this thread.
+    pub(super) static DRAWN_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // ===== the renderer's reading =====
@@ -369,6 +421,8 @@ fn draw(rows: Vec<Line<'static>>, width: usize) -> Buffer {
         u16::try_from(width).unwrap_or(u16::MAX),
         u16::try_from(rows.len()).unwrap_or(u16::MAX),
     );
+    #[cfg(test)]
+    DRAWN_CELLS.with(|cells| cells.set(cells.get() + area.area() as usize));
     let mut buf = Buffer::empty(area);
     Paragraph::new(rows).render(area, &mut buf);
     buf
@@ -981,6 +1035,236 @@ mod tests {
         assert_eq!(verdict, Verdict::Undecided(Why::Budget));
         assert_eq!(verdict.note(), Some(UNDECIDED_BUDGET));
         assert_eq!(Memo::len(), 0, "a budget's answer was kept");
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// Lines whose source bytes fit a pair budget of 4,000 and whose display-safe, tab-expanded
+    /// form does not (Vesper's report, M1): control characters (`\x01`, four bytes each), a bidi
+    /// override (`\u{202e}`, eight for three) and tabs (four spaces for one). Each pair differs in
+    /// its first character, so the base says "differ" with a witness the quick proof cannot use.
+    fn heavy_pairs() -> Vec<(String, String)> {
+        [
+            "\u{1}".repeat(600),
+            "\u{202e}".repeat(300),
+            "\t".repeat(600),
+        ]
+        .into_iter()
+        .map(|heavy| (format!("a{heavy}"), format!("b{heavy}")))
+        .collect()
+    }
+
+    fn reset_counters() {
+        ADMIT_CHARS.with(|c| c.set(0));
+        ADDED_RAN.with(|c| c.set(0));
+        DRAWN_CELLS.with(|c| c.set(0));
+        crate::cells::ROW_TEXT_CALLS.with(|c| c.set(0));
+    }
+
+    /// Vesper's report, M1, her members: wrap on and off, pairs of control, bidi and tab-heavy lines
+    /// whose source bytes fit the pair budget and whose displayed form passes it are undecided with
+    /// the budget's note; neither added reading runs (no CJK reading, no renderer cell drawn), no
+    /// row text is built, and the admission reads at most the budget and one of the lines'
+    /// characters. Control: lines of the same source length whose displayed form is their source
+    /// (`é`, two bytes shown as two) are admitted and read.
+    #[test]
+    fn a_pair_whose_displayed_form_passes_its_budget_is_undecided_before_any_added_reading() {
+        const BUDGET: usize = 4000;
+        TEST_BUDGETS.with(|b| b.set(Some((BUDGET, usize::MAX))));
+        let control = (
+            format!("a{}", "\u{e9}".repeat(300)),
+            format!("b{}", "\u{e9}".repeat(300)),
+        );
+        for mode in [
+            inline(100, false),
+            inline(100, true),
+            side(100, false),
+            side(100, true),
+        ] {
+            for (old, new) in heavy_pairs() {
+                assert!(
+                    old.len() + new.len() < BUDGET / 2,
+                    "the source fits the budget"
+                );
+                let shown = |t: &str| expand_tabs(&display_safe(t)).len();
+                assert!(
+                    shown(&old) + shown(&new) > BUDGET,
+                    "the shown form passes it"
+                );
+                Memo::clear();
+                reset_counters();
+                let verdict = judge(&old, &new, mode);
+                assert_eq!(verdict, Verdict::Undecided(Why::Budget), "{old:?}");
+                assert_eq!(
+                    ADDED_RAN.with(std::cell::Cell::get),
+                    0,
+                    "an added reading ran"
+                );
+                assert_eq!(
+                    DRAWN_CELLS.with(std::cell::Cell::get),
+                    0,
+                    "the renderer drew"
+                );
+                assert_eq!(
+                    crate::cells::ROW_TEXT_CALLS.with(std::cell::Cell::get),
+                    0,
+                    "the admission built a row text"
+                );
+                assert!(ADMIT_CHARS.with(std::cell::Cell::get) <= BUDGET + 1);
+            }
+            Memo::clear();
+            reset_counters();
+            let verdict = judge(&control.0, &control.1, mode);
+            assert_ne!(
+                verdict,
+                Verdict::Undecided(Why::Budget),
+                "the control was refused"
+            );
+            assert_eq!(
+                ADDED_RAN.with(std::cell::Cell::get),
+                1,
+                "the control did not run"
+            );
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// Vesper's report, M1: the admission stops at the limit. A line of a million control
+    /// characters (four million shown bytes) against a pair budget of 4,000: the count reads at
+    /// most 4,001 characters, wrap on and off.
+    #[test]
+    fn the_admission_stops_once_the_limit_is_passed() {
+        TEST_BUDGETS.with(|b| b.set(Some((4000, usize::MAX))));
+        let heavy = "\u{1}".repeat(1_000_000);
+        let (old, new) = (format!("a{heavy}"), format!("b{heavy}"));
+        for mode in [
+            inline(100, false),
+            inline(100, true),
+            side(100, false),
+            side(100, true),
+        ] {
+            Memo::clear();
+            reset_counters();
+            assert_eq!(judge(&old, &new, mode), Verdict::Undecided(Why::Budget));
+            let read = ADMIT_CHARS.with(std::cell::Cell::get);
+            assert!(read <= 4001, "the admission read {read} characters");
+            assert_eq!(crate::cells::ROW_TEXT_CALLS.with(std::cell::Cell::get), 0);
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// Vesper's report, M1: what is charged covers the work admitted: for every admitted pair the
+    /// charge (the frame's account less the base's bytes) is at least the bytes the CJK reading
+    /// reads (both lines after `display_safe` and tab expansion) plus the cells the renderer's
+    /// reading drew, wrap on and off, narrow and wide.
+    #[test]
+    fn the_charge_covers_the_work_it_admits() {
+        let lines = [
+            "a\u{301}\u{301}x\ty\u{202e}z",
+            "\u{1}\u{1}\t\u{600}a\u{FF9E}",
+            "界界界\u{1F1E6}\u{1F1E6}\u{1F3FB}",
+            "\u{1100}\u{1161}\u{e9}\u{b7}\u{b7}",
+        ];
+        let mut ran = 0;
+        for width in [24_usize, 41, 100] {
+            for mode in [
+                inline(width, false),
+                inline(width, true),
+                side(width, false),
+                side(width, true),
+            ] {
+                for old in lines {
+                    for new in lines {
+                        let new = format!("{new}q");
+                        let (o, n) = (
+                            line(PatchLineKind::Removed, old),
+                            line(PatchLineKind::Added, &new),
+                        );
+                        Memo::clear();
+                        reset_counters();
+                        let mut frame = FrameJudge::default();
+                        let _ = frame.judge(&o, &n, Language::Unsupported, &palette(), mode);
+                        if ADDED_RAN.with(std::cell::Cell::get) == 0 {
+                            continue;
+                        }
+                        ran += 1;
+                        let charge = frame.spent - (old.len() + new.len());
+                        let shown = |t: &str| expand_tabs(&display_safe(t)).len();
+                        let work =
+                            shown(old) + shown(&new) + DRAWN_CELLS.with(std::cell::Cell::get);
+                        assert!(
+                            charge >= work,
+                            "{old:?} {new:?}: charged {charge}, did {work}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(ran > 50, "only {ran} pairs ran the added readings");
+    }
+
+    /// Vesper's report, M1: frame exhaustion. With a frame budget that holds two pairs' added work
+    /// and not three, the third pair is skipped after the admission read at most what the frame
+    /// had left and one; the frame then shows its summary; every later pair is skipped with no
+    /// admission at all, a pair over its own budget too; a later base look-alike still gets its note.
+    #[test]
+    fn the_frame_runs_out_where_its_budget_does() {
+        let mode = inline(100, false);
+        // Every line lives to the test's end: the frame keeps its answers by the lines' addresses.
+        let mut pairs: Vec<(PatchLine, PatchLine)> = (0..4)
+            .map(|k| {
+                (
+                    line(PatchLineKind::Removed, &format!("a\u{e9}{k}")),
+                    line(PatchLineKind::Added, &format!("b\u{e9}{k}")),
+                )
+            })
+            .collect();
+        pairs.push((
+            line(
+                PatchLineKind::Removed,
+                &format!("a{}", "\u{1}".repeat(9000)),
+            ),
+            line(PatchLineKind::Added, &format!("b{}", "\u{1}".repeat(9000))),
+        ));
+        pairs.push((
+            line(PatchLineKind::Removed, "x "),
+            line(PatchLineKind::Added, "x"),
+        ));
+        let one = admitted_cost((&pairs[0].0, &pairs[0].1), mode, usize::MAX);
+        let base = pairs[0].0.text.len() + pairs[0].1.text.len();
+        let frame_budget = 3 * base + 2 * one + one / 2;
+        TEST_BUDGETS.with(|b| b.set(Some((usize::MAX, frame_budget))));
+        Memo::clear();
+        let mut frame = FrameJudge::default();
+        let pal = palette();
+        let judge = |k: usize, frame: &mut FrameJudge| {
+            frame.judge(&pairs[k].0, &pairs[k].1, Language::Unsupported, &pal, mode)
+        };
+        for k in 0..2 {
+            let v = judge(k, &mut frame);
+            assert!(
+                matches!(v, Verdict::Differ | Verdict::Alike),
+                "pair {k}: {v:?}"
+            );
+        }
+        assert!(frame.summary().is_none());
+        let left = frame_budget - frame.spent - base;
+        assert!(left < one, "the third pair fits");
+        reset_counters();
+        assert_eq!(judge(2, &mut frame), Verdict::Skipped);
+        assert!(ADMIT_CHARS.with(std::cell::Cell::get) <= left + 1);
+        assert!(frame.summary().is_some(), "no summary");
+        reset_counters();
+        // A later pair, and a pair over its own budget, are skipped with no admission at all.
+        assert_eq!(judge(3, &mut frame), Verdict::Skipped);
+        assert_eq!(judge(4, &mut frame), Verdict::Skipped);
+        assert_eq!(
+            ADMIT_CHARS.with(std::cell::Cell::get),
+            0,
+            "an admission ran"
+        );
+        // A later base look-alike still gets its note.
+        assert_eq!(judge(5, &mut frame), Verdict::Alike);
+        assert_eq!(frame.skipped, 3);
         TEST_BUDGETS.with(|b| b.set(None));
     }
 
