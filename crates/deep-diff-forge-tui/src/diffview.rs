@@ -943,14 +943,32 @@ fn inline_row(
 ) -> Line<'static> {
     let safe = row_text(&line.text);
     let escaped = needs_escaping(&line.text);
+    // The row is cut to the cells it paints before its spans are made (lane TUI-W fix round,
+    // row 2; the Claude reviewer's M1): the whole line's spans, one per code-point token, took
+    // 1.88 GB for one line of 15 million U+0301 where the renderer shows a few dozen cells. A row
+    // whose text fills its cells or runs past them gets no pad, as before the cut: a wide
+    // character the last cell cannot hold leaves that cell as the renderer leaves it.
+    let expanded = expand_tabs(&safe);
+    let width = inline_text_width(options);
+    let fills = drawn_width_past(&expanded, width) >= width;
+    let shown = drawn_clip(&expanded, inline_text_cells(options));
+    #[cfg(test)]
+    INLINE_SHOWN_PEAK.with(|peak| peak.set(peak.get().max(shown.len())));
     inline_row_chunk(
         line,
         lang,
         palette,
         options,
-        &expand_tabs(&safe),
-        (false, escaped),
+        &shown,
+        (false, escaped, fills),
     )
+}
+
+// The longest text an unwrapped inline row gave its spans on this thread (lane TUI-W fix round,
+// row 2: its member bounds it).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INLINE_SHOWN_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn inline_rows(
@@ -985,7 +1003,16 @@ fn inline_rows(
             return;
         }
         let chunk = pieces.next().unwrap_or_default();
-        rows.push(|| inline_row_chunk(line, lang, palette, options, &chunk, (index > 0, escaped)));
+        rows.push(|| {
+            inline_row_chunk(
+                line,
+                lang,
+                palette,
+                options,
+                &chunk,
+                (index > 0, escaped, false),
+            )
+        });
     }
 }
 
@@ -1000,7 +1027,7 @@ fn inline_row_chunk(
     palette: &Palette,
     options: RowOptions,
     text: &str,
-    (continuation, escaped): (bool, bool),
+    (continuation, escaped, fills): (bool, bool, bool),
 ) -> Line<'static> {
     let num = options.inline_num();
     let (marker, fg, bg) = kind_style(line.kind, palette);
@@ -1021,7 +1048,7 @@ fn inline_row_chunk(
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
     spans.extend(row_spans(lang, text, escaped, palette, base));
-    if bg.is_some() {
+    if bg.is_some() && !fills {
         let text_width = inline_text_width(options);
         let used = drawn_width_past(text, text_width);
         if used < text_width {
@@ -3055,6 +3082,102 @@ mod tests {
                 assert!(pane.iter().any(|r| r.contains("- \\u{0301}X")), "{what}");
                 assert!(pane.iter().any(|r| r.contains("+ \\u{0300}X")), "{what}");
                 assert!(!pane.iter().any(|r| r.contains("\\ differs")), "{what}");
+            }
+        }
+    }
+
+    /// Lane TUI-W fix round, row 2 (the Claude reviewer's M1): an unwrapped inline row is cut to the
+    /// cells it paints before its spans are made. Its member: (1) a line of a million U+0301 (each
+    /// a code-point token) gives its spans at most a few dozen bytes, not the line's ten million;
+    /// (2) the cut row paints what the uncut row painted, cell for cell, on lines of tokens,
+    /// escapes, tabs, wide characters at the last cell and U+FF9E, at three widths and two gutters,
+    /// for removed, added and context lines (no syntax highlighting: a highlighted language
+    /// colours the words of the cut text, so a word the last cell cuts can lose its colour, by
+    /// reading `paint::themed_spans`).
+    #[test]
+    fn an_unwrapped_inline_row_is_cut_to_its_cells_before_its_spans() {
+        let palette = ThemeKind::Dark.palette();
+        let marks = PatchLine {
+            no_newline: false,
+            lossy: false,
+            kind: PatchLineKind::Added,
+            old_line: None,
+            new_line: Some(1),
+            text: "\u{301}".repeat(1_000_000),
+        };
+        let options = RowOptions {
+            fold: true,
+            side: false,
+            width: 100,
+            wrap_lines: false,
+            gutter: 4,
+        };
+        INLINE_SHOWN_PEAK.with(|peak| peak.set(0));
+        let _ = inline_row(&marks, Language::Unsupported, &palette, options);
+        let peak = INLINE_SHOWN_PEAK.with(std::cell::Cell::get);
+        assert!(
+            peak <= 2 * inline_text_cells(options),
+            "the spans got {peak} bytes"
+        );
+        let texts = [
+            "\u{301}\u{301}abc".to_string(),
+            "x\u{1}y\u{202e}z\tw".to_string(),
+            "界".repeat(60),
+            format!("{}界界", "a".repeat(84)),
+            format!("{}界界", "a".repeat(85)),
+            "a\u{FF9E}".repeat(40),
+            "\t".repeat(30),
+            "\u{600}a".repeat(30),
+            String::new(),
+            "short".to_string(),
+        ];
+        for width in [40_usize, 99, 100] {
+            for gutter in [4, 9] {
+                let options = RowOptions {
+                    width,
+                    gutter,
+                    ..options
+                };
+                for kind in [
+                    PatchLineKind::Removed,
+                    PatchLineKind::Added,
+                    PatchLineKind::Context,
+                ] {
+                    for text in &texts {
+                        let line = PatchLine {
+                            kind,
+                            old_line: Some(7),
+                            new_line: Some(7),
+                            text: text.clone(),
+                            ..marks.clone()
+                        };
+                        let uncut = inline_row_chunk(
+                            &line,
+                            Language::Unsupported,
+                            &palette,
+                            options,
+                            &expand_tabs(&row_text(text)),
+                            (false, needs_escaping(text), false),
+                        );
+                        let cut = inline_row(&line, Language::Unsupported, &palette, options);
+                        let draw = |row: Line<'static>| {
+                            let area =
+                                ratatui::layout::Rect::new(0, 0, u16::try_from(width).unwrap(), 1);
+                            let mut buf = ratatui::buffer::Buffer::empty(area);
+                            ratatui::widgets::Widget::render(
+                                ratatui::widgets::Paragraph::new(vec![row]),
+                                area,
+                                &mut buf,
+                            );
+                            buf
+                        };
+                        assert_eq!(
+                            draw(cut),
+                            draw(uncut),
+                            "{text:?} at {width}, gutter {gutter}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -541,7 +541,14 @@ fn inline_line_rows<'t>(
         DrawnChunks::new(expanded, inline_text_width(options))
             .enumerate()
             .map(move |(index, chunk)| {
-                inline_row_chunk(line, lang, palette, options, &chunk, (index > 0, escaped))
+                inline_row_chunk(
+                    line,
+                    lang,
+                    palette,
+                    options,
+                    &chunk,
+                    (index > 0, escaped, false),
+                )
             }),
     )
 }
