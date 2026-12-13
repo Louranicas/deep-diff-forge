@@ -6,17 +6,25 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
-### Changed (lane TUI-W3: the cockpit's per-key cost on large patches)
+### Changed (cockpit redraws on large patches)
 
-- **Note rows and context pairs cost less per key** (registers KI-428, KI-427). Each frame wraps
-  a note once for its indent and width and builds note rows only inside the window; a pair of
-  equal texts, such as an unchanged context line side by side, is answered without being stored,
-  so context lines no longer fill the document's 524,288-pair cache. The frames are unchanged. In
-  tmux at 80×20 with 300,000 keycap pairs inline, a `j` or Ctrl-d press after the first used 6–8
-  CPU ticks, against 31–60 on the previous development build (commit `079836dd`) and 1–2 on the
-  earlier one (commit `d8acb3f7`). Side by side at 100×20, on a 986,435-line patch whose context
-  lines filled the cache before its last 100,000 keycap pairs, a press used 10–12 ticks, against
-  154–261 and 2–4. Toggling wrap, layout or theme still recomputes every pair.
+- **Note rows and context pairs** (KI-428, KI-427). Within a frame the cockpit reuses wrapping
+  for the same note or pair of notes at the same indent and width. It counts offscreen note rows
+  and builds styled note lines only inside the window. Pairs with equal text take no cache
+  entries. In the initial comparison with development build `079836dd`, all 5,790 probe outputs
+  and all 160 styled tmux frames matched.
+- **The comparison-budget warning can clear sooner on a redraw.** In a separate side-by-side
+  check, 530,000 unchanged lines filled the document cache on `079836dd`. After unfolding the
+  patch and resizing from 100×20 to 101×20, both builds warned that 2,389 pairs had received only
+  the released reading. On each of the next three scrolls, `079836dd` repeated the warning. This
+  build reused results for changed pairs and showed three more rows of the patch in place of the
+  warning.
+- In two tmux runs at 80×20 with 300,000 keycap pairs inline, each of the next five presses after
+  the first in a `j` or Ctrl-d sequence used 6–8 CPU ticks, compared with 31–60 on `079836dd` and
+  1–2 on `d8acb3f7`. Side by side at 100×20 on a 986,435-line patch, context lines filled the
+  cache on `079836dd` before the last 100,000 keycap pairs. A press used 10–12 ticks on this
+  build, 154–261 on `079836dd` and 2–4 on `d8acb3f7`. Changing wrap, layout or theme can still
+  cause expensive comparisons to run again (KI-422).
 
 ### Changed (lane TUI-W: the cockpit's one width and its look-alike judgement)
 
@@ -44,9 +52,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   distinguish the source. Across frames the cockpit can reuse three results for a matching view and
   pair: the lines look alike, the lines differ, or their terminal width is uncertain. It does not
   carry over an inconsistent-geometry result, a comparison-budget refusal or a skipped comparison
-  counted in the frame warning. Within a frame it reuses the first result for each pair. For a fresh
-  comparison it
-  applies the released reading first and keeps every look-alike result from it. TUI-W budgets only
+  counted in the frame warning. When the stored line texts are byte-for-byte equal, the cockpit
+  gives no look-alike warning and stores no result for that pair. For pairs with different text it
+  reuses the first result within the frame. For a fresh comparison it applies the released reading
+  first and keeps every look-alike result from it. TUI-W budgets only
   the CJK and renderer-model comparisons it adds. Its bounded admission counter charges the
   display-safe, tab-expanded bytes and renderer cells it admits and stops once a pair or frame
   limit is known to be exceeded. If the admission counter finds that a pair exceeds its own limit,

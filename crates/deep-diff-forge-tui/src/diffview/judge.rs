@@ -224,10 +224,8 @@ impl FrameJudge {
         mode: Mode,
         readings: Readings,
     ) -> Verdict {
-        // Lane TUI-W3 row 2 (KI-427): a pair of equal texts differs, as `judge_with` answers it
-        // before any reading, budget or count, and is kept nowhere; side by side every unchanged
-        // context line is such a pair, and they filled the document's kept answers. Its keep
-        // replaced the kept answers of another document or palette; the claim still does.
+        // Equal stored texts return Differ (no look-alike warning) before any reading, budget or
+        // count. Claim the table as the old insertion did, without storing the pair.
         #[cfg(test)]
         let before = PATHS_OF_079836DD.with(std::cell::Cell::get);
         #[cfg(not(test))]
@@ -1049,20 +1047,21 @@ impl Memo {
 // ===== the document's kept answers =====
 
 /// Keep at most `KEPT_PAIRS` stable results by line-address pair for one document, geometry and
-/// palette per thread. A lookup for a different combination misses. Its first stable insertion
-/// replaces the previous table. The lines' places identify the pairs because the app's content is
-/// never changed while it lives and a clone is another document ([`crate::state::DocumentId`]).
+/// palette per thread. A lookup for a different combination misses. The first stable insertion or
+/// equal-text claim for a different combination replaces the previous table. The lines' places
+/// identify the pairs because the app's content is never changed while it lives and a clone is
+/// another document ([`crate::state::DocumentId`]).
 #[derive(Default)]
 struct Kept {
     of: Option<(Document, Palette)>,
     verdicts: HashMap<(usize, usize), StableVerdict>,
 }
 
-/// Keep up to 524,288 pairs per document. On the measured 64-bit build an entry occupies 24 bytes.
-/// With one control byte per bucket and 1,048,576 buckets at this limit, the table occupies about
-/// 25 MiB. The million-line patch limit does not prevent filling it. In the 900,003-line fixture,
-/// 300,000 changed pairs each followed by a context line filled the table side by side because
-/// context pairs also counted. Further pairs can still hit the thread memo.
+/// Keep up to 524,288 stable results for pairs with different text. Each needs two patch
+/// lines, so a patch within the parser's 1,000,000-line limit cannot fill the table.
+/// A library caller can supply a larger review directly. On the measured 64-bit build
+/// an entry occupies 24 bytes. With one control byte per bucket and 1,048,576 buckets
+/// at the limit, the table occupies about 25 MiB. Further pairs can still hit the thread memo.
 const KEPT_PAIRS: usize = 1 << 19;
 
 thread_local! {

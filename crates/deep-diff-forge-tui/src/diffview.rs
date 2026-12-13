@@ -121,8 +121,8 @@ pub(crate) fn diff_window(
         .get(app.selected_index())
         .map_or(0, |section| section.start);
     let offset = base.saturating_add(delta).min(total.saturating_sub(1));
-    // The frame's judgements are made once, by the count walk, in document order; the window walk
-    // reads them (its walk skips the sections before the window).
+    // The count walk judges pairs in document order. The window walk reuses those results for
+    // unequal texts and answers equal texts directly.
     let footer = count
         .judge
         .skipped_when_spent()
@@ -643,10 +643,9 @@ impl NoteLayout {
 /// A note's place: the address and length of each side's text.
 type NotePlace = Option<(usize, usize)>;
 
-/// One frame's note layouts, each made once (lane TUI-W3 row 1, KI-428: every frame wrapped every
-/// note of the whole document again to draw the few in its window). A layout is a function of the
-/// notes, the indent asked for and the cells, which are its key: the notes are `&'static str`, so
-/// one text has one address. It lives for one frame.
+/// One frame's note layouts, keyed by the left and right note locations, requested indent and cell
+/// width. Each present note is identified by its static slice address and length. Identical text at
+/// different addresses can occupy separate entries.
 #[derive(Default)]
 struct NoteLayouts {
     laid: HashMap<(NotePlace, NotePlace, usize, usize), Rc<NoteLayout>>,
@@ -4005,9 +4004,11 @@ mod tests {
     /// Lane TUI-W3 (the floor of the package): every frame is byte for byte the frame commit
     /// `079836dd` draws, its rows with their styles, the document's rows, the first row's place
     /// and the footer, for every note a real document gives, in both layouts, wrap and fold on
-    /// and off, four widths, two heights, five scroll positions and both files, under the
+    /// and off, five widths, two heights, five scroll positions and both files, under the
     /// released budgets, a pair budget that makes the heavy pairs undecided and a frame budget
-    /// that runs out part-way; and the whole screen through a sequence of keys.
+    /// that runs out part-way; and the whole screen through a sequence of keys. It cannot reach
+    /// the table limit of commit `079836dd`, where a frame differs (the `CHANGELOG.md` bullet "The
+    /// comparison-budget warning can clear sooner on a redraw").
     #[test]
     fn every_frame_is_the_frame_of_079836dd() {
         let app = every_note_review();
@@ -4016,13 +4017,13 @@ mod tests {
             &app,
             &Sweep {
                 budgets: &[None, Some((64, usize::MAX)), Some((usize::MAX, 3000))],
-                widths: &[22, 30, 66, 161],
+                widths: &[22, 30, 41, 66, 161],
                 heights: &[3, 25],
                 deltas: &[0, 1, 8, 55, 1000],
                 files: 2,
             },
         );
-        assert_eq!(frames, 3 * 8 * 2 * 4 * 2 * 5);
+        assert_eq!(frames, 3 * 8 * 2 * 5 * 2 * 5);
         let screens = |before: bool| {
             judge::PATHS_OF_079836DD.with(|paths| paths.set(before));
             judge::clear_stores();
@@ -4068,7 +4069,9 @@ mod tests {
     }
 
     /// Lane TUI-W3: [`every_frame_is_the_frame_of_079836dd`] on every patch of the corpus list
-    /// `DDF_TUIW_CORPUS` names (the floor member's), under the released budgets.
+    /// `DDF_TUIW_CORPUS` names (the floor member's), under the released budgets. It cannot reach
+    /// the table limit of commit `079836dd`, where a frame differs (the `CHANGELOG.md` bullet "The
+    /// comparison-budget warning can clear sooner on a redraw").
     #[test]
     #[ignore = "reads a corpus named by DDF_TUIW_CORPUS"]
     #[expect(clippy::disallowed_methods, reason = "test: the corpus list's path")]
