@@ -6115,7 +6115,8 @@ mod runner_tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
-        reason = "one fixture per position, each with its expected answer"
+        clippy::disallowed_methods,
+        reason = "one fixture per position, each with its expected answer; `mkfifo` makes the FIFO the look must refuse"
     )]
     fn only_the_actual_hooks_entry_and_its_direct_links_are_tolerated() {
         let fresh = |name: &str| layout(&format!("hooks-{name}"));
