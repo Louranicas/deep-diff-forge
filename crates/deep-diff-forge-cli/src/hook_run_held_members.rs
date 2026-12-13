@@ -44,7 +44,9 @@ fn the_stale_partials_are_looked_for_in_the_held_directory_not_at_its_name() {
 
 /// The sweep removes only the names of the hooks' partial form that are not directories: a
 /// directory of that form and the near-miss names are kept as they are, and a symbolic link of
-/// that form is removed as a name, never what it names (as before lane PIDX C2).
+/// that form is removed as a name, never what it names (as before lane PIDX C2). The upper-case
+/// near-miss uses letters no other name here uses: on a file system that folds case (macOS by
+/// default) `AAAA…` would be the same file as the lower-case partial written before it.
 #[test]
 fn the_sweep_removes_only_partial_files_of_the_hooks_form() {
     let scratch = deep_diff_forge_testkit::Scratch::new("hook-ignore-sweep-form");
@@ -53,7 +55,7 @@ fn the_sweep_removes_only_partial_files_of_the_hooks_form() {
     let at = At::open(&dir, false).unwrap();
     std::fs::write(dir.join(".gitignore.aaaaaaaaaaaaaaaa.partial"), "").unwrap();
     std::fs::create_dir(dir.join(".gitignore.bbbbbbbbbbbbbbbb.partial")).unwrap();
-    std::fs::write(dir.join(".gitignore.AAAAAAAAAAAAAAAA.partial"), "").unwrap();
+    std::fs::write(dir.join(".gitignore.DDDDDDDDDDDDDDDD.partial"), "").unwrap();
     std::fs::write(dir.join(".gitignore.aaaaaaaaaaaaaaa.partial"), "").unwrap();
     let elsewhere = scratch.join("elsewhere");
     std::fs::write(&elsewhere, "kept").unwrap();
@@ -69,7 +71,7 @@ fn the_sweep_removes_only_partial_files_of_the_hooks_form() {
         left,
         [
             ".gitignore",
-            ".gitignore.AAAAAAAAAAAAAAAA.partial",
+            ".gitignore.DDDDDDDDDDDDDDDD.partial",
             ".gitignore.aaaaaaaaaaaaaaa.partial",
             ".gitignore.bbbbbbbbbbbbbbbb.partial",
         ]
