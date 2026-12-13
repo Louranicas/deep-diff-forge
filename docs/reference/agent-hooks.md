@@ -1992,6 +1992,7 @@ project's frontier, above; register KI-397, a stated limit).
 | `chain.not_a_verdict` | UNJUDGED | never |
 | `chain.patch_too_large` | UNJUDGED | never |
 | `time.judge_stopped` | UNJUDGED | never |
+| `time.judge_output_collection` | UNJUDGED | never |
 | `time.no_time_left` | UNJUDGED | never |
 | `time.not_asked` | UNJUDGED | never |
 | `time.git` | UNJUDGED | never |

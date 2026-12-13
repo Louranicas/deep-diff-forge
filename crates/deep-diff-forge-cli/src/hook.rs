@@ -23,6 +23,7 @@
 //! against an agent that sets out to evade them: that is the judge on the pull request.
 
 use reason::ReasonClass;
+use std::time::Duration;
 
 /// The reason classes of the hooks ([`reason::ReasonClass`]): a module of its own, kept beside
 /// this file so that what compiles this file (the fuzz targets too) has it.
@@ -1653,6 +1654,17 @@ pub(crate) fn stop_judged(
     }
 }
 
+/// A unit held as a fail with no rule and no verdict document, in `words`: a judge that exited 7
+/// but whose output could not be completely collected (register KI-424; Vesper, answer 1, Q1:
+/// exit 7 holds the stop as it does with a document that cannot be read, S3.21).
+pub(crate) fn held_without_document(words: &str) -> Judged {
+    Judged::Fail {
+        rules: Vec::new(),
+        said: vec![end_cut(words, SAID_CHARS)],
+        unread: NotRead::default(),
+    }
+}
+
 /// A hold whose only cause is a label the judge does not know (F12.b): no rule is held and
 /// every note is `unknown_signal`. It holds the stop once, as [`Judged::Refused`]. The label is
 /// named only when the word between the note's first two backticks is a label of DDF's own
@@ -1899,6 +1911,66 @@ pub(crate) struct TreeJudged {
     /// `None`: no change, so there was nothing to judge.
     pub(crate) judged: Option<Judged>,
     pub(crate) holds: Holds,
+    /// How the line of the commits that have no verdict shows a commit whose run of the judge
+    /// at this stop was stopped ([`Brief`]); `None` for every other unit, whose reason is shown.
+    pub(crate) brief: Option<Brief>,
+}
+
+/// The compact words of a commit whose run of the judge gave no verdict, in the line of the
+/// commits that have no verdict ([`no_verdict_of`]), where a reason has 150 characters: the
+/// whole words of the cause did not fit, and the time the run had was cut away (register
+/// KI-424; Vesper, answer 2). Chosen from the cause the run was stopped by, never read from
+/// the words of a reason; the reason itself, which every other place shows, keeps its whole
+/// words, and its class is the cause's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Brief {
+    /// The judge was still running at the end of its time: the run's share of the stop's
+    /// judging in all (`total`), of which `reserve` was kept for collecting its output.
+    Time { total: Duration, reserve: Duration },
+    /// The judge exited (not with 7), but its output was not completely collected within
+    /// `grace` of its exit being observed.
+    Collection { grace: Duration },
+}
+
+impl Brief {
+    /// The words of the line (Vesper, answer 2; 113 characters at most for a share of 30.0
+    /// seconds or less).
+    pub(crate) fn words(self) -> String {
+        match self {
+            Self::Time { total, reserve } => {
+                // (the reserve in hundredths of a second, as 250 ms is "0.25")
+                let hundredths = reserve.as_millis() / 10;
+                format!(
+                    "judge exceeded its child-running time; it was stopped; no verdict (run: {} s total; {}.{:02} s reserved for output)",
+                    seconds(total.as_secs_f64()),
+                    hundredths / 100,
+                    hundredths % 100
+                )
+            }
+            Self::Collection { grace } => format!(
+                "{}; no verdict; commit keeps its turn",
+                collection_brief(grace)
+            ),
+        }
+    }
+}
+
+/// The compact opening of a judge that exited but whose output was not completely collected
+/// within `grace` of its exit being observed (Vesper, answer 2).
+fn collection_brief(grace: Duration) -> String {
+    format!(
+        "judge exited; output was not fully collected in {} ms after exit was observed",
+        grace.as_millis()
+    )
+}
+
+/// What a commit held by a judge's exit 7 whose output was not completely collected within
+/// `grace` says (Vesper, answer 2: 140 characters): no rule, no verdict document.
+pub(crate) fn held_brief(grace: Duration) -> String {
+    format!(
+        "{}; exit 7 holds stop; no verdict document; failed rules unknown",
+        collection_brief(grace)
+    )
 }
 
 /// The uncommitted change of a working tree as a message names it.
@@ -2746,11 +2818,13 @@ fn no_verdict_of(unjudged: &[&TreeJudged], words: impl Fn(bool) -> &'static str)
             .iter()
             .take(STANDING_NAMED)
             .map(|unit| {
-                let reason = match &unit.judged {
-                    Some(Judged::Unjudged { reason, .. }) => reason.as_str(),
-                    _ => "",
+                // (a run that was stopped: its compact words, whole, register KI-424)
+                let reason = match (&unit.judged, unit.brief) {
+                    (Some(Judged::Unjudged { .. }), Some(brief)) => brief.words(),
+                    (Some(Judged::Unjudged { reason, .. }), None) => reason.clone(),
+                    _ => String::new(),
                 };
-                let reason = quoted_cut(&display_safe(reason), REASON_CHARS / 2);
+                let reason = quoted_cut(&display_safe(&reason), REASON_CHARS / 2);
                 let reason: String = if reason.chars().count() > REASON_CHARS / 2 {
                     format!("{}…", end_cut(&reason, REASON_CHARS / 2 - 1))
                 } else {
@@ -2982,6 +3056,7 @@ pub(crate) fn decide_stop(judged: &Judged, blocked: &[String], range: &str) -> S
             what: tree_label("/r"),
             judged: Some(judged.clone()),
             holds: Holds::WhileNew,
+            brief: None,
         }],
         blocked,
         range,
@@ -3260,6 +3335,7 @@ mod tests {
             tag: "m/u".to_owned(),
             judged: Some(judged),
             holds,
+            brief: None,
         };
         for holds in [Holds::Now, Holds::WhileNew, Holds::Never] {
             let decided = |class: ReasonClass| {
@@ -3457,6 +3533,7 @@ mod tests {
             what: commit_label(&format!("{n:012x}")),
             judged: Some(judged),
             holds,
+            brief: None,
         };
         let none = |n: usize| Judged::Unjudged {
             reason: format!(
@@ -3504,6 +3581,7 @@ mod tests {
                     what,
                     judged: Some(none(0)),
                     holds: Holds::WhileNew,
+                    brief: None,
                 });
             }
         }
@@ -3512,6 +3590,7 @@ mod tests {
             what: "40 commits of this session".to_owned(),
             judged: Some(none(1)),
             holds: Holds::Now,
+            brief: None,
         });
         units.extend((100..110).map(|n| commit(n, failing(n), Holds::Never)));
         units.extend((200..205).map(|n| commit(n, holding(n), Holds::Never)));
@@ -3718,6 +3797,7 @@ mod tests {
                         what,
                         judged: Some(judged),
                         holds: Holds::WhileNew,
+                        brief: None,
                     };
                     // half of the failures have blocked before
                     if next(2) == 0 {
@@ -3732,6 +3812,7 @@ mod tests {
                     what: commit_label(&format!("{:012x}", (case << 16) | n)),
                     judged: Some(judged),
                     holds,
+                    brief: None,
                 });
             };
             let many = [0, 0, 1, 3, 30, 80];
@@ -3987,12 +4068,14 @@ mod tests {
                 what: tree_label("/r"),
                 judged: Some(failing("tree.rs")),
                 holds: Holds::WhileNew,
+                brief: None,
             },
             TreeJudged {
                 tag: "t/s".to_owned(),
                 what: staged_label("/r"),
                 judged: Some(failing("index.rs")),
                 holds: Holds::WhileNew,
+                brief: None,
             },
         ];
         let StopDecision::Block { reason } = decide_stop_trees(&units, &[], RANGE) else {
@@ -4013,6 +4096,7 @@ mod tests {
                     what: commit_label(&format!("{n:012x}")),
                     judged: Some(failing("k.rs")),
                     holds: Holds::Never,
+                    brief: None,
                 })
                 .collect();
             match decide_stop_trees(&units, &[], RANGE) {
@@ -4342,6 +4426,7 @@ mod tests {
                         what: what.clone(),
                         judged: Some(Judged::Pass),
                         holds: Holds::WhileNew,
+                        brief: None,
                     })
                     .collect();
                 units[kind].judged = judged;
@@ -4444,6 +4529,7 @@ mod tests {
             what: tree_label("/r"),
             judged: Some(judged.clone()),
             holds: Holds::WhileNew,
+            brief: None,
         }
     }
 
@@ -5591,6 +5677,7 @@ mod tests {
                 what: what.clone(),
                 judged: None,
                 holds: Holds::Now,
+                brief: None,
             };
             let named = named_with_rules(&unit);
             if what.chars().count() <= NAME_MAX {
@@ -5619,6 +5706,7 @@ mod tests {
                 class: reason::ReasonClass::ChainJudgeExit,
             }),
             holds: Holds::Now,
+            brief: None,
         };
         for whole in [
             "r".repeat(bound - 1),
@@ -5641,6 +5729,91 @@ mod tests {
                 assert!(whole.starts_with(kept), "{shown}");
             }
         }
+    }
+
+    /// Register KI-424 (Vesper, answer 2). A commit whose run of the judge was stopped is shown
+    /// in the line of the commits with no verdict by compact words chosen from its cause, whole:
+    /// the whole words of the cause did not fit the line's 150 characters, and the time the run
+    /// had was cut away. Each form is exact and within the bound at a share of 30.0 seconds; a
+    /// unit with no compact words keeps its reason (the reason itself is never changed).
+    #[test]
+    fn a_stopped_commit_is_shown_whole_by_its_compact_words() {
+        let id = "e".repeat(40);
+        let full = "the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded (this run had 30.0 seconds in all, including its output-collection reserve: the most one run of the judge has)";
+        let unit = |brief: Option<Brief>| TreeJudged {
+            tag: String::new(),
+            what: commit_label(&id),
+            judged: Some(Judged::Unjudged {
+                reason: full.to_owned(),
+                class: reason::ReasonClass::TimeJudgeStopped,
+            }),
+            holds: Holds::Now,
+            brief,
+        };
+        let shown = |brief: Option<Brief>| -> String {
+            let line = no_verdict_line(&[unit(brief)]);
+            line.strip_prefix("1 commit of this session has no verdict: eeeeeeeeeeee (")
+                .and_then(|rest| rest.strip_suffix(").\n"))
+                .unwrap_or_else(|| panic!("{line:?}"))
+                .to_owned()
+        };
+        let grace = Duration::from_millis(250);
+        let time = Brief::Time {
+            total: Duration::from_secs(30),
+            reserve: grace,
+        };
+        let collection = Brief::Collection { grace };
+        let forms = [
+            (
+                time.words(),
+                "judge exceeded its child-running time; it was stopped; no verdict (run: 30.0 s total; 0.25 s reserved for output)",
+            ),
+            (
+                collection.words(),
+                "judge exited; output was not fully collected in 250 ms after exit was observed; no verdict; commit keeps its turn",
+            ),
+            (
+                held_brief(grace),
+                "judge exited; output was not fully collected in 250 ms after exit was observed; exit 7 holds stop; no verdict document; failed rules unknown",
+            ),
+        ];
+        for (made, exact) in &forms {
+            assert_eq!(made, exact);
+            assert!(exact.chars().count() <= REASON_CHARS / 2, "{exact}");
+            assert!(exact.is_ascii() && !exact.ends_with('…'), "{exact}");
+        }
+        // the line shows them whole, with the time and the reserve
+        let at_time = shown(Some(time));
+        assert_eq!(at_time, forms[0].1);
+        assert!(
+            at_time.contains("30.0 s total") && at_time.contains("0.25 s reserved for output"),
+            "{at_time}"
+        );
+        let measured = Brief::Time {
+            total: Duration::from_millis(25_200),
+            reserve: grace,
+        };
+        assert!(shown(Some(measured)).contains("(run: 25.2 s total; 0.25 s reserved for output)"));
+        let not_collected = shown(Some(collection));
+        assert_eq!(not_collected, forms[1].1);
+        assert!(
+            not_collected.contains("keeps its turn") && !not_collected.contains("holds stop"),
+            "{not_collected}"
+        );
+        let held = &forms[2].1;
+        assert!(
+            held.contains("holds stop")
+                && held.contains("no verdict document")
+                && held.contains("failed rules unknown")
+                && !held.contains("keeps its turn"),
+            "{held}"
+        );
+        // the control: with no compact words the reason is shown, cut, as before
+        let cut = shown(None);
+        assert!(
+            cut.ends_with('…') && full.starts_with(cut.trim_end_matches('…')),
+            "{cut}"
+        );
     }
 
     /// Mutation run on `07df120`: eleven mutants of the arithmetic that gives what blocks
@@ -5683,6 +5856,7 @@ mod tests {
                 unread: NotRead::default(),
             }),
             holds,
+            brief: None,
         };
         // For units made with a `why` of `pad` characters, around the pad whose measured
         // text has `room` characters: the measure at the largest pad shown whole, and at the
@@ -6847,12 +7021,14 @@ mod tests {
             what: tree_label(name),
             judged,
             holds: Holds::WhileNew,
+            brief: None,
         };
         let commit = |judged: Judged, holds: Holds| TreeJudged {
             tag: String::new(),
             what: commit_label(ID),
             judged: Some(judged),
             holds,
+            brief: None,
         };
         let failing = fail(&[("no-secrets", "secret_like", "lib/a.rs")]);
         let unjudged = Judged::Unjudged {
@@ -7004,6 +7180,7 @@ mod tests {
             what: commit_label(&id(n)),
             judged: Some(judged.clone()),
             holds,
+            brief: None,
         };
         let mut units: Vec<TreeJudged> =
             (1..=13).map(|n| unit(n, &failing, Holds::Never)).collect();
@@ -7351,6 +7528,7 @@ mod tests {
                 class: reason::ReasonClass::ChainJudgeExit,
             }),
             holds: Holds::Never,
+            brief: None,
         };
         let whole = "r".repeat(REASON_CHARS);
         assert_eq!(
@@ -7513,6 +7691,7 @@ mod tests {
             what: tree_label(&format!("{base}/moved")),
             judged: Some(judged),
             holds: Holds::Never,
+            brief: None,
         };
         let (text, _) = unit_text(
             &unit(Judged::Unjudged {
@@ -7568,6 +7747,7 @@ mod tests {
                 class: reason::ReasonClass::ChainJudgeMissing,
             }),
             holds: Holds::Never,
+            brief: None,
         };
         let line = no_verdict_line(std::slice::from_ref(&commit));
         assert!(
@@ -7649,6 +7829,7 @@ mod tests {
                 unread: NotRead::default(),
             }),
             holds: Holds::Never,
+            brief: None,
         };
         assert_eq!(named_with_rules(&unit(&[])), "Commit 0123456789ab");
         assert_eq!(
@@ -7681,6 +7862,7 @@ mod tests {
             what,
             judged: Some(judged.clone()),
             holds: Holds::Now,
+            brief: None,
         };
         let alone = std::slice::from_ref(&commit);
         assert_eq!(blocking_text(alone, &[], line.len() + COUNT_ROOM).0, line);

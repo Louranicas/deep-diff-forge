@@ -4841,21 +4841,32 @@ type Run = (
 );
 
 /// The words every run of the judge that gave no exit code had: the reason of
-/// [`ReasonClass::TimeJudgeStopped`].
+/// [`ReasonClass::TimeJudgeStopped`], which [`halted`] replaces with each cause's own words.
 const JUDGE_STOPPED: &str = "the judge was stopped before it gave a verdict";
+
+/// The opening of a run of the judge that was still running at the end of its time (Vesper,
+/// answer 1, Q4; register KI-424).
+const JUDGE_TIMED_OUT: &str = "the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded";
+
+/// How the time a stopped run had is said ([`halted`]): its share of the stop's judging in all,
+/// since the share holds both of the run's bounds (Vesper, answer 1, Q4).
+const IN_ALL: &str = "in all, including its output-collection reserve";
 
 /// Why a run of the judge gave no exit code: each way `run_bounded` ends a run without one, and a
 /// judge that a signal ended, which `run_bounded` returns as finished (register KI-391: a judge
 /// stopped at its output limit was said to have been stopped by time, "this run had 30.0
 /// seconds", after about a second; ruling 1 of lane CLI, row 5: so was a judge a signal ended).
-/// Each has its own words ([`Halt::words`]); the unit is UNJUDGED in every case, and its class
-/// stays [`ReasonClass::TimeJudgeStopped`] (register KI-397 is where the classes change).
+/// Each has its own words ([`halted`]). The unit is UNJUDGED, its class
+/// [`ReasonClass::TimeJudgeStopped`] (register KI-397 is where the classes change), except a
+/// judge whose output could not be collected ([`Halt::Collection`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Halt {
-    /// It ran past the time it had, or exited in time while a process outside its group still
-    /// held its output at the deadline: `run_bounded` gives both as one `TimedOut`, so the words
-    /// of the time it had, the caller's, cover both.
+    /// It was still running at the end of the time it had (`run_bounded`'s `TimedOut`).
     Time,
+    /// It exited (with this exit code, none when a signal ended it), but its output was not
+    /// completely collected within `grace` of its exit being observed (`run_bounded`'s
+    /// `PostExitDrainTimedOut`: a process outside its group holds a pipe, register KI-424).
+    Collection { grace: Duration, code: Option<i32> },
     /// It wrote more than this many bytes on its standard output.
     Output(u64),
     /// It could not be started: the system's words.
@@ -4874,19 +4885,39 @@ impl Halt {
             Stopped::OutputLimit { limit_bytes } => Self::Output(*limit_bytes),
             Stopped::Spawn(e) => Self::Start(e.to_string()),
             Stopped::Io(e) => Self::Incomplete(e.to_string()),
-            // (it exited; its output was not collected whole: its own words, register KI-424)
-            collection @ Stopped::PostExitDrainTimedOut { .. } => {
-                Self::Incomplete(collection.to_string())
+            Stopped::PostExitDrainTimedOut { grace, status } => Self::Collection {
+                grace: *grace,
+                code: status.code(),
+            },
+        }
+    }
+
+    /// How the line of the commits with no verdict shows a commit whose run, which had `time`,
+    /// this stopped (Vesper, answer 2): chosen from the cause, never from words. `None` for
+    /// exit 7, which holds the commit ([`halted`]), and for the other causes, whose words fit.
+    fn brief(&self, time: Duration) -> Option<hook::Brief> {
+        match self {
+            Self::Time => {
+                let limits = Limits::within(time.min(JUDGE_TIME), 0, 0);
+                Some(hook::Brief::Time {
+                    total: limits.time + limits.post_exit_drain,
+                    reserve: limits.post_exit_drain,
+                })
             }
+            Self::Collection { grace, code } if *code != Some(7) => {
+                Some(hook::Brief::Collection { grace: *grace })
+            }
+            _ => None,
         }
     }
 
     /// `reason` (a unit's words that begin with [`JUDGE_STOPPED`]) with the cause in place of
-    /// those words, or `None` for [`Halt::Time`], whose words say the time the run had.
+    /// those words, or `None` for [`Halt::Time`] and [`Halt::Collection`], whose words depend
+    /// on the unit and the time the run had ([`halted`]).
     fn words(&self, reason: &str) -> Option<String> {
         let rest = reason.strip_prefix(JUDGE_STOPPED)?;
         let opening = match self {
-            Self::Time => return None,
+            Self::Time | Self::Collection { .. } => return None,
             Self::Output(limit) => format!(
                 "{JUDGE_STOPPED} (it wrote more than the {limit} bytes one run of the judge may write on its standard output)"
             ),
@@ -4903,6 +4934,118 @@ impl Halt {
             }
         };
         Some(format!("{opening}{rest}"))
+    }
+}
+
+/// What a run of the judge was asked about, for the words of a run that gave no verdict
+/// ([`halted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// A commit, at a stop.
+    Commit,
+    /// A working tree's change, at a stop.
+    Tree,
+    /// A unit of `agent check`.
+    Check,
+    /// The probe of `agent doctor --gate`.
+    Probe,
+}
+
+/// The answer `judged` of a run of the judge that gave no exit code, stopped by `halt`, on
+/// `unit`; `share` is the run's share of the stop's judging and what was left of it when the
+/// run began, where there is one. The one place the words of such a run are made (Vesper, answer
+/// 1, Q4 and Q8):
+/// - still running at the end of its time: [`JUDGE_TIMED_OUT`], then the share "in all"
+///   ([`IN_ALL`]): the share holds the child's time and the reserve for collecting its output;
+/// - exited, its output not collected: the context-neutral opening, then the unit's words; with
+///   exit 7 at a stop's unit (or in `agent check`, which judges as a stop does) the unit is held as
+///   a fail with no rule, as exit 7 with a document that cannot be read is (S3.21; answer 1, Q1),
+///   and no verdict document or digest is claimed; any other exit is UNJUDGED, its class
+///   [`ReasonClass::TimeJudgeOutputCollection`] (Q5);
+/// - any other cause: its own opening ([`Halt::words`]).
+///
+/// What came after the opening of `judged`'s reason (the words of a refused bound mode) is kept.
+/// A `judged` that is not an UNJUDGED with the opening of a stopped judge is returned as it is.
+fn halted(judged: Judged, halt: &Halt, unit: Asked, share: Option<(Duration, Duration)>) -> Judged {
+    let Judged::Unjudged { reason, class } = judged else {
+        return judged;
+    };
+    let Some(rest) = reason.strip_prefix(JUDGE_STOPPED) else {
+        return Judged::Unjudged { reason, class };
+    };
+    match halt {
+        Halt::Time => {
+            let reason = format!("{JUDGE_TIMED_OUT}{rest}");
+            let reason = match share {
+                Some((time, left)) => format!("{reason} ({})", share_words(time, left)),
+                None => reason,
+            };
+            Judged::Unjudged { reason, class }
+        }
+        Halt::Collection { grace, code } => {
+            let opening = format!(
+                "the judge exited, but its bounded output could not be completely collected within the {} ms allowed after its exit was observed",
+                grace.as_millis()
+            );
+            if *code == Some(7) && unit == Asked::Commit {
+                // (a commit's words are shown only in a stop's line of commits: Vesper, answer 2)
+                return hook::held_without_document(&hook::held_brief(*grace));
+            }
+            if *code == Some(7) && unit != Asked::Probe {
+                let held = match unit {
+                    Asked::Check => {
+                        "; exit 7 is the judge's fail, but no verdict document was recorded and which rules failed is not known"
+                    }
+                    _ => {
+                        "; exit 7 holds this stop, but no verdict document was recorded and which rules failed is not known"
+                    }
+                };
+                return hook::held_without_document(&format!("{opening}{held}{rest}"));
+            }
+            let words = match unit {
+                Asked::Commit => {
+                    "; no verdict was recorded; the commit keeps its turn and will be asked again"
+                }
+                Asked::Tree => "; no verdict was recorded for these changes",
+                Asked::Check => "; no verdict was recorded for this unit",
+                Asked::Probe => "; no verdict was recorded for the gate probe",
+            };
+            Judged::Unjudged {
+                reason: format!("{opening}{words}{rest}"),
+                class: ReasonClass::TimeJudgeOutputCollection,
+            }
+        }
+        other => Judged::Unjudged {
+            reason: other.words(&reason).unwrap_or(reason),
+            class,
+        },
+    }
+}
+
+/// What a run that had `time` said it had, when `left` was left of the stop's judging as it began:
+/// the run's whole share ([`IN_ALL`]), and why it was no more. Either the stop had little left,
+/// or the run had its part of what was left and the rest is kept for what is judged after it.
+fn share_words(time: Duration, left: Duration) -> String {
+    let had = hook::seconds(f64::from(time.min(JUDGE_TIME).as_secs_f32()));
+    if time >= JUDGE_TIME {
+        // (it was said to have had "30.0 of the 34.9 seconds …: the rest is kept for what is
+        // judged after it", where three of those were kept and the rest is this bound: eleventh
+        // independent review, HR11-L-6)
+        format!("this run had {had} seconds {IN_ALL}: the most one run of the judge has")
+    } else if time < left {
+        format!(
+            "this run had {had} seconds {IN_ALL}, of the {} seconds that were left of the stop's judging: the rest is kept for what is judged after it",
+            hook::seconds(f64::from(left.as_secs_f32()))
+        )
+    } else if time < COMMIT_FLOOR {
+        format!(
+            "the stop had {had} seconds left for this run of the judge, {IN_ALL}: what came before took its time"
+        )
+    } else {
+        // (a run that had all that was left, three seconds or more, was written with no time:
+        // "with the time it had" was not true of it, eleventh independent review of the hooks,
+        // HR11-L-6)
+        format!("this run had {had} seconds {IN_ALL}: all that was left of the stop's judging")
     }
 }
 
@@ -5101,6 +5244,12 @@ struct Bench<'a> {
     sealed: std::cell::RefCell<Option<crate::ledger::Seals>>,
     /// Whether the judge takes bound mode ([`takes_bound_mode`]), asked at the first commit.
     bound_mode: std::cell::OnceCell<bool>,
+    /// Whether this bench judges the units of `agent check`, not a stop's: the words of a run
+    /// that gave no verdict ([`halted`]).
+    for_check: bool,
+    /// How the line of the commits with no verdict shows the commit [`Bench::judge`] last
+    /// judged, when its run was stopped ([`Halt::brief`]).
+    brief: std::cell::Cell<Option<hook::Brief>>,
 }
 
 impl<'a> Bench<'a> {
@@ -5181,6 +5330,8 @@ impl<'a> Bench<'a> {
             ranked_by: std::cell::RefCell::new(None),
             sealed: std::cell::RefCell::new(None),
             bound_mode: std::cell::OnceCell::new(),
+            for_check: false,
+            brief: std::cell::Cell::new(None),
         })
     }
 
@@ -5213,7 +5364,9 @@ impl<'a> Bench<'a> {
             class: ReasonClass::ChainNoRanker,
         };
         let mut ran = false;
+        self.brief.set(None);
         for (ranker, digest) in &self.candidates {
+            self.brief.set(None);
             // The verdict must name the ranker it was given, by its digest.
             let ranker_sha256 = match digest {
                 Ok(digest) => digest,
@@ -5259,45 +5412,19 @@ impl<'a> Bench<'a> {
             );
             // A run that was stopped says what time it had, and why it was no more: "the
             // judge was stopped" did not name the cause (eighth independent review of the
-            // hooks, HR8-L-2). Either the stop had little left, or the run had its part of
-            // what was left and the rest is kept for what is judged after it. A run stopped by
-            // another bound, or never started, says that instead (KI-391).
-            if let (Some(halt), Judged::Unjudged { reason, .. }) = (&halt, &mut last)
-                && let Some(words) = halt.words(reason)
-            {
-                *reason = words;
-            } else if code.is_none()
-                && let Judged::Unjudged { reason, .. } = &mut last
-            {
-                let had = time.min(JUDGE_TIME).as_secs_f32();
-                if time >= JUDGE_TIME {
-                    // (it was said to have had "30.0 of the 34.9 seconds …: the rest is
-                    // kept for what is judged after it", where three of those were kept
-                    // and the rest is this bound: eleventh independent review, HR11-L-6)
-                    *reason = format!(
-                        "{reason} (this run had {} seconds, the most one run of the judge has)",
-                        hook::seconds(f64::from(had))
-                    );
-                } else if time < left {
-                    *reason = format!(
-                        "{reason} (this run had {} of the {} seconds that were left of the stop's judging: the rest is kept for what is judged after it)",
-                        hook::seconds(f64::from(had)),
-                        hook::seconds(f64::from(left.as_secs_f32()))
-                    );
-                } else if time < COMMIT_FLOOR {
-                    *reason = format!(
-                        "{reason} (the stop had {} seconds left for this run of the judge: what came before took its time)",
-                        hook::seconds(f64::from(had))
-                    );
-                } else {
-                    // (a run that had all that was left, three seconds or more, was written
-                    // with no time: "with the time it had" was not true of it, eleventh
-                    // independent review of the hooks, HR11-L-6)
-                    *reason = format!(
-                        "{reason} (this run had {} seconds, all that was left of the stop's judging)",
-                        hook::seconds(f64::from(had))
-                    );
+            // hooks, HR8-L-2). A run stopped by another bound, or never started, says that
+            // instead (KI-391); a run whose output could not be collected after it exited says
+            // that (KI-424).
+            if let Some(halt) = &halt {
+                let unit = match (self.for_check, after) {
+                    (true, _) => Asked::Check,
+                    (false, After::Asks(_)) => Asked::Commit,
+                    (false, After::Trees(_)) => Asked::Tree,
+                };
+                if unit == Asked::Commit {
+                    self.brief.set(halt.brief(time));
                 }
+                last = halted(last, halt, unit, Some((time, left)));
             }
             // Exit 4: the policy does not admit this ranker. Another may be admitted.
             if code != Some(4) {
@@ -6539,6 +6666,11 @@ struct Judge<'a> {
     last: Vec<Option<String>>,
     /// Which halves gave the patch last asked about no verdict.
     no_verdict: Vec<bool>,
+    /// How a stopped run shows in the line of the commits with no verdict ([`hook::Brief`]),
+    /// by the key of [`Judge::answers`], as its answer is kept; and for the patch last asked
+    /// about, a half each.
+    briefs: std::collections::BTreeMap<String, hook::Brief>,
+    last_brief: Vec<Option<hook::Brief>>,
 }
 
 impl<'a> Judge<'a> {
@@ -6562,6 +6694,8 @@ impl<'a> Judge<'a> {
             seals: std::collections::BTreeMap::new(),
             last: Vec::new(),
             no_verdict: Vec::new(),
+            briefs: std::collections::BTreeMap::new(),
+            last_brief: Vec::new(),
         }
     }
 
@@ -6577,6 +6711,17 @@ impl<'a> Judge<'a> {
         self.ran = false;
         self.last.clear();
         self.no_verdict.clear();
+        self.last_brief.clear();
+    }
+
+    /// How the line of the commits with no verdict shows the patch last asked about: its compact
+    /// words when the stop judges under one policy and its run was stopped ([`hook::Brief`]).
+    /// Under two policies a unit's reason names each policy, and is shown as it is.
+    fn brief(&self) -> Option<hook::Brief> {
+        match self.last_brief.as_slice() {
+            [one] => *one,
+            _ => None,
+        }
     }
 
     fn judge(&mut self, patch: &[u8], bound: Option<&Bound>) -> Judged {
@@ -6584,6 +6729,7 @@ impl<'a> Judge<'a> {
         let digest = deep_diff_forge_core::sha256_hex(patch);
         self.last = vec![None; count];
         self.no_verdict = vec![false; count];
+        self.last_brief = vec![None; count];
         let mut answers = Vec::with_capacity(count);
         let two = self.two_runs();
         for at in 0..count {
@@ -6644,6 +6790,8 @@ impl<'a> Judge<'a> {
             seals,
             last,
             after,
+            briefs,
+            last_brief,
             ..
         } = self;
         let known = candidates_of(halves);
@@ -6671,9 +6819,11 @@ impl<'a> Judge<'a> {
         let key = format!("{digest}:{}:{mode}", bench.policy_sha256);
         last[at] = Some(key.clone());
         if let Some(known) = answers.get(&key) {
+            last_brief[at] = briefs.get(&key).copied();
             return (known.clone(), true);
         }
         let (answer, ran) = bench.judge(patch, "change.patch", (*after, part), bound);
+        last_brief[at] = bench.brief.get();
         if let Some(sealed) = bench.sealed.borrow_mut().take() {
             seals.insert(key.clone(), sealed);
         }
@@ -6682,6 +6832,9 @@ impl<'a> Judge<'a> {
         }
         // (a patch the judge was not run for is asked about again, also at this stop)
         if ran {
+            if let Some(brief) = last_brief[at] {
+                briefs.insert(key.clone(), brief);
+            }
             answers.insert(key, answer.clone());
         }
         (answer, ran)
@@ -7448,6 +7601,7 @@ fn unseen_unit(top: &Path, cause: &str) -> TreeJudged {
             class: ReasonClass::PlaceGitFailed,
         }),
         holds: Holds::Now,
+        brief: None,
     }
 }
 
@@ -7467,6 +7621,7 @@ fn damaged_refs_unit(why: &str) -> TreeJudged {
             class: ReasonClass::StateListsDamaged,
         }),
         holds: Holds::Now,
+        brief: None,
     }
 }
 
@@ -7640,6 +7795,7 @@ fn session_units(
                 class: reason.class,
             }),
             holds: Holds::Now,
+            brief: None,
         }),
     }
     if let Some(cause) = unseen {
@@ -8677,6 +8833,7 @@ fn commit_unit(id: &str, judged: Judged) -> TreeJudged {
         what: hook::commit_label(id),
         judged: Some(judged),
         holds: Holds::Now,
+        brief: None,
     }
 }
 
@@ -8689,6 +8846,7 @@ fn from_before(id: &str, judged: Judged) -> TreeJudged {
         what: hook::commit_label(id),
         judged: Some(judged),
         holds: Holds::Never,
+        brief: None,
     }
 }
 
@@ -9332,7 +9490,11 @@ fn judge_commits(
                 if failed >= FIRST_ASKS && !tribunal.chain_answers() {
                     waits = Some(Why::new(*class, reason.clone()));
                 }
-                units[at] = Some(commit_unit(id, judged));
+                // (a run that was stopped is shown by its compact words: register KI-424)
+                units[at] = Some(hook::TreeJudged {
+                    brief: tribunal.brief(),
+                    ..commit_unit(id, judged)
+                });
                 continue;
             }
         };
@@ -9424,6 +9586,7 @@ fn judge_commits(
                 }
             }),
             holds: Holds::Now,
+            brief: None,
         });
     }
     Ok(())
@@ -10532,6 +10695,7 @@ fn seen(
         what: hook::tree_label(top),
         judged: tree,
         holds: Holds::WhileNew,
+        brief: None,
     }];
     if let Some(staged) = staged {
         units.push(TreeJudged {
@@ -10544,6 +10708,7 @@ fn seen(
                 Holds::WhileNew
             },
             judged: Some(staged),
+            brief: None,
         });
     }
     // what holds once stands in for the tree's change that could not be read
@@ -10574,6 +10739,7 @@ fn refused_unit(
         what: hook::tree_label(top),
         judged: Some(refused_judged(refusal, reason + &once_said(how), lines)),
         holds: Holds::WhileNew,
+        brief: None,
     };
     (unit, memory)
 }
@@ -14250,7 +14416,12 @@ pub(crate) fn check_units(
         let mut judge = |patch: &[u8], bound: Option<&Bound>| {
             let writable = [place.top.as_path(), place.common.as_path()];
             match bench.get_or_insert_with(|| {
-                Bench::new(&place.top, &base, &scratch, args, &writable, deadline)
+                Bench::new(&place.top, &base, &scratch, args, &writable, deadline).map(|bench| {
+                    Bench {
+                        for_check: true,
+                        ..bench
+                    }
+                })
             }) {
                 Ok(bench) => {
                     let judged = with_unread(
@@ -15219,11 +15390,9 @@ fn probe(
             deadline.left(),
         );
         let mut judged = hook::judged(code, verdict.as_ref(), said.as_deref(), sealed);
-        // (the cause of a run that gave no exit code, as a stop says it: KI-391)
-        if let (Some(halt), Judged::Unjudged { reason, .. }) = (&halt, &mut judged)
-            && let Some(words) = halt.words(reason)
-        {
-            *reason = words;
+        // (the cause of a run that gave no exit code, as a stop says it: KI-391, KI-424)
+        if let Some(halt) = &halt {
+            judged = halted(judged, halt, Asked::Probe, None);
         }
         match (code, judged) {
             (
@@ -15588,6 +15757,14 @@ mod tests {
                 ReasonClass::TimeJudgeStopped,
             ),
             (
+                format!("{JUDGE_TIMED_OUT} (this run had 30.0 seconds {IN_ALL}: the most one run of the judge has)"),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
+                "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed; no verdict was recorded; the commit keeps its turn and will be asked again".to_owned(),
+                ReasonClass::TimeJudgeOutputCollection,
+            ),
+            (
                 "the judge was stopped before it gave a verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard output)"
                     .to_owned(),
                 ReasonClass::TimeJudgeStopped,
@@ -15664,6 +15841,11 @@ mod tests {
             Halt::Incomplete("r".into())
         );
         assert_eq!(Halt::Time.words(JUDGE_STOPPED), None);
+        let collection = Halt::Collection {
+            grace: Duration::from_millis(250),
+            code: Some(0),
+        };
+        assert_eq!(collection.words(JUDGE_STOPPED), None);
         for (halt, said) in [
             (
                 Halt::Output(4_194_304),
@@ -15693,6 +15875,202 @@ mod tests {
         }
         // words that do not open with those of a stopped judge are not changed
         assert_eq!(Halt::Output(1).words("the judge exited 9"), None);
+    }
+
+    /// Register KI-424 (Vesper, answer 0, the hook control; answer 1, Q4, Q5, Q8): through the real
+    /// `Stopped -> Halt -> reason` mapping, a judge still running at the end of its time and one
+    /// that exited while a process outside its group held its output say different things, with
+    /// different classes: the runtime opening with the run's share in all, and the collection
+    /// opening with the unit's words. Exit 7 with its output not collected holds as a fail with no
+    /// rule and no document; each unit has its words; what came after the opening is kept.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the stand-in judges are written by a child process, as executables must be"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one control: both causes through the real mapping, then each unit's words"
+    )]
+    fn a_runtime_timeout_and_a_collection_failure_say_different_things() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("judge-halt-words");
+        let program = |name: &str, body: &str| {
+            let path = scratch.join(name);
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(&path)
+                .arg(body)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            path
+        };
+        let input = scratch.join("input");
+        std::fs::write(&input, "x").unwrap();
+        let sealed = hook::Sealed {
+            policy: "p",
+            patch: "q",
+            ranker: "r",
+        };
+        // (the run's share of the stop's judging, and what was left when it began)
+        let share = (Duration::from_secs(1), Duration::from_secs(9));
+        let answer = |judge: &Path| {
+            let (code, verdict, said, digest, halt) =
+                run_judge(judge, &input, &input, &input, None, share.0);
+            assert_eq!((code, digest.as_deref()), (None, None), "{said:?}");
+            let halt = halt.expect("a run with no exit code says why");
+            let judged = hook::stop_judged(code, verdict.as_ref(), said.as_deref(), sealed);
+            (halted(judged, &halt, Asked::Commit, Some(share)), halt)
+        };
+        let collection = |code| Halt::Collection {
+            grace: Duration::from_millis(250),
+            code,
+        };
+        // still running at the end of its time (the share less the collection's reserve)
+        let (timed, halt) = answer(&program("runs", "#!/bin/sh\nexec sleep 30\n"));
+        assert_eq!(halt, Halt::Time);
+        let runtime = format!(
+            "{JUDGE_TIMED_OUT} (this run had 1.0 seconds {IN_ALL}, of the 9.0 seconds that were left of the stop's judging: the rest is kept for what is judged after it)"
+        );
+        assert_eq!(
+            timed,
+            Judged::Unjudged {
+                reason: runtime.clone(),
+                class: ReasonClass::TimeJudgeStopped,
+            }
+        );
+        // exited 0 while a process outside its group holds its standard output
+        let held = "#!/bin/sh\nsetsid sleep 3 2>/dev/null &\nprintf '{'\nexit ";
+        let opening = "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed";
+        let (uncollected, halt) = answer(&program("exits-0", &format!("{held}0\n")));
+        assert_eq!(halt, collection(Some(0)));
+        let words = format!(
+            "{opening}; no verdict was recorded; the commit keeps its turn and will be asked again"
+        );
+        assert_eq!(
+            uncollected,
+            Judged::Unjudged {
+                reason: words.clone(),
+                class: ReasonClass::TimeJudgeOutputCollection,
+            }
+        );
+        assert_ne!(runtime, words);
+        assert_ne!(
+            ReasonClass::TimeJudgeStopped.as_str(),
+            ReasonClass::TimeJudgeOutputCollection.as_str()
+        );
+        assert_eq!(
+            crate::hook::reason::class_of_words(&runtime),
+            ReasonClass::TimeJudgeStopped
+        );
+        assert_eq!(
+            crate::hook::reason::class_of_words(&words),
+            ReasonClass::TimeJudgeOutputCollection
+        );
+        // exited 7, its output not collected: held as a fail with no rule and no document; a
+        // commit's words are the compact ones of the line of commits (Vesper, answer 2)
+        let (failed, halt) = answer(&program("exits-7", &format!("{held}7\n")));
+        assert_eq!(halt, collection(Some(7)));
+        let held_words = format!(
+            "{opening}; exit 7 holds this stop, but no verdict document was recorded and which rules failed is not known"
+        );
+        assert_eq!(
+            failed,
+            Judged::Fail {
+                rules: Vec::new(),
+                said: vec!["judge exited; output was not fully collected in 250 ms after exit was observed; exit 7 holds stop; no verdict document; failed rules unknown".to_owned()],
+                unread: hook::NotRead::default(),
+            }
+        );
+        // the compact words of the line of commits, chosen from the cause: the run's share in
+        // all and its reserve for a run still running; none for exit 7, which holds
+        let reserve = deep_diff_forge_core::process::POST_EXIT_DRAIN;
+        assert_eq!(
+            Halt::Time.brief(Duration::from_secs(40)),
+            Some(hook::Brief::Time {
+                total: JUDGE_TIME,
+                reserve,
+            })
+        );
+        assert_eq!(
+            Halt::Time.brief(share.0),
+            Some(hook::Brief::Time {
+                total: share.0,
+                reserve,
+            })
+        );
+        assert_eq!(
+            collection(Some(0)).brief(share.0),
+            Some(hook::Brief::Collection { grace: reserve })
+        );
+        assert_eq!(
+            collection(None).brief(share.0),
+            Some(hook::Brief::Collection { grace: reserve })
+        );
+        assert_eq!(collection(Some(7)).brief(share.0), None);
+        assert_eq!(Halt::Output(1).brief(share.0), None);
+        // each unit's words, and what came after the opening kept
+        let stopped = |rest: &str| Judged::Unjudged {
+            reason: format!("{JUDGE_STOPPED}{rest}"),
+            class: ReasonClass::TimeJudgeStopped,
+        };
+        for (unit, code, said) in [
+            (
+                Asked::Tree,
+                Some(0),
+                format!("{opening}; no verdict was recorded for these changes; after"),
+            ),
+            (
+                Asked::Check,
+                None,
+                format!("{opening}; no verdict was recorded for this unit; after"),
+            ),
+            (
+                Asked::Probe,
+                Some(7),
+                format!("{opening}; no verdict was recorded for the gate probe; after"),
+            ),
+        ] {
+            assert_eq!(
+                halted(stopped("; after"), &collection(code), unit, None),
+                Judged::Unjudged {
+                    reason: said,
+                    class: ReasonClass::TimeJudgeOutputCollection,
+                },
+                "{unit:?}"
+            );
+        }
+        assert_eq!(
+            halted(stopped("; after"), &collection(Some(7)), Asked::Tree, None),
+            Judged::Fail {
+                rules: Vec::new(),
+                said: vec![format!("{held_words}; after")],
+                unread: hook::NotRead::default(),
+            }
+        );
+        assert_eq!(
+            halted(stopped(""), &collection(Some(7)), Asked::Check, None),
+            Judged::Fail {
+                rules: Vec::new(),
+                said: vec![format!(
+                    "{opening}; exit 7 is the judge's fail, but no verdict document was recorded and which rules failed is not known"
+                )],
+                unread: hook::NotRead::default(),
+            }
+        );
+        // the gate's probe has no share: the runtime opening alone
+        assert_eq!(
+            halted(stopped(""), &Halt::Time, Asked::Probe, None),
+            Judged::Unjudged {
+                reason: JUDGE_TIMED_OUT.to_owned(),
+                class: ReasonClass::TimeJudgeStopped,
+            }
+        );
     }
 
     /// Each reason a stop can end on as a whole carries its class (lane H2, the design's

@@ -12608,7 +12608,7 @@ fn the_tests_readers_take_whole_counts_and_paths_cut_in_the_middle() {
     );
     let linked = "/var/q\\\"-x…/linked";
     let timing = format!(
-        "deep-diff-forge: UNJUDGED.\nUncommitted changes in \"{linked}\": UNJUDGED\n  not judged: the judge was stopped before it gave a verdict (this run had 20.0 of the 26.0 seconds that were left of the stop's judging: the rest is kept for what is judged after it).\nUncommitted changes in \"/var/q\\\"-x…/repo\": FAIL\n"
+        "deep-diff-forge: UNJUDGED.\nUncommitted changes in \"{linked}\": UNJUDGED\n  not judged: the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded (this run had 20.0 seconds in all, including its output-collection reserve, of the 26.0 seconds that were left of the stop's judging: the rest is kept for what is judged after it).\nUncommitted changes in \"/var/q\\\"-x…/repo\": FAIL\n"
     );
     // a backslash in a directory's name, and a path that ends in one: since lane ESC the hook
     // writes `\` as `\\`, so `…\\"` is a backslash and then the closing quote
@@ -12716,9 +12716,11 @@ fn a_run_that_had_all_that_was_left_is_written_with_that_time() {
     // (the time the run had is said at the stop that ran it; the line keeps the class only,
     // since hook state v12: lane H3)
     assert!(line.ends_with(":time.judge_stopped"), "{line}");
+    // (a commit's run that was stopped is shown in the line of commits by its compact words,
+    // whole: its share in all and the reserve within it, register KI-424, Vesper's answer 2)
     let had: f64 = said
-        .split_once("(this run had ")
-        .and_then(|(_, rest)| rest.split_once(" seconds, all that was left of the stop's judging)"))
+        .split_once("(judge exceeded its child-running time; it was stopped; no verdict (run: ")
+        .and_then(|(_, rest)| rest.split_once(" s total; 0.25 s reserved for output))"))
         .and_then(|(seconds, _)| seconds.parse().ok())
         .unwrap_or_else(|| panic!("{line}\n{said}"));
     assert!(
@@ -13402,12 +13404,17 @@ fn own_run_had(said: &str, last: &str) -> RunHad {
         .unwrap_or_else(|| panic!("the run on {unit} was not stopped: {said}"));
     let (had, rest) = rest.split_once(' ').unwrap();
     let had: f64 = had.parse().unwrap();
-    if let Some(rest) = rest.strip_prefix("of the ") {
+    // (the run's share in all, since register KI-424: the child's time and the reserve for
+    // collecting its output)
+    let rest = rest
+        .strip_prefix("seconds in all, including its output-collection reserve")
+        .unwrap_or_else(|| panic!("the run on {unit} does not say its share in all: {said}"));
+    if let Some(rest) = rest.strip_prefix(", of the ") {
         let left = rest.split_once(' ').unwrap().0.parse().unwrap();
         RunHad::Of { had, left }
-    } else if rest.starts_with("seconds, the most one run of the judge has") {
+    } else if rest.starts_with(": the most one run of the judge has") {
         RunHad::Most
-    } else if rest.starts_with("seconds, all that was left") {
+    } else if rest.starts_with(": all that was left") {
         RunHad::All { had }
     } else {
         panic!("what the run on {unit} had is not said in a known form: {said}")
