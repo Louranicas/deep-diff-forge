@@ -305,8 +305,7 @@ const PAIR_LOOK: Duration = Duration::from_secs(4);
 /// the daemon closes an idle data connection after 30 s, and every holder must still hold its slot
 /// when the last answer is judged.
 const SETTLE: Duration = Duration::from_secs(20);
-/// How long after the first look the test of [`pair_open`] waits to see the close of an end it
-/// dropped (register KI-409).
+/// Polling threshold from the first look in the dropped-end self-test.
 const CLOSE_SEEN_WITHIN: Duration = Duration::from_secs(2);
 
 /// Whether the daemon has closed neither of the silent `connections` (made at `made`): each is
@@ -322,11 +321,10 @@ fn pair_open(
     pair_open_within(connections, made, context, Duration::ZERO).0
 }
 
-/// [`pair_open`], looked at again every 10 ms while both are open, until `close_wait` has passed
-/// since the first look; and how long after the first look the answer was had. A close is the
-/// end of every holder of that end: on macOS a socket pair is made and then marked close-on-exec,
-/// so a child that another thread started in between holds a copy until it ends (lane TESTS-2 of
-/// 0.11.3, register KI-409).
+/// Check immediately after the initial settling delay. While both reads would block and elapsed
+/// time is below `close_wait`, sleep 10 ms and check again. Return the last observation and
+/// elapsed time. A child that inherits a socket before close-on-exec is set can delay EOF until
+/// it closes its copy.
 fn pair_open_within(
     connections: &[std::os::unix::net::UnixStream],
     made: std::time::Instant,
@@ -398,11 +396,9 @@ fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
     let before = now();
     assert!(pair_open(&silent, made, ""));
     assert!(before.elapsed() < Duration::from_secs(1));
-    // a silent connection the daemon closed: the attempt does not hold both control slots. The
-    // close is seen within [`CLOSE_SEEN_WITHIN`] of the first look; a pair whose close was not
-    // seen by then is made again, three at most, and three such pairs are red with their times
-    // (lane TESTS-2 of 0.11.3, register KI-409: red once on macOS, where a child another test
-    // started can hold a copy of the dropped end, see [`pair_open_within`])
+    // Drop one peer and require an observed close. The final check may fall after
+    // CLOSE_SEEN_WITHIN. Try at most three fresh pairs. A child retaining a copy is one possible
+    // explanation for the macOS failure.
     let mut not_seen = Vec::new();
     loop {
         let (silent, [first, _second]) = pair();
@@ -420,7 +416,7 @@ fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
         not_seen.push(took);
         assert!(
             not_seen.len() < 3,
-            "the close of a dropped end of a pair was not seen within {CLOSE_SEEN_WITHIN:?} of the first look, three pairs in a row: {not_seen:?}"
+            "Both connections still appeared open on the last check of three successive pairs (polling threshold {CLOSE_SEEN_WITHIN:?}, elapsed times {not_seen:?})."
         );
     }
     // a holder's answer
