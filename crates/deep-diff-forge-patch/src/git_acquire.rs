@@ -2634,7 +2634,7 @@ fn submodule_git_dir(
 
 /// The directory the `.git` file or `commondir` `file` names ([`exact_name`] with `prefix`),
 /// joined to `base` as Git joins it (a name that starts with `/` stands alone), resolved by
-/// [`canonical_dir`]; unless the earlier reader ([`base_reads`]) accepts the file's bytes with the
+/// `canonical_dir`; unless the earlier reader ([`base_reads`]) accepts the file's bytes with the
 /// same name, the joined path shorter than [`JOINED_MOST`].
 /// Resolved with the read's `homes` (lane C2.9 of 0.11.3): see [`resolved_in`].
 fn named_dir(base: &Path, file: &Path, prefix: &[u8], homes: &[Home]) -> Result<PathBuf, Spelled> {
@@ -2728,26 +2728,29 @@ fn top_spellings(dirs: &RepositoryDirs, homes: &[Home]) -> Result<TopSpelled, Sp
     Ok(TopSpelled { git, common })
 }
 
-/// [`canonical_dir`], the resolution walk guarded by `homes` ([`resolved_in`]).
+/// `canonical_dir`, the resolution walk guarded by `homes` ([`resolved_in`]).
 fn canonical_dir_in(path: &Path, homes: &[Home]) -> Result<PathBuf, Spelled> {
     agreed_dir_in(path, homes, system_reading)
 }
 
 /// `path` resolved to a directory where two readings name the same place, or `None`: the system's
 /// (`std::fs::canonicalize`, which is `realpath(3)`) and this server's own walk,
-/// [`resolved_as_git_reads`]. Lane C2.8m of 0.11.2 (KI-323): Linux's `realpath(3)` refuses a `..`
+/// `resolved_as_git_reads`. Lane C2.8m of 0.11.2 (KI-323): Linux's `realpath(3)` refuses a `..`
 /// after a component that is not a directory, macOS's takes `<file>/..` by its text, so the same
 /// `commondir` was refused on one and answered on the other; the walk refuses it on both, and where
 /// the walk resolves, an answer no longer rests on how a system's `realpath(3)` treats `..` after
 /// a link: the two must agree.
+/// (Lane C2.9: the product calls the guarded form, with the read's homes; this one, with none,
+/// is kept for the unit tests.)
+#[cfg(test)]
 fn canonical_dir(path: &Path) -> Option<PathBuf> {
     agreed_dir(path, system_reading)
 }
 
-/// The system's reading of `path` that [`canonical_dir`] takes: `std::fs::canonicalize`. In this
+/// The system's reading of `path` that `canonical_dir` takes: `std::fs::canonicalize`. In this
 /// module's unit tests a reading they give stands in for it, so that a Linux test can show that
 /// `canonical_dir` itself goes through the agreement (the closing of C2.8m, row 4: a
-/// `canonical_dir` that called `canonicalize` past [`agreed_dir`] passed every Linux test).
+/// `canonical_dir` that called `canonicalize` past `agreed_dir` passed every Linux test).
 fn system_reading(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(all(test, unix))]
     if let Some(given) = runner_tests::GIVEN_READING.with(|given| given.borrow().clone()) {
@@ -2769,7 +2772,7 @@ fn system_reading(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// `path` resolved where the system's reading ([`system_reading`]) and this server's walk
-/// ([`resolved_as_git_reads`]) name the same place, whatever that place is (a directory, a
+/// (`resolved_as_git_reads`) name the same place, whatever that place is (a directory, a
 /// `.git` file, a file); `None` otherwise. Lane MAC2 of 0.11.2 (KI-343, found by reading before
 /// any release): lane C2.10's looks at a nested `.git` and at a link on the way resolved by the
 /// system's reading alone, and macOS's `realpath(3)` takes `<file>/..` inside a link's text by
@@ -2794,14 +2797,17 @@ fn agreed_path_in(path: &Path, homes: &[Home]) -> Result<PathBuf, Spelled> {
     }
 }
 
-/// [`canonical_dir`] with the system's reading `system` given: the unit tests give one that
+/// `canonical_dir` with the system's reading `system` given: the unit tests give one that
 /// disagrees with the walk, which no Linux file system makes `realpath(3)` do (lane C2.8m: the
 /// agreement rule had no Linux test that could fail).
+/// (Lane C2.9: the product calls the guarded form, with the read's homes; this one, with none,
+/// is kept for the unit tests.)
+#[cfg(test)]
 fn agreed_dir(path: &Path, system: impl Fn(&Path) -> std::io::Result<PathBuf>) -> Option<PathBuf> {
     agreed_dir_in(path, &[], system).ok()
 }
 
-/// [`agreed_dir`], the walk guarded by `homes` first (lane C2.9 of 0.11.3; see
+/// `agreed_dir`, the walk guarded by `homes` first (lane C2.9 of 0.11.3; see
 /// [`agreed_path_in`]).
 fn agreed_dir_in(
     path: &Path,
@@ -2820,7 +2826,7 @@ fn agreed_dir_in(
     }
 }
 
-/// The most symbolic links [`resolved_as_git_reads`] follows for one path: glibc's `realpath(3)`
+/// The most symbolic links `resolved_as_git_reads` follows for one path: glibc's `realpath(3)`
 /// bound (40 followed, a 41st refused; measured with glibc 2.44, lane C2.8m), so that the walk
 /// refuses no chain Linux resolved before. Git 2.56.1 follows at most 33 (`MAXSYMLINKS` 32,
 /// `abspath.c`): for a chain of 34 to 40 links the walk and the system agree and Git refuses
@@ -2838,11 +2844,14 @@ const LINKS_MOST: usize = 40;
 /// `<file>/..` by its text; the kernel refuses it), where a component does not exist or cannot be
 /// looked at (the last one too), for a link whose text is empty, past [`LINKS_MOST`] links, and
 /// for a relative `path`. Lane C2.8m of 0.11.2 (KI-323).
+/// (Lane C2.9: the product calls the guarded form, with the read's homes; this one, with none,
+/// is kept for the unit tests.)
+#[cfg(test)]
 fn resolved_as_git_reads(path: &Path) -> Option<PathBuf> {
     resolved_in(path, &[]).ok()
 }
 
-/// [`resolved_as_git_reads`] with the read's `homes` (lane C2.9 of 0.11.3, KI-033; Vesper's
+/// `resolved_as_git_reads` with the read's `homes` (lane C2.9 of 0.11.3, KI-033; Vesper's
 /// answers 0 item 3 and 1 §2): at each component it appends and finds by `lstat` to be a symbolic
 /// link, before the link's text or any later `..` is applied, it asks [`tolerated_link`] whether
 /// that link is one the look tolerates only as a hook entry; such a link refuses the spelling
@@ -3766,12 +3775,16 @@ pub fn acquire_within_known(
     checked_at(dirs, selection, options, Some((allowed, &known.0)))
 }
 
+/// The allowed-root test of [`acquire_within`] and the homes its nested look checks spellings
+/// against.
+type Allowed<'a> = (&'a dyn Fn(&Path) -> bool, &'a [Home]);
+
 /// [`acquire_checked`] and [`acquire_within`]: `GIT_DIR` and `GIT_WORK_TREE` pinned.
 fn checked_at(
     dirs: &RepositoryDirs,
     selection: &GitSelection,
     options: &GitAcquireOptions,
-    allowed: Option<(&dyn Fn(&Path) -> bool, &[Home])>,
+    allowed: Option<Allowed<'_>>,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
     untracked_only_with_the_working_tree(selection, options)?;
     let mut pinned = options.clone();
@@ -5000,7 +5013,7 @@ mod runner_tests {
         );
     }
 
-    /// The closing of lane C2.8m, row 4: [`canonical_dir`] itself goes through the agreement.
+    /// The closing of lane C2.8m, row 4: `canonical_dir` itself goes through the agreement.
     /// Given a system reading that takes `lnk/..` by its text, it names no directory; given the
     /// reading the walk gives, it names that one. (The same on every system: the reading is
     /// given, not the system's.)
@@ -5080,7 +5093,7 @@ mod runner_tests {
 
     /// Lane C2.8m of 0.11.2: the walk's two other refusals, each by its own member: a name after
     /// a regular file, and a component it cannot look at (under a directory it may not search);
-    /// [`canonical_dir`] names no directory for either. (An empty link text, its last refusal,
+    /// `canonical_dir` names no directory for either. (An empty link text, its last refusal,
     /// cannot be made on Linux, whose `symlink(2)` refuses one.)
     #[test]
     fn the_walk_refuses_a_name_after_a_file_and_a_component_it_cannot_look_at() {
@@ -6114,9 +6127,8 @@ mod runner_tests {
     /// half runs in CI only).
     #[test]
     #[expect(
-        clippy::too_many_lines,
         clippy::disallowed_methods,
-        reason = "one fixture per position, each with its expected answer; `mkfifo` makes the FIFO the look must refuse"
+        reason = "test: `mkfifo` makes the FIFO the look must refuse"
     )]
     fn only_the_actual_hooks_entry_and_its_direct_links_are_tolerated() {
         let fresh = |name: &str| layout(&format!("hooks-{name}"));
