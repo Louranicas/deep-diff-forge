@@ -657,10 +657,13 @@ fn side_text_width(col: Col) -> usize {
     side_text_cells(col).max(1)
 }
 
-/// Spans cut to `cells` terminal cells (whole graphemes) and padded to exactly that: a
-/// side-by-side cell keeps its column when its number field is wider than the column (lane TUI
-/// closing, row 1: the cell pushed the divider and the other side out of the pane).
-fn clip_spans(spans: Vec<Span<'static>>, cells: usize) -> Vec<Span<'static>> {
+/// Spans cut to `cells` terminal cells (whole graphemes) and padded to exactly that with blanks of
+/// style `pad`: a side-by-side cell keeps its column when its number field is wider than the
+/// column (lane TUI closing, row 1: the cell pushed the divider and the other side out of the
+/// pane). It is the one place a side's cell is cut and padded to its column, in the renderer's
+/// cells (lane TUI-W row 4b: the text's own pad before it, a second count with no effect on any
+/// frame, is gone).
+fn clip_spans(spans: Vec<Span<'static>>, cells: usize, pad: Style) -> Vec<Span<'static>> {
     let mut out = Vec::with_capacity(spans.len() + 1);
     let mut used = 0;
     for span in spans {
@@ -676,7 +679,7 @@ fn clip_spans(spans: Vec<Span<'static>>, cells: usize) -> Vec<Span<'static>> {
         break;
     }
     if used < cells {
-        out.push(Span::raw(" ".repeat(cells - used)));
+        out.push(Span::styled(" ".repeat(cells - used), pad));
     }
     out
 }
@@ -976,7 +979,7 @@ fn side_cell(
     let numstr = number.map(|n| n.to_string()).unwrap_or_default();
     let field = format!("{numstr:>w$} ", w = col.num);
     let text_width = side_text_width(col);
-    let shown = truncate_pad(&display_safe(&line.text), text_width);
+    let shown = drawn_clip(&display_safe(&line.text), text_width);
     let escaped = needs_escaping(&line.text);
     clip_spans(
         side_cell_spans(
@@ -989,6 +992,7 @@ fn side_cell(
             &shown,
         ),
         col.cells,
+        base,
     )
 }
 
@@ -1015,7 +1019,7 @@ fn side_cell_text(
         (number.map(|n| n.to_string()).unwrap_or_default(), marker)
     };
     let field = format!("{numstr:>w$} ", w = col.num);
-    let shown = truncate_pad(piece, side_text_width(col));
+    let shown = drawn_clip(piece, side_text_width(col));
     clip_spans(
         side_cell_spans(
             line,
@@ -1027,6 +1031,7 @@ fn side_cell_text(
             &shown,
         ),
         col.cells,
+        base,
     )
 }
 
@@ -1260,13 +1265,6 @@ fn kind_style(kind: PatchLineKind, palette: &Palette) -> (char, Color, Option<Co
         PatchLineKind::Removed => ('-', palette.removed, Some(palette.removed_bg)),
         PatchLineKind::Context => (' ', palette.fg, None),
     }
-}
-
-/// Cut `safe` (already terminal-safe) to `width` painted cells and pad it to exactly that
-/// ([`drawn_fit`]: the renderer's cells, so a side's column and the divider stand where they are
-/// counted; lane TUI-W, KI-300).
-fn truncate_pad(safe: &str, width: usize) -> String {
-    drawn_fit(safe, width)
 }
 
 /// Greedy word-wrap to `width` terminal cells, hard-splitting over-long words. Always
@@ -3192,8 +3190,8 @@ mod tests {
         );
         assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(chunks("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
-        assert_eq!(truncate_pad("hi", 5).chars().count(), 5);
-        assert_eq!(truncate_pad("hello world", 5), "hello");
+        assert_eq!(drawn_clip("hi", 5), "hi");
+        assert_eq!(drawn_clip("hello world", 5), "hello");
     }
 
     #[test]
