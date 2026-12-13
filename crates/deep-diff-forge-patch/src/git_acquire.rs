@@ -78,6 +78,9 @@ use crate::git_raw::{
     GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath, StructuredDiff,
 };
 use deep_diff_forge_core::DiffSuppression;
+use deep_diff_forge_core::git::{
+    HookScan, LISTING_CONFIG, LISTING_CONFIG_BUDGET, able_to_run_a_hook, hook_scan,
+};
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -164,6 +167,22 @@ pub struct GitAcquireOptions {
     /// still running at the deadline is killed and the acquisition fails with
     /// [`GitAcquireError::TimedOut`]: a stalled filesystem or a hung hook cannot hang the caller.
     pub time_limit: std::time::Duration,
+    /// A test's seam (lane CFGHOOK of 0.11.2, Vesper's answer 2, item 1, member 6): called with the
+    /// command's directory right after the configuration listing before a Git command that can run
+    /// a hook ([`SeamAt::BeforeCommand`]), and right after that command, before the listing after
+    /// it ([`SeamAt::AfterCommand`]). The product never sets it; only a caller in Rust can.
+    #[doc(hidden)]
+    pub seam: Option<fn(SeamAt, &Path)>,
+}
+
+/// Where [`GitAcquireOptions::seam`] is called.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeamAt {
+    /// After the listing before a Git command that can run a hook, before that command starts.
+    BeforeCommand,
+    /// After that command ended, before the listing after it.
+    AfterCommand,
 }
 
 /// The default [`GitAcquireOptions::time_limit`].
@@ -177,6 +196,7 @@ impl Default for GitAcquireOptions {
             git_program: OsString::from("git"),
             env: Vec::new(),
             time_limit: DEFAULT_GIT_TIME_LIMIT,
+            seam: None,
         }
     }
 }
@@ -398,19 +418,7 @@ pub(crate) fn repository_filters_off(
         deadline,
         config_env: Vec::new(),
     }
-    .run(
-        "git config",
-        &[
-            OsStr::new("config"),
-            OsStr::new("--list"),
-            OsStr::new("--includes"),
-            OsStr::new("--show-scope"),
-            OsStr::new("--null"),
-            OsStr::new("--name-only"),
-        ],
-        &[0],
-        1024 * 1024,
-    )?;
+    .hook_free_listing()?;
     neutral_filters(&unprotected_filter_names(&listing), first)
 }
 
@@ -527,12 +535,78 @@ impl Runner<'_> {
     }
 
     /// [`Self::run`], keeping the exit code and the first [`STDERR_CAP`] bytes of stderr for a
-    /// caller that must judge them too.
+    /// caller that must judge them too. A command that can run a hook ([`able_to_run_a_hook`]) has
+    /// the configuration listing immediately before it and immediately after it, with the same
+    /// Git, environment, directory and deadline (lane CFGHOOK of 0.11.2; Vesper's answer 2, item 1):
+    /// a hook key before refuses it unstarted; a hook key after discards its answer, whatever it
+    /// was, with words that say a hook may already have run. Neither listing can stop a writer
+    /// that adds a hook after the first and removes it before the second (`SECURITY.md`, L3b).
+    fn output_reading(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        ok_codes: &[i32],
+        budget: usize,
+        input: Option<&Path>,
+    ) -> Result<GitOutput, GitAcquireError> {
+        if !able_to_run_a_hook(args) {
+            return self.output_spawned(command, args, ok_codes, budget, input);
+        }
+        // (a listing that runs out of the time is the command's own time running out: it is named
+        // as the command)
+        let named = |error: GitAcquireError| match error {
+            GitAcquireError::TimedOut { limit_ms, .. } => {
+                GitAcquireError::TimedOut { command, limit_ms }
+            }
+            other => other,
+        };
+        self.refuse_hooks(false).map_err(named)?;
+        if let Some(seam) = self.options.seam {
+            seam(SeamAt::BeforeCommand, &self.cwd);
+        }
+        let done = self.output_spawned(command, args, ok_codes, budget, input);
+        if let Some(seam) = self.options.seam {
+            seam(SeamAt::AfterCommand, &self.cwd);
+        }
+        // A command stopped at the deadline leaves no time to list in; it is not answered.
+        if matches!(done, Err(GitAcquireError::TimedOut { .. })) {
+            return done;
+        }
+        self.refuse_hooks(true).map_err(named)?;
+        done
+    }
+
+    /// The configuration listing ([`LISTING_CONFIG`]) as this runner runs Git, refused where it
+    /// defines a hook ([`GitAcquireError::ConfigurationHook`], `after` false) or is not in Git's
+    /// form ([`GitAcquireError::ConfigurationUnreadable`]); its bytes otherwise. It can run no
+    /// hook itself ([`able_to_run_a_hook`]).
+    pub(crate) fn hook_free_listing(&self) -> Result<Vec<u8>, GitAcquireError> {
+        self.checked_listing(false)
+    }
+
+    /// [`Self::hook_free_listing`]'s refusal alone; `after`: the listing follows a command.
+    fn refuse_hooks(&self, after: bool) -> Result<(), GitAcquireError> {
+        self.checked_listing(after).map(drop)
+    }
+
+    fn checked_listing(&self, after: bool) -> Result<Vec<u8>, GitAcquireError> {
+        let args: Vec<&OsStr> = LISTING_CONFIG.iter().map(OsStr::new).collect();
+        let listing = self
+            .output_spawned("git config", &args, &[0], LISTING_CONFIG_BUDGET, None)?
+            .stdout;
+        match hook_scan(&listing) {
+            HookScan::Clear => Ok(listing),
+            HookScan::Hook => Err(GitAcquireError::ConfigurationHook { after }),
+            HookScan::Unreadable => Err(GitAcquireError::ConfigurationUnreadable),
+        }
+    }
+
+    /// [`Self::output_reading`] without the listings: Git started and waited for.
     #[expect(
         clippy::disallowed_methods,
         reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
     )]
-    fn output_reading(
+    fn output_spawned(
         &self,
         command: &'static str,
         args: &[&OsStr],
@@ -2741,7 +2815,15 @@ pub fn acquire(
     if top.last() == Some(&b'\n') {
         top.pop();
     }
-    acquire_at(path_from_bytes(top), selection, options, deadline, None)?.map_err(unlooked)
+    acquire_at(
+        path_from_bytes(top),
+        selection,
+        options,
+        deadline,
+        None,
+        None,
+    )?
+    .map_err(unlooked)
 }
 
 /// What [`acquire`] and [`acquire_checked`] return for an [`Indirection`]: only
@@ -2768,7 +2850,7 @@ pub fn acquire_checked(
     selection: &GitSelection,
     options: &GitAcquireOptions,
 ) -> Result<GitAcquisition, GitAcquireError> {
-    checked_at(dirs, selection, options, None)?.map_err(unlooked)
+    checked_at(dirs, selection, options, None, None)?.map_err(unlooked)
 }
 
 /// [`acquire_checked`] with a look at the working tree first (lane C2.10 of 0.11.2, KI-297): what
@@ -2804,17 +2886,56 @@ pub fn acquire_within(
     options: &GitAcquireOptions,
     allowed: &dyn Fn(&Path) -> bool,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
-    checked_at(dirs, selection, options, Some(allowed))
+    checked_at(dirs, selection, options, Some(allowed), None)
 }
 
-/// [`acquire_checked`] and [`acquire_within`]: `GIT_DIR` and `GIT_WORK_TREE` pinned.
-fn checked_at(
+/// The configuration of a checked repository ([`repository_dirs`], [`look_inside`]), listed once
+/// with `GIT_DIR` and `GIT_WORK_TREE` pinned as [`acquire_checked`] pins them (lane CFGHOOK of
+/// 0.11.2, ruling 0, row 4): what [`configuration_listed`] read, for [`acquire_within_listed`].
+#[derive(Debug, Clone)]
+pub struct ConfigurationListed {
+    filters_off: Vec<(OsString, OsString)>,
+}
+
+/// List the configuration of a checked repository before any Git command of its read but its
+/// discovery (lane CFGHOOK of 0.11.2, register KI-429; Vesper's answer 0, item 2.1): a hook
+/// defined in any scope refuses the read here, before a server looks at its submodules or reads
+/// its `HEAD`; the filters its own configuration defines are taken from the same listing, which
+/// [`acquire_within_listed`] then uses instead of listing again.
+///
+/// # Errors
+/// [`GitAcquireError::ConfigurationHook`], [`GitAcquireError::ConfigurationUnreadable`], or any
+/// error of running Git.
+pub fn configuration_listed(
+    dirs: &RepositoryDirs,
+    options: &GitAcquireOptions,
+) -> Result<ConfigurationListed, GitAcquireError> {
+    let pinned = pinned_to(dirs, options);
+    Ok(ConfigurationListed {
+        filters_off: repository_filters_off(
+            &pinned,
+            &dirs.top,
+            deadline_after(options.time_limit),
+        )?,
+    })
+}
+
+/// [`acquire_within`] with the configuration [`configuration_listed`] read for `dirs`.
+///
+/// # Errors
+/// As [`acquire_within`].
+pub fn acquire_within_listed(
     dirs: &RepositoryDirs,
     selection: &GitSelection,
     options: &GitAcquireOptions,
-    allowed: Option<&dyn Fn(&Path) -> bool>,
+    allowed: &dyn Fn(&Path) -> bool,
+    listed: ConfigurationListed,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
-    untracked_only_with_the_working_tree(selection, options)?;
+    checked_at(dirs, selection, options, Some(allowed), Some(listed))
+}
+
+/// `options` with `GIT_DIR` and `GIT_WORK_TREE` pinned to `dirs`.
+fn pinned_to(dirs: &RepositoryDirs, options: &GitAcquireOptions) -> GitAcquireOptions {
     let mut pinned = options.clone();
     pinned.env.extend([
         (
@@ -2826,12 +2947,25 @@ fn checked_at(
             dirs.top.clone().into_os_string(),
         ),
     ]);
+    pinned
+}
+
+/// [`acquire_checked`] and [`acquire_within`]: `GIT_DIR` and `GIT_WORK_TREE` pinned.
+fn checked_at(
+    dirs: &RepositoryDirs,
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+    allowed: Option<&dyn Fn(&Path) -> bool>,
+    listed: Option<ConfigurationListed>,
+) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
+    untracked_only_with_the_working_tree(selection, options)?;
     acquire_at(
         dirs.top.clone(),
         selection,
-        &pinned,
+        &pinned_to(dirs, options),
         deadline_after(options.time_limit),
         allowed.map(|allowed| (allowed, dirs.git_dir.as_path())),
+        listed.map(|listed| listed.filters_off),
     )
 }
 
@@ -2854,19 +2988,25 @@ fn untracked_only_with_the_working_tree(
 type Within<'a> = (&'a dyn Fn(&Path) -> bool, &'a Path);
 
 /// [`acquire`] from the top level `root`, by `deadline`; with `allowed`, the look of
-/// [`acquire_within`] first.
+/// [`acquire_within`] first; with `filters_off`, the configuration [`configuration_listed`] read,
+/// else it is listed here first.
 fn acquire_at(
     root: PathBuf,
     selection: &GitSelection,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
     allowed: Option<Within<'_>>,
+    filters_off: Option<Vec<(OsString, OsString)>>,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
+    let config_env = match filters_off {
+        Some(listed) => listed,
+        None => repository_filters_off(options, &root, deadline)?,
+    };
     let runner = Runner {
         options,
         cwd: root.clone(),
         deadline,
-        config_env: repository_filters_off(options, &root, deadline)?,
+        config_env,
     };
     let head = || -> Result<String, GitAcquireError> {
         match runner.commit_id("HEAD")? {

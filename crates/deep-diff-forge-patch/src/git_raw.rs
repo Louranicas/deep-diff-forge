@@ -250,6 +250,19 @@ pub enum GitAcquireError {
         /// Parsed review files.
         files: usize,
     },
+    /// The effective Git configuration defines a hook (a `hook.<name>.command` or
+    /// `hook.<name>.event` key, in any scope), which the product never runs (lane CFGHOOK of
+    /// 0.11.2, register KI-429). `after`: found by the listing after a Git command that can run a
+    /// hook, so a hook may already have run, and that command's answer is discarded. The words
+    /// are fixed and name no key, value, scope or file.
+    ConfigurationHook {
+        /// Found after the command, not before it.
+        after: bool,
+    },
+    /// The configuration listing that is read for hooks is not in the form Git writes it
+    /// (`<scope>\0<key>\0` pairs, the last ended by a NUL), so whether it defines a hook is not
+    /// known, and the read is refused (lane CFGHOOK of 0.11.2).
+    ConfigurationUnreadable,
     /// A side of a direct file comparison could not be inspected (missing, unreadable).
     FileUnreadable {
         /// `old` or `new`.
@@ -268,6 +281,10 @@ pub enum GitAcquireError {
         detail: String,
     },
 }
+
+pub use deep_diff_forge_core::git::{
+    CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNREADABLE,
+};
 
 impl std::fmt::Display for GitAcquireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -318,6 +335,9 @@ impl std::fmt::Display for GitAcquireError {
                 f,
                 "Git emitted {blocks} patch block(s) but the parser produced {files} file(s)"
             ),
+            Self::ConfigurationHook { after: false } => f.write_str(CONFIGURATION_HOOK_BEFORE),
+            Self::ConfigurationHook { after: true } => f.write_str(CONFIGURATION_HOOK_AFTER),
+            Self::ConfigurationUnreadable => f.write_str(CONFIGURATION_UNREADABLE),
             Self::FileUnreadable { side, detail } => {
                 write!(f, "cannot read the {side} file: {detail}")
             }

@@ -1625,25 +1625,15 @@ impl SubmoduleLook<'_> {
                 continue;
             }
             self.counted(depth)?;
+            // (a hook the submodule's configuration defines refuses, as the repository's does:
+            // lane CFGHOOK of 0.11.2)
             let listing = Runner {
                 options: self.options,
                 cwd: dir.clone(),
                 deadline: self.deadline,
                 config_env: Vec::new(),
             }
-            .run(
-                "git config",
-                &[
-                    OsStr::new("config"),
-                    OsStr::new("--list"),
-                    OsStr::new("--includes"),
-                    OsStr::new("--show-scope"),
-                    OsStr::new("--null"),
-                    OsStr::new("--name-only"),
-                ],
-                &[0],
-                1024 * 1024,
-            )?;
+            .hook_free_listing()?;
             for name in unprotected_filter_names(&listing) {
                 if !names.contains(&name) {
                     names.push(name);

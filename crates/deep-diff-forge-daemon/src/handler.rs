@@ -931,7 +931,12 @@ const ECHO_BYTES: usize = 1024;
 /// A `review.change` acquisition error as the daemon answers it.
 fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) -> RpcError {
     match e {
-        deep_diff_forge_patch::GitAcquireError::InvalidSelection { .. } => {
+        // The configuration defines a hook, or its listing cannot be read for one (lane CFGHOOK
+        // of 0.11.2): a refusal of the repository as it stands, as the look inside it is; the
+        // words are fixed and repeat nothing of the configuration.
+        deep_diff_forge_patch::GitAcquireError::InvalidSelection { .. }
+        | deep_diff_forge_patch::GitAcquireError::ConfigurationHook { .. }
+        | deep_diff_forge_patch::GitAcquireError::ConfigurationUnreadable => {
             RpcError::invalid_params(e.to_string())
         }
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: the command
@@ -1174,6 +1179,13 @@ fn acquire_change(
     // (C9), not two (production readiness 2026-11-04).
     crate::deadline::check()?;
     let selection = git_selection_param(params)?;
+    // The effective configuration, listed once, before any Git command of the read but the
+    // discovery: a hook defined in any scope refuses the read (lane CFGHOOK of 0.11.2, register
+    // KI-429); the acquisition uses this listing's filters and lists no more before its first
+    // command.
+    let listed = deep_diff_forge_patch::configuration_listed(&dirs, &options)
+        .map_err(|e| acquire_error(e, wording))?;
+    crate::deadline::check()?;
     // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
     // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8).
     if selection == GitSelection::WorkingTree {
@@ -1185,9 +1197,10 @@ fn acquire_change(
     // the top level is the checked one, under a root. Before the diff, the directories on the way
     // to every path it compares are looked at (lane C2.10 of 0.11.2, KI-297).
     let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
-    let acquisition = deep_diff_forge_patch::acquire_within(&dirs, &selection, &options, &within)
-        .map_err(|e| acquire_error(e, wording))?
-        .map_err(|why| inside_refusal(&sent, why))?;
+    let acquisition =
+        deep_diff_forge_patch::acquire_within_listed(&dirs, &selection, &options, &within, listed)
+            .map_err(|e| acquire_error(e, wording))?
+            .map_err(|why| inside_refusal(&sent, why))?;
     crate::deadline::check()?;
     let top = dirs.top;
     let captured = acquisition

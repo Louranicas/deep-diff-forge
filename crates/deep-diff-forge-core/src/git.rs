@@ -182,6 +182,131 @@ pub const ENV_SET: &[(&str, &str)] = &[
     ("GIT_ATTR_NOSYSTEM", "1"),
 ];
 
+/// Lane CFGHOOK of 0.11.2 (register KI-429): what every launcher of the product reads before and
+/// after a Git command, to refuse a hook the configuration defines. The listing, its reader and
+/// the classing of commands live here, beside [`ARGS`], so the patch crate's launcher and the
+/// council storage's apply one rule.
+/// The arguments of the configuration listing: every key of every scope, its includes read, with
+/// its scope, NUL-ended, without values (a value can hold a credential, and none is needed).
+pub const LISTING_CONFIG: [&str; 6] = [
+    "config",
+    "--list",
+    "--includes",
+    "--show-scope",
+    "--null",
+    "--name-only",
+];
+
+/// The most bytes of a configuration listing that are read; more refuses the read (Git's own
+/// `BudgetExceeded` at the launcher).
+pub const LISTING_CONFIG_BUDGET: usize = 1024 * 1024;
+
+/// What a configuration listing says of hooks ([`hook_scan`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookScan {
+    /// No key defines a hook.
+    Clear,
+    /// A key defines a hook: `hook.<name>.command` or `hook.<name>.event`.
+    Hook,
+    /// The listing is not in the form Git writes it.
+    Unreadable,
+}
+
+/// Read the output of `git config --list --includes --show-scope --null --name-only` for hooks
+/// (lane CFGHOOK of 0.11.2, register KI-429; Vesper's answer 0, item 2.1): raw bytes, never text.
+/// Git writes `<scope>\0<key>\0` for each key, so the listing is a whole number of pairs, each
+/// field ended by a NUL and none empty; anything else, an empty listing among it, is
+/// [`HookScan::Unreadable`]. A key that,
+/// compared ASCII-case-insensitively, begins with `hook.` and ends with `.command` or `.event` is
+/// [`HookScan::Hook`], whatever lies between (a friendly name of any bytes, dots in it, or none),
+/// whatever its scope, value, repetition or an `enabled` key beside it says: Git's meaning of
+/// those is not read again here. A key that only contains those words elsewhere
+/// (`xhook.a.command`, `hook.a.commands`) is not.
+#[must_use]
+pub fn hook_scan(listing: &[u8]) -> HookScan {
+    // (never empty from the product's Git: its own `-c` values are listed in the `command` scope)
+    let Some(body) = listing.strip_suffix(b"\0") else {
+        return HookScan::Unreadable;
+    };
+    let fields: Vec<&[u8]> = body.split(|&byte| byte == 0).collect();
+    if !fields.len().is_multiple_of(2) || fields.iter().any(|field| field.is_empty()) {
+        return HookScan::Unreadable;
+    }
+    let mut found = HookScan::Clear;
+    for pair in fields.chunks(2) {
+        let key = pair[1];
+        let starts = key.len() >= 5 && key[..5].eq_ignore_ascii_case(b"hook.");
+        let ends = |tail: &[u8]| {
+            key.len() >= tail.len() && key[key.len() - tail.len()..].eq_ignore_ascii_case(tail)
+        };
+        if starts && (ends(b".command") || ends(b".event")) {
+            found = HookScan::Hook;
+        }
+    }
+    found
+}
+
+/// Which Git commands of the product can run a hook (lane CFGHOOK of 0.11.2; Vesper's answer 2,
+/// item 1: a command that cannot be classed is classed as able). The subcommand is the first
+/// argument that is not a global option (`-c` with its value, or one beginning with `-`). Not
+/// able, by Git v2.56.1's source: a command that writes neither the index nor a ref and calls no
+/// hook. Every command that runs a hook does it from `run_hooks*` or a ref transaction
+/// (`refs.c` line 2676, `reference-transaction`) or an index write (`read-cache.c` line 3179,
+/// `post-index-change`); `git grep` over `builtin/` for an index or ref write finds none in
+/// `version`, `config`, `rev-parse`, `rev-list`, `merge-base`, `for-each-ref`, `ls-files`,
+/// `ls-tree`, `cat-file`, `hash-object`, `check-ignore`, `check-attr`, and none in `worktree
+/// list` (only `worktree add` writes a ref, `builtin/worktree.c` line 562); `diff --no-index`
+/// exits before the index refresh (`builtin/diff.c` lines 514 to 517, the refresh at line 650).
+/// Able: `diff`, `status`, `add`, `read-tree`, `write-tree`, `update-index`, `init`, and any
+/// other.
+#[must_use]
+pub fn able_to_run_a_hook<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
+    const NOT_ABLE: &[&str] = &[
+        "version",
+        "config",
+        "rev-parse",
+        "rev-list",
+        "merge-base",
+        "for-each-ref",
+        "ls-files",
+        "ls-tree",
+        "cat-file",
+        "hash-object",
+        "check-ignore",
+        "check-attr",
+    ];
+    let mut words = args.iter();
+    let subcommand = loop {
+        match words.next().map(|word| word.as_ref().as_encoded_bytes()) {
+            None => return true,
+            Some(b"-c") => {
+                let _ = words.next();
+            }
+            Some(word) if word.starts_with(b"-") => {}
+            Some(word) => break word,
+        }
+    };
+    let rest: Vec<&[u8]> = words.map(|word| word.as_ref().as_encoded_bytes()).collect();
+    match subcommand {
+        b"diff" => !rest.contains(&b"--no-index".as_slice()),
+        b"worktree" => rest.first() != Some(&b"list".as_slice()),
+        word => !NOT_ABLE.iter().any(|name| name.as_bytes() == word),
+    }
+}
+
+/// What `ConfigurationHook` of the patch crate's `GitAcquireError` says when the hook was found before the command
+/// (lane CFGHOOK of 0.11.2; the lane's words, for a reader).
+pub const CONFIGURATION_HOOK_BEFORE: &str = "the Git configuration this read would use defines a hook (a hook.<name>.command or hook.<name>.event key), and deep-diff-forge runs no hook, so it refuses the read: remove that hook definition, or scope it away from this repository and from deep-diff-forge's Git configuration";
+
+/// What `ConfigurationHook` of the patch crate's `GitAcquireError` says when the hook was found after the command
+/// (lane CFGHOOK of 0.11.2; "a hook may already have run" is Vesper's, answer 2, item 1; the rest
+/// is the lane's, for a reader).
+pub const CONFIGURATION_HOOK_AFTER: &str = "the Git configuration defined a hook (a hook.<name>.command or hook.<name>.event key) after a Git command of this read that can run one, so a hook may already have run; the answer is discarded: remove that hook definition, or scope it away from this repository and from deep-diff-forge's Git configuration";
+
+/// What `ConfigurationUnreadable` of the patch crate's `GitAcquireError` says (lane CFGHOOK of 0.11.2; the lane's
+/// words, for a reader).
+pub const CONFIGURATION_UNREADABLE: &str = "Git's configuration listing was not in the form Git writes, so whether it defines a hook is not known, and deep-diff-forge refuses the read";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +394,141 @@ mod tests {
             .filter(|value| value.starts_with("hook."))
             .count();
         assert_eq!(hook_values, 2 * inventory.len(), "no other hook value");
+    }
+
+    /// Lane CFGHOOK of 0.11.2 (Vesper's answer 0, member 4): only the two anchored key forms
+    /// refuse, compared ASCII-case-insensitively over raw bytes (a friendly name of any bytes,
+    /// with dots, duplicated, in any scope, whatever an `enabled` key beside it says), and a
+    /// listing not in Git's form fails closed: truncated (no final NUL), an odd number of
+    /// fields, an empty field, empty. A near name refuses nothing.
+    #[test]
+    fn the_hook_key_reader_refuses_the_two_anchored_forms_and_fails_closed() {
+        let listing = |pairs: &[(&[u8], &[u8])]| {
+            let mut out = Vec::new();
+            for (scope, key) in pairs {
+                out.extend_from_slice(scope);
+                out.push(0);
+                out.extend_from_slice(key);
+                out.push(0);
+            }
+            out
+        };
+        let clear: &[(&[u8], &[u8])] = &[
+            (b"command", b"core.hookspath"),
+            (b"command", b"hook.post-index-change.enabled"),
+            (b"command", b"hook.post-index-change.parallel"),
+            (b"local", b"xhook.a.command"),
+            (b"local", b"hook.a.commands"),
+            (b"local", b"hook.a.eventual"),
+            (b"local", b"hooks.a.command"),
+            (b"global", b"core.hookspathcommand"),
+        ];
+        assert_eq!(hook_scan(&listing(clear)), HookScan::Clear);
+        for key in [
+            b"hook.a.command".as_slice(),
+            b"hook.a.event",
+            b"HOOK.A.COMMAND",
+            b"Hook.Mixed.Case.Event",
+            b"hook.with.many.dots.command",
+            b"hook.\xff\xfe.event",
+            b"hook..command",
+            b"hook.post-index-change.command",
+        ] {
+            for scope in [
+                b"local".as_slice(),
+                b"worktree",
+                b"global",
+                b"system",
+                b"command",
+            ] {
+                let mut pairs = clear.to_vec();
+                pairs.push((scope, key));
+                pairs.push((scope, key));
+                assert_eq!(
+                    hook_scan(&listing(&pairs)),
+                    HookScan::Hook,
+                    "{} in {}",
+                    String::from_utf8_lossy(key),
+                    String::from_utf8_lossy(scope)
+                );
+            }
+        }
+        let hook = listing(&[(b"local", b"hook.a.command")]);
+        let fine = listing(clear);
+        for (name, bad) in [
+            ("empty", Vec::new()),
+            ("truncated: no final NUL", hook[..hook.len() - 1].to_vec()),
+            (
+                "truncated: no final NUL, no hook",
+                fine[..fine.len() - 1].to_vec(),
+            ),
+            ("an odd field", {
+                let mut odd = fine.clone();
+                odd.extend_from_slice(b"local\0");
+                odd
+            }),
+            ("an empty key", {
+                let mut empty = fine.clone();
+                empty.extend_from_slice(b"local\0\0");
+                empty
+            }),
+            ("an empty scope", {
+                let mut empty = fine.clone();
+                empty.extend_from_slice(b"\0core.bare\0");
+                empty
+            }),
+            ("NUL framing lost", b"local\0hook.a.command".to_vec()),
+        ] {
+            assert_eq!(hook_scan(&bad), HookScan::Unreadable, "{name}");
+        }
+    }
+
+    /// Lane CFGHOOK of 0.11.2 (Vesper's answer 2, item 1): the commands classed as unable to run
+    /// a hook are the listed reads, by subcommand after the global options; every other command,
+    /// one no list names among them, is able.
+    #[test]
+    fn a_command_is_able_to_run_a_hook_unless_classed_as_a_read() {
+        for args in [
+            &["diff", "--raw", "HEAD"][..],
+            &["--no-optional-locks", "status", "--porcelain=v2"],
+            &["add", "--all"],
+            &["read-tree", "HEAD"],
+            &["write-tree"],
+            &["update-index", "--refresh"],
+            &["init", "--bare", "x"],
+            &["worktree", "add", "x"],
+            &["-c", "a.b=c", "diff", "--cached"],
+            &["gc", "--auto"],
+            &["commit"],
+            &[],
+            &["-c"],
+        ] {
+            assert!(able_to_run_a_hook(args), "{args:?}");
+        }
+        for args in [
+            &["version"][..],
+            &["config", "--list"],
+            &["rev-parse", "HEAD"],
+            &["rev-list", "HEAD"],
+            &["merge-base", "a", "b"],
+            &["for-each-ref"],
+            &["ls-files", "--stage", "-z"],
+            &["ls-tree", "HEAD"],
+            &["cat-file", "-p", "HEAD"],
+            &["hash-object", "-t", "tree", "--stdin"],
+            &["check-ignore", "--stdin"],
+            &["check-attr", "diff"],
+            &["worktree", "list", "--porcelain"],
+            &[
+                "-c",
+                "core.attributesFile=/dev/null",
+                "diff",
+                "--no-index",
+                "a",
+                "b",
+            ],
+        ] {
+            assert!(!able_to_run_a_hook(args), "{args:?}");
+        }
     }
 }

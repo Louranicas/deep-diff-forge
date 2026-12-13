@@ -291,12 +291,46 @@ fn git_command(repository: &Path) -> Command {
 const GIT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// [`git_bytes`] with `input` on Git's standard input, under [`GIT_TIME_LIMIT`] and with at most
 /// `cap` bytes of output.
+///
+/// Every council Git command has the configuration listing before it, and a command that can run
+/// a hook has it after it too (lane CFGHOOK of 0.11.2, register KI-429): a hook the
+/// configuration defines in any scope refuses the command unstarted, or discards its answer with
+/// words that say a hook may already have run (`deep_diff_forge_core::git::hook_scan`).
 pub(crate) fn git_input(
     repository: &Path,
     args: &[&str],
     input: &[u8],
     cap: u64,
 ) -> Result<Vec<u8>> {
+    refuse_configuration_hooks(repository, false)?;
+    let done = git_input_unlisted(repository, args, input, cap);
+    if deep_diff_forge_core::git::able_to_run_a_hook(args) {
+        refuse_configuration_hooks(repository, true)?;
+    }
+    done
+}
+/// The configuration listing for `repository`, run as [`git_input`] runs Git, refused where it
+/// defines a hook or is not in Git's form (`after`: it follows a command that can run one).
+fn refuse_configuration_hooks(repository: &Path, after: bool) -> Result<()> {
+    use deep_diff_forge_core::git::{
+        CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNREADABLE, HookScan,
+        LISTING_CONFIG, LISTING_CONFIG_BUDGET, hook_scan,
+    };
+    let listing = git_input_unlisted(
+        repository,
+        &LISTING_CONFIG,
+        &[],
+        LISTING_CONFIG_BUDGET as u64,
+    )?;
+    match hook_scan(&listing) {
+        HookScan::Clear => Ok(()),
+        HookScan::Hook if after => Err(ReviewFailure(CONFIGURATION_HOOK_AFTER.into())),
+        HookScan::Hook => Err(ReviewFailure(CONFIGURATION_HOOK_BEFORE.into())),
+        HookScan::Unreadable => Err(ReviewFailure(CONFIGURATION_UNREADABLE.into())),
+    }
+}
+/// [`git_input`] without the configuration listings.
+fn git_input_unlisted(repository: &Path, args: &[&str], input: &[u8], cap: u64) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
     let limits = Limits {
         time: GIT_TIME_LIMIT,
