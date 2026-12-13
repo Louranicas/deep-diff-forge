@@ -129,6 +129,39 @@ impl std::fmt::Debug for StoreRefusal {
 
 impl std::error::Error for StoreRefusal {}
 
+/// What a store that cannot be read says after its file's name: the cause and what its user can
+/// do (nothing trims the store but its user; KI-279), for the three refusals a reader meets
+/// ([`StoreRefusal::RecordsOver`], [`StoreRefusal::BytesOver`], [`StoreRefusal::LineOver`]);
+/// `None` for the others. `nothing` is "; nothing was recorded" when the call was a write, else
+/// empty. The one text the CLI's `learn` commands and the cockpit's learning panel print (lane
+/// TUI-W row 7, KI-332: the panel advised "feed it with `learn record`" for a store that refuses
+/// every record).
+#[must_use]
+pub fn read_refusal_words(why: &StoreRefusal, nothing: &str) -> Option<String> {
+    let to_read = format!(
+        "Deep-Diff-Forge never trims it: remove complete receipts until the store is within its \
+         budgets ({MAX_RECEIPTS} receipts, 64 MiB), or move the file aside to start an empty store."
+    );
+    match why {
+        StoreRefusal::RecordsOver => Some(format!(
+            "holds more than {MAX_RECEIPTS} receipts, its record budget, and cannot be read \
+             (0.11.1 and earlier could write past the budget){nothing}. {to_read}"
+        )),
+        StoreRefusal::BytesOver => Some(format!(
+            "is larger than its 64 MiB size budget and cannot be read (two writers of 0.11.1 or \
+             earlier at once could write past it){nothing}. Deep-Diff-Forge never trims it: \
+             remove lines from it (complete receipts, or blank lines) until it is within 64 MiB, \
+             or move the file aside to start an empty store."
+        )),
+        StoreRefusal::LineOver => Some(format!(
+            "holds a line longer than the 1 MiB per-record budget and cannot be read{nothing}. \
+             Deep-Diff-Forge never trims it: remove that line yourself, or move the file aside to \
+             start an empty store."
+        )),
+        _ => None,
+    }
+}
+
 /// The refusal behind `error`, when the store's budgets or its replacement refused the call.
 #[must_use]
 pub fn store_refusal(error: &LearningError) -> Option<StoreRefusal> {

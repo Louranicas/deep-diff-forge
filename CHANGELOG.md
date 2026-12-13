@@ -6,6 +6,68 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane TUI-W: the cockpit's one width and its look-alike judgement)
+
+- **One width: the renderer's** (register KI-300). The cockpit measured its rows with
+  unicode-width, whole strings at a time, and ratatui painted them grapheme by grapheme with one
+  more cell for each U+FF9E or U+FF9F: side by side, a halfwidth kana with its sound mark (and an
+  Arabic lam with alef, a Lisu tone pair, a Tifinagh joiner) moved the divider and the right side
+  one or two columns right, and a row's last cell, or a wrapped row's, was cut where the cockpit
+  counted it as shown. The cockpit now measures layout in the renderer's cells (tested on every
+  scalar alone and after a letter); `review --probe` no longer prints a covered blank after such a
+  character. A syntax-coloured span holds whole graphemes, so a mark after a token is drawn with
+  it. The cockpit builds wrapped rows incrementally. For two 31 MiB lines wrapped side by side at
+  40 columns, first-frame time fell from 9.46 s to 0.85 s and peak RSS from 1,252,624 to 131,016 KiB.
+  First frames on other inputs took longer. Inline, the 267-file patch went from 18 to 45 ms and
+  the CJK fixture from 7 to 56 ms.
+- **The look-alike note has three results and three declared readings** (registers KI-299,
+  KI-300). For changed pairs with different text, the cockpit warns if any completed reading finds
+  the rows alike at this view's width and wrap setting. It uses unicode-width 0.2.3, its CJK
+  reading and the renderer's CellWidth. The first two compare display-safe strings. The renderer
+  compares drawn cells, including the cockpit's code-point tokens. A visible ASCII difference can
+  settle all three readings at once. An unresolved pair gets a note or is counted in the frame
+  warning. These models cover common terminal-width conventions, not every terminal and font. A
+  terminal whose width table or glyph rendering matches none of them can still make rows look
+  alike without this warning, so absence of the note is not proof that every terminal will
+  distinguish the source. The cockpit reuses completed decisions. For a fresh comparison it
+  applies the released reading first and keeps every look-alike result from it. TUI-W budgets only
+  the CJK and renderer-model comparisons it adds. Its bounded admission counter charges the
+  display-safe, tab-expanded bytes and renderer cells it admits and stops once a pair or frame
+  limit is known to be exceeded. If the admission counter finds that a pair exceeds its own limit,
+  that pair gets a budget note. When the frame limit stops the added comparisons first, the frame
+  warning counts that pair and later pairs that still need those comparisons. A quick proof, a cached result or a match on the released reading can still
+  settle a later pair. Three undecided notes and one frame warning, with its compact form for a
+  small pane, are new: see `docs/reference/commands.md`.
+- **Stated: the released reading at a pane's last cell** (register KI-419). A reviewer measured
+  with `review --probe` at 80 columns inline, on 36 `x` and `aﾞ` against 36 `x` and `bﾞ` (and with
+  U+1F3FB after the letter): both rows are drawn identically and the base build gives no note,
+  because the released reading's quick answer counts the rows as different at the differing
+  letter, which the pane cuts together with the character after it. This build gives the note
+  where its added readings run; a pair the frame budget leaves to the released reading alone still
+  gets none. The released reading and the layout printers are not changed.
+- **The cockpit's look-alike note has new words.** It read `\ differs from its pair only in bytes
+  shown alike`, as the layout printers' note does; it now reads `\ different bytes look alike
+  under at least one width model for this view`, for every look-alike result, the released
+  reading's included, because a reading can find two rows alike that the renderer shows
+  different. The layout printers' note is unchanged.
+- **A character painted in no cell is shown as its code point** (register KI-299). After display
+  escaping, the cockpit shows zero-cell graphemes and leading Prepend characters joined to another
+  character as code-point tokens such as `\u{0301}`. The interactive view reverses their style. A
+  plain-text probe omits styling, so a literal spelling can look identical. 0.11.1 and 0.11.2
+  showed `U+0301 X` and `U+0300 X` both as `X`, with no note.
+- **The learning panel's advice** (register KI-332). A store over its record or size budget, or
+  holding a line over the per-record budget, is named with what its user can do (the words `learn
+  status` prints); the panel no longer advises `learn record`, which such a store refuses.
+- **Stated:** The cockpit does not normalize source spellings and does not compare font glyphs.
+  Byte-different source that is NFC-equivalent can therefore render alike without a
+  canonical-equivalence warning. A font can also draw a one-cell character such as U+2800 BRAILLE
+  PATTERN BLANK like whitespace without a warning; DDF still treats that character as source, not
+  as a space. Which other characters look blank or alike depends on the terminal and font and has
+  not been measured here. (Register KI-414.)
+- Across 8,129 patches, the two layout modes, JSON, rank, diagnostics and outline matched the base
+  in stdout, stderr and exit status in all 48,774 comparisons. The three tested learning-store
+  refusals also matched in `learn status`.
+
 ### Changed (lane HOOKS-2: the silent stop, and commits that already have a verdict)
 
 - **A later session's stop names a commit with a recorded FAIL, FAIL STANDS or HOLD that a ref
