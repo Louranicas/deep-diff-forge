@@ -305,6 +305,9 @@ const PAIR_LOOK: Duration = Duration::from_secs(4);
 /// the daemon closes an idle data connection after 30 s, and every holder must still hold its slot
 /// when the last answer is judged.
 const SETTLE: Duration = Duration::from_secs(20);
+/// How long after the first look the test of [`pair_open`] waits to see the close of an end it
+/// dropped (register KI-409).
+const CLOSE_SEEN_WITHIN: Duration = Duration::from_secs(2);
 
 /// Whether the daemon has closed neither of the silent `connections` (made at `made`): each is
 /// read without blocking once [`PAIR_LOOK`] has passed since they were made (after a wait when
@@ -316,19 +319,41 @@ fn pair_open(
     made: std::time::Instant,
     context: &str,
 ) -> bool {
+    pair_open_within(connections, made, context, Duration::ZERO).0
+}
+
+/// [`pair_open`], looked at again every 10 ms while both are open, until `close_wait` has passed
+/// since the first look; and how long after the first look the answer was had. A close is the
+/// end of every holder of that end: on macOS a socket pair is made and then marked close-on-exec,
+/// so a child that another thread started in between holds a copy until it ends (lane TESTS-2 of
+/// 0.11.3, register KI-409).
+fn pair_open_within(
+    connections: &[std::os::unix::net::UnixStream],
+    made: std::time::Instant,
+    context: &str,
+    close_wait: Duration,
+) -> (bool, Duration) {
     use std::io::Read as _;
     std::thread::sleep((made + PAIR_LOOK).saturating_duration_since(std::time::Instant::now()));
-    connections.iter().all(|connection| {
-        connection.set_nonblocking(true).unwrap();
-        let mut byte = [0u8; 1];
-        match (&*connection).read(&mut byte) {
-            Ok(0) => false,
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
-            Ok(_) => panic!("the daemon wrote to a connection that sent nothing; {context}"),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
-            Err(error) => panic!("reading a silent connection: {error}; {context}"),
+    let first_look = std::time::Instant::now();
+    loop {
+        let open = connections.iter().all(|connection| {
+            connection.set_nonblocking(true).unwrap();
+            let mut byte = [0u8; 1];
+            match (&*connection).read(&mut byte) {
+                Ok(0) => false,
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
+                Ok(_) => panic!("the daemon wrote to a connection that sent nothing; {context}"),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+                Err(error) => panic!("reading a silent connection: {error}; {context}"),
+            }
+        });
+        let took = first_look.elapsed();
+        if !open || took >= close_wait {
+            return (open, took);
         }
-    })
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Whether a slot holder's answer to `daemon.nonesuch` (id 1) shows a data slot: its error
@@ -373,14 +398,31 @@ fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
     let before = now();
     assert!(pair_open(&silent, made, ""));
     assert!(before.elapsed() < Duration::from_secs(1));
-    // a silent connection the daemon closed: the attempt does not hold both control slots
-    let (silent, [first, _second]) = pair();
-    drop(first);
-    assert!(!pair_open(
-        &silent,
-        now().checked_sub(PAIR_LOOK).unwrap(),
-        ""
-    ));
+    // a silent connection the daemon closed: the attempt does not hold both control slots. The
+    // close is seen within [`CLOSE_SEEN_WITHIN`] of the first look; a pair whose close was not
+    // seen by then is made again, three at most, and three such pairs are red with their times
+    // (lane TESTS-2 of 0.11.3, register KI-409: red once on macOS, where a child another test
+    // started can hold a copy of the dropped end, see [`pair_open_within`])
+    let mut not_seen = Vec::new();
+    loop {
+        let (silent, [first, _second]) = pair();
+        drop(first);
+        let (open, took) = pair_open_within(
+            &silent,
+            now().checked_sub(PAIR_LOOK).unwrap(),
+            "",
+            CLOSE_SEEN_WITHIN,
+        );
+        if !open {
+            eprintln!("the dropped end's close was seen {took:?} after the first look");
+            break;
+        }
+        not_seen.push(took);
+        assert!(
+            not_seen.len() < 3,
+            "the close of a dropped end of a pair was not seen within {CLOSE_SEEN_WITHIN:?} of the first look, three pairs in a row: {not_seen:?}"
+        );
+    }
     // a holder's answer
     let nonesuch = r#"{"id":1,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found: daemon.nonesuch"}}"#;
     let busy = r#"{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}"#;
