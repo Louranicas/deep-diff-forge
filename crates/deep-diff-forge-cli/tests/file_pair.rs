@@ -371,7 +371,7 @@ fn help_after_the_paths_prints_the_direct_comparison_usage() {
     assert_eq!(code, 0);
     assert!(
         stdout.contains(
-            "USAGE:\n  deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]"
+            "USAGE:\n  deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [<--stdin-patch output flags but --allow-empty>]"
         ),
         "{stdout}"
     );

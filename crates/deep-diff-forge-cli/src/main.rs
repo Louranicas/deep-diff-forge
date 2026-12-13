@@ -196,11 +196,49 @@ fn main() {
 /// The start-up option `--allow-unaudited-git-minor MAJOR.MINOR` (lane CFGHOOK of 0.11.2,
 /// Vesper's answers 1 and 2): taken out of `args` and set for the process, for the commands that
 /// take it: a one-shot Git read (`--git-working-tree`, `--git-staged`, `--git-range`), `rpc`,
-/// `mcp`, `daemon start` and `council`. Any other command (the hooks and `agent check` among
-/// them) leaves it in place, and its own reading refuses it as an unknown option. Given twice, or
-/// a value that is not one exact minor newer than the audited table: exit 2.
+/// `mcp`, `daemon start` and `council`; and, placed first, the direct comparison of two files
+/// (Vesper's answer 4, item 2). Any other command (the hooks and `agent check` among them) leaves
+/// it in place, and its own reading refuses it as an unknown option. Given twice, or a value that
+/// is not one exact minor newer than the audited table: exit 2.
 fn admit_unaudited_git_or_exit(mut args: Vec<String>) -> Vec<String> {
     const OPTION: &str = "--allow-unaudited-git-minor";
+    // The direct comparison of two files (Vesper's answer 4, item 2, choice (i)): the option
+    // first, then `[--] OLD NEW [options]`; taken out and checked before the comparison is
+    // recognised. What follows it must be a direct comparison: `--`, or two words that are not
+    // options of which the first is no command (a misplaced, repeated or command-led occurrence
+    // is a usage error).
+    if args.first().map(String::as_str) == Some(OPTION) {
+        let file_pair = format!(
+            "{OPTION} first is taken only by a direct comparison: {}",
+            file_pair::USAGE
+        );
+        let Some(value) = args.get(1) else {
+            eprintln!("error: {OPTION} needs a value (one exact MAJOR.MINOR, such as 2.57)");
+            std::process::exit(exit::USAGE);
+        };
+        if let Err(words) = deep_diff_forge_core::git_admission::admit_unaudited_minor(value) {
+            eprintln!("error: {words}");
+            std::process::exit(exit::USAGE);
+        }
+        let rest = args.split_off(2);
+        match rest.first().map(String::as_str) {
+            Some("--") => {}
+            Some(OPTION) => {
+                eprintln!("error: {OPTION} is given once");
+                std::process::exit(exit::USAGE);
+            }
+            Some(first)
+                if !first.starts_with('-')
+                    && !COMMAND_WORDS.contains(&first)
+                    && !WITHDRAWN.iter().any(|(withdrawn, _)| *withdrawn == first)
+                    && file_pair::requested(&rest[1..]) => {}
+            _ => {
+                eprintln!("error: {file_pair}");
+                std::process::exit(exit::USAGE);
+            }
+        }
+        return rest;
+    }
     let takes = match args.first().map(String::as_str) {
         Some("--git-working-tree" | "--git-staged" | "--git-range" | "rpc" | "mcp" | "council") => {
             true
@@ -235,6 +273,45 @@ fn admit_unaudited_git_or_exit(mut args: Vec<String>) -> Vec<String> {
     }
     kept
 }
+
+/// The first words `main` reads as a command (a direct comparison is the other form).
+const COMMAND_WORDS: &[&str] = &[
+    "--help",
+    "-h",
+    "help",
+    "--version",
+    "-V",
+    "version",
+    "--self-test",
+    "self-test",
+    "doctor",
+    "findings",
+    "bench",
+    "eval",
+    "deploy",
+    "council",
+    "analyze",
+    "semantic",
+    "highlight",
+    "structural",
+    "review",
+    "daemon",
+    "learn",
+    "--stdin-patch",
+    "--git-working-tree",
+    "--git-staged",
+    "--git-range",
+    "schema",
+    "explain",
+    "envelope",
+    "mcp",
+    "agent",
+    "rpc",
+    "claude-code-contract",
+    "chain-contract",
+    "cluster-contract",
+    "loom-contract",
+];
 
 /// Decode process arguments without `std::env::args`' non-UTF-8 panic. Paths remain UTF-8 at the
 /// current CLI contract; an undecodable argument is therefore an input-read failure, not a bug.
