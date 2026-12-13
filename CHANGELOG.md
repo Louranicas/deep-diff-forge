@@ -16,8 +16,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   counted it as shown. The cockpit now measures layout in the renderer's cells (tested on every
   scalar alone and after a letter); `review --probe` no longer prints a covered blank after such a
   character. A syntax-coloured span holds whole graphemes, so a mark after a token is drawn with
-  it. The cockpit builds wrapped rows incrementally. For two 31 MiB lines side by side at 40
-  columns, first-frame time fell from 9.46 s to 0.85 s and peak RSS from 1,252,624 to 131,016 KiB.
+  it. The cockpit builds wrapped rows incrementally. For two 31 MiB lines wrapped side by side at
+  40 columns, first-frame time fell from 9.46 s to 0.85 s and peak RSS from 1,252,624 to 131,016 KiB.
   First frames on other inputs took longer. Inline, the 267-file patch went from 18 to 45 ms and
   the CJK fixture from 7 to 56 ms.
 - **The look-alike note has three results and three declared readings** (registers KI-299,
@@ -33,9 +33,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   applies the released reading first and keeps every look-alike result from it. TUI-W budgets only
   the CJK and renderer-model comparisons it adds. Its bounded admission counter charges the
   display-safe, tab-expanded bytes and renderer cells it admits and stops once a pair or frame
-  limit is known to be exceeded. If the added comparisons would exceed the pair budget, the pair
-  gets a budget note. If the frame budget prevents those comparisons, one warning counts the
-  affected pairs. A quick proof, a cached result or a match on the released reading can still
+  limit is known to be exceeded. If the admission counter finds that a pair exceeds its own limit,
+  that pair gets a budget note. When the frame limit stops the added comparisons first, the frame
+  warning counts that pair and later pairs that still need those comparisons. A quick proof, a cached result or a match on the released reading can still
   settle a later pair. Three undecided notes and one frame warning, with its compact form for a
   small pane, are new: see `docs/reference/commands.md`.
 - **Stated: the released reading at a pane's last cell** (register KI-419). A reviewer measured
