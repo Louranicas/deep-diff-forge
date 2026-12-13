@@ -1680,7 +1680,7 @@ says when it closed:
   DDF-2026-013 section 20).** Since Git 2.54 a hook can be defined in Git configuration
   (`hook.<name>.command` with `hook.<name>.event`); `core.hooksPath=/dev/null` turns off filesystem
   hooks only, and 0.11.1 ran a repository's `post-index-change` command on a working-tree read.
-  On admitted Git 2.55 and 2.56, DDF refuses an effective `hook.<name>.command` or `hook.<name>.event` definition found before an answer-producing repository command. It also sets `core.hooksPath=/dev/null` and sets both `hook.<event>.enabled=false` and `hook.<event>.parallel=false` for each of the 28 audited events. After a command that can fire a configuration-hook event, DDF lists the effective configuration again; if a hook definition is then present, it discards the answer and reports that a hook may have run. These checks prevent static definitions and the measured event-name `parallel` route. They cannot prevent or reliably detect a same-account writer that inserts an event-named `.command` after the pre-command listing and removes it before the post-command listing. The controls cover Git DDF starts, not Git started by an external judge or a replacement executable supplied by the operator.
+  On admitted Git 2.55 and 2.56, every answer-producing repository door takes a bounded effective-configuration listing after its audited, non-event-capable repository discovery and before it consumes later repository data or returns an answer. DDF refuses any effective `hook.<name>.command` or `hook.<name>.event` definition found there. It also sets `core.hooksPath=/dev/null` and sets both `hook.<event>.enabled=false` and `hook.<event>.parallel=false` for each of the 28 audited events. Each later Git command classified as able to fire a configuration-hook event is listed immediately before and after; if the post-command listing finds a hook definition, DDF discards the answer and reports that a hook may already have run. Commands in the admitted version's audited non-event-capable set do not receive redundant per-command listings. These checks prevent static definitions and the measured event-name `parallel` route. They cannot prevent or reliably detect a same-account writer that inserts an event-named `.command` after a pre-command listing and removes it before the corresponding post-command listing. The controls cover Git DDF starts, not Git started by an external judge or a replacement executable supplied by the operator.
   DDF removes inherited `GIT_CONFIG_PARAMETERS` before starting Git. The listing reads every scope
   Git reads (system, global, local, worktree, their `include.path` and `includeIf`, and a
   `GIT_CONFIG_COUNT` set), and its refusal names no key, value, scope or file
@@ -1699,7 +1699,8 @@ says when it closed:
   with no override (configuration hooks with no event-wide switch); 2.55.x and 2.56.x are
   admitted; a newer minor is refused unless the process was started with
   `--allow-unaudited-git-minor MAJOR.MINOR` naming exactly it (one-shot `--git-*` reads, `rpc`,
-  `mcp`, `daemon start` and `council` take it; the hooks and `agent check` do not, and nothing
+  `mcp`, `daemon start`, `council` and, placed first, the direct comparison of two files take it;
+  the hooks and `agent check` do not, and nothing
   from a repository, a request, an environment variable or a configuration file can set it): it
   is then admitted but unaudited; a pre-release, development, malformed, overflowed or
   control-bearing line is refused, and a version shown in words is sanitized and bounded. Apple's
@@ -1711,6 +1712,14 @@ says when it closed:
   the probe does not exercise; the refusal of every static `hook.*.command` or `.event`
   definition still applies to it. Every other vendor build is refused. The selected Git
   executable and its truthful version are operator-trusted.
+  A direct file-pair comparison also requires an admitted Git because DDF starts `git diff --no-index`. On the audited Git rows that command is non-event-capable and takes no repository configuration listing. An operator may place `--allow-unaudited-git-minor MAJOR.MINOR` before `--` or the two paths to admit exactly one newer minor with the stated unaudited-minor residual; the admission does not disable any other control.
+  `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` take that door listing
+  after `git version` and the discovery (`git rev-parse`) and before the range, the ledger, the
+  policy or a commit is read: a hook definition, a refused version, or a listing that is not in
+  Git's form, is over its budget or cannot be had refuses with exit 3 and no document (lane
+  CFGHOOK; members `verify_branch_lists_the_configuration_once_before_the_range_and_refuses_a_hook`,
+  `verify_branch_refuses_a_listing_it_cannot_read`,
+  `doctor_gate_and_policy_accept_list_the_configuration_before_the_policy`).
   Under a refused version or a hook definition, a hook start, a stop and `agent check` read no
   repository and write nothing: a stop is blocked with fixed words, never UNJUDGED nor a pass;
   `agent check` exits 3. A non-repairable Git hold blocks the first stop attempt. On a client whose halt response DDF has verified, the repeated stop attempt ends the agent turn and shows the hold to the operator; it does not pass the stop. On other clients DDF continues to block while the cause stands. No client's halt response is verified in 0.11.2, so every stop is

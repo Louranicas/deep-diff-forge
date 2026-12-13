@@ -80,6 +80,8 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
 ### The agent hooks and `agent check`
 
 - **Changed behaviour (lane CFGHOOK)**: under a hook definition in the effective Git configuration or a Git version not admitted, every stop is blocked while the cause stands (never UNJUDGED nor a pass), a session's start and a tool's end say HOLD, nothing is written, and `agent check` exits 3; the hooks take no override
+- **Changed behaviour, refused where 0.11.1 answered (lane CFGHOOK)**: `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` list the effective Git configuration once after finding the repository and before reading the range, the ledger, the policy or a commit; a hook definition, a refused Git or a listing that cannot be read exits 3 with no document
+- **Changed (lane CFGHOOK)**: the direct comparison of two files takes `--allow-unaudited-git-minor MAJOR.MINOR` placed first, before `--` or the two paths; it admits exactly that newer minor and disables no other control
 - **A hook whose session lock file was found removed or replaced writes nothing over another hook's state**
 - **A `flock` refusal is no longer taken as a file system without locks whatever its errno.**
 - **Changed from 0.11.1: a hook that cannot save its state now gives FAIL STANDS or no advice where 0.11.1 wrote.**

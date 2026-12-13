@@ -24,8 +24,11 @@ refuses, exit 3, a Git this release does not admit for hook-free reads (2.54.x, 
 2.56, a pre-release or development build, a vendor build other than Apple's), and a read whose
 effective Git configuration defines a hook (since 0.11.2, lane CFGHOOK:
 [SECURITY.md](../../SECURITY.md)). `--allow-unaudited-git-minor MAJOR.MINOR`, given once on the
-command line of a `--git-*` read, `rpc`, `mcp`, `daemon start` or `council`, admits exactly that
-newer minor, admitted but unaudited; the hooks and `agent check` do not take it.
+command line of a `--git-*` read, `rpc`, `mcp`, `daemon start` or `council`, or first on the command
+line of a direct comparison of two files, admits exactly that newer minor, admitted but unaudited;
+the hooks and `agent check` do not take it. `agent verify-branch`, `agent doctor --gate` and
+`agent policy-accept` list the effective Git configuration once after finding the repository and
+exit 3 on a hook definition, a refused Git or a listing they cannot read.
 
 | Mode | Output |
 | --- | --- |
@@ -108,7 +111,7 @@ binary.
 ### Compare two files
 
 `deep-diff-forge <old> <new>` reviews two regular files: Git writes the patch with
-`git diff --no-index`, and DDF seals those exact bytes and prints any MODE above. Git runs from
+`git diff --no-index`, and DDF seals those exact bytes and prints any MODE above. A direct file-pair comparison also requires an admitted Git because DDF starts `git diff --no-index`. On the audited Git rows that command is non-event-capable and takes no repository configuration listing. An operator may place `--allow-unaudited-git-minor MAJOR.MINOR` before `--` or the two paths to admit exactly one newer minor with the stated unaudited-minor residual; the admission does not disable any other control. Git runs from
 `/` on the canonical paths, with no attributes file and no CRLF conversion, so neither a
 repository around the files nor the user's attributes can run a filter or change the bytes
 compared. File headers therefore name the canonical path without its leading `/`
