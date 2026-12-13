@@ -237,6 +237,12 @@ The cockpit keeps up to 524,288 stable results for pairs with different text in 
 Unchanged context lines shown side by side take no entries. Each stored pair needs two patch lines,
 so a single patch within the 1,000,000-line limit of `review` cannot fill this cache.
 
+The retained tables cap their requested backing allocation at 63 MiB and keep the counted store
+objects below 1 MiB. This is an allocation-request bound, not a process-RSS bound: allocator
+metadata, page rounding, unrelated process pages and memory retained by the allocator can make the
+resident high-water rise larger. The release receipt records the isolated requested-byte peak and
+the allocator-specific RSS corroboration separately.
+
 On a large patch, the comparison-budget warning can disappear when you scroll. The cockpit can reuse
 stable results from the previous frame, leaving more of the new frame's budget for comparisons it
 previously skipped. The warning describes the current frame only.

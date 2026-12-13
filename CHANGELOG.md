@@ -13,6 +13,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   reuse prior decisions. Cache hits consume no frame comparison budget, so the current frame's
   “pairs given only the released reading” warning can be smaller or absent. A first visit, an
   evicted view, or a different review is judged cold.
+- The retained tables cap their requested backing allocation at 63 MiB and keep the counted store
+  objects below 1 MiB. This is an allocation-request bound, not a process-RSS bound: allocator
+  metadata, page rounding, unrelated process pages and memory retained by the allocator can make the
+  resident high-water rise larger. The release receipt records the isolated requested-byte peak and
+  the allocator-specific RSS corroboration separately.
 
 ### Changed (cockpit redraws on large patches)
 
