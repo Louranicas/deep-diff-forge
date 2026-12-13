@@ -1050,7 +1050,13 @@ struct Kept {
     verdicts: HashMap<(usize, usize), StableVerdict>,
 }
 
-/// The most pairs a document keeps: 524,288 (two bytes of answer and sixteen of key each).
+/// The most pairs a document keeps: 524,288. An entry is 24 bytes (two addresses and the one-byte
+/// answer, padded to eight) and one control byte; at the bound the table has 1,048,576 buckets,
+/// since the hash table keeps an eighth of its buckets empty, so about 25 MiB (lane TUI-W2, row 3;
+/// the Claude reviewer's N3). The patch's 1,000,000-line budget does not keep a document under
+/// this bound: side by side, a context pair is judged and kept as well, and a patch of 900,003
+/// lines (300,000 changed pairs, each followed by one context line) fills it. A pair past the bound
+/// is not kept for the document; the memo may still answer it.
 const KEPT_PAIRS: usize = 1 << 19;
 
 thread_local! {
