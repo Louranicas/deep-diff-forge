@@ -1961,6 +1961,9 @@ fn look_within(
     if named() != Some(git_dir_id) {
         return Err(Indirection::Unlooked);
     }
+    // (lane C2.9, KI-033: the two homes of this read, each with the identity of its `hooks`
+    // entry, taken before the walk; both even where one root is walked)
+    let homes = homes_of(&[&dirs.git_dir, &dirs.common_dir], &[]).ok_or(Indirection::Unlooked)?;
     let mut look = Look {
         left: entries,
         deepest: depth,
@@ -1971,9 +1974,10 @@ fn look_within(
             index: None,
             shared: Vec::new(),
         }),
+        homes,
     };
     for dir in looked {
-        look.dir(dir, 0)?;
+        look.dir(dir, 0, false)?;
     }
     if passed() || named() != Some(git_dir_id) {
         return Err(Indirection::Unlooked);
@@ -2075,20 +2079,119 @@ struct Record {
     shared: Vec<(OsString, FileIdentity)>,
 }
 
+/// A Git or common directory `D` of a read, and the identity of its `hooks` entry (lane C2.9 of
+/// 0.11.3, KI-033; Vesper's answers 0 item 1 and 1 §3): `id` the directory's own, by `lstat`;
+/// `hooks` the identity of the entry the file system resolves for `D/hooks`, by `lstat` (never
+/// following it), taken before the walk: `None` where there is none, or where the tolerance is
+/// withdrawn because that entry is itself a Git or common directory of the read ([`withdraw`]).
+/// Filesystem identity decides, never the entry's name: on a case-insensitive file system an
+/// on-disk `Hooks` that `D/hooks` resolves to is the hook entry; a sibling of another identity,
+/// `refs/hooks` or a nested `x/hooks` never is.
+#[derive(Debug, Clone)]
+pub(crate) struct Home {
+    dir: PathBuf,
+    id: FileIdentity,
+    hooks: Option<FileIdentity>,
+}
+
+/// The homes of `dirs` (each a canonical directory; a repeated one once), their tolerance
+/// withdrawn where a `hooks` entry is one of them or one of `more`; `None` where a directory or
+/// its `hooks` entry cannot be looked at (other than by finding no `hooks` there).
+fn homes_of(dirs: &[&Path], more: &[FileIdentity]) -> Option<Vec<Home>> {
+    let mut homes: Vec<Home> = Vec::new();
+    for dir in dirs {
+        if homes.iter().any(|home| home.dir == *dir) {
+            continue;
+        }
+        let id = identity(&std::fs::symlink_metadata(dir).ok()?);
+        let hooks = match std::fs::symlink_metadata(dir.join("hooks")) {
+            Ok(found) => Some(identity(&found)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(_) => return None,
+        };
+        homes.push(Home {
+            dir: dir.to_path_buf(),
+            id,
+            hooks,
+        });
+    }
+    let mut gds: Vec<FileIdentity> = homes.iter().map(|home| home.id).collect();
+    gds.extend_from_slice(more);
+    withdraw(&mut homes, &gds);
+    Some(homes)
+}
+
+/// The canonical equality guard (Vesper's answers 0 item 3 and 1 §2): where a home's `hooks`
+/// entry is itself one of the Git or common directories `gds` of the read, that home's tolerance
+/// is withdrawn, so that the `objects` or `refs` of that directory never become accepted leaves.
+fn withdraw(homes: &mut [Home], gds: &[FileIdentity]) {
+    for home in homes {
+        if home.hooks.is_some_and(|hooks| gds.contains(&hooks)) {
+            home.hooks = None;
+        }
+    }
+}
+
+/// Whether `found` (an entry by `lstat`, in a home's directory whose `hooks` identity is `hooks`)
+/// is that home's `hooks` entry, and so tolerated as a symbolic link or entered as the hook directory: its
+/// identity is the one recorded, and a symbolic link has no other name (a hard link to the same
+/// link elsewhere in `D`, as `D/objects`, would otherwise share its identity).
+fn is_hooks_entry(hooks: FileIdentity, found: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    hooks == identity(found)
+        && (found.file_type().is_dir() || (found.file_type().is_symlink() && found.nlink() == 1))
+}
+
+/// Whether the canonical directory `dir`, or a directory above it, is one of the `hooks`
+/// directories `zones` (by identity, each ancestor by `lstat`), where a walk done tolerated the
+/// links directly inside; `None` where an ancestor cannot be looked at.
+fn under_a_zone(dir: &Path, zones: &[FileIdentity]) -> Option<bool> {
+    for above in dir.ancestors() {
+        if zones.contains(&identity(&std::fs::symlink_metadata(above).ok()?)) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// What is left of [`look_within`]'s bounds, and what it records of the worktree's Git directory
-/// (`None` for a submodule's: [`look_at_submodules`]).
+/// (`None` for a submodule's: [`look_at_submodules`]); `homes`, the Git and common directories of
+/// this walk, where a hook entry is tolerated.
 struct Look {
     left: usize,
     deepest: usize,
     deadline: std::time::Instant,
     record: Option<Record>,
+    homes: Vec<Home>,
 }
 
 impl Look {
-    fn dir(&mut self, dir: &Path, depth: usize) -> Result<(), Indirection> {
+    /// Walk `dir`: every entry charged to the bounds first, then looked at by `lstat`. A
+    /// directory is entered; a regular file or a socket passes; anything else refuses, except at
+    /// two positions (lane C2.9 of 0.11.3, KI-033; 0.11.1 answered both, 0.11.2 refused them):
+    /// a symbolic link that is a home's own `hooks` entry ([`is_hooks_entry`]), and a symbolic
+    /// link directly inside a real `hooks` directory that is one (`in_hooks`). Such a link is
+    /// accepted and not followed: nothing of its target is looked at, opened or resolved. A
+    /// directory inside a real `hooks` is entered as any other, so a link below it refuses; a
+    /// FIFO or a device refuses everywhere, `hooks` included.
+    fn dir(&mut self, dir: &Path, depth: usize, in_hooks: bool) -> Result<(), Indirection> {
         if depth > self.deepest {
             return Err(Indirection::Unlooked);
         }
+        // (the home whose directory this is, by its canonical path: the walk goes from a
+        // canonical root through real directories only; a home's tolerance withdrawn is none)
+        let here = self
+            .homes
+            .iter()
+            .find(|home| home.dir == dir)
+            .and_then(|home| home.hooks);
         let recording = self
             .record
             .as_ref()
@@ -2123,8 +2226,26 @@ impl Look {
             }
             // `DirEntry::file_type` does not follow a link
             let kind = entry.file_type().map_err(|_| Indirection::Unlooked)?;
+            if in_hooks && kind.is_symlink() {
+                // (a link directly inside a real `<D>/hooks`: accepted, never followed)
+                continue;
+            }
+            let mut entered_hooks = false;
+            if let Some(hooks) = here
+                && (kind.is_symlink() || kind.is_dir())
+            {
+                // (`DirEntry::metadata` is an `lstat`: it does not follow a link)
+                let found = entry.metadata().map_err(|_| Indirection::Unlooked)?;
+                if is_hooks_entry(hooks, &found) {
+                    if kind.is_symlink() {
+                        // (`<D>/hooks` itself a link: accepted, never followed)
+                        continue;
+                    }
+                    entered_hooks = true;
+                }
+            }
             if kind.is_dir() {
-                self.dir(&entry.path(), depth + 1)?;
+                self.dir(&entry.path(), depth + 1, entered_hooks)?;
             } else if !kind.is_file() && !is_socket(kind) {
                 return Err(Indirection::Link);
             }
@@ -2204,6 +2325,14 @@ pub fn look_at_submodules(
         Err(_) => return Ok(Err(Indirection::Submodule)),
     };
     let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
+    // (lane C2.9, KI-033: the Git and common directories of the read so far, by identity, and the
+    // `hooks` entries where a walk done tolerated a link: the superproject's, as `look_inside`
+    // found them, then each submodule walk's)
+    let Some(top_homes) = homes_of(&[&dirs.git_dir, &dirs.common_dir], &[]) else {
+        return Ok(Err(Indirection::Submodule));
+    };
+    let mut gds: Vec<FileIdentity> = top_homes.iter().map(|home| home.id).collect();
+    let mut zones: Vec<FileIdentity> = top_homes.iter().filter_map(|home| home.hooks).collect();
     let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
     // (any stage, as package C2b has it: each matching index record is resolved; the stages of
     // an unmerged gitlink name one `<path>/.git`, and a directory already walked is not walked
@@ -2269,13 +2398,31 @@ pub fn look_at_submodules(
         if !allowed(&common) {
             return Ok(Err(Indirection::Submodule));
         }
-        for dir in [git_dir, common] {
+        // (this submodule's two homes, their tolerance withdrawn where a `hooks` entry is any Git
+        // or common directory of the read known so far: Vesper's answer 1 §2)
+        for dir in [&git_dir, &common] {
+            match std::fs::symlink_metadata(dir) {
+                Ok(found) => gds.push(identity(&found)),
+                Err(_) => return Ok(Err(Indirection::Submodule)),
+            }
+        }
+        let Some(homes) = homes_of(&[&git_dir, &common], &gds) else {
+            return Ok(Err(Indirection::Submodule));
+        };
+        for dir in [&git_dir, &common] {
             // (a directory at or under one already walked is covered: every walk goes through
-            // its whole tree and passes nothing by name. This stops being true the day a walk
-            // omits any subtree: then such a directory must be walked by itself. Review of C2
-            // part two, Vesper H1: with round 2's passed `hooks`, a submodule's Git directory
-            // under it was taken as covered and its links outside were followed.)
-            if looked.iter().any(|done| dir.starts_with(done)) {
+            // its whole tree and passes nothing by name. Review of C2 part two, Vesper H1: with
+            // round 2's passed `hooks`, a submodule's Git directory under it was taken as covered
+            // and its links outside were followed. Lane C2.9: a walk tolerates links directly
+            // inside a real `hooks` of its own homes, so a directory that is such a `hooks`, or
+            // lies under one, is not taken as covered by that walk (Vesper's answer 0, 8.4:
+            // "entered/refused despite `starts_with`"): it is walked by itself, under its own
+            // rules, where those links are entries of a Git directory and refuse, and its
+            // `reftable/tables.list` is looked for)
+            let Some(zone) = under_a_zone(dir, &zones) else {
+                return Ok(Err(Indirection::Submodule));
+            };
+            if !zone && looked.iter().any(|done| dir.starts_with(done)) {
                 continue;
             }
             if std::fs::symlink_metadata(dir.join("reftable/tables.list")).is_ok() {
@@ -2286,11 +2433,13 @@ pub fn look_at_submodules(
                 deepest: LOOK_DEPTH,
                 deadline,
                 record: None,
+                homes: homes.clone(),
             };
-            if look.dir(&dir, 0).is_err() || passed() {
+            if look.dir(dir, 0, false).is_err() || passed() {
                 return Ok(Err(Indirection::Submodule));
             }
-            looked.push(dir);
+            zones.extend(homes.iter().filter_map(|home| home.hooks));
+            looked.push(dir.clone());
         }
     }
     if passed() {
@@ -5611,12 +5760,12 @@ mod runner_tests {
 
     /// Review of C2 part one, Astra M3 (ruling 1 row 9): a look past its deadline refuses
     /// whatever the number of entries; it was read only every 1,024 entries, and a small Git
-    /// directory with an expired deadline was passed. A link at `hooks` is refused as any other
-    /// (closing ruling row 1; rule 4: this test was
-    /// `a_look_past_its_deadline_refuses_however_small_and_hooks_are_passed`, which held round 2's
-    /// exemption: a link at `hooks` passed).
+    /// directory with an expired deadline was passed. (Rule 4: this test was
+    /// `a_look_past_its_deadline_refuses_however_small_and_a_link_at_hooks_is_refused`; lane C2.9
+    /// of 0.11.3, KI-033, answers a link at `hooks` again, as 0.11.1 did: that half is now
+    /// [`only_the_actual_hooks_entry_and_its_direct_links_are_tolerated`].)
     #[test]
-    fn a_look_past_its_deadline_refuses_however_small_and_a_link_at_hooks_is_refused() {
+    fn a_look_past_its_deadline_refuses_however_small() {
         let (_dir, dirs) = layout("deadline");
         let spent = deadline_after(std::time::Duration::ZERO);
         assert_eq!(
@@ -5631,9 +5780,219 @@ mod runner_tests {
         );
         std::os::unix::fs::symlink("/", dirs.git_dir.join("hooks")).unwrap();
         assert_eq!(
-            look_ok(&dirs, ample(), LOOK_ENTRIES, 4),
-            Err(Indirection::Link),
-            "a link at hooks was passed"
+            look_ok(&dirs, spent, LOOK_ENTRIES, 4),
+            Err(Indirection::Unlooked),
+            "a small look past its deadline was passed with a link at hooks"
+        );
+    }
+
+    /// Lane C2.9 of 0.11.3 (KI-033; Vesper's answers 0 items 1, 4, 8.5, 8.6 and 1 §3): a
+    /// symbolic link at `<D>/hooks`, or directly inside a real `<D>/hooks`, is accepted and not
+    /// followed (its target `/`, dangling or itself); nothing else is: a FIFO directly inside
+    /// `hooks`, a link inside a directory inside `hooks` (`pre-commit.d`), a link at
+    /// `refs/hooks/<ref>`, at `objects/hooks` or inside a real `objects/hooks`, a link of a
+    /// near-name (`hooks.` and, where the file system takes it, a name with a byte that is not
+    /// UTF-8), and a hard link to the hook link elsewhere in `D` (which shares its identity).
+    /// `Hooks`: where the file system resolves `D/hooks` to it (case-insensitive, macOS's
+    /// default), it is the hook entry and is accepted; where it does not, it refuses (the macOS
+    /// half runs in CI only).
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture per position, each with its expected answer"
+    )]
+    fn only_the_actual_hooks_entry_and_its_direct_links_are_tolerated() {
+        let fresh = |name: &str| layout(&format!("hooks-{name}"));
+        let link = |to: &str, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+        let answered = |dirs: &RepositoryDirs, what: &str| {
+            assert_eq!(
+                look_ok(dirs, ample(), LOOK_ENTRIES, 6),
+                Ok(()),
+                "{what} was refused"
+            );
+        };
+        let refused = |dirs: &RepositoryDirs, what: &str| {
+            assert_eq!(
+                look_ok(dirs, ample(), LOOK_ENTRIES, 6),
+                Err(Indirection::Link),
+                "{what} was answered"
+            );
+        };
+        for target in ["/", "nowhere-at-all", "hooks"] {
+            let (_d, dirs) = fresh(&format!("at-{}", target.len()));
+            link(target, &dirs.git_dir.join("hooks"));
+            answered(&dirs, &format!("a link at hooks to {target}"));
+            let (_d, dirs) = fresh(&format!("in-{}", target.len()));
+            std::fs::create_dir(dirs.git_dir.join("hooks")).unwrap();
+            link(target, &dirs.git_dir.join("hooks/pre-commit"));
+            answered(&dirs, &format!("a link directly inside hooks to {target}"));
+        }
+        let (_d, dirs) = fresh("fifo");
+        std::fs::create_dir(dirs.git_dir.join("hooks")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(dirs.git_dir.join("hooks/pre-commit"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        refused(&dirs, "a FIFO directly inside hooks");
+        let (_d, dirs) = fresh("deeper");
+        std::fs::create_dir_all(dirs.git_dir.join("hooks/pre-commit.d")).unwrap();
+        std::fs::write(dirs.git_dir.join("hooks/pre-commit.d/plain"), "").unwrap();
+        answered(&dirs, "(control) a real pre-commit.d inside hooks");
+        link("/", &dirs.git_dir.join("hooks/pre-commit.d/member"));
+        refused(&dirs, "a link inside hooks/pre-commit.d");
+        let (_d, dirs) = fresh("refs");
+        link("/", &dirs.git_dir.join("refs/hooks"));
+        refused(&dirs, "a link at refs/hooks");
+        let (_d, dirs) = fresh("refs-in");
+        std::fs::create_dir(dirs.git_dir.join("refs/hooks")).unwrap();
+        link("/", &dirs.git_dir.join("refs/hooks/main"));
+        refused(&dirs, "a link at refs/hooks/<ref>");
+        let (_d, dirs) = fresh("nested");
+        std::fs::create_dir(dirs.git_dir.join("objects/hooks")).unwrap();
+        link("/", &dirs.git_dir.join("objects/hooks/x"));
+        refused(&dirs, "a link inside objects/hooks");
+        let (_d, dirs) = fresh("near");
+        link("/", &dirs.git_dir.join("hooks."));
+        refused(&dirs, "a link at hooks.");
+        let (_d, dirs) = fresh("bytes");
+        let near = {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(b"hooks\xff".to_vec())
+        };
+        // (a file system that takes only UTF-8 names refuses to make it: nothing to look at)
+        if std::os::unix::fs::symlink("/", dirs.git_dir.join(&near)).is_ok() {
+            refused(&dirs, "a link at a name with a byte that is not UTF-8");
+        }
+        let (_d, dirs) = fresh("case");
+        link("/", &dirs.git_dir.join("Hooks"));
+        if std::fs::symlink_metadata(dirs.git_dir.join("hooks")).is_ok() {
+            answered(&dirs, "Hooks, which the file system resolves for hooks");
+        } else {
+            refused(
+                &dirs,
+                "Hooks, which the file system does not resolve for hooks",
+            );
+        }
+        let (_d, dirs) = fresh("hard");
+        link("/", &dirs.git_dir.join("hooks"));
+        answered(&dirs, "(control) the hook link before its hard link");
+        // (a hard link to the link itself, where the system makes one: same identity, another
+        // name; `objects` is where Git would read through it)
+        let hard = dirs.git_dir.join("objects2");
+        if std::fs::hard_link(dirs.git_dir.join("hooks"), &hard).is_ok()
+            && std::fs::symlink_metadata(&hard).is_ok_and(|found| found.file_type().is_symlink())
+        {
+            refused(&dirs, "a hard link to the hook link");
+        }
+    }
+
+    /// Lane C2.9 of 0.11.3 (Vesper's answer 0, items 2 and 8.1): the look opens nothing through a
+    /// tolerated link. An inotify watch on each target (a directory with a file in it, at
+    /// `hooks`; a file, directly inside a real `hooks`) sees no event while the look runs; the
+    /// control, in the same run: opening each target through its link is seen. (inotify sees
+    /// opens, reads and changes, not a `stat`: the lane's trace probe, `probes/c29_trace.py`,
+    /// shows every call naming a target, by `strace`. Linux only: inotify is Linux's.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tolerated_links_target_is_not_opened() {
+        use rustix::fs::inotify;
+        let away = Scratch::new("look-target-away");
+        let target_dir = away.path().join("dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(target_dir.join("pre-commit"), "#!/bin/sh\n").unwrap();
+        let target_file = away.path().join("file");
+        std::fs::write(&target_file, "#!/bin/sh\n").unwrap();
+        let (_at, at_hooks) = layout("target-at");
+        std::os::unix::fs::symlink(&target_dir, at_hooks.git_dir.join("hooks")).unwrap();
+        let (_in, in_hooks) = layout("target-in");
+        std::fs::create_dir(in_hooks.git_dir.join("hooks")).unwrap();
+        std::os::unix::fs::symlink(&target_file, in_hooks.git_dir.join("hooks/pre-commit"))
+            .unwrap();
+        let watch =
+            inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).unwrap();
+        for target in [&target_dir, &target_file, &target_dir.join("pre-commit")] {
+            inotify::add_watch(&watch, target.as_path(), inotify::WatchFlags::ALL_EVENTS).unwrap();
+        }
+        let events = |watch: &rustix::fd::OwnedFd| {
+            let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+            let mut reader = inotify::Reader::new(watch, &mut buf);
+            let mut seen = Vec::new();
+            loop {
+                match reader.next() {
+                    Ok(event) => seen.push(format!("{:?}", event.events())),
+                    Err(rustix::io::Errno::WOULDBLOCK) => break seen,
+                    Err(error) => panic!("inotify: {error}"),
+                }
+            }
+        };
+        for dirs in [&at_hooks, &in_hooks] {
+            assert_eq!(look_ok(dirs, ample(), LOOK_ENTRIES, 6), Ok(()));
+        }
+        assert_eq!(
+            events(&watch),
+            Vec::<String>::new(),
+            "the look touched a target"
+        );
+        // (the control: through each link, a target is opened and seen)
+        drop(std::fs::read_dir(at_hooks.git_dir.join("hooks")).unwrap());
+        drop(std::fs::File::open(in_hooks.git_dir.join("hooks/pre-commit")).unwrap());
+        assert!(
+            events(&watch).len() >= 2,
+            "(control) an open through a link was not seen"
+        );
+    }
+
+    /// Lane C2.9 of 0.11.3 (Vesper's answer 0, 8.8): a tolerated link is charged to the walk's
+    /// entry bound and reaches its deadline checkpoint as every entry does. `D` holds `HEAD`,
+    /// `objects/ab`, `refs/heads/main` (six entries) and a real `hooks` with two links: nine
+    /// pass at nine and refuse at eight; a link at `hooks` instead: seven and six. The
+    /// checkpoint: a walk of a directory holding only a real `hooks` with two links, its bound
+    /// set so that the first link is the 1,024th-from-last entry, refuses past its deadline and
+    /// passes before it.
+    #[test]
+    fn tolerated_leaves_are_charged_to_the_bounds() {
+        let (_d, dirs) = layout("charged-in");
+        std::fs::create_dir(dirs.git_dir.join("hooks")).unwrap();
+        for name in ["pre-commit", "post-checkout"] {
+            std::os::unix::fs::symlink("/", dirs.git_dir.join("hooks").join(name)).unwrap();
+        }
+        assert_eq!(look_ok(&dirs, ample(), 9, 4), Ok(()), "nine entries");
+        assert_eq!(
+            look_ok(&dirs, ample(), 8, 4),
+            Err(Indirection::Unlooked),
+            "nine entries, two of them tolerated links, passed a bound of eight"
+        );
+        let (_d, dirs) = layout("charged-at");
+        std::os::unix::fs::symlink("/", dirs.git_dir.join("hooks")).unwrap();
+        assert_eq!(look_ok(&dirs, ample(), 7, 4), Ok(()), "seven entries");
+        assert_eq!(
+            look_ok(&dirs, ample(), 6, 4),
+            Err(Indirection::Unlooked),
+            "seven entries, one a tolerated link, passed a bound of six"
+        );
+        let only = Scratch::new("look-charged-deadline");
+        let d = only.path().to_path_buf();
+        std::fs::create_dir(d.join("hooks")).unwrap();
+        for name in ["a", "b"] {
+            std::os::unix::fs::symlink("/", d.join("hooks").join(name)).unwrap();
+        }
+        let walk = |deadline: std::time::Instant| {
+            let mut look = Look {
+                // (`hooks` takes it to 1,025, the first link to 1,024: a checkpoint)
+                left: 1026,
+                deepest: 4,
+                deadline,
+                record: None,
+                homes: homes_of(&[&d], &[]).unwrap(),
+            };
+            look.dir(&d, 0, false)
+        };
+        assert_eq!(walk(ample()), Ok(()), "(control) before the deadline");
+        assert_eq!(
+            walk(deadline_after(std::time::Duration::ZERO)),
+            Err(Indirection::Unlooked),
+            "a tolerated link did not reach the deadline checkpoint"
         );
     }
 

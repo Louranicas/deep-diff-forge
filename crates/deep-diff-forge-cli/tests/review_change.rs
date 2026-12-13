@@ -1395,8 +1395,8 @@ fn socket_at(path: &Path) {
 /// repository with a regular file, or an empty directory, named `reftable` in its Git directory
 /// is read, as 0.11.1 reads it (only a directory with Git's `tables.list` is the reftable
 /// storage). `hooks` as a link to a directory outside the roots, and links inside a real
-/// `hooks`, are refused with the link sentence (round 2 answered them; the closing ruling took
-/// that exemption out), and no hook runs.
+/// `hooks`, are answered and no hook runs (round 2 answered them; the closing ruling took that
+/// exemption out and refused them; lane C2.9 of 0.11.3, KI-033, answers them again).
 /// Row 3 (Vesper M1): a socket is let through: at `index` Git fails and the answer is Git's
 /// failure in DDF's words, no outside byte; elsewhere the repository is read. Row 13
 /// (C2-CL-L1): `objects` as a link outside gets the link sentence whether or not the store it
@@ -1435,24 +1435,16 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
     answered("an empty directory named reftable", &|r| {
         std::fs::create_dir(r.join(".git/reftable")).unwrap();
     });
-    // (closing ruling row 1; rule 4: round 2 answered these two, by its `hooks` exemption, now
-    // taken out; 0.11.1 answered them, round 1 refused them, as now)
-    let refused = |what: &str, layout: &dyn Fn(&Path)| {
-        let r = two_commits(&format!("refused-{}", what.replace(' ', "-")));
-        layout(&r.0);
-        let engine = allowing(&[&r.0]);
-        for (n, answer) in every_selection(&engine, &r.0).into_iter().enumerate() {
-            let error = answer
-                .err()
-                .unwrap_or_else(|| panic!("{what}: selection {n} was answered"));
-            assert_eq!(error.message, link_refusal(&r.0), "{what}: selection {n}");
-        }
-    };
-    refused("hooks as a link outside the roots", &|r| {
+    // (rule 4: closing ruling row 1 of C2 took round 2's `hooks` exemption out and refused these
+    // two with the link sentence; 0.11.1 answered them, 0.11.2 refused them. Lane C2.9 of
+    // 0.11.3, KI-033: answered again, the links not followed, no hook run; Vesper's answers 0
+    // and 1. A link deeper in `hooks`, a FIFO or a device there still refuses:
+    // `tolerated_hook_links_are_answered_and_nothing_else_in_hooks_is`)
+    answered("hooks as a link outside the roots", &|r| {
         let _ = std::fs::remove_dir_all(r.join(".git/hooks"));
         std::os::unix::fs::symlink(&outside, r.join(".git/hooks")).unwrap();
     });
-    refused("links inside hooks", &|r| {
+    answered("links inside hooks", &|r| {
         std::fs::create_dir_all(r.join(".git/hooks")).unwrap();
         std::os::unix::fs::symlink(outside.join("pre-commit"), r.join(".git/hooks/pre-commit"))
             .unwrap();
