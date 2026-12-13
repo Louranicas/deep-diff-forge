@@ -1747,6 +1747,39 @@ pub struct Worktree {
     pub usable: bool,
     /// The entry of a bare repository itself: it has refs and reflogs and no working tree.
     pub bare: bool,
+    /// Why it is not [`Worktree::usable`], when looking at its directory or at its `.git`
+    /// failed: "not there" (absence), or any other error with the system's words (lane HOOKS-2,
+    /// place 10). `None` for a usable tree, and for a path that is there and is no directory.
+    pub unseen: Option<String>,
+}
+
+/// Look at `path` as [`std::fs::metadata`] does (following links, as Git does): whether it is a
+/// directory.
+fn look_at(path: &Path) -> std::io::Result<bool> {
+    std::fs::metadata(path).map(|found| found.is_dir())
+}
+
+/// Whether the working tree at `path` can be asked about, looked at with `look`: its directory
+/// and its `.git` are there ([`Worktree::usable`]); and, when not, why ([`Worktree::unseen`]).
+/// Only "not there" is absence; any other failure of a look is a cause of its own, kept in the
+/// system's words. Before lane HOOKS-2 every failure counted as "not there" (`exists()`), and a
+/// session's own tree whose `.git` could not be looked at lost its reflog with no word.
+fn looked_at(path: &Path, look: &dyn Fn(&Path) -> std::io::Result<bool>) -> (bool, Option<String>) {
+    let failed = |what: &str, error: &std::io::Error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("{what} is not there")
+        } else {
+            format!("{what} could not be looked at: {error}")
+        }
+    };
+    match look(path) {
+        Ok(true) => match look(&path.join(".git")) {
+            Ok(_) => (true, None),
+            Err(error) => (false, Some(failed("its `.git`", &error))),
+        },
+        Ok(false) => (false, None),
+        Err(error) => (false, Some(failed("its directory", &error))),
+    }
 }
 
 /// The working trees of the repository containing `repo`, the main one first.
@@ -1756,6 +1789,15 @@ pub struct Worktree {
 pub fn worktrees(
     repo: &Path,
     options: &GitAcquireOptions,
+) -> Result<Vec<Worktree>, GitAcquireError> {
+    worktrees_looked(repo, options, &look_at)
+}
+
+/// [`worktrees`], each tree looked at with `look` ([`looked_at`]).
+fn worktrees_looked(
+    repo: &Path,
+    options: &GitAcquireOptions,
+    look: &dyn Fn(&Path) -> std::io::Result<bool>,
 ) -> Result<Vec<Worktree>, GitAcquireError> {
     use std::os::unix::ffi::OsStrExt as _;
     let runner = Runner {
@@ -1779,17 +1821,21 @@ pub fn worktrees(
     for record in listing.split(|byte| *byte == 0) {
         if let Some(path) = record.strip_prefix(b"worktree ") {
             let path = std::path::PathBuf::from(OsStr::from_bytes(path));
-            let usable = path.is_dir() && path.join(".git").exists();
+            let (usable, unseen) = looked_at(&path, look);
             found.push(Worktree {
                 path,
                 head: None,
                 usable,
                 bare: false,
+                unseen,
             });
         } else if let Some(last) = found.last_mut() {
             if record == b"bare" {
                 last.bare = true;
-                last.usable = last.path.is_dir();
+                last.usable = matches!(look(&last.path), Ok(true));
+                if last.usable {
+                    last.unseen = None;
+                }
             } else if let Some(id) = record.strip_prefix(b"HEAD ")
                 && let Ok(id) = std::str::from_utf8(id)
                 && is_object_id(id)
@@ -1895,6 +1941,48 @@ pub fn named_commits(
     which: Named,
     options: &GitAcquireOptions,
 ) -> Result<Vec<String>, GitAcquireError> {
+    named_commits_seen(repo, which, options).map(|(ids, _)| ids)
+}
+
+/// [`named_commits`], and why the `HEAD` reflog of the working tree at `repo` itself (the
+/// session's own tree) was not read, when it was not: Git lists that tree and it could not be
+/// looked at, or was not there, when looked at ([`Worktree::unseen`]). The ids found from every
+/// other source are given all the same. Lane HOOKS-2 (place 10): a stop said nothing of a
+/// commit only that reflog names when its `.git` could not be looked at.
+///
+/// # Errors
+/// As [`named_commits`].
+pub fn named_commits_seen(
+    repo: &Path,
+    which: Named,
+    options: &GitAcquireOptions,
+) -> Result<(Vec<String>, Option<String>), GitAcquireError> {
+    named_commits_looked(repo, which, options, &look_at)
+}
+
+/// Whether the working tree Git lists at `listed` is the one at `repo`: the same path, or the
+/// same directory when both can be followed to one.
+fn same_tree(listed: &Path, repo: &Path) -> bool {
+    listed == repo
+        || matches!(
+            (std::fs::canonicalize(listed), std::fs::canonicalize(repo)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// [`named_commits_seen`], each working tree looked at with `look` (as `looked_at` says): the tests
+/// of this crate and of its callers give a look that fails (lane HOOKS-2, ruling 1, row 7). A
+/// caller's release build gives the system's look; nothing it reads chooses another.
+///
+/// # Errors
+/// As [`named_commits`].
+#[doc(hidden)]
+pub fn named_commits_looked(
+    repo: &Path,
+    which: Named,
+    options: &GitAcquireOptions,
+    look: &dyn Fn(&Path) -> std::io::Result<bool>,
+) -> Result<(Vec<String>, Option<String>), GitAcquireError> {
     let runner = Runner {
         options,
         cwd: repo.to_path_buf(),
@@ -1929,7 +2017,7 @@ pub fn named_commits(
     // names. Each working tree has a `HEAD` and a reflog of its own, so each is asked where it
     // stands. One whose directory is gone, or is no working tree any more, is passed over:
     // [`worktrees`] says which, for the caller to name.
-    let places = worktrees(repo, options)?;
+    let places = worktrees_looked(repo, options, look)?;
     if places.len() > WORKTREES_CAP {
         return Err(refused(
             "the repository has more working trees than a hook reads the history of (256 at most; `git worktree prune` forgets the entries of trees that are gone)",
@@ -1962,9 +2050,19 @@ pub fn named_commits(
         Ok(text.lines().map(str::to_owned).collect())
     };
     found.extend(reflog(&runner, "refs/stash")?);
+    let mut unseen = None;
     for place in places {
         found.extend(place.head);
         if !place.usable {
+            // (the session's own tree is never absent while it is being judged: whatever kept
+            // it from being looked at is said by the caller)
+            if !place.bare && unseen.is_none() && same_tree(&place.path, repo) {
+                unseen = Some(
+                    place
+                        .unseen
+                        .unwrap_or_else(|| "it is not a directory".to_owned()),
+                );
+            }
             continue;
         }
         let there = Runner {
@@ -1980,7 +2078,177 @@ pub fn named_commits(
             "the repository names more than 1,000,000 commits by its refs and reflogs",
         ));
     }
-    Ok(found.into_iter().collect())
+    Ok((found.into_iter().collect(), unseen))
+}
+
+/// The most refs a session's start snapshot records ([`ref_snapshot`]); a repository with more
+/// is refused, and the session records why instead (lane HOOKS-2, register KI-401). With a line
+/// of at most 130 bytes a ref, a snapshot is at most about 13 MB.
+pub const SNAPSHOT_REFS_CAP: usize = 100_000;
+
+/// The refs a snapshot reads, the same at a session's start and at its stops ([`ref_snapshot`],
+/// [`refs_containing`]): the local branches and the remote-tracking refs, and nothing else
+/// (Vesper's M1 in lane HOOKS-2's review: tags, the stash, notes, `replace`, `bisect` and any
+/// other ref under `refs/` spoke before, while the ruling and the reference said local and
+/// remote-tracking).
+pub const SNAPSHOT_DOMAIN: [&str; 2] = ["refs/heads", "refs/remotes"];
+
+/// The tag of the digest of a ref's name in a snapshot ([`ref_snapshot`]).
+const REF_NAME_TAG: &[u8] = b"deep-diff-forge.ref-name.v1\0";
+
+/// The digest a snapshot gives the ref named `name` (its whole name, as Git writes it): the
+/// SHA-256 of `deep-diff-forge.ref-name.v1`, a zero byte and the name. No name is kept as text.
+#[must_use]
+pub fn ref_name_digest(name: &[u8]) -> String {
+    let mut bytes = REF_NAME_TAG.to_vec();
+    bytes.extend_from_slice(name);
+    deep_diff_forge_core::sha256_hex(&bytes)
+}
+
+/// What every local branch and remote-tracking ref of the repository containing `repo` leads to
+/// now ([`SNAPSHOT_DOMAIN`]; lane HOOKS-2, register KI-401): for each that leads to a commit, the
+/// digest of its name ([`ref_name_digest`]) and the commit's id; sorted by the digest, each name
+/// once. At most [`SNAPSHOT_REFS_CAP`] refs, counted by Git (`--count`) before anything is read
+/// whole.
+///
+/// # Errors
+/// Any [`GitAcquireError`] from running Git; a listing that cannot be read; a name given twice;
+/// more than [`SNAPSHOT_REFS_CAP`] refs (each a refusal, [`GitAcquireError::InvalidSelection`]).
+/// A session's start records each as why, and nothing else of the start changes.
+pub fn ref_snapshot(
+    repo: &Path,
+    options: &GitAcquireOptions,
+) -> Result<Vec<(String, String)>, GitAcquireError> {
+    listed_refs(repo, options, &[])
+}
+
+/// The refs of the repository containing `repo` whose commit `commit` leads to now, as
+/// [`ref_snapshot`] lists them (`git for-each-ref --contains`): what a stop compares with the
+/// refs there were when its session began, for one commit with a recorded verdict (lane HOOKS-2,
+/// ruling 1, row 2: a test per commit with a verdict, never a walk of every moved ref's history).
+///
+/// # Errors
+/// As [`ref_snapshot`]; `commit` not a full commit id is refused.
+pub fn refs_containing(
+    repo: &Path,
+    commit: &str,
+    options: &GitAcquireOptions,
+) -> Result<Vec<(String, String)>, GitAcquireError> {
+    if !is_object_id(commit) {
+        return Err(refused("a commit id in the list is not one"));
+    }
+    let contains = format!("--contains={commit}");
+    listed_refs(repo, options, &[OsStr::new(&contains)])
+}
+
+/// The arguments of [`listed_refs`]'s `git for-each-ref`: `--count` one more than the bound,
+/// so that a repository past it is known without its whole listing (a listing of every name was
+/// past its budget before it was counted: lane HOOKS-2, ruling 1, row 1), the format, `extra`,
+/// then [`SNAPSHOT_DOMAIN`].
+fn listed_refs_args(extra: &[&OsStr]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "for-each-ref".into(),
+        format!("--count={}", SNAPSHOT_REFS_CAP + 1).into(),
+        "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00".into(),
+    ];
+    args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+    args.extend(SNAPSHOT_DOMAIN.iter().map(OsString::from));
+    args
+}
+
+/// Lane HOOKS-2, ruling 2, row 7 (the Claude reviewer's N2): the listing of a session's refs is
+/// counted by Git before it is read whole, at the start and at a stop, whatever the machine's
+/// load; the end-to-end member takes either cause a loaded machine can give.
+#[cfg(test)]
+mod listing_args_tests {
+    use super::listed_refs_args;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_ref_listing_is_counted_by_git_before_it_is_read() {
+        let format =
+            "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00";
+        assert_eq!(
+            listed_refs_args(&[]),
+            [
+                "for-each-ref",
+                "--count=100001",
+                format,
+                "refs/heads",
+                "refs/remotes"
+            ]
+        );
+        let contains = OsStr::new("--contains=0123456789012345678901234567890123456789");
+        assert_eq!(
+            listed_refs_args(&[contains]),
+            [
+                OsStr::new("for-each-ref"),
+                OsStr::new("--count=100001"),
+                OsStr::new(format),
+                contains,
+                OsStr::new("refs/heads"),
+                OsStr::new("refs/remotes"),
+            ]
+        );
+    }
+}
+
+/// [`ref_snapshot`] with `extra` options of `git for-each-ref` before its patterns.
+fn listed_refs(
+    repo: &Path,
+    options: &GitAcquireOptions,
+    extra: &[&OsStr],
+) -> Result<Vec<(String, String)>, GitAcquireError> {
+    let runner = Runner {
+        options,
+        cwd: repo.to_path_buf(),
+        deadline: deadline_after(options.time_limit),
+        config_env: Vec::new(),
+    };
+    let args = listed_refs_args(extra);
+    let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let listing = runner.run("git for-each-ref", &args, &[0], NAMED_LISTING_CAP)?;
+    let unreadable = || refused("git for-each-ref wrote a line that cannot be read");
+    let mut found = Vec::new();
+    let mut listed = 0_usize;
+    // each record is the format, a zero byte, and the newline Git ends a line with
+    let mut rest = listing.as_slice();
+    while !rest.is_empty() {
+        listed += 1;
+        if listed > SNAPSHOT_REFS_CAP {
+            return Err(refused(format!(
+                "the repository has more refs than a session's start records ({SNAPSHOT_REFS_CAP} at most)"
+            )));
+        }
+        let end = rest
+            .windows(2)
+            .position(|pair| pair == b"\0\n")
+            .ok_or_else(unreadable)?;
+        let record = &rest[..end];
+        rest = &rest[end + 2..];
+        let mut fields = record.splitn(5, |byte| *byte == b' ');
+        let mut field = || fields.next().ok_or_else(unreadable);
+        let (kind, id, peeled_kind, peeled, name) =
+            (field()?, field()?, field()?, field()?, field()?);
+        let commit = match (kind, peeled_kind) {
+            (b"commit", _) => id,
+            (b"tag", b"commit") => peeled,
+            _ => continue,
+        };
+        let commit = std::str::from_utf8(commit)
+            .ok()
+            .filter(|id| is_object_id(id))
+            .ok_or_else(unreadable)?;
+        if name.is_empty() {
+            return Err(unreadable());
+        }
+        found.push((ref_name_digest(name), commit.to_owned()));
+    }
+    found.sort_unstable();
+    if found.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(refused("git for-each-ref named a ref twice"));
+    }
+    Ok(found)
 }
 
 /// One commit with its first parent (`None` for a commit that has no parent).
@@ -3494,5 +3762,219 @@ mod listing_stream_tests {
             .status()
             .unwrap();
         assert!(status.success(), "the program was not made");
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod own_tree_look_tests {
+    //! Lane HOOKS-2, place 10 (register KI-401's investigation): the session's own working tree
+    //! whose `.git` cannot be looked at. Before, `exists()` made every failure "not there" and the
+    //! tree's `HEAD` reflog was passed over with no word. These run the real Git on a real
+    //! repository; only the look at each tree's directory and `.git` is given each failure (no
+    //! real file system condition makes that look fail while Git itself still works: the lane's
+    //! measurement A to E).
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+    use std::path::PathBuf;
+
+    /// EACCES, ENOTDIR, EIO, ELOOP, ENAMETOOLONG: each with the number this system gives it.
+    #[cfg(target_os = "linux")]
+    const ERRNOS: [(&str, i32); 5] = [
+        ("EACCES", 13),
+        ("ENOTDIR", 20),
+        ("EIO", 5),
+        ("ELOOP", 40),
+        ("ENAMETOOLONG", 36),
+    ];
+    #[cfg(not(target_os = "linux"))]
+    const ERRNOS: [(&str, i32); 5] = [
+        ("EACCES", 13),
+        ("ENOTDIR", 20),
+        ("EIO", 5),
+        ("ELOOP", 62),
+        ("ENAMETOOLONG", 63),
+    ];
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn options() -> GitAcquireOptions {
+        GitAcquireOptions {
+            env: vec![
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ],
+            ..GitAcquireOptions::default()
+        }
+    }
+
+    /// A commit in `tree` that only its `HEAD` reflog names: committed, then the branch put back.
+    fn only_in_reflog(tree: &Path, name: &str) -> String {
+        std::fs::write(tree.join(name), name).unwrap();
+        git(tree, &["add", name]);
+        git(tree, &["commit", "-qm", name]);
+        let id = git(tree, &["rev-parse", "HEAD"]);
+        git(tree, &["reset", "-q", "--hard", "HEAD~1"]);
+        id
+    }
+
+    /// The main tree with a reflog-only commit `mine`; a linked tree `other` with a reflog-only
+    /// commit of its own; a tag on a third commit. Returns the main tree, the other tree and the
+    /// three ids.
+    fn project(dir: &Scratch) -> (PathBuf, PathBuf, [String; 3]) {
+        let top = dir.path().join("repo");
+        std::fs::create_dir(&top).unwrap();
+        git(&top, &["init", "-q"]);
+        std::fs::write(top.join("a"), "a").unwrap();
+        git(&top, &["add", "a"]);
+        git(&top, &["commit", "-qm", "base"]);
+        git(&top, &["commit", "-q", "--allow-empty", "-m", "tagged"]);
+        let tagged = git(&top, &["rev-parse", "HEAD"]);
+        git(&top, &["tag", "t"]);
+        git(&top, &["reset", "-q", "--hard", "HEAD~1"]);
+        let other = dir.path().join("other");
+        git(
+            &top,
+            &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+        );
+        let theirs = only_in_reflog(&other, "o");
+        let mine = only_in_reflog(&top, "m");
+        let top = std::fs::canonicalize(top).unwrap();
+        let other = std::fs::canonicalize(other).unwrap();
+        (top, other, [mine, theirs, tagged])
+    }
+
+    /// The real look, except that `failing` fails with `error()`.
+    fn failing_at(
+        failing: PathBuf,
+        error: impl Fn() -> std::io::Error,
+    ) -> impl Fn(&Path) -> std::io::Result<bool> {
+        move |path: &Path| {
+            if path == failing {
+                Err(error())
+            } else {
+                look_at(path)
+            }
+        }
+    }
+
+    /// The control: with the real look every source is read, the session's own reflog included,
+    /// and nothing is said.
+    #[test]
+    fn with_the_real_look_every_reflog_is_read() {
+        let dir = Scratch::new("own-tree-look-control");
+        let (top, _, [mine, theirs, tagged]) = project(&dir);
+        let (ids, unseen) = named_commits_looked(&top, Named::Own, &options(), &look_at).unwrap();
+        for id in [&mine, &theirs, &tagged] {
+            assert!(ids.contains(id), "{id} not found: {ids:?}");
+        }
+        assert_eq!(unseen, None);
+    }
+
+    /// Each failure of the look at the session's own `.git` (five system errors, one with no
+    /// number, and "not there"): the cause is given, in the system's words and bounded; the
+    /// commit only the own reflog names is not among the ids; every other source still is (the
+    /// other tree's reflog, the tag). The same failure at the own tree's directory: the same.
+    #[test]
+    fn a_look_at_the_own_tree_that_fails_is_given_as_a_cause_and_nothing_else_is_lost() {
+        let dir = Scratch::new("own-tree-look-fails");
+        let (top, _, [mine, theirs, tagged]) = project(&dir);
+        let mut errors: Vec<(String, Box<dyn Fn() -> std::io::Error>)> = ERRNOS
+            .iter()
+            .map(|(name, code)| {
+                let code = *code;
+                (
+                    (*name).to_owned(),
+                    Box::new(move || std::io::Error::from_raw_os_error(code))
+                        as Box<dyn Fn() -> std::io::Error>,
+                )
+            })
+            .collect();
+        errors.push((
+            "no errno".to_owned(),
+            Box::new(|| std::io::Error::other("a failure with no number")),
+        ));
+        errors.push((
+            "not there".to_owned(),
+            Box::new(|| std::io::Error::from(std::io::ErrorKind::NotFound)),
+        ));
+        for (name, error) in &errors {
+            for at in [top.join(".git"), top.clone()] {
+                let look = failing_at(at.clone(), error);
+                let (ids, unseen) =
+                    named_commits_looked(&top, Named::Own, &options(), &look).unwrap();
+                let cause = unseen.unwrap_or_else(|| panic!("{name} at {at:?}: no cause given"));
+                assert!(
+                    cause.len() < 300 && !cause.contains('\n'),
+                    "{name}: the cause is not bounded: {cause:?}"
+                );
+                let what = if at == top {
+                    "its directory"
+                } else {
+                    "its `.git`"
+                };
+                assert!(cause.starts_with(what), "{name}: {cause:?}");
+                if name == "not there" {
+                    assert!(cause.ends_with("is not there"), "{name}: {cause:?}");
+                } else {
+                    assert!(cause.contains(&error().to_string()), "{name}: {cause:?}");
+                }
+                assert!(!ids.contains(&mine), "{name}: the unseen reflog was read");
+                for id in [&theirs, &tagged] {
+                    assert!(ids.contains(id), "{name}: {id} of another source lost");
+                }
+            }
+        }
+    }
+
+    /// Another tree that is not there keeps its treatment ("gone": not usable, its reflog not
+    /// read) and is no cause of the session's own tree; one whose look fails for another cause
+    /// is not usable either, its cause kept with it.
+    #[test]
+    fn another_tree_not_there_is_gone_as_before_and_no_cause_of_the_own_tree() {
+        let dir = Scratch::new("own-tree-look-other");
+        let (top, other, [mine, theirs, tagged]) = project(&dir);
+        let gone = failing_at(other.join(".git"), || {
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        });
+        let (ids, unseen) = named_commits_looked(&top, Named::Own, &options(), &gone).unwrap();
+        assert_eq!(unseen, None);
+        assert!(ids.contains(&mine) && ids.contains(&tagged) && !ids.contains(&theirs));
+        let trees = worktrees_looked(&top, &options(), &gone).unwrap();
+        let listed = trees.iter().find(|tree| tree.path == other).unwrap();
+        assert!(!listed.usable);
+        assert_eq!(listed.unseen.as_deref(), Some("its `.git` is not there"));
+        let denied = failing_at(other.join(".git"), || std::io::Error::from_raw_os_error(13));
+        let trees = worktrees_looked(&top, &options(), &denied).unwrap();
+        let listed = trees.iter().find(|tree| tree.path == other).unwrap();
+        assert!(!listed.usable);
+        assert!(
+            listed
+                .unseen
+                .as_deref()
+                .is_some_and(|cause| cause.starts_with("its `.git` could not be looked at: ")),
+            "{listed:?}"
+        );
     }
 }

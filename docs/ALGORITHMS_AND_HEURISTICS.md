@@ -268,7 +268,7 @@ stateDiagram-v2
     OpenState --> FreshSession: No state file
     OpenState --> StatelessFallback: Damaged / Older(<10) / Newer(>13) / NoDir / LockBusy
 
-    Migrate --> ActiveSession: Keep in hook-state.v13
+    Migrate --> ActiveSession: Keep in hook-state.v14
     FreshSession --> ActiveSession: Pin project, base HEAD, tips, ledger baseline
 
     ActiveSession --> PostToolAdvice: PostToolUse (4s)
@@ -290,13 +290,14 @@ stateDiagram-v2
     SaveState --> [*]
 ```
 
-### 5.2 Strict `hook-state.v13` Schema, Migrations, & RFC 2104 Keyed History
+### 5.2 Strict `hook-state.v14` Schema, Migrations, & RFC 2104 Keyed History
 
-- **Schema window (`hook_run.rs`):** Current `STATE_SCHEMA = "deep-diff-forge.hook-state.v13"` (`STATE_OWN = 13`), minimum accepted `STATE_FLOOR = 10` (`v0.9.0`–`v0.10.0`). Strict non-destructive policy:
+- **Schema window (`hook_run.rs`):** Current `STATE_SCHEMA = "deep-diff-forge.hook-state.v14"` (`STATE_OWN = 14`), minimum accepted `STATE_FLOOR = 10` (`v0.9.0`–`v0.10.0`). Strict non-destructive policy:
   - `v10 → v11` (`from_v10`): identical structure (v11 adds structured one-shot hold lines in `blocked`).
   - `v11 → v12` (`from_v11`): clears `reported`, `noticed`, `blocked` and resets `key_id = ""` because unkeyed digests cannot be converted to HMAC-SHA-256 without original text (fails safe: may re-notify/re-block, never suppresses).
   - `v12 → v13` (`from_v12`): initializes `guards = []` for guard-file change tracking.
-  - Schemas `< 10` (`StateOlder`), `> 13` (`StateNewer`), or corrupt JSON (`StateDamaged`) are **never overwritten**; a `Stop` hook falls back to **stateless judging** (`Session::in_memory`, `Tips::Stateless`), judging the current working tree against `HEAD` without reading/writing state or judging commits.
+  - `v13 → v14` (`from_v13`): sets the project's `refs` record to `"before"` (no snapshot of the refs at the session's start; lane HOOKS-2, register KI-401).
+  - Schemas `< 10` (`StateOlder`), `> 14` (`StateNewer`), or corrupt JSON (`StateDamaged`) are **never overwritten**; a `Stop` hook falls back to **stateless judging** (`Session::in_memory`, `Tips::Stateless`), judging the current working tree against `HEAD` without reading/writing state or judging commits.
 - **HMAC-SHA-256 Keyed History (`hook.rs`, `core/src/seal.rs`):**
   - Every remembered digest (`finding`, failing line, noticed reason, guard-file change) is computed as `HMAC-SHA-256(key_32B, tag || 0x00 || bytes)` where `key_32B` is stored in a user-private key file in the hook state dir (`$XDG_STATE_HOME/deep-diff-forge/hooks` or `~/.local/state/deep-diff-forge/hooks`) and identified by `key_id = sha256("ddf-hook-key\0" || key)[..16]`.
   - A leaked state file without the key cannot confirm guessed source lines, rules, or paths.
