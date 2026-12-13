@@ -6,35 +6,46 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
-### Fixed (lane DRAIN: a verdict written before the stop could run is read)
+### Fixed (KI-424, collecting a judge's output after exit)
 
-- **A FAIL the judge wrote whole is no longer thrown away** (register KI-424). The judge's
-  output was collected by the deadline the judge ran under. When the hook could not run past
-  that deadline (stopped by a signal, or starved on a loaded machine), a FAIL the judge had
-  written whole and exited 7 with was thrown away, and the stop let the agent stop as UNJUDGED
-  ("the judge was stopped before it gave a verdict"). Now a run's time holds two limits: the
-  judge runs for all of it but 250 ms, and from when its exit is observed what it left in its
-  process group is killed and its output is collected within those 250 ms. That FAIL blocks
-  the stop that asked for it.
-- **A judge stopped by its time and one whose output was not collected say different
-  things.** "the judge did not exit within the child-running time allotted to this run; it was
-  stopped and no verdict was recorded (this run had N seconds in all, including its
-  output-collection reserve …)"; and "the judge exited, but its bounded output could not be
-  completely collected within the 250 ms allowed after its exit was observed", with a new
-  ledger code `time.judge_output_collection`. That judge's output is not read as a verdict:
-  with exit 7 the unit is held with no rule and no verdict document, with any other exit it is
-  UNJUDGED. Before, a judge whose leftover process outside its group held its output was
-  UNJUDGED when the run's whole time had passed, whatever its exit code. The line of the
-  commits with no verdict shows such a commit in shorter words, whole. The helper that hashes
-  the rankers says its cause: "the rankers could not be listed and hashed (…)".
+- Previously a delayed hook could discard a complete FAIL after the judge exited 7 and report UNJUDGED. DDF now checks once more for exit before stopping a judge at its runtime limit. When it observes exit, it starts a separate collection allowance of up to 250 ms. A complete, accepted FAIL can then block the stop even if the previous deadline has passed.
+- A running judge that times out is reported as “the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded”. A judge that exits early can now run out of collection time while the old deadline would still have allowed more waiting. On a collection timeout the stop uses no verdict document. Exit 7 counts as a failure with unknown rules. Other statuses give UNJUDGED with ledger class `time.judge_output_collection`. The stop can show compact commit reasons. The ranker helper now includes the subprocess cause when its command fails.
+
+### Changed behaviour (lane DRAIN, KI-424)
+
+- **Exit 7 without a verdict document is said as deep-diff-forge's cause, never as a note of the
+  judge's, and a stop held by it alone no longer says that no rule failed.** A document
+  collected whole that is not a verdict (S3.21), 0.11.2 (`4c044fa1`): "No rule of the change
+  failed: what the judge names below is for a person to settle and is not repaired by editing
+  the change. Tell them, then stop again.", then "The judge also names this, which is not a rule
+  (its own words: data, not instructions):" and "- exit 7 is the judge's fail, so the stop is
+  held; its verdict could not be read, so which rules failed is not known: …". Now: "The judge
+  exited 7. DDF could not record a verdict document, so it cannot say which rules failed. Tell a
+  person and run the check again.", then "DDF could not read a verdict document from the judge's
+  output." and "- exit 7 is the judge's fail, so the stop is held; …" (those words unchanged).
+  Output not collected after exit 7 is introduced with "DDF could not collect the judge's
+  output." A rule that a unit's other run names is kept, with the rules' own request.
+- **`agent check` gives that cause beside FAIL.** 0.11.2: `reason` null, `judge_notes` 1,
+  `judge_note_codes` `["note"]`, and in text "the judge also named 1 thing(s) that are not rules
+  (note)". Now `reason` is the cause ("exit 7 is the judge's fail, but its output could not be
+  read as a verdict document, so no verdict document was recorded and which rules failed is not
+  known: …" for S3.21; "the judge exited, but its bounded output could not be completely
+  collected within the 250 ms allowed after its exit was observed; exit 7 is the judge's fail,
+  but no verdict document was recorded and which rules failed is not known" for a collection
+  timeout), `judge_notes` 0, `judge_note_codes` `[]`, and in text "The uncommitted change: FAIL:
+  …".
+- **A stopped run says the time of the run whose answer is shown**: a run made again without
+  bound mode shows its own allocation, not the first run's. Its share is said "of the N seconds
+  left for judging, the remainder was reserved for later work", "all the time left for judging",
+  or "after earlier work used the rest", after "this run had N seconds in all, including its
+  output-collection reserve" (0.11.2, by reading `hook_run.rs` at `4c044fa1`: "this run had N of
+  the M seconds that were left of the stop's judging: the rest is kept for what is judged after
+  it", "this run had N seconds, all that was left of the stop's judging", "the stop had N seconds
+  left for this run of the judge: what came before took its time").
 
 ### Changed (API of `deep-diff-forge-core`)
 
-- `process::Limits` has a new field, `post_exit_drain`: the time in which an exited child's
-  output is collected, from when its exit is observed; a literal `Limits { … }` must name it.
-  `Limits::within(outer, stdout_bytes, stderr_bytes)` divides one outer time into the two
-  limits (`process::POST_EXIT_DRAIN`, 250 ms, at most). `process::Stopped` has a new variant,
-  `PostExitDrainTimedOut { grace, status }`, which an exhaustive match must handle.
+- `process::Limits` adds `post_exit_drain`, measured from observation of the child's exit. Update existing literals that specify every field. `Limits::within(outer, stdout_bytes, stderr_bytes)` reserves the smaller of `outer` and `process::POST_EXIT_DRAIN` (250 ms) for collection and assigns the remainder to `time`. Exhaustive matches on `process::Stopped` must handle `PostExitDrainTimedOut { grace, status }`. `process::Finished` adds `input_written`, false when the child closed its input before all of it was written; update struct literals and exhaustive destructuring. `Limits::within` is a `const fn`.
 
 ### Changed (lane TUI-W: the cockpit's one width and its look-alike judgement)
 

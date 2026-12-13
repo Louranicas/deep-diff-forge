@@ -1429,26 +1429,13 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   (see "Git subprocesses have a time limit" below). The judge, the helper
   that hashes the rankers, and the council's Git and tuicr calls are each the leader of their
   own group, and the whole group is killed when the call ends, however it ends (time limit,
-  output cap, normal exit); the call returns by its limits even when something holds its
-  output (0.9.0 let a judge's leftover child stretch a stop to 75 s:
+  output cap, normal exit); a process holding a pipe open cannot by itself make DDF wait indefinitely for output (0.9.0 let a judge's leftover child stretch a stop to 75 s:
   [DDF-2026-008](docs/advisories/DDF-2026-008.md)). A process that leaves the group (`setsid`,
   or a double fork into its own group) is not killed by DDF and runs on. Under Claude Code
   2.1.330 the client ends a timed-out hook's descendants, including those in their own group
   or session (measured 2026-11-22); a process that detaches from them is ended by no one.
-  A call has two limits (since 0.11.3, register KI-424): the time its leader may run, and,
-  from when its exit is observed, a short time to collect its output (250 ms; for the judge and
-  the helper the hook takes it out of the run's own time). The group is killed when the exit
-  is observed, so what the leader left in it lets go of the output; a process outside the group
-  that still holds it when the collection time ends makes the call end with that cause, and
-  what was read is not used. A judge that exits while a process it detached from its group
-  still holds its output is therefore not read: the unit is held with no rule when the judge
-  exited 7, and is UNJUDGED otherwise; forge-warden starts no such process. Neither limit
-  holds across time in which the hook itself cannot run (stopped by a signal, or not
-  scheduled): no program returns by a clock time while it is stopped. Once it runs again its
-  output collection is still bounded, and in ordinary scheduling both limits are inside the
-  stop's 45 seconds. Before 0.11.3 a judge's output was collected by the deadline it ran under,
-  so a stop that could not run past that deadline threw away a FAIL the judge had written
-  whole and let the agent stop as UNJUDGED.
+  Since 0.11.3 (KI-424), DDF bounds child runtime and post-exit collection separately. For a hook's judge and ranker helper the collection reserve comes out of the run's allocation and is at most 250 ms. When DDF observes the leader's exit it requests termination of the remaining process group and starts the collection clock. Another process can keep a pipe open. If collection times out, DDF discards the partial result. For a stop's judge, exit 7 then counts as a failure with unknown rules. Other statuses give UNJUDGED. The two allocations fit the stop's 45-second budget. Scheduling delays, suspension and cleanup can delay the return. Post-exit collection has a bounded active-progress allowance: time observed between ordinary polls is charged, while a longer gap in which the caller could not run consumes at most the poll tolerance. Suspension does not replenish the allowance; after resume, collection continues with what remains. Thus the runtime and collection allocations fit the stop's ordinary-execution budget, but no wall-clock return bound holds while the hook itself cannot run. Earlier versions could discard a complete FAIL while the hook was unable to run and allow the stop as UNJUDGED.
+  Two limits of this are stated, not repaired, in 0.11.3: an output-limit result does not retain the judge's exit status and can therefore be UNJUDGED even if the process had exited 7 (register KI-430); and DDF signals the numeric process-group ID after the leader has been reaped; PID reuse in that interval could direct SIGKILL to an unrelated group for which DDF's credentials have signal permission (register KI-431).
 - **Text from the judge is data.** When a verdict fails or holds for something that is not a
   rule (an expired waiver, a note), the message repeats the judge's own words for it: at
   most twelve, each cut at 400 characters, escaped like every other text the hook did not

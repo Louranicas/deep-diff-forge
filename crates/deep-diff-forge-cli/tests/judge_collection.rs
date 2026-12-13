@@ -3,7 +3,8 @@
 //! the hook could not run past that deadline (stopped, as by SIGSTOP, or starved on a loaded
 //! machine) a FAIL the judge had written whole was thrown away and the stop let the agent stop
 //! as UNJUDGED. Now what the judge left in its process group is killed when its exit is seen,
-//! and its output is collected within 250 ms from then. What was not collected whole is never
+//! and its output is collected within an allowance of 250 ms from then, charged only by the
+//! hook's own progress (Vesper, answer 4, item 1). What was not collected whole is never
 //! read as a verdict: exit 7 holds the stop with no rule, and any other exit is UNJUDGED.
 #![cfg(target_os = "linux")]
 #![expect(

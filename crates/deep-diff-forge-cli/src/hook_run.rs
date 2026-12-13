@@ -4591,7 +4591,8 @@ enum Halt {
     Time,
     /// It exited (with this exit code, none when a signal ended it), but its output was not
     /// completely collected within `grace` of its exit being observed (`run_bounded`'s
-    /// `PostExitDrainTimedOut`: a process outside its group holds a pipe, register KI-424).
+    /// `PostExitDrainTimedOut`, register KI-424: a process outside its group holds a pipe, or a
+    /// reader did not finish within its allowance).
     Collection { grace: Duration, code: Option<i32> },
     /// It wrote more than this many bytes on its standard output.
     Output(u64),
