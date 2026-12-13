@@ -4115,6 +4115,162 @@ mod tests {
         println!("patches {patches}; frames {frames}; every frame the frame of 079836dd");
     }
 
+    /// The review of [`a_revisit_differs_from_the_landed_frame_only_in_its_footer`]: a keycap pair
+    /// and a pair whose difference the cut hides (a width note and a look-alike note, both kept),
+    /// then forty pairs of different texts whose readings complete as "differ", with no note.
+    fn revisit_review() -> ReviewApp {
+        use std::fmt::Write as _;
+        let mut patch = String::from("--- a/r.txt\n+++ b/r.txt\n@@ -1,42 +1,42 @@\n");
+        patch.push_str("-k = 1\u{FE0F}\u{20E3}\n");
+        let _ = writeln!(patch, "-\u{e9}{}A", "a".repeat(150));
+        for i in 0..40 {
+            let _ = writeln!(patch, "-\u{e9}line {i} old");
+        }
+        patch.push_str("+k = 2\u{FE0F}\u{20E3}\n");
+        let _ = writeln!(patch, "+\u{e9}{}B", "a".repeat(150));
+        for i in 0..40 {
+            let _ = writeln!(patch, "+\u{e9}line {i} new");
+        }
+        ReviewApp::from_review(&parse(&patch).unwrap())
+    }
+
+    /// The pairs given only the released reading that a footer counts (none without one).
+    fn base_only(footer: Option<&Footer>) -> usize {
+        match footer {
+            None => 0,
+            Some(Footer::Rows(rows)) => {
+                let text = rows.concat();
+                let digits: String = text
+                    .rsplit(": ")
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect();
+                digits.parse().unwrap()
+            }
+            Some(Footer::Resize(_)) => panic!("the member's pane shows a footer"),
+        }
+    }
+
+    /// The rows a frame's footer leaves of a pane of `height` rows.
+    fn rows_left(height: usize, frame: &WindowFrame) -> usize {
+        height
+            - frame.3.as_ref().map_or(0, |footer| match footer {
+                Footer::Rows(rows) => rows.len(),
+                Footer::Resize(_) => height,
+            })
+    }
+
+    /// Lane TUI-W4, Vesper's member 9: over a walk of views with returns (after another palette,
+    /// width, wrap and layout, and after four other views), each frame of the tip under the
+    /// released limits against the frame of the landed store (one view, as at `c9feefa1`), a
+    /// frame budget that runs out part-way. A first visit, and a return to an evicted view, is the
+    /// landed frame byte for byte. On a return, the document is the same (its rows, total and
+    /// first row's place) and every row both frames show is the row a fresh frame with no budget
+    /// shows at that place in the document; where the footers differ, the tip's counts fewer pairs
+    /// than the landed one, and the rows differ only by those the footer gave back. The fixture's
+    /// cut pairs complete as "differ" (no note): a cut pair completing with a note is not in this
+    /// member.
+    #[test]
+    fn a_revisit_differs_from_the_landed_frame_only_in_its_footer() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Same,
+            FooterOnly,
+        }
+        use Then::{FooterOnly, Same};
+        let (dark, mid) = (ThemeKind::Dark.palette(), ThemeKind::Midnight.palette());
+        let (wrap, layout) = (Some(AppEvent::ToggleWrap), Some(AppEvent::ToggleLayout));
+        let steps = [
+            (None, dark, 80, Same),
+            (None, mid, 80, Same),
+            (None, dark, 80, FooterOnly),
+            (None, dark, 81, Same),
+            (None, mid, 81, Same),
+            (None, dark, 81, FooterOnly),
+            (None, dark, 80, FooterOnly),
+            (wrap, dark, 80, Same),
+            (None, mid, 80, Same),
+            (wrap, dark, 80, FooterOnly),
+            (layout, dark, 80, Same),
+            (None, mid, 80, Same),
+            (layout, dark, 80, FooterOnly),
+            (None, mid, 82, Same),
+            (None, dark, 83, Same),
+            (None, mid, 83, Same),
+            (None, dark, 84, Same),
+            (None, dark, 80, Same),
+        ];
+        let (height, deltas) = (12, [0, 9]);
+        let walk = |budgets: Option<(usize, usize)>, fresh: bool| {
+            judge::clear_stores();
+            set_test_budgets(budgets);
+            let mut app = revisit_review();
+            let mut frames = Vec::new();
+            for (event, palette, width, _) in steps {
+                if let Some(event) = event {
+                    app.handle(event);
+                }
+                for delta in deltas {
+                    if fresh {
+                        judge::clear_stores();
+                    }
+                    let w = diff_window(&app, &palette, width, delta, height);
+                    frames.push((w.lines, w.total, w.offset, w.footer));
+                }
+            }
+            set_test_budgets(None);
+            frames
+        };
+        let budget = Some((usize::MAX, 2500));
+        let reference = walk(None, true);
+        let then = {
+            let _one_view = judge::KeptLimitsFor::one_view();
+            walk(budget, false)
+        };
+        let now = walk(budget, false);
+        let mut fewer = 0;
+        for (k, (((now, then), reference), step)) in now
+            .iter()
+            .zip(&then)
+            .zip(&reference)
+            .zip(steps.iter().flat_map(|step| [step, step]))
+            .enumerate()
+        {
+            if step.3 == Same || base_only(now.3.as_ref()) == base_only(then.3.as_ref()) {
+                assert_eq!(now, then, "frame {k}: the frame is not the landed store's");
+                continue;
+            }
+            assert_eq!(
+                (now.1, now.2, then.1, then.2),
+                (reference.1, reference.2, reference.1, reference.2),
+                "frame {k}: the document or its first row's place moved"
+            );
+            for (name, frame) in [("tip", now), ("landed", then)] {
+                assert_eq!(
+                    frame.0[..],
+                    reference.0[..frame.0.len()],
+                    "frame {k}, {name}: a row is not the document's row at its place"
+                );
+            }
+            assert!(
+                base_only(now.3.as_ref()) < base_only(then.3.as_ref()),
+                "frame {k}: the revisit counts more pairs than the landed frame"
+            );
+            assert_eq!(
+                (now.0.len(), then.0.len()),
+                (rows_left(height, now), rows_left(height, then)),
+                "frame {k}: the rows are not those the footer leaves"
+            );
+            fewer += 1;
+        }
+        assert!(
+            fewer > 0,
+            "no return counted fewer pairs than the landed frame: the member compares nothing"
+        );
+    }
+
     /// Lane TUI-W3 row 1: the note rows of every note text, in every window, are the rows of
     /// commit `079836dd`, and so is the count of rows after them: inline and on each side and
     /// both, two number widths in one frame (a layout made for one indent is not taken for the
