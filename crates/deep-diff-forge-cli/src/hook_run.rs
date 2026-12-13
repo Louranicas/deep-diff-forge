@@ -20878,35 +20878,63 @@ mod tests {
         let scratch = deep_diff_forge_testkit::Scratch::new("hook-lock-again");
         let dir = scratch.join("hooks");
         let lock_file = state_file(&dir, "s").with_extension("lock");
+        let wait = Duration::from_secs(2);
         for (phase, what) in [
             (Phase::Directory, "the directory's open"),
             (Phase::LockFile, "the lock file's open"),
             (Phase::Reopen, "the open again after the name check"),
         ] {
-            let (once, taken_away) = (std::cell::Cell::new(true), std::cell::Cell::new(false));
-            let turn = lock::lock_in(
-                &Ok(dir.clone()),
-                "s",
-                Duration::from_secs(2),
-                |at| {
-                    if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true) {
-                        std::fs::remove_file(&lock_file).unwrap();
-                    }
-                    if at == phase && once.replace(false) {
-                        std::fs::remove_dir(&dir).unwrap();
-                        if phase != Phase::Directory {
-                            std::fs::create_dir(&dir).unwrap();
+            // An attempt whose wait was already spent when the moment was made tests no look
+            // again: what is not there then ends the wait as it should (lane TESTS-2 of 0.11.3,
+            // KI-406: red once beside other builds; the time is the test's own deadline, made
+            // before the wait's, so it is never less than what the wait had spent). Such an
+            // attempt is made again, three at most; three such attempts are red, with their times.
+            let mut spent_before = Vec::new();
+            loop {
+                let (once, taken_away) = (std::cell::Cell::new(true), std::cell::Cell::new(false));
+                let made_at = std::cell::Cell::new(None);
+                let clock = Deadline::after(Duration::from_secs(60));
+                let began = || Duration::from_secs(60).saturating_sub(clock.left());
+                let turn = lock::lock_in(
+                    &Ok(dir.clone()),
+                    "s",
+                    wait,
+                    |at| {
+                        if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true)
+                        {
+                            std::fs::remove_file(&lock_file).unwrap();
                         }
-                    }
-                },
-                lock::exclusive,
-            );
-            assert!(!once.get(), "{what}: the moment was never reached");
-            assert!(
-                matches!(turn, Turn::Mine(_)) && lock_file.is_file(),
-                "{what}: a lock file or directory that was not there for a moment was not looked for again: {}",
-                turn_words(&turn)
-            );
+                        if at == phase && once.replace(false) {
+                            made_at.set(Some(began()));
+                            std::fs::remove_dir(&dir).unwrap();
+                            if phase != Phase::Directory {
+                                std::fs::create_dir(&dir).unwrap();
+                            }
+                        }
+                    },
+                    lock::exclusive,
+                );
+                let took = began();
+                assert!(!once.get(), "{what}: the moment was never reached");
+                let made_at = made_at.get().unwrap();
+                if matches!(turn, Turn::Mine(_)) && lock_file.is_file() {
+                    // (the times, for a run with `--nocapture`)
+                    eprintln!(
+                        "{what}: taken; the moment was made {made_at:?} into the {wait:?} wait, which ended after {took:?}"
+                    );
+                    break;
+                }
+                assert!(
+                    made_at >= wait,
+                    "{what}: a lock file or directory that was not there for a moment was not looked for again (the moment was made {made_at:?} into the {wait:?} wait; the wait ended after {took:?}): {}",
+                    turn_words(&turn)
+                );
+                spent_before.push(made_at);
+                assert!(
+                    spent_before.len() < 3,
+                    "{what}: in each of three attempts the {wait:?} wait was spent before the moment was made ({spent_before:?}): the look again was not tested"
+                );
+            }
         }
     }
 
