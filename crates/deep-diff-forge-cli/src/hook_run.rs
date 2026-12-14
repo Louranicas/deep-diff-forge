@@ -4502,6 +4502,111 @@ fn without_git_redirection(command: &mut std::process::Command) {
     command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
 }
 
+/// A program the hooks start, by what it is: its refusal's subject and noun (Vesper's answer 0 on
+/// lane PDOOR's plan, section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Started {
+    /// The judge: its run ([`run_judge`]), its usage ([`takes_bound_mode`]) and its reading of a
+    /// policy to accept ([`judge_reads`]).
+    Judge,
+    /// The ranker a policy admits ([`advice_beyond`]).
+    Ranker,
+    /// The stop hook's own seal helper ([`sealed_rankers_by`]).
+    SealHelper,
+}
+
+/// The one door of every program the hooks start (lane PDOOR, KI-460): the command for `program`,
+/// started as `started` is (the judge and the ranker without the variables of
+/// [`judge_env_removed`]; every one without the descriptor door's marker), after this process's
+/// descriptor check; the check's refusal names no descriptor.
+///
+/// # Errors
+/// The check's refusal, in words that name `started`'s subject and noun.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the hooks' one door to the programs they start: the judge, its usage and its policy reading, the admitted ranker and the seal helper, each run under a deadline and output caps"
+)]
+pub(crate) fn prepared(program: &Path, started: Started) -> Result<std::process::Command, String> {
+    let mut command = std::process::Command::new(program);
+    if started == Started::SealHelper {
+        // This product itself: its Git variables are its own to read.
+        command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
+    } else {
+        without_git_redirection(&mut command);
+    }
+    descriptors_checked(started)?;
+    Ok(command)
+}
+
+/// The middle of the preparer's refusal when its reading finds a descriptor above 2 that is open
+/// across `exec`: PLACEHOLDER words, the reader's to give (Vesper's answer 0 on lane PDOOR's plan,
+/// section 5, gives the subject and the noun: `hooks: …; no judge was started`, `agent: …; no
+/// program was started`).
+pub(crate) const PREPARER_FOUND: &str =
+    "this process holds an inherited descriptor outside standard input, output and error";
+/// The middle when that reading does not complete: PLACEHOLDER words, the reader's to give.
+pub(crate) const PREPARER_UNCHECKED: &str = "inherited descriptors could not be checked";
+
+impl Started {
+    /// The refusal's subject and noun.
+    fn subject_and_noun(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Judge => ("hooks", "judge"),
+            Self::Ranker | Self::SealHelper => ("agent", "program"),
+        }
+    }
+    /// The refusal with `middle`: `{subject}: {middle}; no {noun} was started`.
+    pub(crate) fn refusal(self, middle: &str) -> String {
+        let (subject, noun) = self.subject_and_noun();
+        format!("{subject}: {middle}; no {noun} was started")
+    }
+}
+
+/// The preparer's last reading before its program starts (lane PDOOR, KI-460): one
+/// [`Mode::ConcurrentSpawn`](deep_diff_forge_core::descriptors::Mode::ConcurrentSpawn) reading of
+/// this process's descriptors (a server or a hook may have other threads); a found descriptor or an
+/// incomplete reading refuses with fixed words and no number. Off Linux it reads nothing.
+fn descriptors_checked(started: Started) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(middle) = preparer_testing::reached() {
+        return Err(started.refusal(middle));
+    }
+    #[cfg(target_os = "linux")]
+    match deep_diff_forge_core::descriptors::inheritable(
+        deep_diff_forge_core::descriptors::Mode::ConcurrentSpawn,
+    ) {
+        Ok(found) if found.is_empty() => {}
+        Ok(_) => return Err(started.refusal(PREPARER_FOUND)),
+        Err(_) => return Err(started.refusal(PREPARER_UNCHECKED)),
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = started;
+    Ok(())
+}
+
+/// A test's view of the preparer's reading: which starts read, and a refusal the next answers.
+#[cfg(test)]
+pub(crate) mod preparer_testing {
+    use std::cell::Cell;
+    thread_local! {
+        static READINGS: Cell<usize> = const { Cell::new(0) };
+        static ANSWER: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+    /// Count a reading; the answer set for it, taken.
+    pub(super) fn reached() -> Option<&'static str> {
+        READINGS.set(READINGS.get() + 1);
+        ANSWER.take()
+    }
+    /// The readings this thread made since the last call, taken.
+    pub(crate) fn readings() -> usize {
+        READINGS.take()
+    }
+    /// The next reading on this thread answers with `middle`.
+    pub(crate) fn answer(middle: &'static str) {
+        ANSWER.set(Some(middle));
+    }
+}
+
 /// What the judge said when it gave no verdict: the `name` and `message` of the last JSON line
 /// on its error stream (`forge-warden.error.v1`), or that line as text.
 fn judge_words(stderr: &[u8]) -> Option<String> {
@@ -4534,10 +4639,6 @@ type Run = (Option<i32>, Option<Value>, Option<String>, Option<String>);
 /// [`JUDGE_TIME`]. The judge runs in a process group of its own (`core::process::run_bounded`);
 /// its group is killed when it exits or is stopped, so nothing it leaves in the group can
 /// stretch the stop.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the judge door: the stop hook starts forge-warden, under a deadline and output caps"
-)]
 fn run_judge(
     judge: &Path,
     policy: &Path,
@@ -4546,8 +4647,10 @@ fn run_judge(
     bound: Option<&Bound>,
     time: Duration,
 ) -> Run {
-    let mut command = std::process::Command::new(judge);
-    without_git_redirection(&mut command);
+    let mut command = match prepared(judge, Started::Judge) {
+        Ok(command) => command,
+        Err(refused) => return (None, None, Some(refused), None),
+    };
     command
         .arg("check")
         .arg("--policy")
@@ -4642,13 +4745,11 @@ fn bound_of(
 /// Whether the judge `program` takes bound mode: its usage of `check` names `--repo`
 /// (forge-warden from its unreleased 0.3.0 line; the released 0.2.1 does not). Asked once a stop, in a
 /// bounded run; a judge that cannot be asked is judged as before.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the judge door: the stop hook asks forge-warden for its usage, under a deadline and output caps"
-)]
 fn takes_bound_mode(program: &Path, deadline: Deadline) -> bool {
-    let mut command = std::process::Command::new(program);
-    without_git_redirection(&mut command);
+    // a refused start is a judge that cannot be asked: judged as before, where the run refuses
+    let Ok(mut command) = prepared(program, Started::Judge) else {
+        return false;
+    };
     command.arg("check").arg("--help");
     let limits = Limits {
         time: deadline.left().min(Duration::from_secs(2)),
@@ -10566,19 +10667,13 @@ fn sealed_rankers(args: &[String], deadline: Deadline) -> Result<Candidates, Str
 }
 
 /// [`sealed_rankers`] with the program and the limit given, for a test to stand in for both.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the seal door: the stop hook starts its own helper, under a deadline and output caps"
-)]
 fn sealed_rankers_by(
     program: &Path,
     args: &[String],
     limit: Duration,
 ) -> Result<Candidates, String> {
-    let mut command = std::process::Command::new(program);
+    let mut command = prepared(program, Started::SealHelper)?;
     command.args(["agent", "hook", SEAL_WORD]);
-    // The descriptor door's restart marker is not the helper's (lane PDOOR, KI-460).
-    command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
     if let Some(dir) = crate::flag_value(args, "--ranker-dir") {
         command.arg("--ranker-dir").arg(dir);
     }
@@ -12831,14 +12926,9 @@ fn policy_diff(
 
 /// The judge's reading of the policy file at `path` (`<judge> lint FILE --json`): `Ok` when it
 /// reads it, `Err((code, words))` when it does not (exit 4) or cannot be run (exit 3).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the lint door: the owner's command has the judge read the policy to accept, under a deadline and output caps"
-)]
 fn judge_reads(program: &Path, path: &Path, deadline: Deadline) -> Result<(), AcceptRefused> {
     use deep_diff_forge_core::exit::{INVALID_INPUT, IO};
-    let mut command = std::process::Command::new(program);
-    without_git_redirection(&mut command);
+    let mut command = prepared(program, Started::Judge).map_err(|refused| (IO, refused))?;
     command.arg("lint").arg(path).arg("--json");
     let limits = Limits {
         time: JUDGE_TIME.min(deadline.left()),
@@ -13388,19 +13478,14 @@ impl From<String> for CheckFailed {
 /// is advice only, not judged by the ranker the policy admits (F3.f, N-06). The ranker is run as
 /// the judge is (`--stdin-patch --rank --json`), under the same bounds; one that runs out of
 /// time, fails or prints no rank document gives the reason, never an empty list.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the admitted-ranker door: agent check runs the ranker the policy admits, under the judge's bounds"
-)]
 fn advice_beyond(
     ranker: &Path,
     patch: &[u8],
     deadline: Deadline,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut command = std::process::Command::new(ranker);
     // (started as the judge is, without the Git variables of [`judge_env_removed`]: ruling 1 of
     // lane C2.4, Vesper's V-L1 and the Claude reviewer's C-L5)
-    without_git_redirection(&mut command);
+    let mut command = prepared(ranker, Started::Ranker)?;
     command.args(["--stdin-patch", "--rank", "--json"]);
     let limits = Limits {
         time: deadline.left().min(JUDGE_TIME),
@@ -21451,5 +21536,172 @@ mod tests {
             }
         }
         assert!(cases > 1000, "(control) only {cases} cases were run");
+    }
+}
+
+/// Lane PDOOR (KI-460; Vesper's answer 0 on its plan, sections 5 and 9, and section 10, note 2):
+/// each of the five programs the hooks start goes through [`prepared`]: one reading immediately
+/// before the start, refused with the start's own subject and noun and no number, and the program
+/// is not started. Each caller has its own member (and its own bypass plant, in a scratch clone).
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod preparer_tests {
+    use super::{
+        Deadline, PREPARER_FOUND, PREPARER_UNCHECKED, Started, advice_beyond, judge_reads,
+        preparer_testing, run_judge, sealed_rankers_by, takes_bound_mode,
+    };
+    use deep_diff_forge_testkit::Scratch;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// A program that notes each start in `called` and exits 0.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes the stand-in from a child (no ETXTBSY) and waits for it"
+    )]
+    fn stand_in(dir: &Scratch) -> (PathBuf, PathBuf) {
+        let program = dir.path().join("program");
+        let called = dir.path().join("called");
+        let made = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+                "sh",
+            ])
+            .arg(&program)
+            .arg(format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n",
+                called.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut child| child.wait());
+        assert!(made.is_ok_and(|status| status.success()));
+        (program, called)
+    }
+
+    /// For each of the two middles: the start refuses with `started`'s words through `refused`
+    /// (none where the site's refusal is no words), one reading, no program; then a clean start.
+    fn each_answer(name: &str, started: Started, mut start: impl FnMut(&Path) -> Option<String>) {
+        for middle in [PREPARER_FOUND, PREPARER_UNCHECKED] {
+            let dir = Scratch::new(&format!("pdoor-preparer-{name}"));
+            let (program, called) = stand_in(&dir);
+            preparer_testing::readings();
+            preparer_testing::answer(middle);
+            let said = start(&program);
+            if let Some(said) = said {
+                assert_eq!(said, started.refusal(middle), "{name}");
+            }
+            assert_eq!(preparer_testing::readings(), 1, "{name}: one reading");
+            assert!(
+                !called.exists(),
+                "{name}: the program started after the refusal"
+            );
+            assert!(!middle.bytes().any(|b| b.is_ascii_digit()), "{middle}");
+        }
+        let dir = Scratch::new(&format!("pdoor-preparer-{name}-clean"));
+        let (program, called) = stand_in(&dir);
+        preparer_testing::readings();
+        let _ = start(&program);
+        assert_eq!(
+            preparer_testing::readings(),
+            1,
+            "{name}: the clean start's reading"
+        );
+        assert!(called.exists(), "{name}: the clean start started nothing");
+    }
+
+    fn deadline() -> Deadline {
+        Deadline::after(Duration::from_secs(20))
+    }
+
+    #[test]
+    fn the_judge_s_run_reads_first() {
+        deep_diff_forge_testkit::clean_rerun!(the_judge_s_run_reads_first);
+        let nothing = Path::new("/dev/null");
+        each_answer("run", Started::Judge, |judge| {
+            run_judge(
+                judge,
+                nothing,
+                nothing,
+                nothing,
+                None,
+                Duration::from_secs(20),
+            )
+            .2
+        });
+    }
+
+    #[test]
+    fn the_judge_s_usage_reads_first() {
+        deep_diff_forge_testkit::clean_rerun!(the_judge_s_usage_reads_first);
+        each_answer("usage", Started::Judge, |judge| {
+            assert!(!takes_bound_mode(judge, deadline()));
+            None
+        });
+    }
+
+    #[test]
+    fn the_judge_s_policy_reading_reads_first() {
+        deep_diff_forge_testkit::clean_rerun!(the_judge_s_policy_reading_reads_first);
+        each_answer("lint", Started::Judge, |judge| {
+            judge_reads(judge, Path::new("/dev/null"), deadline())
+                .err()
+                .map(|(_, words)| words)
+        });
+    }
+
+    #[test]
+    fn the_admitted_ranker_reads_first() {
+        deep_diff_forge_testkit::clean_rerun!(the_admitted_ranker_reads_first);
+        each_answer("ranker", Started::Ranker, |ranker| {
+            match advice_beyond(ranker, b"", deadline()) {
+                Err(words) if words.starts_with("agent: ") => Some(words),
+                _ => None,
+            }
+        });
+    }
+
+    #[test]
+    fn the_seal_helper_reads_first() {
+        deep_diff_forge_testkit::clean_rerun!(the_seal_helper_reads_first);
+        each_answer(
+            "seal",
+            Started::SealHelper,
+            |helper| match sealed_rankers_by(helper, &[], Duration::from_secs(20)) {
+                Err(words) if words.starts_with("agent: ") => Some(words),
+                _ => None,
+            },
+        );
+    }
+
+    /// The real reading, not the seam: an inheritable pipe refuses the judge's run.
+    #[test]
+    fn a_real_inheritable_pipe_refuses_the_judge() {
+        deep_diff_forge_testkit::clean_rerun!(a_real_inheritable_pipe_refuses_the_judge);
+        let dir = Scratch::new("pdoor-preparer-real");
+        let (judge, called) = stand_in(&dir);
+        let nothing = Path::new("/dev/null");
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let run = run_judge(
+            &judge,
+            nothing,
+            nothing,
+            nothing,
+            None,
+            Duration::from_secs(20),
+        );
+        assert_eq!(run.2, Some(Started::Judge.refusal(PREPARER_FOUND)));
+        assert!(!called.exists());
+        drop((read, write));
+        let _ = run_judge(
+            &judge,
+            nothing,
+            nothing,
+            nothing,
+            None,
+            Duration::from_secs(20),
+        );
+        assert!(called.exists());
     }
 }
