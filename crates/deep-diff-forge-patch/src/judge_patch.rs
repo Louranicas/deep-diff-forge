@@ -968,14 +968,7 @@ fn working_tree(
             options,
         )
     };
-    let mut keep = staging
-        .listing_within(
-            "git ls-files",
-            &[OsStr::new("ls-files"), OsStr::new("-z")],
-            keep,
-            INDEX_RECORD_MOST,
-        )?
-        .map_err(stopped)?;
+    let mut keep = left_out_listing(&staging, keep)?.map_err(stopped)?;
     keep.pass_below(None).map_err(stopped)?;
     let found = keep.found;
     let forced = keep.out.done().map_err(stopped)?;
@@ -1002,12 +995,64 @@ fn working_tree(
     Ok((tree, nested))
 }
 
+/// The scratch index's `git ls-files -z`, merged as it streams with what the repository's index
+/// holds (`keep`): [`working_tree`]'s listing (lane LIST of 0.11.3), by itself, so that its own
+/// call is the one its member starts (lane CARRY of 0.11.3, D1 member 5).
+fn left_out_listing(
+    staging: &Runner,
+    keep: LeftOut,
+) -> Result<Result<LeftOut, ListingStop>, GitAcquireError> {
+    staging.listing_within(
+        "git ls-files",
+        &[OsStr::new("ls-files"), OsStr::new("-z")],
+        keep,
+        INDEX_RECORD_MOST,
+    )
+}
+
 /// The most paths [`unreadable_paths`] looks at.
 const UNREADABLE_LOOKED: usize = 1_000_000;
 
 /// Whether the account can open the regular file at a path, as [`judge_patch_probed`]'s caller
 /// asks it (without following a final link and without waiting).
 pub type Opens<'a> = &'a dyn Fn(&std::path::Path) -> bool;
+
+/// The untracked files `staging` lists (not the nested repositories, `/`), streamed to a spill of
+/// `scratch`: [`unreadable_paths`]'s listing, by itself, so that its own call is the one its
+/// member starts (lane CARRY of 0.11.3, D1 member 5). A listing Git fails, that stops, or whose
+/// spill cannot be made or written whole is none (lane LIST, ruling 0 of the lane, row 5); a
+/// refusing error ([`GitAcquireError::refuses_the_read`]) is returned (lane CARRY, Vesper's
+/// answer 0, section 3: "No `.ok()` or `Option` conversion may erase `GitNotAdmitted`,
+/// `ConfigurationHook`, `ConfigurationUnreadable` or `ConfigurationUnchecked`").
+fn untracked_listing(staging: &Runner, scratch: &Path) -> Result<Option<Spilled>, GitAcquireError> {
+    struct Untracked(Spill);
+    impl KeepRaw for Untracked {
+        fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+            if record.is_empty() || record.ends_with(b"/") {
+                return Ok(());
+            }
+            self.0.push(record)
+        }
+    }
+    let Ok(spill) = Spill::new(scratch, "untracked-listing") else {
+        return Ok(None);
+    };
+    match staging.listing_within(
+        "git ls-files",
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("--others"),
+            OsStr::new("--exclude-standard"),
+            OsStr::new("-z"),
+        ],
+        Untracked(spill),
+        INDEX_RECORD_MOST,
+    ) {
+        Err(error) if error.refuses_the_read() => Err(error),
+        Err(_) | Ok(Err(_)) => Ok(None),
+        Ok(Ok(Untracked(spill))) => Ok(spill.done().ok()),
+    }
+}
 
 /// The files `git add --all` would stage that this account cannot open, and whether all were
 /// looked at: of the paths the repository's index lists and the untracked ones `staging`
@@ -1028,33 +1073,7 @@ fn unreadable_paths(
     // (a refused Git, or a configuration listing that refuses, is the caller's refusal, never an
     // empty listing: lane CFGHOOK of 0.11.2, Vesper's answer 9, conditions 1 and 3; carried by
     // lane CARRY of 0.11.3 onto the streamed listing, Vesper's answer 0 of that lane, section 3)
-    struct Untracked(Spill);
-    impl KeepRaw for Untracked {
-        fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
-            if record.is_empty() || record.ends_with(b"/") {
-                return Ok(());
-            }
-            self.0.push(record)
-        }
-    }
-    let untracked = match Spill::new(scratch, "untracked-listing") {
-        Err(_) => None,
-        Ok(spill) => match staging.listing_within(
-            "git ls-files",
-            &[
-                OsStr::new("ls-files"),
-                OsStr::new("--others"),
-                OsStr::new("--exclude-standard"),
-                OsStr::new("-z"),
-            ],
-            Untracked(spill),
-            INDEX_RECORD_MOST,
-        ) {
-            Err(error) if error.refuses_the_read() => return Err(error),
-            Err(_) | Ok(Err(_)) => None,
-            Ok(Ok(Untracked(spill))) => spill.done().ok(),
-        },
-    };
+    let untracked = untracked_listing(staging, scratch)?;
     let mut spills = Vec::new();
     for spilled in from.indexed.iter().chain(untracked.as_ref()) {
         match spilled.records() {
@@ -1439,6 +1458,29 @@ struct Entries {
     unformed: bool,
 }
 
+/// `git ls-files --stage -z` of the repository `inside` runs in, streamed to a spill of
+/// `scratch`: [`staged_patch`]'s listing (lane LIST of 0.11.3), by itself, so that its own call is
+/// the one its member starts (lane CARRY of 0.11.3, D1 member 5).
+fn staged_entries(
+    inside: &Runner,
+    scratch: &Path,
+) -> Result<Result<Entries, ListingStop>, JudgePatchError> {
+    Ok(inside.listing_within(
+        "git ls-files",
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
+            OsStr::new("-z"),
+        ],
+        Entries {
+            spill: Spill::new(scratch, "index-listing")?,
+            unmerged: false,
+            unformed: false,
+        },
+        INDEX_RECORD_MOST,
+    )?)
+}
+
 impl KeepRaw for Entries {
     fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
         if index_record(record).is_none() {
@@ -1504,22 +1546,7 @@ pub fn staged_patch(
             options,
         )
     };
-    let entries = inside
-        .listing_within(
-            "git ls-files",
-            &[
-                OsStr::new("ls-files"),
-                OsStr::new("--stage"),
-                OsStr::new("-z"),
-            ],
-            Entries {
-                spill: Spill::new(scratch, "index-listing")?,
-                unmerged: false,
-                unformed: false,
-            },
-            INDEX_RECORD_MOST,
-        )?
-        .map_err(stopped)?;
+    let entries = staged_entries(&inside, scratch)?.map_err(stopped)?;
     if entries.unmerged {
         return Err(JudgePatchError::Unmerged);
     }
@@ -3974,5 +4001,194 @@ mod own_tree_look_tests {
                 .is_some_and(|cause| cause.starts_with("its `.git` could not be looked at: ")),
             "{listed:?}"
         );
+    }
+}
+
+/// Lane CARRY of 0.11.3, D1 members 5 and 6 (Vesper's answer 0, section 4): each of the five
+/// streamed `git ls-files` callers, started by itself under a Git whose version is not admitted
+/// and that no earlier command of the request asked ("do not let one shared earlier admission make
+/// the five tests vacuous"), falls on [`GitAcquireError::GitNotAdmitted`] by its own call: each
+/// caller is a function whose first Git start is its listing ([`indexed_paths`],
+/// [`leave_nested_out`], [`untracked_listing`], [`left_out_listing`], [`staged_entries`]), each
+/// stand-in is a new program (no decision kept for it), and each stand-in records that it was
+/// asked its version and nothing else. The controls: the same five callers answer from a real
+/// repository with the real Git. LIST's members in `listing_stream_tests` hold the streams'
+/// bounds and their agreement with the whole reads.
+#[cfg(test)]
+#[cfg(unix)]
+mod listing_admission_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+    use std::path::PathBuf;
+
+    const ISOLATE: [(&str, &str); 2] = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ];
+
+    /// The five callers, by name, in the order [`caller`] takes them.
+    const FIVE: [&str; 5] = [
+        "indexed_paths",
+        "leave_nested_out",
+        "untracked_listing (unreadable_paths)",
+        "left_out_listing (working_tree)",
+        "staged_entries (staged_patch)",
+    ];
+
+    /// A stand-in Git, a new program, that records each call's arguments in `calls`, says Git
+    /// 2.54.1 (not admitted) to `git version` and nothing to any other call.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process"
+    )]
+    fn unadmitted(name: &str) -> (Scratch, GitAcquireOptions) {
+        let dir = Scratch::new(&format!("carry-unadmitted-{name}"));
+        let body = format!(
+            "o='{}'\nprintf '%s\\n' \"$*\" >> \"$o/calls\"\nfor a in \"$@\"; do case $a in version) echo 'git version 2.54.1'; exit 0;; esac; done\nexit 0\n",
+            dir.path().display()
+        );
+        let program = dir.join("git");
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(made.success(), "the stand-in Git was not written");
+        let options = GitAcquireOptions {
+            git_program: program.into_os_string(),
+            ..GitAcquireOptions::default()
+        };
+        (dir, options)
+    }
+
+    /// A repository with a commit, a tracked change and an untracked file, made with the real Git.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn repository(dir: &Path) -> PathBuf {
+        let top = dir.join("repo");
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("a.rs"), "fn a() {}\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "a.rs"],
+            &["commit", "-q", "-m", "first"],
+        ] {
+            let out = std::process::Command::new("git")
+                .current_dir(&top)
+                .envs(ISOLATE)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        }
+        std::fs::write(top.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        std::fs::write(top.join("u.rs"), "fn u() {}\n").unwrap();
+        top
+    }
+
+    /// Caller `n` of [`FIVE`] in `top`, its spills in `scratch`: `Ok` where it answered.
+    #[expect(
+        clippy::panic_in_result_fn,
+        clippy::unwrap_in_result,
+        reason = "a test helper: a failure that is not Git's, or a spill that cannot be made, fails the member"
+    )]
+    fn caller(
+        n: usize,
+        options: &GitAcquireOptions,
+        top: &Path,
+        scratch: &Path,
+    ) -> Result<(), GitAcquireError> {
+        let runner = Runner {
+            options,
+            cwd: top.to_path_buf(),
+            deadline: deadline_after(options.time_limit),
+            config_env: Vec::new(),
+        };
+        let failed = |error: JudgePatchError| match error {
+            JudgePatchError::Failed(error) => error,
+            other => panic!("{}: not a Git failure: {other:?}", FIVE[n]),
+        };
+        let indexed = || {
+            Spill::new(scratch, &format!("indexed-{n}"))
+                .unwrap()
+                .done()
+                .unwrap()
+        };
+        match n {
+            0 => indexed_paths(&runner, None).map(drop).map_err(failed),
+            1 => leave_nested_out(&runner, &scratch.join("unused"), &indexed()).map(drop),
+            2 => untracked_listing(&runner, scratch).map(drop),
+            3 => {
+                let keep = LeftOut::new(
+                    top.to_path_buf(),
+                    &indexed(),
+                    Spill::new(scratch, "left-out").unwrap(),
+                )
+                .unwrap();
+                left_out_listing(&runner, keep).map(drop)
+            }
+            _ => staged_entries(&runner, scratch).map(drop).map_err(failed),
+        }
+    }
+
+    /// Member 5.
+    #[test]
+    fn each_streamed_ls_files_caller_falls_on_an_unadmitted_git_by_its_own_call() {
+        for (n, name) in FIVE.iter().enumerate() {
+            let (dir, options) = unadmitted(&format!("own-{n}"));
+            let top = repository(dir.path());
+            let answer = caller(n, &options, &top, dir.path());
+            assert!(
+                matches!(answer, Err(GitAcquireError::GitNotAdmitted(_))),
+                "{name}: {answer:?}"
+            );
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+            assert_eq!(
+                calls.lines().count(),
+                1,
+                "{name}: the stand-in was not asked its version alone: {calls}"
+            );
+            assert!(
+                calls.contains(" version") && !calls.contains("ls-files"),
+                "{name}: {calls}"
+            );
+        }
+    }
+
+    /// Member 6, the green controls: each caller answers under the real (admitted) Git.
+    #[test]
+    fn each_streamed_ls_files_caller_answers_under_an_admitted_git() {
+        let dir = Scratch::new("carry-admitted-five");
+        let top = repository(dir.path());
+        let options = GitAcquireOptions {
+            env: ISOLATE
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect(),
+            ..GitAcquireOptions::default()
+        };
+        for (n, name) in FIVE.iter().enumerate() {
+            let spills = dir.join(format!("spills-{n}"));
+            std::fs::create_dir(&spills).unwrap();
+            let answer = caller(n, &options, &top, &spills);
+            assert!(answer.is_ok(), "{name}: {answer:?}");
+        }
     }
 }

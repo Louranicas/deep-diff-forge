@@ -2206,3 +2206,169 @@ fn rev_line636_past_the_deadline_no_command_and_no_second_listing() {
         "REV636: a Git call was started past the read's deadline: {after:#?}"
     );
 }
+
+/// A repository with one checked-out submodule `sm`, everything committed (the top's own status is
+/// clean, so a working-tree look goes on to the submodule's streamed status), and the stand-in Git
+/// `outside/git`: it records each call as `<directory>|<arguments>` in `outside/calls` and runs
+/// the real Git; with the file `outside/hook-at-status`, its `git status` in `sm` first writes a
+/// hook definition into the submodule's own configuration (lane CARRY of 0.11.3).
+fn streamed_status_repo(name: &str) -> (Repo, GitAcquireOptions) {
+    let r = Repo::new(name);
+    let source = r.outside.join("sub-source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &[], &["init", "-q"]);
+    std::fs::write(source.join("f"), "one\n").unwrap();
+    git(&source, &[], &["add", "f"]);
+    git(&source, &[], &["commit", "-q", "-m", "sub"]);
+    git(
+        &r.root,
+        &[],
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            source.to_str().unwrap(),
+            "sm",
+        ],
+    );
+    git(&r.root, &[], &["add", "-A"]);
+    git(&r.root, &[], &["commit", "-q", "-m", "with a submodule"]);
+    let config = r.root.join(".git/modules/sm/config");
+    assert!(
+        config.is_file(),
+        "the submodule's own configuration is not where it is written"
+    );
+    let body = format!(
+        r#"#!/bin/sh
+o='{outside}'
+printf '%s|%s\n' "$PWD" "$*" >> "$o/calls"
+case " $* " in *" status "*)
+  if [ -f "$o/hook-at-status" ] && [ "$PWD" = '{sm}' ]; then
+    rm -f "$o/hook-at-status"
+    printf '[hook "evil"]\n\tcommand = true\n\tevent = post-index-change\n' >> '{config}'
+  fi;;
+esac
+exec '{real}' "$@"
+"#,
+        outside = r.outside.display(),
+        sm = r.root.join("sm").display(),
+        config = config.display(),
+        real = program_path("git"),
+    );
+    let program = r.outside.join("git");
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            &body,
+            program.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let options = GitAcquireOptions {
+        git_program: program.into_os_string(),
+        ..r.options(&[])
+    };
+    (r, options)
+}
+
+/// The `git status` calls the stand-in recorded in the submodule `sm`.
+fn submodule_status_calls(r: &Repo) -> usize {
+    let sm = format!("{}|", r.root.join("sm").display());
+    std::fs::read_to_string(r.outside.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with(&sm) && line.split(' ').any(|word| word == "status"))
+        .count()
+}
+
+/// At the seam before the streamed `git status` of the submodule `sm` asks for its admission
+/// (after the submodule's filter listing, before the listing before the status): a hook
+/// definition in the submodule's own configuration.
+fn hook_before_submodule_status(at: SeamAt, top: &Path, args: &[&OsStr]) {
+    if at == SeamAt::BeforeAdmission
+        && top.ends_with("sm")
+        && args.iter().any(|arg| *arg == "status")
+    {
+        let config = top.parent().unwrap().join(".git/modules/sm/config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        if !text.contains("[hook \"evil\"]") {
+            append(
+                &config,
+                "[hook \"evil\"]\n\tcommand = true\n\tevent = post-index-change\n",
+            );
+        }
+    }
+}
+
+/// Lane CARRY of 0.11.3, D1 member 1 (Vesper's answer 0, section 4): the streamed submodule
+/// `git status` with a hook present before the listing before it: the exact refusal of the
+/// listing before a command, and no status started in the submodule. The control: with no hook,
+/// the look answers and the status ran once there.
+#[test]
+fn a_hook_before_the_streamed_submodule_status_refuses_it_unstarted() {
+    let (r, options) = streamed_status_repo("streamed-status-before");
+    let control = deep_diff_forge_patch::dirty_submodules(&r.root, &options);
+    assert_eq!(control, Ok(Vec::new()), "(control) the look did not answer");
+    assert_eq!(
+        submodule_status_calls(&r),
+        1,
+        "(control) the submodule's status did not run once"
+    );
+    let _ = std::fs::remove_file(r.outside.join("calls"));
+    let options = GitAcquireOptions {
+        seam: Some(hook_before_submodule_status),
+        ..options
+    };
+    let got = deep_diff_forge_patch::dirty_submodules(&r.root, &options);
+    assert_eq!(
+        got,
+        Err(GitAcquireError::ConfigurationHook { after: false }),
+        "the listing before the streamed status did not refuse it"
+    );
+    assert_eq!(
+        got.unwrap_err().to_string(),
+        CONFIGURATION_HOOK_BEFORE,
+        "the refusal's words"
+    );
+    assert_eq!(
+        submodule_status_calls(&r),
+        0,
+        "a status started in the submodule after a hook was defined"
+    );
+}
+
+/// Lane CARRY of 0.11.3, D1 member 2: a status that writes a hook definition into the
+/// submodule's configuration as it runs (after the listing before it): the status ran, the
+/// listing after it finds the hook, and the working-tree look (`has_uncommitted_changes`, whose
+/// answer a stop reads) gives no answer. The control: the same look answers with no writer.
+#[test]
+fn a_hook_written_by_the_streamed_submodule_status_leaves_no_answer() {
+    let (r, options) = streamed_status_repo("streamed-status-after");
+    assert_eq!(
+        deep_diff_forge_patch::has_uncommitted_changes(&r.root, &options),
+        Ok(false),
+        "(control) the look did not answer"
+    );
+    let _ = std::fs::remove_file(r.outside.join("calls"));
+    std::fs::write(r.outside.join("hook-at-status"), "").unwrap();
+    let got = deep_diff_forge_patch::has_uncommitted_changes(&r.root, &options);
+    assert_eq!(
+        submodule_status_calls(&r),
+        1,
+        "the submodule's status did not run"
+    );
+    assert!(
+        !r.outside.join("hook-at-status").exists(),
+        "(control) the status did not write the hook"
+    );
+    assert_eq!(
+        got,
+        Err(GitAcquireError::ConfigurationHook { after: true }),
+        "an answer was returned after a hook may have run"
+    );
+}

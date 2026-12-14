@@ -736,10 +736,17 @@ impl Runner<'_> {
         if let Some(seam) = self.options.seam {
             seam(SeamAt::AfterCommand, &self.cwd, args);
         }
-        // The listing after the command, always (KI-451): after a command stopped at the
-        // deadline, in an allowance of its own; a listing that does not complete refuses the
-        // read, whatever the command did.
-        let listed = if matches!(done, Err(GitAcquireError::TimedOut { .. })) {
+        self.listed_after(matches!(done, Err(GitAcquireError::TimedOut { .. })))?;
+        done
+    }
+
+    /// The listing after an event-capable command that started, always (KI-451; lane CARRY of
+    /// 0.11.3 for the streamed one): after a command stopped at the deadline (`timed_out`), in
+    /// [`POST_TIMEOUT_LISTING_ALLOWANCE`] of its own; otherwise under the read's deadline. A hook
+    /// or a listing not in Git's form is that refusal; a listing that does not complete refuses
+    /// the read as [`GitAcquireError::ConfigurationUnchecked`], whatever the command did.
+    fn listed_after(&self, timed_out: bool) -> Result<(), GitAcquireError> {
+        let listed = if timed_out {
             Runner {
                 options: self.options,
                 cwd: self.cwd.clone(),
@@ -750,8 +757,7 @@ impl Runner<'_> {
         } else {
             self.refuse_hooks(true)
         };
-        listed.map_err(unchecked)?;
-        done
+        listed.map_err(unchecked)
     }
 
     /// What every Git start of a runner does first, in [`Self::output_reading`],
@@ -1038,12 +1044,19 @@ impl Runner<'_> {
     /// the halt flag, the kill and the answers are [`Self::index_listing`]'s; Git's exit code must
     /// be 0.
     ///
+    /// A command that can run a hook ([`able_to_run_a_hook`]: the streamed `git status` of a
+    /// submodule) is read in [`Self::output_reading`]'s order (lane CARRY of 0.11.3, D1; Vesper's
+    /// answer 0, sections 1 and 2): "admission; pre-listing; deadline check; spawn/stream; reap;
+    /// post-listing; only then an answer". The listing after it runs after every end of the
+    /// started command, a stop of this reader's own among them (a record over its bound, `keep`
+    /// refusing a record, a record not in the listing's form, the reader's failure): under the
+    /// read's deadline, or under [`POST_TIMEOUT_LISTING_ALLOWANCE`] alone after the command ran
+    /// out of time; its refusal, or its failure as [`GitAcquireError::ConfigurationUnchecked`],
+    /// takes the place of the command's own answer or stop, which is returned only after it
+    /// passed.
+    ///
     /// # Errors
-    /// As [`Self::index_listing`].
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
-    )]
+    /// As [`Self::index_listing`]; and the listings' refusals.
     pub(crate) fn listing_within<K>(
         &self,
         command: &'static str,
@@ -1054,8 +1067,60 @@ impl Runner<'_> {
     where
         K: KeepRaw + Send + 'static,
     {
+        let able = able_to_run_a_hook(args);
+        if able && let Some(seam) = self.options.seam {
+            seam(SeamAt::BeforeAdmission, &self.cwd, args);
+        }
         // (the refused environment, then the admission, before any start: lane CARRY, D2)
         self.preflight(command, true)?;
+        if !able {
+            return self.listing_spawned(command, args, keep, record_most);
+        }
+        // (a listing that runs out of the time is the command's own time running out)
+        let named = |error: GitAcquireError| match error {
+            GitAcquireError::TimedOut { limit_ms, .. } => {
+                GitAcquireError::TimedOut { command, limit_ms }
+            }
+            other => other,
+        };
+        self.refuse_hooks(false).map_err(named)?;
+        if let Some(seam) = self.options.seam {
+            seam(SeamAt::BeforeCommand, &self.cwd, args);
+        }
+        if time_left(self.deadline).is_zero() {
+            return Err(GitAcquireError::TimedOut {
+                command,
+                limit_ms: self.options.time_limit.as_millis(),
+            });
+        }
+        let done = self.listing_spawned(command, args, keep, record_most);
+        if let Some(seam) = self.options.seam {
+            seam(SeamAt::AfterCommand, &self.cwd, args);
+        }
+        self.listed_after(matches!(done, Err(GitAcquireError::TimedOut { .. })))?;
+        done
+    }
+
+    /// [`Self::listing_within`] without the preflight and the listings: Git started, its output
+    /// read as records, and Git stopped and reaped before any return after its start.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one streamed read in order: the start, the two readers, the wait with its deadline and stops, the answer"
+    )]
+    fn listing_spawned<K>(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        keep: K,
+        record_most: usize,
+    ) -> Result<Result<K, ListingStop>, GitAcquireError>
+    where
+        K: KeepRaw + Send + 'static,
+    {
         let mut cmd = self.command(args)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1116,7 +1181,18 @@ impl Runner<'_> {
                     _ => Ok(Err(ListingStop::Form)),
                 };
             }
-            if let Some(status) = child.try_wait().map_err(spawn_err)?
+            // (a failed look at the child stops and reaps it before the error: the listing after a
+            // started command follows only a reaped one, lane CARRY, D1)
+            let waited = match child.try_wait() {
+                Ok(waited) => waited,
+                Err(e) => {
+                    halt.store(true, std::sync::atomic::Ordering::SeqCst);
+                    reaped(&mut child);
+                    drop((stdout_reader, stderr_reader));
+                    return Err(spawn_err(e));
+                }
+            };
+            if let Some(status) = waited
                 && stdout_reader.is_finished()
                 && stderr_reader.is_finished()
             {
@@ -7480,5 +7556,282 @@ exit 0
                 .any(|line| line.contains(" ls-files ") && line.ends_with(" named=yes home=")),
             "(control) the command did not start under the named environment: {log}"
         );
+    }
+}
+
+/// Lane CARRY of 0.11.3, D1 (Vesper's answer 0, sections 1, 2 and 4, members 3 and 4): the
+/// streamed `git status` of a submodule ([`Runner::listing_within`] with the arguments of
+/// `judge_patch`'s submodule look) has the configuration listing after it after every end of the
+/// started command, and the listing's refusal or failure takes the place of the command's own
+/// answer. A scripted stand-in Git (no real Git) records every call; its `git status` acts by the
+/// file `mode` and arms, by a file `arm-<flag>`, what the listings after it answer.
+#[cfg(test)]
+mod streamed_listing_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+
+    /// The arguments of the submodule look's streamed `git status` (`judge_patch`).
+    const STATUS: [&str; 6] = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--ignore-submodules=dirty",
+        "--untracked-files=normal",
+    ];
+
+    /// Keeps whether anything was listed.
+    struct Any(bool);
+
+    impl KeepRaw for Any {
+        fn raw(&mut self, _record: &[u8]) -> Result<(), ListingStop> {
+            self.0 = true;
+            Ok(())
+        }
+    }
+
+    /// Refuses the first record.
+    struct Refuses;
+
+    impl KeepRaw for Refuses {
+        fn raw(&mut self, _record: &[u8]) -> Result<(), ListingStop> {
+            Err(ListingStop::Kept)
+        }
+    }
+
+    /// The stand-in: `version` admitted; a configuration listing that hangs (`list-hang`), is not
+    /// in Git's form (`garbage`), fails (`fail`), defines a hook (`hook`), else one key and no
+    /// hook; `status` first turns each `arm-<flag>` into `<flag>`, then by `mode`: one record
+    /// longer than four bytes (`long`), a record with no NUL (`form`), no end (`hang`), else one
+    /// record.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process"
+    )]
+    fn scripted(name: &str) -> (Scratch, GitAcquireOptions) {
+        let dir = Scratch::new(&format!("carry-streamed-{name}"));
+        let sleep = std::process::Command::new("sh")
+            .args(["-c", "command -v sleep"])
+            .output()
+            .unwrap();
+        let sleep = String::from_utf8(sleep.stdout).unwrap();
+        let body = format!(
+            r#"o='{o}'
+printf '%s\n' "$*" >> "$o/calls"
+for a in "$@"; do case $a in
+  version) echo 'git version 2.56.1'; exit 0;;
+  config)
+    if [ -f "$o/list-hang" ]; then exec '{sleep}' 600; fi
+    if [ -f "$o/garbage" ]; then printf 'local'; printf '\0'; printf 'core.bare'; exit 0; fi
+    if [ -f "$o/fail" ]; then exit 1; fi
+    if [ -f "$o/hook" ]; then printf 'local\0hook.evil.command\0local\0hook.evil.event\0'; exit 0; fi
+    printf 'command\0core.hookspath\0'; exit 0;;
+  status)
+    for f in hook list-hang garbage fail; do if [ -f "$o/arm-$f" ]; then : > "$o/$f"; fi; done
+    m=$(cat "$o/mode" 2>/dev/null)
+    case $m in
+      long) printf 'xxxxxxxxxxxxxxxx\0'; exit 0;;
+      form) printf 'x'; exit 0;;
+      hang) exec '{sleep}' 600;;
+      *) printf 'x\0'; exit 0;;
+    esac;;
+esac; done
+exit 0
+"#,
+            o = dir.path().display(),
+            sleep = sleep.trim()
+        );
+        let program = dir.join("git");
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(made.success(), "the stand-in Git was not written");
+        let options = GitAcquireOptions {
+            git_program: program.into_os_string(),
+            time_limit: std::time::Duration::from_secs(2),
+            ..GitAcquireOptions::default()
+        };
+        (dir, options)
+    }
+
+    /// Set the stand-in's flag files: each `(name, contents)`.
+    fn flags(dir: &Path, set: &[(&str, &str)]) {
+        for (name, contents) in set {
+            std::fs::write(dir.join(name), contents).unwrap();
+        }
+    }
+
+    /// The stand-in's recorded calls: `(status calls, configuration listings after the first
+    /// status call)`.
+    fn calls(dir: &Path) -> (usize, usize) {
+        let text = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        let mut status = 0;
+        let mut after = 0;
+        for line in text.lines() {
+            let words: Vec<&str> = line.split(' ').collect();
+            if words.contains(&"status") {
+                status += 1;
+            } else if status > 0 && words.contains(&"config") {
+                after += 1;
+            }
+        }
+        (status, after)
+    }
+
+    /// One streamed status with `keep` and `record_most`, timed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the listing after a timed-out status is timed against its allowance"
+    )]
+    fn status<K: KeepRaw + Send + 'static>(
+        options: &GitAcquireOptions,
+        dir: &Path,
+        keep: K,
+        record_most: usize,
+    ) -> (
+        Result<Result<K, ListingStop>, GitAcquireError>,
+        std::time::Duration,
+    ) {
+        let runner = Runner {
+            options,
+            cwd: dir.to_path_buf(),
+            deadline: deadline_after(options.time_limit),
+            config_env: Vec::new(),
+        };
+        let args: Vec<&OsStr> = STATUS.iter().map(OsStr::new).collect();
+        let started = std::time::Instant::now();
+        let done = runner.listing_within("git status", &args, keep, record_most);
+        (done, started.elapsed())
+    }
+
+    /// End `n` of [`ENDS`] of a started status, with the keeper and the record bound it needs.
+    fn ends(
+        options: &GitAcquireOptions,
+        dir: &Path,
+        n: usize,
+    ) -> Result<Result<(), ListingStop>, GitAcquireError> {
+        match n {
+            1 => status(options, dir, Any(false), 4)
+                .0
+                .map(|done| done.map(drop)),
+            2 => status(options, dir, Refuses, INDEX_RECORD_MOST)
+                .0
+                .map(|done| done.map(drop)),
+            _ => status(options, dir, Any(false), INDEX_RECORD_MOST)
+                .0
+                .map(|done| done.map(drop)),
+        }
+    }
+
+    /// `(end, the stand-in's mode)`.
+    const ENDS: [(&str, &str); 5] = [
+        ("the stream ends normally", "normal"),
+        ("DDF stops it for a record over its bound", "long"),
+        ("the keeper refuses a record", "normal"),
+        ("the output ends inside a record", "form"),
+        ("the command runs out of its time", "hang"),
+    ];
+
+    /// Member 3: a hook inserted by the status itself (after the listing before it) is found by
+    /// the listing after it at each end of the started command, and that refusal is the answer;
+    /// with no hook (the controls), the listing after it runs too and the command's own answer or
+    /// stop is returned.
+    #[test]
+    fn the_listing_after_the_streamed_status_runs_after_every_end_of_it() {
+        for (n, &(end, mode)) in ENDS.iter().enumerate() {
+            let (dir, options) = scripted(&format!("ends-{n}"));
+            flags(dir.path(), &[("mode", mode), ("arm-hook", "")]);
+            let answer = ends(&options, dir.path(), n);
+            assert_eq!(
+                answer,
+                Err(GitAcquireError::ConfigurationHook { after: true }),
+                "{end}: the hook the status inserted was not the answer"
+            );
+            assert_eq!(
+                calls(dir.path()),
+                (1, 1),
+                "{end}: the status ran once and was not followed by one listing"
+            );
+            let (dir, options) = scripted(&format!("ends-control-{n}"));
+            flags(dir.path(), &[("mode", mode)]);
+            let answer = ends(&options, dir.path(), n);
+            let expected = match mode {
+                "long" => Ok(Err(ListingStop::Long)),
+                "form" => Ok(Err(ListingStop::Form)),
+                "hang" => Err(GitAcquireError::TimedOut {
+                    command: "git status",
+                    limit_ms: 2000,
+                }),
+                _ if end.contains("keeper") => Ok(Err(ListingStop::Kept)),
+                _ => Ok(Ok(())),
+            };
+            assert_eq!(
+                answer, expected,
+                "{end} (control): the command's own answer"
+            );
+            assert_eq!(
+                calls(dir.path()),
+                (1, 1),
+                "{end} (control): the listing after the status did not run"
+            );
+        }
+    }
+
+    /// Member 3, the time limit: the listing after a status that ran out of its time has
+    /// [`POST_TIMEOUT_LISTING_ALLOWANCE`] and no more. A listing that does not end is
+    /// [`GitAcquireError::ConfigurationUnchecked`], answered after the time limit and the
+    /// allowance and not long after (the stand-in's listing would run ten minutes); the hook case
+    /// of the member above is the listing completing within the allowance after the read's own
+    /// deadline had passed.
+    #[test]
+    fn the_listing_after_a_timed_out_status_has_the_allowance_alone() {
+        let (dir, options) = scripted("allowance");
+        flags(dir.path(), &[("mode", "hang"), ("arm-list-hang", "")]);
+        let (answer, took) = status(&options, dir.path(), Any(false), INDEX_RECORD_MOST);
+        assert_eq!(
+            answer.map(|done| done.map(drop)),
+            Err(GitAcquireError::ConfigurationUnchecked)
+        );
+        let least = options.time_limit + POST_TIMEOUT_LISTING_ALLOWANCE;
+        assert!(
+            took >= least.saturating_sub(std::time::Duration::from_millis(100)),
+            "answered before the allowance ran out: {took:?}"
+        );
+        assert!(
+            took < least + std::time::Duration::from_secs(5),
+            "the listing after the time limit was not bounded by the allowance: {took:?}"
+        );
+        assert_eq!(calls(dir.path()), (1, 1));
+    }
+
+    /// Member 4: a listing after a status that ended normally and that does not end within the
+    /// read's time, or fails, is [`GitAcquireError::ConfigurationUnchecked`]; one not in Git's form
+    /// is [`GitAcquireError::ConfigurationUnreadable`], as [`Runner::output_reading`] answers it
+    /// (lane CFGHOOK of 0.11.2, ruling 8). No answer in each.
+    #[test]
+    fn a_listing_after_the_streamed_status_that_cannot_complete_refuses_with_no_answer() {
+        for (flag, expected) in [
+            ("list-hang", GitAcquireError::ConfigurationUnchecked),
+            ("fail", GitAcquireError::ConfigurationUnchecked),
+            ("garbage", GitAcquireError::ConfigurationUnreadable),
+        ] {
+            let (dir, options) = scripted(&format!("cannot-{flag}"));
+            let arm = format!("arm-{flag}");
+            flags(dir.path(), &[("mode", "normal"), (arm.as_str(), "")]);
+            let (answer, _) = status(&options, dir.path(), Any(false), INDEX_RECORD_MOST);
+            assert_eq!(
+                answer.map(|done| done.map(|Any(any)| any)),
+                Err(expected),
+                "{flag}"
+            );
+            assert_eq!(calls(dir.path()), (1, 1), "{flag}");
+        }
     }
 }
