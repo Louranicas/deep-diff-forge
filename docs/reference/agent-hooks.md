@@ -1030,9 +1030,9 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   document or prints a rank document for another patch leaves `advice_only` null and says why in
   `advice_unread`: what is advice only is then not known, which is never an empty list (from
   0.11.3, lane INPUT: the early close and the other patch). What the ranker writes on its standard
-  error is never repeated, as it may quote the patch: a ranker that finished, failed or closed its
-  input early and wrote some is followed only by "; the admitted ranker also wrote standard error,
-  which is not repeated because it may quote the patch".
+  error is never repeated, as it may quote the patch: when a ranker that exited other than 0 or
+  closed its input early wrote some, its reason is followed only by "; the admitted ranker also
+  wrote standard error, which is not repeated because it may quote the patch".
   Advice from another admitted ranker is used only when its rank document's `input_sha256` names
   the exact unit patch. An observed early pipe close also makes the advice unknown. Complete
   delivery to a pipe is not proof that the ranker read or used the patch; the policy's executable
