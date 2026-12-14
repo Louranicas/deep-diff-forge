@@ -15,13 +15,14 @@ const DOCTOR_USAGE: &str = "deep-diff-forge agent doctor [--gate [--judge PATH] 
 /// `agent setup`, `agent doctor`, `agent check`, `agent verify-branch`, `agent policy-accept` or
 /// `agent hook`.
 pub(crate) fn run(args: &[String]) {
+    let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
-        Some("setup") => setup(&args[1..]),
-        Some("doctor") => doctor(&args[1..]),
-        Some("check") => crate::agent_check::run(&args[1..]),
-        Some("verify-branch") => crate::ledger::verify_branch(&args[1..]),
-        Some("policy-accept") => crate::policy_accept::run(&args[1..]),
-        Some("hook") => crate::hook_run::run(&args[1..]),
+        Some("setup") => setup(rest),
+        Some("doctor") => doctor(rest),
+        Some("check") => crate::agent_check::run(rest),
+        Some("verify-branch") => crate::ledger::verify_branch(rest),
+        Some("policy-accept") => crate::policy_accept::run(rest),
+        Some("hook") => crate::hook_run::run(rest),
         _ => {
             eprintln!("usage: {SETUP_USAGE}");
             eprintln!("       {DOCTOR_USAGE}");
@@ -103,7 +104,11 @@ fn setup(args: &[String]) {
             document["hooks"] = hook_settings(&command, &judged_by)["hooks"].clone();
             document["judge"] = json!(judge);
         }
-        emitln!("{document}");
+        // (the one escape of every JSON line the product writes, KI-028)
+        emitln!(
+            "{}",
+            deep_diff_forge_core::json_line_safe(&document.to_string())
+        );
         return;
     }
     if client == "claude" {
@@ -369,7 +374,10 @@ fn checks() -> Vec<Check> {
     checks.push(Check {
         name: "review_parity",
         ok: review_parity_ok(&expected, &cli, &daemon, &via_mcp),
-        detail: format!("CLI, daemon and MCP review.v0 for {}", &expected[..16]),
+        detail: format!(
+            "CLI, daemon and MCP review.v0 for {}",
+            crate::hook::short_id(&expected, 16)
+        ),
     });
 
     let cli_rank = review.as_ref().map_or(String::new(), |review| {
@@ -415,6 +423,12 @@ fn checks() -> Vec<Check> {
     checks
 }
 
+/// Whether `agent doctor`'s arguments ask for `--gate`: only then does it start a program (the
+/// descriptor door reads it the same way: lane PDOOR, KI-460).
+pub(crate) fn gated(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--gate")
+}
+
 fn doctor(args: &[String]) {
     crate::args::admit_or_exit(
         args,
@@ -425,23 +439,59 @@ fn doctor(args: &[String]) {
         },
         DOCTOR_USAGE,
     );
+    // Lane CFGHOOK of 0.11.2 (Vesper's answer 10, point 1): the refusal mark is cleared once, at
+    // this request's entry, before any check that may start Git; nothing clears it again before
+    // the gate's guard below reads it (point 2).
+    deep_diff_forge_patch::clear_configuration_refusal_met();
     let mut checks = checks();
     let surfaces_agree = checks.iter().all(|c| c.ok);
     // `--gate`: also every link a judged stop depends on, in this directory's repository.
-    if args.iter().any(|a| a == "--gate") {
+    if gated(args) {
         let cwd = std::env::current_dir().unwrap_or_else(|e| {
             eprintln!("error: cannot find the current directory: {e}");
             std::process::exit(exit::IO);
         });
-        checks.extend(
-            crate::hook_run::gate(&cwd, args)
-                .into_iter()
-                .map(|c| Check {
-                    name: c.name,
-                    ok: c.ok,
-                    detail: c.detail,
-                }),
-        );
+        // Lane CFGHOOK of 0.11.2 (Vesper's answers 4 and 5): one discovery, and the door-wide
+        // configuration listing of the repository it found, before the policy, the ledger or any
+        // other repository data is read. A discovery Git failed is a place that is not ready
+        // (no link that needs the repository is checked); a timeout, a hold or a listing that
+        // failed checks nothing.
+        let gate = match crate::hook_run::door(&cwd) {
+            Ok(door) => crate::hook_run::gate(&door, args),
+            Err(refused) => {
+                if let Some(reason) = refused.not_ready() {
+                    crate::hook_run::gate_not_ready(&cwd, reason, args)
+                } else {
+                    eprintln!(
+                        "error: agent doctor --gate could not complete its repository checks: {}",
+                        refused.words()
+                    );
+                    std::process::exit(exit::IO);
+                }
+            }
+        };
+        // Lane CFGHOOK of 0.11.2 (Vesper's answer 10, the final one-shot guard): a hook
+        // definition, an unreadable listing or a refused Git first met during the gate is a hold
+        // with its late words: exit 3, nothing on stdout, one line on stderr. It is read at once
+        // after the gate returns, before the checks are extended, readiness is decided, a refusal
+        // is pending or anything is written (point 3); only those three refusals are kept in the
+        // mark, and an ordinary failed link is not promoted (point 4); the mark is this one-shot
+        // process's own, and no server request reads it (point 5).
+        if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
+            .as_ref()
+            .and_then(crate::hook_run::Hold::met_on_the_way)
+        {
+            eprintln!(
+                "error: agent doctor --gate could not complete its repository checks: HOLD: {}",
+                hold.cause_words()
+            );
+            std::process::exit(exit::IO);
+        }
+        checks.extend(gate.into_iter().map(|c| Check {
+            name: c.name,
+            ok: c.ok,
+            detail: c.detail,
+        }));
     }
     let ok = checks.iter().all(|c| c.ok);
     // A chain not ready is decided before the checks are written (F7.h2); surfaces that disagree
@@ -464,12 +514,15 @@ fn doctor(args: &[String]) {
             json!({"schema": "deep-diff-forge.agent-doctor.v0", "tool": {"name": "deep-diff-forge", "version": env!("CARGO_PKG_VERSION")}, "ok": ok, "checks": list})
         );
     } else {
+        // A second guard: a detail's names are shown quoted and escaped where they are written
+        // (`hook_run::shown`); whatever else a detail holds (Git's or a file's words) reaches the
+        // terminal with no control character, the tab included (V-H1 of lane ESC's review).
         for c in &checks {
             emitln!(
                 "{}  {:<22} {}",
                 if c.ok { "ok  " } else { "FAIL" },
                 c.name,
-                c.detail
+                display_safe(&c.detail).replace('\t', "\\x09")
             );
         }
     }

@@ -17,7 +17,48 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod rerun;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the review council may start a program on the system the tests run on: Linux only
+/// (KI-454, lane MACX). Elsewhere every council operation that may start Git, a reviewer, a
+/// provider probe, Podman or tuicr refuses before starting one. The tests' own knowledge, kept
+/// apart from the product's check, so a change to that check is seen by the tests.
+pub const COUNCIL_STARTS_PROGRAMS: bool = cfg!(target_os = "linux");
+
+/// The standard error of a council command that may start a program, where
+/// [`COUNCIL_STARTS_PROGRAMS`] is false: it refuses before starting one (KI-454, lane MACX).
+pub const COUNCIL_OFF_LINUX_LINE: &str = "error: council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started";
+
+/// What a council command's refusal off Linux shows by itself: exit 4, a standard error that is
+/// exactly [`COUNCIL_OFF_LINUX_LINE`] and one line feed, and nothing on standard output. Returns
+/// the mismatches, empty when it shows all three; that no program started is each test's own
+/// evidence (its stand-ins' logs).
+#[must_use]
+pub fn council_off_linux_mismatches(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if code != Some(4) {
+        wrong.push(format!("exit {code:?}, expected Some(4)"));
+    }
+    if stderr != format!("{COUNCIL_OFF_LINUX_LINE}\n").as_bytes() {
+        wrong.push(format!(
+            "standard error is not the one line: {:?}",
+            String::from_utf8_lossy(stderr)
+        ));
+    }
+    if !stdout.is_empty() {
+        wrong.push(format!(
+            "standard output is not empty: {:?}",
+            String::from_utf8_lossy(stdout)
+        ));
+    }
+    wrong
+}
 
 /// A fresh, owner-private (0700) directory that is removed, contents and all, when dropped.
 ///
@@ -202,9 +243,133 @@ fn make_owner_writable(path: &Path) {
     }
 }
 
+/// The canary (lane GDOOR ruling 1, Part L; for lanes GDOOR and PDOOR): a native executable built
+/// for the target from `canary/canary.rs`. Started under any name, it appends its arguments to the
+/// file named as the file the kernel started with `.started` added and, where that is a loader, to
+/// the file named as the one `argv[0]` names from the working directory with `.started` added, and
+/// exits 97. [`place_canary`] puts it under a name; [`canaries_started`] reads what any placed
+/// canary recorded.
+pub const CANARY: &str = env!("DDF_TESTKIT_CANARY");
+
+/// [`CANARY`] as `dir/name`: a hard link where the two are on one file system, else a copy made
+/// by a child process (`cp`), so no writer of it is ever held in the calling process (a test that
+/// writes a file and then executes it can meet `ETXTBSY` under parallel forks).
+///
+/// # Panics
+/// If neither the link nor the copy can be made.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper: the copy is made by `cp` under a plain wait"
+)]
+#[must_use = "the canary's path names it"]
+pub fn place_canary(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    if std::fs::hard_link(CANARY, &path).is_err() {
+        let copied = std::process::Command::new("cp")
+            .arg(CANARY)
+            .arg(&path)
+            .status()
+            .expect("start cp for the canary");
+        assert!(
+            copied.success(),
+            "the canary could not be copied to {}",
+            path.display()
+        );
+    }
+    path
+}
+
+/// The lines every canary placed in `dirs` recorded (`NAME: ARGUMENTS`), empty when none of them
+/// was started.
+#[must_use]
+pub fn canaries_started(dirs: &[&Path]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(canary) = name.strip_suffix(".started") {
+                let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                lines.extend(text.lines().map(|line| format!("{canary}: {line}")));
+            }
+        }
+    }
+    lines
+}
+
+/// The program interpreter (the dynamic loader) a native 64-bit ELF executable names in its
+/// `PT_INTERP` segment, `None` where it names none or is not such a file (lane GDOOR ruling 1,
+/// Part L: a member runs DDF through it as an explicit loader).
+#[must_use]
+pub fn interpreter(program: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(program).ok()?;
+    let order_little = cfg!(target_endian = "little");
+    let number = |at: usize, size: usize| -> Option<u64> {
+        let raw = bytes.get(at..at.checked_add(size)?)?;
+        let mut value: u64 = 0;
+        for index in 0..size {
+            let byte = if order_little {
+                raw[size - 1 - index]
+            } else {
+                raw[index]
+            };
+            value = (value << 8) | u64::from(byte);
+        }
+        Some(value)
+    };
+    if bytes.get(..5) != Some(b"\x7fELF\x02".as_slice()) {
+        return None;
+    }
+    let table = usize::try_from(number(32, 8)?).ok()?;
+    let size = usize::try_from(number(54, 2)?).ok()?;
+    let count = usize::try_from(number(56, 2)?).ok()?;
+    for index in 0..count {
+        let at = table.checked_add(index.checked_mul(size)?)?;
+        if number(at, 4)? != 3 {
+            continue;
+        }
+        let offset = usize::try_from(number(at + 8, 8)?).ok()?;
+        let length = usize::try_from(number(at + 32, 8)?).ok()?;
+        let text = bytes.get(offset..offset.checked_add(length)?)?;
+        let text = text.strip_suffix(b"\0").unwrap_or(text);
+        return Some(PathBuf::from(std::str::from_utf8(text).ok()?));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The canary started through its own program interpreter as an explicit loader, as `./NAME`
+    /// from the directory it is placed in, leaves exactly one record there (lane GDOOR ruling 2,
+    /// L2: the kernel started the loader, so the record is the one beside `argv[0]`'s file).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: starts the canary through its loader and waits"
+    )]
+    fn a_canary_started_through_a_loader_leaves_its_record_beside_argv0() {
+        let scratch = Scratch::new("testkit-canary-loader");
+        let dir = scratch.path();
+        let _ = place_canary(dir, "council");
+        let loader =
+            interpreter(Path::new(CANARY)).expect("the canary names a program interpreter");
+        let status = std::process::Command::new(&loader)
+            .args(["./council", "x", "y"])
+            .current_dir(dir)
+            .status()
+            .expect("start the canary through its loader");
+        assert_eq!(status.code(), Some(97), "the canary's own exit");
+        assert_eq!(
+            canaries_started(&[dir]),
+            vec!["council: ./council x y".to_owned()],
+            "exactly one record beside the file argv[0] names"
+        );
+    }
 
     #[test]
     fn a_scratch_is_an_empty_private_directory_that_is_gone_after_drop() {
