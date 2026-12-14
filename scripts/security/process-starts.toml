@@ -1,0 +1,733 @@
+# Lane PDOOR (KI-460), ruling 5, reviewer M1 layer 2: every process-start candidate of the
+# production Rust (scripts/security/process_starts.py says what a candidate is), keyed by file,
+# enclosing function and primitive, with its count. Classes and fields: Vesper's answers 5
+# (section 5) and 8 (section 1) on lane PDOOR. No row here is custody: KI-465 is open.
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/bench.rs"
+symbol = "workloads"
+primitive = "spawn"
+count = 1
+class = "thread"
+note = "std::thread::scope spawn of a benchmark worker"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/contract.rs"
+symbol = "envelope"
+primitive = "Command::new"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "the process entry door: door::pass (crates/deep-diff-forge-cli/src/door.rs), called by main before command dispatch; the command is not child-free in door::policy"
+member = "the_envelope_starts_its_command_without_a_handed_descriptor"
+plant = "make envelope child-free in door::policy: the grandparent's descriptors (the started command's starter) hold the caller's file"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/contract.rs"
+symbol = "envelope"
+primitive = "spawn"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "the process entry door: door::pass (crates/deep-diff-forge-cli/src/door.rs), called by main before command dispatch; the command is not child-free in door::policy"
+member = "the_envelope_starts_its_command_without_a_handed_descriptor"
+plant = "as the envelope's Command::new row"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/contract.rs"
+symbol = "envelope"
+primitive = "thread::spawn"
+count = 1
+class = "thread"
+note = "the envelope's output reader"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/door.rs"
+symbol = "restart_without"
+primitive = "restart_ended"
+count = 1
+class = "descriptor-door-restart"
+custody = "none (KI-465 open)"
+door = "door::pass (main, before command dispatch)"
+restart = "door::restart_without -> deep_diff_forge_core::descriptors::restart_ended (identity-proved image, posix_spawn with a close action per inherited descriptor)"
+second_reading = "door::restarted (strict complete reading in the restarted process; it never restarts)"
+check = "door::reading (Mode::EntryStrict) in the first and the restarted process"
+member = "a_held_descriptor_costs_one_restart_and_changes_no_answer"
+plant = "restart with no close actions (an empty inherited list to restart_ended): Git holds the caller's descriptor and the restarted check refuses"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/hook_run.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 4
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/hook_run.rs"
+symbol = "advice_beyond"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "hook_run::prepared, which calls hook_run::descriptors_checked(started) before the command is returned"
+member = "the_admitted_ranker_reads_first"
+plant = "replace prepared(..) in advice_beyond with an unchecked std::process::Command::new: the member's one reading falls (left 0, right 1)"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/hook_run.rs"
+symbol = "findings"
+primitive = "thread::spawn"
+count = 1
+class = "thread"
+note = "hook findings worker"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/hook_run.rs"
+symbol = "judge_reads"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "hook_run::prepared, which calls hook_run::descriptors_checked(started) before the command is returned"
+member = "the_judge_s_policy_reading_reads_first"
+plant = "replace prepared(..) in judge_reads with an unchecked Command::new: one reading falls"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/hook_run.rs"
+symbol = "prepared"
+primitive = "Command::new"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "hook_run::prepared, which calls hook_run::descriptors_checked(started) before the command is returned"
+member = ["the_judge_s_run_reads_first", "the_judge_s_usage_reads_first", "the_judge_s_policy_reading_reads_first", "the_admitted_ranker_reads_first", "the_seal_helper_reads_first"]
+plant = "remove descriptors_checked(started)? from prepared: each of the five members falls on its own assertion"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/hook_run.rs"
+symbol = "run_judge"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "hook_run::prepared, which calls hook_run::descriptors_checked(started) before the command is returned"
+member = "the_judge_s_run_reads_first"
+plant = "replace prepared(..) in run_judge with an unchecked Command::new: one reading falls"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/hook_run.rs"
+symbol = "sealed_rankers_by"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "hook_run::prepared, which calls hook_run::descriptors_checked(started) before the command is returned"
+member = "the_seal_helper_reads_first"
+plant = "replace prepared(..) in sealed_rankers_by with an unchecked Command::new: one reading falls"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/hook_run.rs"
+symbol = "takes_bound_mode"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "hook_run::prepared, which calls hook_run::descriptors_checked(started) before the command is returned"
+member = "the_judge_s_usage_reads_first"
+plant = "replace prepared(..) in takes_bound_mode with an unchecked Command::new: one reading falls"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/mcp.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 7
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-cli/src/rpc.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 2
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-cluster/src/scheduler.rs"
+symbol = "run_lane"
+primitive = "spawn"
+count = 1
+class = "thread"
+note = "std::thread::scope lane worker"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/descriptors.rs"
+symbol = "restart"
+primitive = "restart_ended"
+count = 1
+class = "descriptor-door-restart"
+custody = "none (KI-465 open)"
+door = "none in the product: the public library entry descriptors::restart (only the shared crate's own members call it); the product's door uses restart_ended through door::restart_without"
+restart = "deep_diff_forge_core::descriptors::restart_ended"
+second_reading = "the caller's: a restarted image must read again (the product's is door::restarted)"
+check = "the caller's reading (descriptors::inheritable)"
+member = "a_close_action_or_spawn_failure_is_an_error"
+plant = "as restart_ended's posix_spawn row"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/descriptors.rs"
+symbol = "restart_ended"
+primitive = "posix_spawn"
+count = 1
+class = "descriptor-door-restart"
+custody = "none (KI-465 open)"
+door = "door::pass (main, before command dispatch)"
+restart = "descriptors::restart_ended (posix_spawn of the identity-proved held image with a close action per inherited descriptor)"
+second_reading = "door::restarted"
+check = "door::reading (Mode::EntryStrict)"
+member = "a_held_descriptor_costs_one_restart_and_changes_no_answer"
+plant = "drop the close actions in restart_ended: Git holds the caller's descriptor; the restarted check refuses"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/descriptors/tests.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 14
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/git_admission.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 8
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/git_admission.rs"
+symbol = "bounded"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_admission::bounded, which calls git_admission::descriptors_checked() immediately before run_bounded"
+member = ["every_admission_call_reads_first", "a_kept_decision_s_call_reads_first", "the_start_of_git_version_reads_again"]
+plant = "remove descriptors_checked()? from bounded: the_start_of_git_version_reads_again falls"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/git_admission.rs"
+symbol = "launcher"
+primitive = "Command::new"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_admission::bounded, which calls git_admission::descriptors_checked() immediately before run_bounded"
+member = "the_start_of_git_version_reads_again"
+plant = "as bounded's row (launcher only builds; bounded starts)"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/process.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 14
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/process.rs"
+symbol = "run_bounded"
+primitive = "spawn"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "the caller's: every run_bounded row of this manifest names its own check (run_bounded has none of its own)"
+member = ["the_judge_s_run_reads_first", "the_start_of_git_version_reads_again", "every_published_entry_point_refuses_an_inherited_descriptor"]
+plant = "the per-caller plants of the run_bounded rows"
+
+[[start]]
+file = "crates/deep-diff-forge-core/src/process.rs"
+symbol = "run_bounded"
+primitive = "thread::spawn"
+count = 3
+class = "thread"
+note = "the bounded run's input writer and two output readers"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/admission.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 6
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/handler.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 10
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/inspect.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 2
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/security.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 1
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/serve.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 45
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/serve.rs"
+symbol = "admit"
+primitive = "spawn"
+count = 1
+class = "thread"
+note = "std::thread::Builder: a connection's worker"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/serve.rs"
+symbol = "start"
+primitive = "spawn"
+count = 1
+class = "thread"
+note = "std::thread::Builder: the overflow server"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/serve.rs"
+symbol = "wait"
+primitive = "spawn"
+count = 1
+class = "thread"
+note = "std::thread::Builder: the drain waiter"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/serve.rs"
+symbol = "watch_signals"
+primitive = "spawn"
+count = 1
+class = "thread"
+note = "std::thread::Builder: the signal watcher"
+
+[[start]]
+file = "crates/deep-diff-forge-daemon/src/test_wait.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 1
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-graph/src/evidence.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 21
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-graph/src/lexical.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 1
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-learning/src/store.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 5
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 9
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "checked_listing"
+primitive = "output_spawned"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_acquire::checked_start, which calls git_acquire::descriptors_checked() immediately before cmd.spawn()"
+member = "output_spawned_reads_before_its_git"
+plant = "as output_spawned's row"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "checked_start"
+primitive = "spawn"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_acquire::checked_start, which calls git_acquire::descriptors_checked() immediately before cmd.spawn()"
+member = ["output_spawned_reads_before_its_git", "index_listing_within_reads_before_its_git", "check_ignore_reads_before_its_git"]
+plant = "remove descriptors_checked() from checked_start: each of the three members falls"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "command"
+primitive = "Command::new"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_acquire::checked_start, which calls git_acquire::descriptors_checked() immediately before cmd.spawn()"
+member = "output_spawned_reads_before_its_git"
+plant = "as checked_start's row (command only builds)"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "index_listing_within"
+primitive = "checked_start"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_acquire::checked_start, which calls git_acquire::descriptors_checked() immediately before cmd.spawn()"
+member = "index_listing_within_reads_before_its_git"
+plant = "replace checked_start(..) in index_listing_within with cmd.spawn(): its member falls"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "index_listing_within"
+primitive = "thread::spawn"
+count = 2
+class = "thread"
+note = "the listing's stream readers"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "output_reading"
+primitive = "output_spawned"
+count = 2
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_acquire::checked_start, which calls git_acquire::descriptors_checked() immediately before cmd.spawn()"
+member = "output_spawned_reads_before_its_git"
+plant = "as output_spawned's row"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "output_spawned"
+primitive = "checked_start"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_acquire::checked_start, which calls git_acquire::descriptors_checked() immediately before cmd.spawn()"
+member = "output_spawned_reads_before_its_git"
+plant = "replace checked_start(..) in output_spawned with cmd.spawn(): its member falls"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "output_spawned"
+primitive = "thread::spawn"
+count = 2
+class = "thread"
+note = "the output readers"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "start"
+primitive = "checked_start"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "git_acquire::checked_start, which calls git_acquire::descriptors_checked() immediately before cmd.spawn()"
+member = "check_ignore_reads_before_its_git"
+plant = "replace checked_start(..) in CheckIgnore::start with cmd.spawn(): its member falls"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
+symbol = "start"
+primitive = "thread::spawn"
+count = 1
+class = "thread"
+note = "CheckIgnore's reader"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/judge_patch.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 2
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-patch/src/paths.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 1
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/execution.rs"
+symbol = "job_command"
+primitive = "Command::new"
+count = 2
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor", "council_gate_gives_no_child_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from job_command: the entry points review and gate fall"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/execution.rs"
+symbol = "record_provider"
+primitive = "Command::new"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from record_provider"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/execution.rs"
+symbol = "record_provider"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor"]
+plant = "as record_provider's Command::new row"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/execution.rs"
+symbol = "run"
+primitive = "supervise"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "execution::job_command's refuse_inheritable() (run starts only the command job_command returned)"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor"]
+plant = "as job_command's row"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/execution.rs"
+symbol = "supervise"
+primitive = "spawn"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "execution::job_command's refuse_inheritable() (supervise starts the command job_command returned)"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor"]
+plant = "as job_command's row"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/lib.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 8
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/mutation_scope.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 3
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/sandbox.rs"
+symbol = "command"
+primitive = "Command::new"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_gate_gives_no_child_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from Sandbox::command: the gate entry point falls"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/sandbox.rs"
+symbol = "control"
+primitive = "spawn"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "Sandbox::command's refuse_inheritable() (control starts the command Sandbox::command returned)"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_gate_gives_no_child_an_inherited_descriptor"]
+plant = "as Sandbox::command's row"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/sandbox.rs"
+symbol = "control"
+primitive = "thread::spawn"
+count = 1
+class = "thread"
+note = "the control command's reader"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/storage.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 2
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/storage.rs"
+symbol = "git_command"
+primitive = "Command::new"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "storage::git_input_unlisted's refuse_inheritable() (git_command only builds; every start is git_input_unlisted's)"
+member = ["the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version", "council_prepare_gives_no_child_an_inherited_descriptor", "council_status_gives_no_child_an_inherited_descriptor", "council_import_gives_no_child_an_inherited_descriptor"]
+plant = "as git_input_unlisted's row"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/storage.rs"
+symbol = "git_input_unlisted"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
+member = ["the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version", "council_prepare_gives_no_child_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from git_input_unlisted: prepare, status and import fall"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/tuicr.rs"
+symbol = "tuicr"
+primitive = "Command::new"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_export_tuicr_gives_no_child_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from tuicr: the tuicr entry points fall"
+
+[[start]]
+file = "crates/deep-diff-forge-review/src/tuicr.rs"
+symbol = "tuicr"
+primitive = "run_bounded"
+count = 1
+class = "descriptor-checked-external-start"
+custody = "none (KI-465 open)"
+check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
+member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_export_tuicr_gives_no_child_an_inherited_descriptor"]
+plant = "as tuicr's Command::new row"
+
+[[start]]
+file = "crates/deep-diff-forge-syntax/src/analyze.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 1
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-syntax/src/structural.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 1
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/build.rs"
+symbol = "main"
+primitive = "Command::new"
+count = 1
+class = "test-only"
+note = "the test-support crate's build script (rustc probe)"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/build.rs"
+symbol = "main"
+primitive = "status"
+count = 1
+class = "test-only"
+note = "the test-support crate's build script"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/src/lib.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 4
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/src/lib.rs"
+symbol = "hold_lock"
+primitive = "Command::new"
+count = 1
+class = "test-only"
+note = "test support"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/src/lib.rs"
+symbol = "hold_lock"
+primitive = "spawn"
+count = 1
+class = "test-only"
+note = "test support"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/src/lib.rs"
+symbol = "place_canary"
+primitive = "Command::new"
+count = 1
+class = "test-only"
+note = "test support"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/src/lib.rs"
+symbol = "place_canary"
+primitive = "status"
+count = 1
+class = "test-only"
+note = "test support"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/src/rerun.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 2
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
+file = "crates/deep-diff-forge-testkit/src/rerun.rs"
+symbol = "rerun_with"
+primitive = "posix_spawn"
+count = 1
+class = "test-only"
+note = "test support: the clean rerun of a test binary"
+
+[[start]]
+file = "crates/deep-diff-forge-tui/src/run.rs"
+symbol = "watch_signals"
+primitive = "spawn"
+count = 1
+class = "thread"
+note = "std::thread::Builder: the signal watcher"
