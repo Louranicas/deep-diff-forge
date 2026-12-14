@@ -4908,11 +4908,16 @@ mod tests {
         );
     }
 
+    /// One sampled window: the scroll position and height it was requested with, its frame, and
+    /// the answers the view keeps right after it.
+    type Sample = ((usize, usize), WindowFrame, Answers);
+
     /// One visit consists of a frame requested at height 100,000 followed by the sampled windows.
-    type Visit = (WindowFrame, Vec<WindowFrame>);
+    type Visit = (WindowFrame, Vec<Sample>);
 
     /// Request up to 100,000 rows at offset zero, then sample each height and scroll position. Read
-    /// the answers the view keeps right after that frame, before the windows.
+    /// the answers the view keeps right after that frame, before the windows, and right after
+    /// each window.
     fn visit(
         app: &ReviewApp,
         palette: &Palette,
@@ -4928,7 +4933,10 @@ mod tests {
         let windows = heights
             .iter()
             .flat_map(|&height| deltas.iter().map(move |&delta| (delta, height)))
-            .map(|(delta, height)| frame(delta, height))
+            .map(|(delta, height)| {
+                let window = frame(delta, height);
+                ((delta, height), window, answers(app, palette, width))
+            })
             .collect();
         ((whole, windows), kept)
     }
@@ -4958,27 +4966,179 @@ mod tests {
         part.iter().all(|row| rest.any(|other| other == row))
     }
 
+    /// The notes one coordinate of a [`composed`] document may show after its source row, each
+    /// with the pairs it adds to the footer's count.
+    type Choices<'o> = Vec<(&'o [Line<'static>], usize)>;
+
+    /// Vesper's answer 7, item 2: the document of the oracle's view for `answers`, the answers the
+    /// view keeps right after a frame, composed by coordinate and pair ownership from the fresh and
+    /// floor frames of the [`Oracle`], never from the frame under test. Each coordinate is the
+    /// fresh frame's source row, then the note rows of its pair's state, as
+    /// [`assert_by_pair_and_coordinate`] allows them: the fresh frame's after a kept pair or where
+    /// no pair owns the coordinate; the floor's after a pair whose fresh answer is kept and that
+    /// the view does not keep, a pair the footer counts; and either after a pair whose fresh answer
+    /// is not kept (a contextual result) and that the view does not keep, the floor's counted.
+    /// Returns the pairs the footer counts whatever is chosen, and each coordinate's choices.
+    fn composed<'o>(
+        label: &str,
+        oracle: &'o Oracle,
+        answers: &Answers,
+    ) -> (usize, Vec<Choices<'o>>) {
+        assert!(
+            !oracle.cut,
+            "{label}: the oracle does not show the whole document"
+        );
+        assert_eq!(answers.len(), oracle.fresh.len(), "{label}: the pairs");
+        for (k, (now, fresh)) in answers.iter().zip(&oracle.fresh).enumerate() {
+            assert!(
+                now.is_none() || now == fresh,
+                "{label}, pair {k}: a completed pair's verdict is not the fresh judgement"
+            );
+        }
+        let counted = answers
+            .iter()
+            .zip(&oracle.fresh)
+            .filter(|(now, fresh)| now.is_none() && fresh.is_some())
+            .count();
+        let choices = oracle
+            .owner
+            .iter()
+            .enumerate()
+            .map(|(c, owner)| {
+                let (fresh, floor) = (&oracle.fresh_notes[c][..], &oracle.floor_notes[c][..]);
+                match *owner {
+                    Some(k) if answers[k].is_none() && oracle.fresh[k].is_none() => {
+                        vec![(fresh, 0), (floor, 1)]
+                    }
+                    Some(k) if answers[k].is_none() => vec![(floor, 0)],
+                    _ => vec![(fresh, 0)],
+                }
+            })
+            .collect();
+        (counted, choices)
+    }
+
+    /// Vesper's answer 7, item 2: the window of `sample`, requested at a scroll position and a
+    /// height, is the [`composed`] document for the answers its view keeps right after it. It is
+    /// at the offset requested; its footer is the composed document's footer (`footer_for` of its
+    /// count at the window's width and height), so it shows the rows its pane leaves under that
+    /// footer; each of its rows is the composed row at its coordinate, note bytes and styles
+    /// included; its total is the composed document's; and its footer counts the composed
+    /// document's pairs. Where a coordinate leaves a choice, one choice at each owning coordinate
+    /// must hold all of it; no row is searched for. Returns whether any coordinate left a choice.
+    fn assert_at_its_offset(label: &str, sample: &Sample, oracle: &Oracle, width: usize) -> bool {
+        let ((delta, height), window, answers) = sample;
+        let (rows, total, offset) = (&window.0, window.1, window.2);
+        assert_eq!(
+            offset,
+            (*delta).min(total.saturating_sub(1)),
+            "{label}: the window is not at the offset it was requested at"
+        );
+        let left = match &window.3 {
+            None => *height,
+            Some(Footer::Rows(footer)) => height - footer.len(),
+            Some(Footer::Resize(_)) => 0,
+        };
+        assert_eq!(
+            rows.len(),
+            left.min(total - offset),
+            "{label}: the window does not show the rows its pane leaves"
+        );
+        let (counted, choices) = composed(label, oracle, answers);
+        let end = offset + rows.len();
+        let agrees = |start: usize, part: &[Line<'static>]| {
+            part.iter().enumerate().all(|(i, row)| {
+                !(offset..end).contains(&(start + i)) || rows[start + i - offset] == *row
+            })
+        };
+        // Each state: the composed rows so far and the pairs the footer counts with the choices
+        // made so far.
+        let mut states = std::collections::BTreeSet::from([(0_usize, counted)]);
+        for (c, at) in choices.iter().enumerate() {
+            let source = std::slice::from_ref(&oracle.rows[c]);
+            let mut next = std::collections::BTreeSet::new();
+            for &(row, count) in &states {
+                if !agrees(row, source) {
+                    continue;
+                }
+                for &(notes, adds) in at {
+                    if agrees(row + 1, notes) {
+                        next.insert((row + 1 + notes.len(), count + adds));
+                    }
+                }
+            }
+            states = next;
+            assert!(
+                !states.is_empty(),
+                "{label}: a window row is not the composed document's row at its offset (coordinate {c})"
+            );
+        }
+        let counts: Vec<usize> = states
+            .into_iter()
+            .filter_map(|(row, count)| (row == total).then_some(count))
+            .collect();
+        assert!(
+            !counts.is_empty(),
+            "{label}: the window's total is not the composed document's"
+        );
+        assert!(
+            counts.iter().any(|&count| window.3
+                == (count > 0).then(|| footer_for(
+                    count.min(judge::SKIPPED_SHOWN_AT_MOST),
+                    width,
+                    *height
+                ))),
+            "{label}: the footer is not the composed document's footer"
+        );
+        let shown = base_only(window.3.as_ref());
+        assert!(
+            counts.iter().any(|&count| {
+                count.min(judge::SKIPPED_SHOWN_AT_MOST) == shown
+                    && (count > 0) == window.3.is_some()
+            }),
+            "{label}: the footer does not count the composed document's pairs"
+        );
+        choices.iter().any(|at| at.len() > 1)
+    }
+
+    /// What [`assert_a_return_keeps_its_rules`] found for one return.
+    #[derive(Default)]
+    struct ReturnChecked {
+        /// The return's displayed count is lower than its first visit's.
+        gained: bool,
+        /// Sampled windows whose total had grown, each checked at its offset.
+        grown: usize,
+        /// Of those, the windows whose composed document left a choice at some coordinate.
+        with_choice: usize,
+    }
+
     /// Compare the sampled return with the initial and fresh-reference visits. Match source rows
     /// and completed note rows by document/pair identity and coordinate; ordered-subsequence
     /// checks additionally constrain screen order but do not establish identity. Without an
     /// initial footer require equal visits. Otherwise require the initial frame's completed rows
     /// at their original coordinates, permit only fresh-oracle notes for newly completed pairs,
-    /// require a nonincreasing exact displayed count, and check sampled window offsets against
-    /// the return. The separate three-pair test is the focused placement member; this member
-    /// also enforces coordinate identity over its corpus.
+    /// and require a nonincreasing exact displayed count. Check a sampled window with the
+    /// return's total as an exact slice of that return; if a later sampled draw has grown the
+    /// document total, check it at its exact offset against an independently composed
+    /// fresh/floor oracle for its post-window answer state. Ordered-subsequence checks may
+    /// additionally constrain order but do not establish either coordinate identity or window
+    /// placement. The separate three-pair test is the focused placement member; this member also
+    /// enforces coordinate identity over its corpus.
     fn assert_a_return_keeps_its_rules(
         label: &str,
         (cold, back): (&(Visit, Answers), &(Visit, Answers)),
         oracle: &Oracle,
         palette: &Palette,
-    ) -> bool {
+        width: usize,
+    ) -> ReturnChecked {
         let (((cold_whole, _), cold_kept), ((whole, windows), back_kept)) = (cold, back);
+        let mut checked = ReturnChecked::default();
         if cold_whole.3.is_none() {
             assert_eq!(
                 back, cold,
                 "{label}: a return to a complete view is not its frame"
             );
-            return false;
+            return checked;
         }
         assert_by_pair_and_coordinate(
             &format!("{label}, the first visit"),
@@ -5011,7 +5171,8 @@ mod tests {
             base_only(whole.3.as_ref()) <= base_only(cold_whole.3.as_ref()),
             "{label}: the return counted more pairs than its cold frame"
         );
-        for (k, window) in windows.iter().enumerate() {
+        for (k, sample) in windows.iter().enumerate() {
+            let window = &sample.1;
             if window.1 == whole.1 {
                 assert_eq!(
                     whole.0.get(window.2..window.2 + window.0.len()),
@@ -5023,22 +5184,32 @@ mod tests {
                     window.1 > whole.1 && holds_in_order(&fresh.0, &window.0),
                     "{label}, window {k}: a row the fresh full-budget frame does not draw"
                 );
+                checked.grown += 1;
+                checked.with_choice += usize::from(assert_at_its_offset(
+                    &format!("{label}, window {k}"),
+                    sample,
+                    oracle,
+                    width,
+                ));
             }
         }
-        base_only(whole.3.as_ref()) < base_only(cold_whole.3.as_ref())
+        checked.gained = base_only(whole.3.as_ref()) < base_only(cold_whole.3.as_ref());
+        checked
     }
 
     /// Lane TUI-W4, Vesper's answer 3, B: the floor's review, budgets and drawing path, visited
     /// within the kept answers' reach (A, B, C, A: three palettes of one width and layout, for two
     /// widths and three combinations of layout and wrap). The first visits are the landed store's
     /// frames (one view) byte for byte, and the landed store's return to A is its first visit; the
-    /// tip's return keeps the rules of [`assert_a_return_keeps_its_rules`], and at least one return
-    /// reduces the displayed count.
+    /// tip's return keeps the rules of [`assert_a_return_keeps_its_rules`], at least one return
+    /// reduces the displayed count, and ten sampled windows have a grown total (lane TUI-W5:
+    /// checked at its offset by [`assert_at_its_offset`], none of them with a choice at an owning
+    /// coordinate).
     #[test]
     fn a_return_within_four_views_keeps_the_landed_first_visits() {
         let windows: (&[usize], &[usize]) = (&[3, 25], &[0, 1, 8, 55, 1000]);
         let dark = ThemeKind::Dark.palette();
-        let mut gained = 0;
+        let (mut gained, mut grown, mut with_choice) = (0, 0, 0);
         for budgets in [None, Some((64, usize::MAX)), Some((usize::MAX, 3000))] {
             let mut app = every_note_review();
             for toggle in [
@@ -5073,9 +5244,16 @@ mod tests {
                         landed[3], landed[0],
                         "{label}: the landed store's return to A is not its first visit"
                     );
-                    if assert_a_return_keeps_its_rules(&label, (&now[0], &now[3]), &oracle, &dark) {
-                        gained += 1;
-                    }
+                    let checked = assert_a_return_keeps_its_rules(
+                        &label,
+                        (&now[0], &now[3]),
+                        &oracle,
+                        &dark,
+                        width,
+                    );
+                    gained += usize::from(checked.gained);
+                    grown += checked.grown;
+                    with_choice += checked.with_choice;
                 }
             }
         }
@@ -5084,6 +5262,208 @@ mod tests {
             gained > 0,
             "no return within four views reduced the displayed count"
         );
+        assert_eq!(
+            grown, 10,
+            "the sampled windows with a grown total checked at their offset"
+        );
+        assert_eq!(
+            with_choice, 0,
+            "the sampled windows with a grown total and a choice at an owning coordinate"
+        );
+    }
+
+    /// Lane TUI-W5 fix round (ruling 1, Part A; Vesper's report 1, row M1; the Claude reviewer's
+    /// report 1, row 1): a review whose first and last pairs are each 600,000 `\u{1}` characters
+    /// long, over the released pair budget, so that neither pair's fresh judgement is kept (a
+    /// contextual result), with 64 keycap pairs between them.
+    fn two_pairs_over_the_pair_budget_review() -> ReviewApp {
+        let heavy = "\u{1}".repeat(600_000);
+        let mut body = vec![
+            " z0".to_string(),
+            format!("-a{heavy}"),
+            format!("+b{heavy}"),
+        ];
+        for i in 0..64 {
+            body.push(format!(" c{i}"));
+            body.push(format!("-k{i} = 1\u{FE0F}\u{20E3}"));
+            body.push(format!("+k{i} = 2\u{FE0F}\u{20E3}"));
+        }
+        body.extend([
+            " z1".to_string(),
+            format!("-c{heavy}"),
+            format!("+d{heavy}"),
+        ]);
+        body.push(" z2".to_string());
+        let old = body.iter().filter(|l| l.starts_with([' ', '-'])).count();
+        let new = body.iter().filter(|l| l.starts_with([' ', '+'])).count();
+        let mut src = format!("--- a/f.txt\n+++ b/f.txt\n@@ -1,{old} +1,{new} @@\n");
+        for line in body {
+            let _ = writeln!(src, "{line}");
+        }
+        ReviewApp::from_review(&parse(&src).unwrap())
+    }
+
+    /// The test budgets of the members of [`two_pairs_over_the_pair_budget_review`], by reading
+    /// `FrameJudge::decide`: a pair budget of 1,000 that the first heavy pair's admitted cost
+    /// passes, so that in every frame it is undecided for its budget and spends only its base
+    /// reading (its two texts, 1,200,002 bytes); and a frame budget that leaves 1,000 after that
+    /// base reading, so that the keycap pairs complete a few at a time over the frames and the last
+    /// heavy pair is skipped in a frame that spent its budget before it.
+    const OVER_THE_PAIR_BUDGET: (usize, usize) = (1000, 1_200_002 + 1000);
+
+    /// The return of [`two_pairs_over_the_pair_budget_review`] at width 100, drawn by
+    /// [`returns_within_four_views`] under [`OVER_THE_PAIR_BUDGET`] with heights 25 and 4,000 at
+    /// scroll positions 0 and 1,000, with the view's [`Oracle`]; the return keeps the rules of
+    /// [`assert_a_return_keeps_its_rules`] with four sampled windows whose total grew. Also returns
+    /// the sampled window requested at position 0 with height 4,000, the coordinate the first heavy
+    /// pair owns, and the window row after that coordinate's source row. Vesper's report 1, row
+    /// M1, item 1: that window's total grew past its return's, it shows the whole document, and
+    /// the pair's fresh answer and the answer the view keeps right after the window are both
+    /// `None`, so the owning coordinate has two choices.
+    fn over_the_pair_budget() -> (Oracle, Sample, usize, usize) {
+        let app = two_pairs_over_the_pair_budget_review();
+        let (dark, width) = (ThemeKind::Dark.palette(), 100);
+        let oracle = oracle(&app, &dark, width);
+        let contextual: Vec<usize> = (0..oracle.owner.len())
+            .filter(|&c| oracle.owner[c].is_some_and(|k| oracle.fresh[k].is_none()))
+            .collect();
+        assert_eq!(
+            contextual.len(),
+            2,
+            "the review's coordinates owned by a pair whose fresh answer is not kept"
+        );
+        let c = contextual[0];
+        set_test_budgets(Some(OVER_THE_PAIR_BUDGET));
+        let now = returns_within_four_views(&app, width, (&[25, 4000], &[0, 1000]));
+        set_test_budgets(None);
+        let checked = assert_a_return_keeps_its_rules(
+            "over the pair budget",
+            (&now[0], &now[3]),
+            &oracle,
+            &dark,
+            width,
+        );
+        assert_eq!(
+            checked.grown, 4,
+            "the sampled windows with a grown total checked at their offset"
+        );
+        let ((whole, windows), _) = &now[3];
+        let sample = windows
+            .iter()
+            .find(|sample| sample.0 == (0, 4000))
+            .unwrap()
+            .clone();
+        let window = &sample.1;
+        assert!(
+            window.1 > whole.1 && window.2 == 0 && window.0.len() == window.1,
+            "the window requested at 0 with height 4,000 has no grown total or does not show the whole document"
+        );
+        let k = oracle.owner[c].unwrap();
+        assert!(
+            oracle.fresh[k].is_none() && sample.2[k].is_none(),
+            "the owning pair's fresh answer or the answer kept after the window is not None"
+        );
+        let (_, choices) = composed("over the pair budget", &oracle, &sample.2);
+        assert_eq!(
+            choices[c].len(),
+            2,
+            "the choices at the coordinate the first heavy pair owns"
+        );
+        let source: Vec<usize> = (0..window.0.len())
+            .filter(|&r| window.0[r] == oracle.rows[c])
+            .collect();
+        assert_eq!(
+            source.len(),
+            1,
+            "the window rows that are the owning coordinate's source row"
+        );
+        (oracle, sample, c, source[0] + 1)
+    }
+
+    /// For a sample at offset 0 that shows its whole document: `sample` with the `drawn` note rows
+    /// at window row `at` replaced by `notes`, its total changed by the difference, and its footer
+    /// `footer_for` of the count its footer shows plus `counted`, at width 100 and the sample's
+    /// height; the window of a document that differs only in those note rows.
+    fn with_notes(
+        sample: &Sample,
+        at: usize,
+        drawn: usize,
+        notes: &[Line<'static>],
+        counted: usize,
+    ) -> Sample {
+        let ((_, height), (rows, total, offset, footer), answers) = sample;
+        let mut rows = rows.clone();
+        rows.splice(at..at + drawn, notes.iter().cloned());
+        let count = base_only(footer.as_ref()) + counted;
+        let footer =
+            (count > 0).then(|| footer_for(count.min(judge::SKIPPED_SHOWN_AT_MOST), 100, *height));
+        (
+            sample.0,
+            (rows, total - drawn + notes.len(), *offset, footer),
+            answers.clone(),
+        )
+    }
+
+    /// Vesper's report 1, row M1, item 2: at the owning coordinate of
+    /// [`over_the_pair_budget`]'s window, the product draws the fresh frame's note rows and the
+    /// window passes [`assert_at_its_offset`] with a choice; a test-side clone that replaces only
+    /// that coordinate's note rows with the floor frame's, its footer counting one pair more,
+    /// passes it too, with a choice.
+    #[test]
+    fn a_grown_window_shows_either_form_of_a_contextual_pair_at_its_owning_coordinate() {
+        let (oracle, sample, c, at) = over_the_pair_budget();
+        let (fresh, floor) = (&oracle.fresh_notes[c], &oracle.floor_notes[c]);
+        assert_ne!(fresh, floor, "the two forms at the owning coordinate");
+        assert_eq!(
+            sample.1.0.get(at..at + fresh.len()),
+            Some(&fresh[..]),
+            "the product does not draw the fresh frame's note rows at the owning coordinate"
+        );
+        assert!(
+            assert_at_its_offset(
+                "over the pair budget, the product's window",
+                &sample,
+                &oracle,
+                100
+            ),
+            "the product's window left no choice"
+        );
+        let floor_form = with_notes(&sample, at, fresh.len(), floor, 1);
+        assert!(
+            assert_at_its_offset(
+                "over the pair budget, the floor's form",
+                &floor_form,
+                &oracle,
+                100
+            ),
+            "the floor's form left no choice"
+        );
+    }
+
+    /// The Claude reviewer's report 1, row 1, refusing member: the product's window with the
+    /// fresh frame's note rows at the owning coordinate under the footer of the floor's form.
+    #[test]
+    #[should_panic(
+        expected = "over the pair budget, mixed: the footer is not the composed document's footer"
+    )]
+    fn a_grown_window_refuses_the_fresh_form_under_the_floor_forms_footer() {
+        let (oracle, sample, c, at) = over_the_pair_budget();
+        let (fresh, floor) = (&oracle.fresh_notes[c], &oracle.floor_notes[c]);
+        let mut mixed = sample.clone();
+        mixed.1.3 = with_notes(&sample, at, fresh.len(), floor, 1).1.3;
+        assert_at_its_offset("over the pair budget, mixed", &mixed, &oracle, 100);
+    }
+
+    /// The Claude reviewer's report 1, row 1, refusing member: the product's window with the
+    /// owning coordinate's source row and the first of its note rows changing places.
+    #[test]
+    #[should_panic(
+        expected = "over the pair budget, swapped: a window row is not the composed document's row at its offset"
+    )]
+    fn a_grown_window_refuses_a_note_row_drawn_before_its_source_row() {
+        let (oracle, mut swapped, _, at) = over_the_pair_budget();
+        swapped.1.0.swap(at - 1, at);
+        assert_at_its_offset("over the pair budget, swapped", &swapped, &oracle, 100);
     }
 
     /// For each readable patch accepted by the parser from `DDF_TUIW_CORPUS`, sample the three
@@ -5108,6 +5488,7 @@ mod tests {
         let windows: (&[usize], &[usize]) = (&[20], &[0, 40]);
         let (dark, width) = (ThemeKind::Dark.palette(), 100);
         let (mut patches, mut gained, mut cut) = (0_usize, 0_usize, 0_usize);
+        let (mut grown, mut with_choice) = (0_usize, 0_usize);
         for rel in std::fs::read_to_string(&corpus_list).unwrap().lines() {
             let Ok(bytes) = std::fs::read(root.join(rel)) else {
                 continue;
@@ -5140,13 +5521,15 @@ mod tests {
                 landed[3], landed[0],
                 "{rel}: the landed store's return to A is not its first visit"
             );
-            if assert_a_return_keeps_its_rules(rel, (&now[0], &now[3]), &oracle, &dark) {
-                gained += 1;
-            }
+            let checked =
+                assert_a_return_keeps_its_rules(rel, (&now[0], &now[3]), &oracle, &dark, width);
+            gained += usize::from(checked.gained);
+            grown += checked.grown;
+            with_choice += checked.with_choice;
             patches += 1;
         }
         println!(
-            "patches {patches}, returns with a lower displayed count {gained}, patches with a truncated fresh or floor frame {cut}"
+            "patches {patches}, returns with a lower displayed count {gained}, patches with a truncated fresh or floor frame {cut}, sampled windows with a grown total checked at their offset {grown}, of them with a choice at an owning coordinate {with_choice}"
         );
         assert!(
             gained > 0,
