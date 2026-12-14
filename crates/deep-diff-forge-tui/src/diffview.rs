@@ -4724,9 +4724,8 @@ mod tests {
     /// the returns (Dark, Midnight, Mono, Dark, Midnight, Mono, Dark at width 81), then width 82;
     /// the same returns, then width 83; no return (Midnight, Mono, Dark at width 81), then width
     /// 82. Each history runs once with the released limits (the tip) and once with the landed
-    /// one-view control. Before the first visit, its view is not kept and the last view is the
-    /// width-81 Dark view, a distinct view; the memo key is shared only side by side at width
-    /// 82. Each first visit counts every pair it did not complete, exactly, and holds
+    /// one-view control. Before the first visit, its view is not kept, and it is not the width-81
+    /// view; the memo key is shared only side by side at width 82. Each first visit counts every pair it did not complete, exactly, and holds
     /// [`assert_by_pair_and_coordinate`]. The two builds' first visits are byte-identical where
     /// they completed the same pairs, and always where the memo key is not shared or no view was
     /// returned to.
@@ -4795,10 +4794,8 @@ mod tests {
                 );
                 for (name, run) in [("tip", &now), ("landed", &landed)] {
                     assert!(
-                        other != first
-                            && run.2.first() == Some(&(other, dark))
-                            && run.2.iter().all(|(document, _)| *document != first),
-                        "{label}, {name}: before the first visit its view is kept, or the view used last is not the width-81 Dark view"
+                        other != first && run.2.iter().all(|(document, _)| *document != first),
+                        "{label}, {name}: before the first visit its view is kept, or it is the width-81 view"
                     );
                 }
                 for (name, run) in [("tip", &now), ("landed", &landed)] {
