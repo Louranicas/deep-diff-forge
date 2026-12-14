@@ -43,6 +43,12 @@ fi
 # tests take about 35 minutes on CI's ubuntu-26.04 runner (the gate job's first pass took 2,043 s
 # and 2,106 s in runs 45701563166 and 45670721783), so `--timeout 300` failed every shard on its
 # baseline. The floor of 2400 s is above both and binds only on a baseline measured shorter.
-cargo mutants --no-config --in-diff "$out/pr.diff" --test-workspace true \
+# `--jobserver false` (lane PDOOR, ruling 6): cargo mutants 27.1.0's own jobserver is a pipe it
+# hands to each cargo it starts as two inheritable descriptors (CARGO_MAKEFLAGS names them), and
+# cargo passes the pipe on to every test binary, which the libraries then refuse to let start a
+# child: every shard's unmutated baseline failed in run 49355013795. Measured locally with the same
+# version: with its jobserver a test binary held four inheritable descriptors on that pipe; without
+# it, none. The clean start above cannot close them: cargo mutants makes them after it.
+cargo mutants --no-config --in-diff "$out/pr.diff" --test-workspace true --jobserver false \
   --timeout-multiplier 2 --minimum-test-timeout 2400 \
   --shard "$shard" --output "$out"
