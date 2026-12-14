@@ -1829,7 +1829,9 @@ says when it closed:
   too (limit L2a states it for the repository's configuration; the same holds for the user's and the
   system's; `an_attributes_file_configuration_names_is_still_read`). The
   product's own call sites set the variable; a library caller can set it otherwise through
-  `GitAcquireOptions::env`.
+  `GitAcquireOptions::env`. Deep-Diff-Forge treats the Git executable selected by `PATH` as
+  trusted. Checks on Git's output can bind an answer to bytes or an item count, but they do not
+  prove that this executable read a supplied standard-input pipe or file.
 - **A file pair is compared through Git, outside any repository (since 0.6.0).**
   `deep-diff-forge <old> <new>` refuses a path that is itself a symbolic link, a directory or a
   special file, and two files over the 64 MiB budget, then runs `git diff --no-index` with the
@@ -2023,7 +2025,10 @@ says when it closed:
   Since 0.10.0 a body Git calls corrupt for its hunk structure or its base85 is refused (exit
   4, S3.6); one whose data does not inflate is still read, the stated deflate limit.
 - **The review council trial is undesigned.** The council is used on this
-  repository; no controlled trial of its review quality exists.
+  repository; no controlled trial of its review quality exists. A passed provider receipt and an
+  admitted report prove which program returned a structurally valid, artifact-cited report for
+  the captured run; they do not prove that the provider read or followed the natural-language
+  prompt. Live provider identity and review quality remain separately qualified.
 
 - Resource caps limit individual operations and retained state; they are not a
   CPU or process sandbox. The hooks' files of ended sessions are not removed: the state
