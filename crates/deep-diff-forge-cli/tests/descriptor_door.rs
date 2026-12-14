@@ -432,6 +432,30 @@ const CHILD_CLASSES: [&str; 8] = [
     "cargo",
 ];
 
+/// The words of the door's `CHILD_FREE` table that [`child_free_forms`] runs with no argument
+/// (their bodies need none).
+const BARE_WORDS: [&str; 16] = [
+    "--help",
+    "-h",
+    "help",
+    "--version",
+    "-V",
+    "version",
+    "--self-test",
+    "self-test",
+    "doctor",
+    "learn",
+    "--stdin-patch",
+    "schema",
+    "claude-code-contract",
+    "chain-contract",
+    "cluster-contract",
+    "loom-contract",
+];
+
+/// The mark [`child_free_forms`] puts after a table word it does not know.
+const UNKNOWN: &str = "\u{0}unknown";
+
 /// The string list `name` of `src/door.rs` (`pub(crate) const NAME: &[&str] = &[…];`).
 fn door_list(name: &str) -> Vec<String> {
     let door = include_str!("../src/door.rs");
@@ -439,7 +463,7 @@ fn door_list(name: &str) -> Vec<String> {
         .find(&format!("pub(crate) const {name}: &[&str] = &["))
         .unwrap_or_else(|| panic!("{name} is not in src/door.rs"));
     let body = &door[start..];
-    let body = &body[body.find("&[").unwrap() + 2..body.find("];").unwrap()];
+    let body = &body[body.find("= &[").unwrap() + 4..body.find("];").unwrap()];
     body.split(',')
         .map(|word| word.trim().trim_matches('"').to_owned())
         .filter(|word| !word.is_empty())
@@ -482,7 +506,9 @@ fn child_free_forms(f: &Fixture) -> (Vec<Vec<String>>, String) {
                 "structural" => vec!["a.rs".into(), "a.rs".into()],
                 "review" => vec!["--probe".into()],
                 "explain" => vec!["3".into()],
-                _ => Vec::new(),
+                word if BARE_WORDS.contains(&word) => Vec::new(),
+                // A word this member does not know runs bare and is named by the member.
+                _ => vec![UNKNOWN.to_owned()],
             };
             (word, rest)
         })
@@ -553,8 +579,13 @@ fn every_child_free_form_starts_no_program_with_a_handed_descriptor() {
     }
     let (forms, patch) = child_free_forms(&f);
     let mut started = Vec::new();
+    let mut unknown = Vec::new();
     for form in &forms {
-        let args: Vec<&str> = form.iter().map(String::as_str).collect();
+        let mut args: Vec<&str> = form.iter().map(String::as_str).collect();
+        if args.last() == Some(&UNKNOWN) {
+            args.pop();
+            unknown.push(args[0].to_owned());
+        }
         let (out, _) = f.run(&args, &[], &patch, Some(&f.held));
         let git = f.calls();
         let others = std::fs::read_to_string(&recorded).unwrap_or_default();
@@ -569,6 +600,10 @@ fn every_child_free_form_starts_no_program_with_a_handed_descriptor() {
     assert!(
         started.is_empty(),
         "a child-free form started a program: {started:#?}"
+    );
+    assert!(
+        unknown.is_empty(),
+        "door.rs's CHILD_FREE has words this member gives no form: {unknown:?}"
     );
     // The control: the recorders record (a doored form through the same fixture).
     let (_, _) = f.run(&["--git-working-tree"], &[], "", Some(&f.held));

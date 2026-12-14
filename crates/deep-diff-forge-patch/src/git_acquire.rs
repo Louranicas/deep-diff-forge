@@ -2772,6 +2772,10 @@ pub(crate) const DESCRIPTORS_UNCHECKED: &str = "patch: inherited descriptors cou
 /// It refuses, as [`GitAcquireError::Spawn`] with her fixed words and no descriptor's number, when
 /// the reading finds a descriptor above 2 that is open across `exec` or does not complete. Off
 /// Linux it reads nothing (no door is claimed there).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the crate's one Git start, after the descriptor reading"
+)]
 fn checked_start(
     command: &'static str,
     cmd: &mut std::process::Command,

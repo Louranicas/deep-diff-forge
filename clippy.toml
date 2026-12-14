@@ -18,4 +18,18 @@ disallowed-methods = [
     { path = "std::process::Command::status", reason = "wait for a child only under a deadline: core::process::run_bounded" },
     { path = "std::process::Child::wait", reason = "wait for a child only under a deadline: core::process::run_bounded" },
     { path = "std::process::Child::wait_with_output", reason = "wait for a child only under a deadline: core::process::run_bounded" },
+    # Process starts that are not `Command::new` (lane PDOOR, KI-460, ruling 5; Vesper's answer 3
+    # on the lane, section 4, reviewer M1). Not counted alone: one `#[expect]` covers a function's
+    # every occurrence, so scripts/security/process_starts.py and its manifest are the gate's list.
+    # The nix paths resolve only in a crate that depends on nix.
+    { path = "std::process::Command::spawn", reason = "start a process only through a named door" },
+    { path = "std::os::unix::process::CommandExt::exec", reason = "start a process only through a named door" },
+    { path = "nix::spawn::posix_spawn", reason = "start a process only through a named door", allow-invalid = true },
+    { path = "nix::spawn::posix_spawnp", reason = "start a process only through a named door", allow-invalid = true },
+    { path = "nix::unistd::fork", reason = "start a process only through a named door", allow-invalid = true },
+    { path = "nix::unistd::execv", reason = "start a process only through a named door", allow-invalid = true },
+    { path = "nix::unistd::execve", reason = "start a process only through a named door", allow-invalid = true },
+    { path = "nix::unistd::execvp", reason = "start a process only through a named door", allow-invalid = true },
+    { path = "nix::unistd::execvpe", reason = "start a process only through a named door", allow-invalid = true },
+    { path = "nix::unistd::fexecve", reason = "start a process only through a named door", allow-invalid = true },
 ]

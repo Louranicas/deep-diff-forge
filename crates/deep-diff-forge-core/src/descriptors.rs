@@ -693,6 +693,10 @@ pub fn restart(
 ///
 /// # Errors
 /// As [`restart`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the descriptor door's restart: the held, identity-proved image with a close action per inherited descriptor"
+)]
 pub fn restart_ended(
     inherited: &[RawFd],
     args: &[CString],
