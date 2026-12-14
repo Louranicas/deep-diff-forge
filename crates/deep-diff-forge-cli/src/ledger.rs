@@ -44,15 +44,71 @@ pub(crate) enum Name {
     Stop,
 }
 
-/// The seals of the verdict a unit was judged with: the digests of the policy, the patch and
-/// the ranker it was sealed to, and of the verdict document. A tree's record keeps the policy's
-/// and the ranker's only: the others are digests of work that is not committed.
+/// The seals of a run of the judge for a unit: the digests of the policy, the patch and the
+/// ranker it was given, and, only when deep-diff-forge accepted the run's output as the verdict
+/// for those inputs, of that output ([`crate::hook::AcceptedVerdict`], register KI-434). A
+/// tree's record keeps the policy's and the ranker's only: the others are digests of work that
+/// is not committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Seals {
     pub(crate) policy: String,
     pub(crate) patch: String,
     pub(crate) ranker: String,
-    pub(crate) verdict: Option<String>,
+    pub(crate) verdict: Option<crate::hook::AcceptedVerdict>,
+}
+
+/// A commit's `seals.verdict_sha256_status` beside the digest of the output deep-diff-forge
+/// accepted as the verdict for its run's exit and inputs (register KI-434).
+const ACCEPTED: &str = "accepted";
+/// A commit's `seals.verdict_sha256_status` beside a null digest: no output of the run was
+/// accepted as its verdict.
+const NO_ACCEPTED_VERDICT: &str = "no_accepted_verdict";
+/// A tree's `seals.verdict_sha256_status`: its patch and verdict digests are not written.
+const OMITTED_FOR_TREE: &str = "omitted_for_tree";
+
+/// What a stop record's `seals.verdict_sha256` is evidence of (register KI-434; Vesper, answer
+/// 0): the one place a recorded digest is classified. No decision of the stop or of
+/// `verify-branch` reads the digest; only the wholeness check refuses a [`VerdictDigest::Damaged`]
+/// record.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VerdictDigest<'a> {
+    /// A commit's digest of the exact output accepted as its verdict (`accepted`).
+    Accepted(&'a str),
+    /// A commit's run had no accepted verdict: the digest is null (`no_accepted_verdict`).
+    NoAcceptedVerdict,
+    /// A tree's: no patch or verdict digest is written (`omitted_for_tree`).
+    OmittedForTree,
+    /// A seals object without a status is read as legacy. Its digest alone proves no acceptance.
+    LegacyUnqualified(Option<&'a str>),
+    /// A status and a digest or unit that disagree, or a status this build does not write.
+    Damaged,
+}
+
+/// [`VerdictDigest`] of a stop `record`; `None` when it has no seals (no judge run supplied
+/// them, or it is no stop record), and so no digest to qualify.
+pub(crate) fn verdict_digest(record: &Value) -> Option<VerdictDigest<'_>> {
+    let seals = record.get("seals").filter(|seals| !seals.is_null())?;
+    let unit = record
+        .get("unit")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let commit = unit.strip_prefix("commit:").is_some_and(is_commit_id);
+    let tree = is_tree_unit(unit);
+    let digest = seals.get("verdict_sha256");
+    let text = digest.and_then(Value::as_str);
+    let null = digest.is_some_and(Value::is_null);
+    let Some(status) = seals.get("verdict_sha256_status") else {
+        return Some(VerdictDigest::LegacyUnqualified(text));
+    };
+    Some(match status.as_str() {
+        Some(ACCEPTED) if commit => match text {
+            Some(digest) if is_sha256(digest) => VerdictDigest::Accepted(digest),
+            _ => VerdictDigest::Damaged,
+        },
+        Some(NO_ACCEPTED_VERDICT) if commit && null => VerdictDigest::NoAcceptedVerdict,
+        Some(OMITTED_FOR_TREE) if tree && null => VerdictDigest::OmittedForTree,
+        _ => VerdictDigest::Damaged,
+    })
 }
 
 /// One record of a stop: a unit with its outcome (`pass`, `fail`, `fail_stands`, `hold`,
@@ -120,7 +176,17 @@ pub(crate) fn append_stop(
                         "policy_sha256": s.policy,
                         "ranker_sha256": s.ranker,
                         "patch_sha256": if tree { Value::Null } else { json!(s.patch) },
-                        "verdict_sha256": if tree { Value::Null } else { json!(s.verdict) },
+                        "verdict_sha256": if tree {
+                            Value::Null
+                        } else {
+                            json!(s.verdict.as_ref().map(crate::hook::AcceptedVerdict::sha256))
+                        },
+                        // (what the digest is evidence of, beside it: register KI-434)
+                        "verdict_sha256_status": match (tree, &s.verdict) {
+                            (true, _) => OMITTED_FOR_TREE,
+                            (false, Some(_)) => ACCEPTED,
+                            (false, None) => NO_ACCEPTED_VERDICT,
+                        },
                     })
                 });
                 let mut record = json!({
@@ -906,8 +972,10 @@ const OUTCOMES: [&str; 5] = ["fail", "fail_stands", "hold", "pass", "unjudged"];
 /// writes them: the outcome is the one of its class ([`outcome_of`]); a blocked turn only for a
 /// class that holds a stop, and always for `fail`; a commit's and the stop's `worktree` null, a
 /// tree's a string; seals never on the unit `stop`, a tree's without the patch's and the
-/// verdict's digests, a commit's with the patch's. A stop's `policy_snapshot_sha256` (release
-/// 0.11.1) is a SHA-256 where it is there; a record of 0.11.0 has none.
+/// verdict's digests, a commit's with the patch's; a verdict digest's status, where there is one
+/// (release 0.11.3, KI-434), agrees with the digest and the unit ([`verdict_digest`]: a record
+/// of an earlier build has none). A stop's `policy_snapshot_sha256` (release 0.11.1) is a
+/// SHA-256 where it is there; a record of 0.11.0 has none.
 fn is_whole_record(record: &Value) -> bool {
     let has = |name: &str| record.get(name);
     let text = |name: &str| has(name).and_then(Value::as_str);
@@ -935,7 +1003,8 @@ fn is_whole_record(record: &Value) -> bool {
                         && seals
                             .get("verdict_sha256")
                             .is_some_and(|v| v.is_null() || !tree)
-                        && text_or_null(seals.get("verdict_sha256")))
+                        && text_or_null(seals.get("verdict_sha256"))
+                        && verdict_digest(record) != Some(VerdictDigest::Damaged))
             });
             session()
                 && (unit == "stop" || commit(unit) || tree)
@@ -1078,7 +1147,8 @@ mod tests {
                     policy: "a".repeat(64),
                     patch: "b".repeat(64),
                     ranker: "c".repeat(64),
-                    verdict: (at % 2 == 0).then(|| "e".repeat(64)),
+                    verdict: (at % 2 == 0)
+                        .then(|| crate::hook::AcceptedVerdict::for_test("e".repeat(64))),
                 }),
                 blocked: *class == ReasonClass::FailNew
                     || (class.row().2 != "never" && at % 2 == 0),
@@ -1435,8 +1505,10 @@ mod tests {
             accepted(unit, &stop);
         }
         // what a writer can make and verdict does not read stays whole: a pass with no seals, a
-        // commit's seals with no verdict digest, a pass on the unit `stop`, and a blocked turn
-        // for each class that holds a stop, of the outcome of its class
+        // commit's seals with no verdict digest (a record of a build before KI-434, with no
+        // status; a record of this build that keeps `accepted` beside a null digest is damaged:
+        // `a_verdict_digest_status_that_disagrees_refuses_the_ledger`), a pass on the unit
+        // `stop`, and a blocked turn for each class that holds a stop, of the outcome of its class
         let mut pass = first(&text, "stop", |r| r["outcome"] == "pass");
         pass["seals"] = Value::Null;
         accepted("a pass with no seals", &pass);
@@ -1447,6 +1519,10 @@ mod tests {
                 && r["unit"].as_str().is_some_and(|u| u.starts_with("commit:"))
         });
         sealed["seals"]["verdict_sha256"] = Value::Null;
+        sealed["seals"]
+            .as_object_mut()
+            .unwrap()
+            .remove("verdict_sha256_status");
         accepted("a commit's seals with no verdict digest", &sealed);
         for (class, outcome) in [
             ("fail.new", "fail"),
@@ -1494,6 +1570,217 @@ mod tests {
         damaged["outcome"] = json!("pass");
         assert!(read_with(&own, &text, &damaged).is_ok());
         assert!(frontier(&own).unwrap().judged.contains(OTHER));
+    }
+
+    /// A ledger of [`written`] and then a stop of three units with seals: a commit whose verdict
+    /// was accepted, one whose run had none, and a tree whose verdict was accepted; with the
+    /// ledger's text and those three records, in that order.
+    fn qualified(label: &str) -> (Scratch, std::path::PathBuf, String, [Value; 3]) {
+        let (scratch, own, _) = written(label);
+        let seals = |verdict: bool| Seals {
+            policy: "a".repeat(64),
+            patch: "b".repeat(64),
+            ranker: "c".repeat(64),
+            verdict: verdict.then(|| crate::hook::AcceptedVerdict::for_test("e".repeat(64))),
+        };
+        let unit = |name: Name, verdict: bool, class: ReasonClass| Unit {
+            name,
+            outcome: outcome_of(class),
+            class,
+            seals: Some(seals(verdict)),
+            blocked: false,
+            unread: 0,
+        };
+        let units = [
+            unit(Name::Commit("a".repeat(40)), true, ReasonClass::Pass),
+            unit(
+                Name::Commit("c".repeat(40)),
+                false,
+                ReasonClass::ChainNotAVerdict,
+            ),
+            unit(
+                Name::Tree {
+                    patch: None,
+                    kind: "staged",
+                    tree: "m".to_owned(),
+                },
+                true,
+                ReasonClass::Pass,
+            ),
+        ];
+        append_stop(&own, "session-c", &units, &"5".repeat(64), WAIT).unwrap();
+        let text = std::fs::read_to_string(own.join(FILE)).unwrap();
+        let last: Vec<Value> = text
+            .lines()
+            .rev()
+            .take(3)
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let records = [last[2].clone(), last[1].clone(), last[0].clone()];
+        (scratch, own, text, records)
+    }
+
+    /// Register KI-434 (Vesper, answers 0 and 1): every stop record of this build that has seals
+    /// qualifies its verdict digest, and [`verdict_digest`] classifies it: `accepted` with the
+    /// digest, `no_accepted_verdict` with null, `omitted_for_tree` for a tree; a record with no
+    /// seals has no digest to qualify. A record of an earlier build (no status) is legacy and
+    /// unqualified, never accepted, and stays whole.
+    #[test]
+    fn a_verdict_digest_is_qualified_and_a_legacy_one_is_never_accepted() {
+        let (_scratch, own, text, [with, without, of_tree]) = qualified("verdict-status");
+        let digest = "e".repeat(64);
+        assert_eq!(
+            (
+                &with["seals"]["verdict_sha256"],
+                &with["seals"]["verdict_sha256_status"]
+            ),
+            (&json!(digest), &json!("accepted")),
+            "{with}"
+        );
+        assert_eq!(
+            verdict_digest(&with),
+            Some(VerdictDigest::Accepted(&digest))
+        );
+        assert_eq!(
+            (
+                &without["seals"]["verdict_sha256"],
+                &without["seals"]["verdict_sha256_status"]
+            ),
+            (&Value::Null, &json!("no_accepted_verdict")),
+            "{without}"
+        );
+        assert_eq!(
+            verdict_digest(&without),
+            Some(VerdictDigest::NoAcceptedVerdict)
+        );
+        assert_eq!(
+            (
+                &of_tree["seals"]["verdict_sha256"],
+                &of_tree["seals"]["verdict_sha256_status"]
+            ),
+            (&Value::Null, &json!("omitted_for_tree")),
+            "{of_tree}"
+        );
+        assert_eq!(
+            verdict_digest(&of_tree),
+            Some(VerdictDigest::OmittedForTree)
+        );
+        let unsealed = first(&text, "stop", |r| r["seals"].is_null());
+        assert_eq!(verdict_digest(&unsealed), None, "{unsealed}");
+        whole(&own).unwrap_or_else(|e| panic!("{e}: {text}"));
+        // legacy: no status, with a digest or without; never accepted, still whole
+        for source in [&with, &without, &of_tree] {
+            let mut legacy = source.clone();
+            legacy["seals"]
+                .as_object_mut()
+                .unwrap()
+                .remove("verdict_sha256_status");
+            let expected =
+                VerdictDigest::LegacyUnqualified(source["seals"]["verdict_sha256"].as_str());
+            assert!(
+                !matches!(verdict_digest(&legacy), Some(VerdictDigest::Accepted(_))),
+                "a legacy unqualified digest was taken as accepted: {legacy}"
+            );
+            assert_eq!(verdict_digest(&legacy), Some(expected), "{legacy}");
+            read_with(&own, &text, &legacy).unwrap_or_else(|e| panic!("legacy {legacy}: {e}"));
+        }
+    }
+
+    /// Register KI-434 (Vesper, answers 0 and 1, Q4 and Q5): a newly written status that
+    /// disagrees with its digest or its unit, or that this build does not write, is damaged and
+    /// refuses the ledger whole, with the line named. The frontier still reads the recorded
+    /// outcome alone: a damaged pair does not make a commit judged again.
+    #[test]
+    fn a_verdict_digest_status_that_disagrees_refuses_the_ledger() {
+        let (_scratch, own, text, [with, without, of_tree]) = qualified("verdict-damaged");
+        let digest = "e".repeat(64);
+        let line = text.lines().count() + 1;
+        let damaged: [(&str, &Value, Value, Value); 10] = [
+            (
+                "accepted with a null digest",
+                &with,
+                json!("accepted"),
+                Value::Null,
+            ),
+            (
+                "accepted with a digest in capitals",
+                &with,
+                json!("accepted"),
+                json!("E".repeat(64)),
+            ),
+            (
+                "accepted with a short digest",
+                &with,
+                json!("accepted"),
+                json!("e".repeat(63)),
+            ),
+            (
+                "no_accepted_verdict with a digest",
+                &with,
+                json!("no_accepted_verdict"),
+                json!(digest),
+            ),
+            (
+                "omitted_for_tree on a commit",
+                &without,
+                json!("omitted_for_tree"),
+                Value::Null,
+            ),
+            (
+                "no_accepted_verdict on a tree",
+                &of_tree,
+                json!("no_accepted_verdict"),
+                Value::Null,
+            ),
+            (
+                "accepted on a tree",
+                &of_tree,
+                json!("accepted"),
+                Value::Null,
+            ),
+            (
+                "a status this build does not write",
+                &with,
+                json!("legacy_unqualified"),
+                json!(digest),
+            ),
+            ("a null status", &without, Value::Null, Value::Null),
+            ("a status that is no string", &with, json!(1), json!(digest)),
+        ];
+        for (what, source, status, verdict) in damaged {
+            let mut record = source.clone();
+            record["seals"]["verdict_sha256_status"] = status;
+            record["seals"]["verdict_sha256"] = verdict;
+            assert_eq!(
+                verdict_digest(&record),
+                Some(VerdictDigest::Damaged),
+                "{what}: {record}"
+            );
+            let Err(why) = read_with(&own, &text, &record) else {
+                panic!(
+                    "a newly written inconsistent status/digest pair was accepted: {what}: {record}"
+                )
+            };
+            assert!(
+                why.contains(&format!("line {line} of the ledger"))
+                    && why.contains("is not a record of this build"),
+                "{what}: {why}"
+            );
+        }
+        // the frontier reads the outcome, not the qualifier: a held commit whose record is
+        // damaged stays held, and is not judged again
+        let mut held = with.clone();
+        held["unit"] = json!(format!("commit:{OTHER}"));
+        (held["outcome"], held["class"], held["blocked_turns"]) =
+            (json!("fail"), json!("fail.new"), json!(1));
+        read_with(&own, &text, &held).unwrap_or_else(|e| panic!("the control: {e}"));
+        held["seals"]["verdict_sha256"] = Value::Null;
+        assert!(read_with(&own, &text, &held).is_err());
+        let found = frontier(&own).unwrap_or_else(|e| panic!("the frontier was refused: {e}"));
+        assert!(
+            found.judged.contains(OTHER) && found.held.contains(OTHER),
+            "a damaged qualifier changed the frontier: {found:?}"
+        );
     }
 
     /// Release 0.11.1, ruling 4: every stop record of this build carries the digest of what the

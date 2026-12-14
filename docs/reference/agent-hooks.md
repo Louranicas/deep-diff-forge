@@ -1135,11 +1135,16 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   `state.damaged` or `hold.claims_unverified`: Reason classes, below), `blocked_turns` (1
   for a unit that blocked the stop), `agent_checks` (`runs` and `failed`: the records of
   `agent check --session` of this session since its last stop record), `ignored_elsewhere` (null: not counted yet, which
-  is never 0), `seals` (the SHA-256 of the policy and of the ranker the verdict was sealed
-  to; for a commit also of its patch and of the verdict document; null when the judge did not
-  run) and, from 0.11.1, `policy_snapshot_sha256` (the SHA-256 of what the stop took the
-  project's accepted policy from: the ledger's first whole baseline record and the accepted
-  policy's digest; a record of 0.11.0 has none, and is read as before). A unit judged under two
+  is never 0), `seals` (null when the judge did not run; described below) and, from 0.11.1,
+  `policy_snapshot_sha256` (the SHA-256 of what the stop took the project's accepted policy
+  from: the ledger's first whole baseline record and the accepted policy's digest; a record of
+  0.11.0 has none, and is read as before).
+
+  When present, `seals` records the policy and ranker digests for the attempt and, for a commit, the patch digest. On a commit, `verdict_sha256_status` is `accepted` when deep-diff-forge accepted the exact collected stdout as the verdict for the run’s exit, policy, patch and ranker and, in bound mode, the commit and its parent. In that case `verdict_sha256` is the SHA-256 of those bytes. Otherwise the status is `no_accepted_verdict` and the digest is null. On a tree the status is `omitted_for_tree` and both patch and verdict digests are null. When `seals` is null there is no status.
+
+  A `seals` object without `verdict_sha256_status` is read in the legacy format. Its verdict digest alone establishes no acceptance. Where the ledger must be whole, this build refuses an unknown status or one inconsistent with the unit or digest. Older builds ignore the status and therefore cannot detect an otherwise well-formed inconsistency confined to the status/digest qualification. The stop's frontier still uses the recorded outcome.
+
+  A unit judged under two
   policies (from 0.11.1) has one record for each, each with that run's seals and both with the
   unit's one outcome and class: a unit that one of them could not judge is `unjudged` in both,
   and a `pass` record is written only when both passed, so `agent verify-branch`, which takes
@@ -1202,12 +1207,10 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   ledger with a line that is not a record of this build, a record of a newer build, a last
   line that is not whole, more than 64 MiB, or anything but a regular file at its name is
   refused whole. What makes a line a record of this build is checked as follows, and a record
-  that fails a check refuses the ledger instead of being passed over: every member this build
-  writes for the record's kind is there and of its type; a session key, a commit id and a
+  that fails a check refuses the ledger instead of being passed over: every required member for the record’s kind is present and has its expected type; a session key, a commit id and a
   tree's digest have their form; a stop's `unit`, `outcome` and `class` are ones this build
   writes; the counters are numbers in their range; a member the build does not write is
-  passed over. The digests in a stop's `seals` are checked as strings or nulls only: their
-  form and what they are digests of are not. The ledger has no checksum, so damage that
+  passed over. When a status is present, `deep-diff-forge` checks it against the unit and verdict digest. An accepted digest must have 64 lowercase hexadecimal digits. The policy and ranker digests must be strings. The patch digest must be a string for a commit and null for a tree. These three strings receive no digest-format check, and what they claim to digest is not checked or recomputed. The ledger does not store the judge's output, so the reader cannot recompute the verdict digest. A verdict digest without a status is checked only as a string or null for a commit and must be null for a tree. The ledger has no checksum, so damage that
   leaves a line whole by these checks is not seen: a record whose commit id is changed to
   another full id reads as that other commit's record, and the first commit loses it (a fail
   so damaged no longer speaks against its commit). A stop's members must also agree as a

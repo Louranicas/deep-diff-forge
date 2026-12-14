@@ -6,6 +6,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed (KI-434, the ledger's verdict digest)
+
+- A commit’s ledger record now carries a verdict digest only for an accepted verdict. In 0.11.1 and the 0.11.2 candidate (`4c044fa1`), the stop could record the SHA-256 of the selected run’s collected stdout whenever it decoded as UTF-8, passed the duplicate-key check and parsed as JSON. This included `{}`, `[]`, an unknown schema, a missing summary, a wrong policy, patch or ranker seal, a verdict inconsistent with the exit, a malformed rule, complete output from a judge that then died by signal and, in bound mode, either a verdict naming another commit pair or a v2 verdict with no `seals.claims` member. The digest covers the exact collected output DDF accepted as the verdict for the run's exit and inputs and, in bound mode, whose claims name the commit and its parent. A new member `seals.verdict_sha256_status` says `accepted` (with the digest), `no_accepted_verdict` (with null) or `omitted_for_tree`. Records stay `v` 1. The stop's decisions are unchanged.
+
+### Changed behaviour (lane LEDGER-V, KI-434)
+
+- **Wholeness readers refuse inconsistent newly qualified pairs.** `agent verify-branch` refuses a ledger with a record whose `verdict_sha256_status` disagrees with its digest or its unit, or is not one this build writes, as it refuses any record that is not whole, and names the line. A record with no status, as every earlier build wrote, is read as before. Older binaries ignore the member and cannot detect that damage. The stop's frontier reads the recorded outcome as before.
+
 ### Fixed (KI-424, collecting a judge's output after exit)
 
 - Previously a delayed hook could discard a complete FAIL after the judge exited 7 and report UNJUDGED. DDF now checks once more for exit before stopping a judge at its runtime limit. When it observes exit, it starts a separate collection allowance of up to 250 ms. A complete, accepted FAIL can then block the stop even if the previous deadline has passed.

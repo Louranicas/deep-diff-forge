@@ -4556,13 +4556,14 @@ fn judge_words(stderr: &[u8]) -> Option<String> {
 }
 
 /// What one run of the judge gave: its exit code, its verdict document, what it said on its
-/// error stream, the SHA-256 of the document, and, for a run that gave no exit code, why
+/// error stream, the SHA-256 of the output the document was read from (not yet a verdict:
+/// [`hook::Collected`], register KI-434), and, for a run that gave no exit code, why
 /// ([`Halt`]).
 type Run = (
     Option<i32>,
     Option<Value>,
     Option<String>,
-    Option<String>,
+    Option<hook::Collected>,
     Option<Halt>,
 );
 
@@ -4825,9 +4826,7 @@ fn run_judge(
                 .ok()
                 .filter(|text| !hook::has_duplicate_key(text))
                 .and_then(|text| serde_json::from_str(text).ok());
-            let digest = verdict
-                .is_some()
-                .then(|| deep_diff_forge_core::sha256_hex(&done.stdout));
+            let digest = verdict.is_some().then(|| hook::Collected::of(&done.stdout));
             // (a judge a signal ended has no exit code: it said so by the time words, ruling 1
             // of lane CLI, row 5)
             let halt = done.status.code().is_none().then(|| {
@@ -4925,31 +4924,39 @@ fn takes_bound_mode(program: &Path, deadline: Deadline) -> bool {
 
 /// A verdict of a bound run is about the pair it was asked about only when its claims name it,
 /// verified: else it is no verified verdict on this commit, whatever it says (S3.25.b). A fail
-/// stands (exit 7 holds the stop, S3.21); a pass or a hold becomes UNJUDGED.
-fn claims_of(judged: Judged, verdict: Option<&Value>, bound: &Bound) -> Judged {
-    if matches!(judged, Judged::Fail { .. } | Judged::Unjudged { .. }) {
-        return judged;
-    }
+/// stands (exit 7 holds the stop, S3.21); a pass or a hold becomes UNJUDGED. The claims are
+/// part of the verdict's acceptance (register KI-434; Vesper, answer 1, Q1): `validated` is an
+/// accepted verdict only when they name the pair, and is dropped on every mismatch, also where
+/// the FAIL stands.
+fn claims_of(
+    judged: Judged,
+    (verdict, validated): (Option<&Value>, Option<hook::ValidatedVerdict>),
+    bound: &Bound,
+) -> (Judged, Option<hook::AcceptedVerdict>) {
     let claims = verdict.map(|v| &v["seals"]["claims"]);
     let named = claims.is_some_and(|c| {
         c["verified"] == true
             && c["base"] == bound.base.as_str()
             && c["head"] == bound.head.as_str()
     });
-    if named {
-        return judged;
+    let accepted = validated.and_then(|validated| validated.bound(named));
+    if named || matches!(judged, Judged::Fail { .. } | Judged::Unjudged { .. }) {
+        return (judged, accepted);
     }
     let said = claims.map_or_else(String::new, |c| {
         hook::end_cut(&deep_diff_forge_core::display_safe(&c.to_string()), 120)
     });
-    Judged::Unjudged {
-        reason: format!(
-            "no verified verdict on this commit: the judge was asked about commit {} against its parent {} in bound mode, and its verdict claims another pair or none verified ({said})",
-            hook::short_id(&bound.head, 12),
-            hook::short_id(&bound.base, 12),
-        ),
-        class: ReasonClass::ChainNotAVerdict,
-    }
+    (
+        Judged::Unjudged {
+            reason: format!(
+                "no verified verdict on this commit: the judge was asked about commit {} against its parent {} in bound mode, and its verdict claims another pair or none verified ({said})",
+                hook::short_id(&bound.head, 12),
+                hook::short_id(&bound.base, 12),
+            ),
+            class: ReasonClass::ChainNotAVerdict,
+        },
+        None,
+    )
 }
 
 /// What every working tree of one stop is judged with under one policy: the judge, the policy
@@ -5125,24 +5132,25 @@ impl<'a> Bench<'a> {
             // (the time shown of a run is the time of the run whose answer is shown: a run made
             // again without bound mode has its own; Astra's A-M3, Vesper's answer 3, item 3)
             let Made {
-                run: (code, verdict, said, digest, halt),
+                run: (code, verdict, said, collected, halt),
                 refused,
                 time,
                 left,
             } = self.run_bound(&patch_file, ranker, bound, (time, left), (after, part));
+            // (exit 7 holds the stop even when its document is no verdict: S3.21; the ledger's
+            // verdict digest is only of a verdict accepted for this run's exit, seals and, in
+            // bound mode, pair: register KI-434)
+            let (judged, validated) =
+                hook::stop_judged_with(code, verdict.as_ref(), collected, said.as_deref(), sealed);
+            let (answer, accepted) =
+                bound_answer(judged, (verdict.as_ref(), validated), bound, refused);
+            last = answer;
             *self.sealed.borrow_mut() = Some(crate::ledger::Seals {
                 policy: self.policy_sha256.clone(),
                 patch: patch_sha256.clone(),
                 ranker: ranker_sha256.clone(),
-                verdict: digest,
+                verdict: accepted,
             });
-            // (exit 7 holds the stop even when its document is no verdict: S3.21)
-            last = bound_answer(
-                hook::stop_judged(code, verdict.as_ref(), said.as_deref(), sealed),
-                verdict.as_ref(),
-                bound,
-                refused,
-            );
             // A run that was stopped says what time it had, and why it was no more: "the
             // judge was stopped" did not name the cause (eighth independent review of the
             // hooks, HR8-L-2). A run stopped by another bound, or never started, says that
@@ -5376,12 +5384,12 @@ fn shown_halt(
 /// name it ([`claims_of`]); a run that fell back to the run without `--repo` says why.
 fn bound_answer(
     judged: Judged,
-    verdict: Option<&Value>,
+    (verdict, validated): (Option<&Value>, Option<hook::ValidatedVerdict>),
     bound: Option<&Bound>,
     refused: Option<String>,
-) -> Judged {
+) -> (Judged, Option<hook::AcceptedVerdict>) {
     match (bound, refused) {
-        (Some(bound), None) => claims_of(judged, verdict, bound),
+        (Some(bound), None) => claims_of(judged, (verdict, validated), bound),
         (_, Some(words)) => {
             let mut judged = judged;
             match &mut judged {
@@ -5389,9 +5397,10 @@ fn bound_answer(
                 Judged::Unjudged { reason, .. } => *reason = format!("{reason}; {words}"),
                 _ => {}
             }
-            judged
+            // (the run made again was not in bound mode: no claims to name a pair)
+            (judged, validated.map(hook::ValidatedVerdict::unbound))
         }
-        (None, None) => judged,
+        (None, None) => (judged, validated.map(hook::ValidatedVerdict::unbound)),
     }
 }
 
@@ -15698,7 +15707,7 @@ mod tests {
         let answer = |judge: &Path| {
             let (code, verdict, said, digest, halt) =
                 run_judge(judge, &input, &input, &input, None, share.0);
-            assert_eq!((code, digest.as_deref()), (None, None), "{said:?}");
+            assert_eq!((code, digest), (None, None), "{said:?}");
             let halt = halt.expect("a run with no exit code says why");
             let judged = hook::stop_judged(code, verdict.as_ref(), said.as_deref(), sealed);
             (halted(judged, &halt, Asked::Commit, Some(share)), halt)
@@ -15896,14 +15905,18 @@ mod tests {
             )
         );
         let halt = made.run.4.clone().expect("the run made again was stopped");
-        let judged = bound_answer(
+        let (judged, accepted) = bound_answer(
             Judged::Unjudged {
                 reason: JUDGE_STOPPED.to_owned(),
                 class: ReasonClass::TimeJudgeStopped,
             },
-            None,
+            (None, None),
             None,
             made.refused.clone(),
+        );
+        assert!(
+            accepted.is_none(),
+            "a run stopped by time was given an accepted verdict"
         );
         let (full, brief) = shown_halt(judged, &halt, Asked::Commit, (made.time, made.left));
         let Judged::Unjudged { reason, .. } = full else {
