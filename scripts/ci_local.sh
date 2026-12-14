@@ -292,10 +292,16 @@ long_tmp=$(LONG_TMPDIR_LINK=$((${#base} + 3 > 49 ? ${#base} + 3 : 49)) \
   exit 2
 }
 echo "the test step's TMPDIR: $long_tmp -> $(cd "$long_tmp" && pwd -P)"
+# Lane PDOOR (ruling 5, A3.2): a hosted runner hands every step inheritable descriptors above 2,
+# and a test binary that inherits one meets the libraries' refusal. The gate hands the test step
+# one too (descriptor 7, open across `exec`, on /dev/null), so a test step without its clean start
+# (scripts/clean_child_boundary.sh) is red here as it is red hosted. Closed again after the step.
+exec 7</dev/null
 if [ "${TMPDIR+set}" = set ]; then gate_tmpdir=$TMPDIR; else gate_tmpdir=; fi
 export TMPDIR="$long_tmp"
 step "test" scripts/test_step.sh
 if [ -n "$gate_tmpdir" ]; then export TMPDIR="$gate_tmpdir"; else unset TMPDIR; fi
+exec 7<&-
 council_sandbox_step
 step "docs" env RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --workspace --no-deps --locked
 for c in --self-test doctor claude-code-contract chain-contract cluster-contract loom-contract; do

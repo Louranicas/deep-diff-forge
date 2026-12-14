@@ -12,7 +12,14 @@ mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 # Pathspecs resolve against the current directory: from a subdirectory `crates/` matches nothing
 # and the gate would pass with no mutants tested. Run at the root, where cargo mutants runs too.
+scripts_dir=$(cd "$(dirname "$0")" && pwd -P)
 cd "$(git rev-parse --show-toplevel)"
+# Lane PDOOR (ruling 5, A3.1): a runner's inheritable descriptors above 2 would reach every test
+# binary of the baseline and of each mutant, and the product's libraries refuse a child start
+# while they are held: scripts/clean_child_boundary.sh closes them first.
+# shellcheck source=scripts/clean_child_boundary.sh
+. "$scripts_dir/clean_child_boundary.sh"
+clean_child_boundary diff_mutation.sh "cargo mutants" || exit 2
 base="$(git merge-base "$base_ref" HEAD)"
 # Pin the diff format: a local diff.noprefix, diff.mnemonicPrefix, external diff or colour would
 # change the `+++ b/` lines cargo mutants reads. core.quotePath=false writes a non-ASCII path as

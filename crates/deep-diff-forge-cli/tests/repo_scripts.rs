@@ -501,16 +501,192 @@ fn fuzz_skips_the_descriptor_block_where_the_shell_has_no_bashpid() {
     }
 }
 
+/// Runs `scripts/fuzz_target.sh` with `args` and a stand-in cargo whose fuzz run is `body`.
+fn fuzz_with(name: &str, body: &str, args: &[&str]) -> Output {
+    let s = scratch(name);
+    tool(
+        &s.0.join("bin/cargo"),
+        &format!("[ \"$2\" = fuzz ] || exit 0\n{body}"),
+    );
+    run(Command::new("bash")
+        .env("PATH", path_with(&s.0.join("bin")))
+        .env("DDF_FUZZ_CORPUS_ROOT", s.0.join("root"))
+        .env_remove("RUNNER_TEMP")
+        .arg(format!("{ROOT}/scripts/fuzz_target.sh"))
+        .args(args))
+}
+
+/// Lane PDOOR (ruling 5, A3.5; Vesper's answer 5, section 6): a run of `judge_patch` or
+/// `journal_recover` passes only when an input reached the target's substantive assertions (the
+/// line `FUZZ-SUBSTANTIVE target=<name>`), so a green run that only met a refusal is red; a
+/// target that does not check its boundary needs no such line; and a crash's status is kept.
+#[test]
+fn a_bounded_fuzz_target_passes_only_when_an_input_reached_its_assertions() {
+    for target in ["judge_patch", "journal_recover"] {
+        let vacuous = fuzz_with("fuzz-vacuous", "exit 0\n", &[target, "1"]);
+        assert_eq!(vacuous.status.code(), Some(1), "{target}: {vacuous:?}");
+        assert!(
+            String::from_utf8_lossy(&vacuous.stderr).contains(&format!(
+                "no input of {target} reached its substantive assertions"
+            )),
+            "{vacuous:?}"
+        );
+        let real = fuzz_with(
+            "fuzz-reached",
+            "echo \"FUZZ-SUBSTANTIVE target=$4\" >&2\nexit 0\n",
+            &[target, "1"],
+        );
+        assert!(real.status.success(), "{target}: {real:?}");
+        let crash = fuzz_with(
+            "fuzz-crash",
+            "echo \"FUZZ-SUBSTANTIVE target=$4\" >&2\nexit 77\n",
+            &[target, "1"],
+        );
+        assert_eq!(crash.status.code(), Some(77), "{target}: {crash:?}");
+    }
+    let other = fuzz_with("fuzz-other", "exit 0\n", &["patch_parser", "1"]);
+    assert!(other.status.success(), "{other:?}");
+}
+
+/// Lane PDOOR (ruling 5, A3.5): the dirty negative control hands the fuzzer descriptor 7 and
+/// passes only when the target refused at its initialisation with the harness's one message and
+/// judged no input; a fuzzer that ran with the descriptor (the planted removal of the target's
+/// check) makes it fail; it is refused for a target that has no such check.
+#[test]
+fn the_fuzz_dirty_control_passes_only_on_the_harness_refusal() {
+    let check = "if true 2>/dev/null <&7; then\n  echo 'fuzz harness could not establish a clean child boundary' >&2\n  exit 134\nfi\n";
+    for target in ["judge_patch", "journal_recover"] {
+        let refused = fuzz_with(
+            "fuzz-dirty",
+            &format!("{check}echo \"FUZZ-SUBSTANTIVE target=$4\" >&2\nexit 0\n"),
+            &["--dirty-control", target],
+        );
+        assert!(refused.status.success(), "{target}: {refused:?}");
+        let ran = fuzz_with(
+            "fuzz-dirty-ran",
+            "echo \"FUZZ-SUBSTANTIVE target=$4\" >&2\nexit 0\n",
+            &["--dirty-control", target],
+        );
+        assert_eq!(ran.status.code(), Some(1), "{target}: {ran:?}");
+        let crashed = fuzz_with(
+            "fuzz-dirty-crash",
+            "exit 134\n",
+            &["--dirty-control", target],
+        );
+        assert_eq!(
+            crashed.status.code(),
+            Some(1),
+            "another crash is not the refusal: {crashed:?}"
+        );
+    }
+    let other = fuzz_with(
+        "fuzz-dirty-other",
+        "exit 0\n",
+        &["--dirty-control", "patch_parser"],
+    );
+    assert_eq!(other.status.code(), Some(2), "{other:?}");
+}
+
+// --- scripts/clean_child_boundary.sh ------------------------------------------------------
+
+/// The check a child of the clean start runs: whether its descriptor 7 is open.
+const FD7: &str = "if true 2>/dev/null <&7; then echo fd7=open; else echo fd7=closed; fi";
+
+/// Lane PDOOR (ruling 5, A3.1): a command started through `scripts/clean_child_boundary.sh` holds
+/// no inheritable descriptor above 2 its caller handed it, and the line on standard error counts
+/// it before and none after; the same command started without it holds the descriptor (the dirty
+/// control). Linux only: off Linux (no `/proc`) the script closes nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_clean_start_closes_a_handed_descriptor_before_the_command() {
+    let started = |clean: bool| {
+        let through = if clean {
+            format!("bash {ROOT}/scripts/clean_child_boundary.sh probe 'the check' ")
+        } else {
+            String::new()
+        };
+        run(Command::new("bash").args([
+            "-c",
+            &format!("exec 7</dev/null; exec {through}/bin/sh -c '{FD7}'"),
+        ]))
+    };
+    let dirty = started(false);
+    assert_eq!(
+        String::from_utf8_lossy(&dirty.stdout).trim(),
+        "fd7=open",
+        "the dirty control: {dirty:?}"
+    );
+    let clean = started(true);
+    let stderr = String::from_utf8_lossy(&clean.stderr);
+    assert!(clean.status.success(), "{clean:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&clean.stdout).trim(),
+        "fd7=closed",
+        "{clean:?}"
+    );
+    assert!(
+        stderr.contains("probe: inheritable descriptors above 2 before the check: ")
+            && stderr.contains("(path)")
+            && stderr.trim_end().ends_with("; after closing: 0"),
+        "{stderr}"
+    );
+}
+
+/// Lane PDOOR (ruling 5, A3.1): the gate's test step, handed an inheritable descriptor (as a
+/// hosted runner hands one, and as `scripts/ci_local.sh` hands descriptor 7), runs cargo without
+/// it; the stand-in cargo, run alone with it handed, sees it (the dirty control).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_test_step_runs_cargo_without_a_handed_descriptor() {
+    let s = scratch("test-step-clean");
+    let bin = s.0.join("bin");
+    let seen = s.0.join("seen");
+    tool(
+        &bin.join("cargo"),
+        &format!("{FD7} >> '{}'\n{CARGO}", seen.display()),
+    );
+    let calls = s.0.join("calls");
+    let handed = |what: &str| {
+        run(Command::new("bash")
+            .args(["-c", &format!("exec 7</dev/null; exec {what}")])
+            .current_dir(ROOT)
+            .env("PATH", path_with(&bin))
+            .env("CALLS", &calls))
+    };
+    let dirty = handed("cargo test");
+    assert!(dirty.status.success(), "{dirty:?}");
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "fd7=open\n",
+        "the dirty control"
+    );
+    std::fs::remove_file(&seen).unwrap();
+    let out = handed(&format!("bash {ROOT}/scripts/test_step.sh"));
+    assert!(out.status.success(), "{out:?}");
+    let seen = std::fs::read_to_string(&seen).unwrap();
+    assert!(
+        !seen.is_empty() && seen.lines().all(|line| line == "fd7=closed"),
+        "cargo held the handed descriptor: {seen}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("test_step.sh: inheritable descriptors above 2 before the test run: "),
+        "{out:?}"
+    );
+}
+
 // --- scripts/campaign_local.sh ------------------------------------------------------------
 
 /// Runs the campaign for 1 s a target with a cargo stand-in that logs each fuzz run's target to
-/// `<scratch>/runs.log` and fails, as cargo fuzz does on a crash, for the target `crash`.
+/// `<scratch>/runs.log` and fails, as cargo fuzz does on a crash, for the target `crash`; every
+/// other run writes the line a target that reached its assertions writes (`fuzz_target.sh`
+/// requires it of `judge_patch` and `journal_recover`).
 fn campaign(s: &Scratch, crash: &str) -> (Output, Vec<String>, String) {
     let runs = s.0.join("runs.log");
     tool(
         &s.0.join("bin/cargo"),
         &format!(
-            "[ \"$2\" = fuzz ] || {{ echo cargo-stand-in; exit 0; }}\necho \"$4 $7\" >> '{}'\n[ \"$4\" != '{crash}' ] || exit 77\n",
+            "[ \"$2\" = fuzz ] || {{ echo cargo-stand-in; exit 0; }}\necho \"$4 $7\" >> '{}'\n[ \"$4\" != '{crash}' ] || exit 77\necho \"FUZZ-SUBSTANTIVE target=$4\" >&2\n",
             runs.display()
         ),
     );

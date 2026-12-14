@@ -17,8 +17,16 @@
 # its 8 fixed seeds; with DDF_GATE_FULL=1 (the release, scripts/ci_local.sh) it runs seeds 1 to 64,
 # and a DDF_DIFFERENTIAL_SEEDS the caller set is kept. A set smaller than 64 is said in the step's
 # last line, `skipped: …` (with the count of ignored tests, which that line would otherwise carry).
+# Lane PDOOR (ruling 5, A3.1): the product's libraries refuse a child-producing call while their
+# process holds an inheritable descriptor above 2, and a hosted runner hands its steps such
+# descriptors (scripts/ci_local.sh hands one to this step too, so the gate meets the same case):
+# before any cargo run, scripts/clean_child_boundary.sh closes every one this shell holds, so no
+# test binary inherits one; the members that need a descriptor make their own.
 # Usage: scripts/test_step.sh   (in the checkout; runs on bash 3.2)
 set -u
+# shellcheck source=scripts/clean_child_boundary.sh
+. "$(dirname "$0")/clean_child_boundary.sh"
+clean_child_boundary test_step.sh "the test run" || exit 2
 reduced=
 if [ -n "${DDF_DIFFERENTIAL_SEEDS:-}" ]; then
   echo "test step: the generated differential runs seeds 1 to $DDF_DIFFERENTIAL_SEEDS (DDF_DIFFERENTIAL_SEEDS)"

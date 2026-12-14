@@ -5,7 +5,7 @@
 //!
 //! [`clean_rerun!`](crate::clean_rerun) at the start of a test: in the outer run it starts this
 //! test binary again through `posix_spawn`, with the exact filter of that one test
-//! (`--exact`, one thread), a close action for every descriptor above 2 this process lists
+//! (`--exact`, one thread, `--nocapture`), a close action for every descriptor above 2 this process lists
 //! (whatever its flags: a superset of the inheritable ones), standard input from `/dev/null`,
 //! standard output and error into files, and [`MARKER`] naming the test; it panics unless the
 //! re-run passed that one test, so cargo's exit status is the re-run's; and the outer test
@@ -15,6 +15,10 @@
 //! Off Linux there is no `/proc/self/fd` to make the close plan from: the body runs in place, in
 //! the outer run, as the council's own helper does there (lane GDOOR, `54454033`); every member
 //! that needs a clean table is compiled on Linux only.
+//!
+//! It is the one re-run helper of the workspace (ruling 5 on lane PDOOR, A3.1): the review
+//! crate's council members, which need stand-ins first on `PATH` and an environment of their own,
+//! re-run through [`rerun_with`] with the same marker.
 //!
 //! It is a test helper only: this crate is never a normal dependency of a product crate.
 use std::ffi::{CString, OsString};
@@ -119,11 +123,25 @@ pub fn close_plan() -> Vec<RawFd> {
 /// # Panics
 /// Where the re-run cannot be planned, started or waited for, or in a re-run.
 #[must_use]
+pub fn rerun(name: &str, close: &[RawFd]) -> (Option<i32>, String, String) {
+    rerun_with(name, close, &[])
+}
+
+/// [`rerun`] with `env` set in the re-run's environment over this process's own (a later pair
+/// replaces an earlier one of the same name); [`MARKER`] is always the re-run's own.
+///
+/// # Panics
+/// Where the re-run cannot be planned, started or waited for, or in a re-run.
+#[must_use]
 #[expect(
     clippy::disallowed_methods,
     reason = "test: the re-run's environment, its deadline and its wait"
 )]
-pub fn rerun(name: &str, close: &[RawFd]) -> (Option<i32>, String, String) {
+pub fn rerun_with(
+    name: &str,
+    close: &[RawFd],
+    env: &[(OsString, OsString)],
+) -> (Option<i32>, String, String) {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
     use nix::sys::signal::{Signal, kill};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
@@ -156,14 +174,25 @@ pub fn rerun(name: &str, close: &[RawFd]) -> (Option<i32>, String, String) {
         program.clone().into_os_string(),
         name.into(),
         "--exact".into(),
+        "--nocapture".into(),
         "--test-threads=1".into(),
     ]
     .into_iter()
     .map(|arg| c_string(arg.into_vec()))
     .collect();
-    let environment: Vec<CString> = std::env::vars_os()
+    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(key, _)| key != MARKER)
+        .collect();
+    for (key, value) in env
+        .iter()
+        .cloned()
         .chain([(OsString::from(MARKER), OsString::from(name))])
+    {
+        vars.retain(|(have, _)| *have != key);
+        vars.push((key, value));
+    }
+    let environment: Vec<CString> = vars
+        .into_iter()
         .map(|(key, value)| {
             let mut pair = key.into_vec();
             pair.push(b'=');
