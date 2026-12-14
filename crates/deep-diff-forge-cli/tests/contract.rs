@@ -2795,7 +2795,7 @@ fn the_threat_table_is_held_word_for_word() {
 // Superseded by lane GDOOR (KI-457): Vesper's GDOOR answer 1, section 1.
 const MACX_SECURITY: &str = GDOOR_SECURITY;
 const MACX_RELEASE_NOTE: &str = r"On systems other than Linux, `council prepare`, `status`, `review`, `gate`, `import`, `export-tuicr`, and `import-tuicr` now refuse before starting any program; help and `example` remain available. This fail-closed restriction closes KI-454, in which concurrent same-number `/dev/fd` lookup on macOS could make the controller omit its sole live inherited descriptor and pass that descriptor to a provider. Linux remains admitted with the descriptor limits stated in SECURITY.md.";
-const MACX_COMMAND_REFERENCE: &str = r"Council help and `council example` are available on Linux and macOS. The other council subcommands may start a program and are supported only on Linux in 0.11.2. On another system they exit 4 before starting Git, a reviewer, a provider probe, Podman, or tuicr: `council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started`.";
+const MACX_COMMAND_REFERENCE: &str = r"Council help and `council example` remain available on all supported systems. The other seven council subcommands require Linux, including both tuicr commands without `--execute`. Off Linux, once the CLI has parsed startup options and handled help, those subcommands exit 4 before starting any program. The diagnostic is `council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started`.";
 // Superseded by lane GDOOR (KI-457): Vesper's GDOOR answer 0, section 5(b), row 60.
 const MACX_ROW_60: &str = GDOOR_ROW_60;
 

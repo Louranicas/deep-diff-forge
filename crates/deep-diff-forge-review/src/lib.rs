@@ -55,7 +55,7 @@ impl From<serde_json::Error> for ReviewFailure {
 pub(crate) type Result<T> = std::result::Result<T, ReviewFailure>;
 /// The one refusal of a council operation that may start a program, on a system other than Linux
 /// (KI-454, lane MACX: Vesper's answer 0, Q2): the CLI prints it after `error: ` and exits 4.
-pub(crate) const CHILD_PROGRAMS_REFUSAL: &str = "council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started";
+pub(crate) const CHILD_PROGRAMS_REFUSAL: &str = "council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started";
 /// Admit a council operation that may start a program only where `os`, a value of
 /// [`std::env::consts::OS`], is `linux`: every other system refuses, an unmeasured one included
 /// (lane MACX: "not Linux", not "macOS"). Pure; the caller passes the system.
@@ -423,7 +423,7 @@ mod child_programs_tests {
     fn only_linux_is_admitted_and_every_other_system_gets_the_one_line() {
         assert_eq!(
             CHILD_PROGRAMS_REFUSAL,
-            "council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started"
+            "council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started"
         );
         // The CLI prints it after `error: ` (exit 4): the line the tests of the command line expect.
         assert_eq!(

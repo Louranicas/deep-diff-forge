@@ -468,7 +468,13 @@ mod child_programs_tests {
         let bin = scratch.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         make_stand_ins(&bin);
-        rerun_alone(MEMBER, &bin, &[]);
+        // A caller's re-start marker that cannot name a decimal parent: if the descriptor door runs
+        // before the platform refusal, it answers in its own words and this member falls.
+        rerun_alone(
+            MEMBER,
+            &bin,
+            &[("DDF_COUNCIL_RESTARTED_BY", "not-a-controller".into())],
+        );
         for name in STAND_INS {
             assert_eq!(
                 calls(&bin, name),
