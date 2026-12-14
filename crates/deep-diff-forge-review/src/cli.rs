@@ -112,9 +112,17 @@ pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
 /// does not claim an atomic boundary for direct calls to the review library.
 ///
 /// The reading and the restart are the shared crate's (`deep_diff_forge_core::descriptors`);
-/// the marker [`RESTARTED_BY`], its check and the refusal words are the council's. Returns the re-started
-/// controller's exit status (128 plus the signal that ended it), or `None` where this controller
-/// holds no inheritable descriptor and goes on.
+/// the marker [`RESTARTED_BY`], its check and the refusal words are the council's.
+/// The descriptors a controller opens itself are close-on-exec (Rust's standard library opens
+/// each so). Descriptors inherited at startup may lack that flag.
+/// On the first invocation, an empty inspection result lets the controller
+/// continue with `None`. Otherwise it uses `posix_spawn` with a close action
+/// for each descriptor found. These actions run in the child before exec.
+/// The original controller waits and returns the child's exit code in
+/// `Some`, or 128 plus the signal number if the child died from a signal.
+/// A controller with the restart marker checks that it names its parent
+/// and that the inspection returned no descriptors. It then continues
+/// with `None`. If either check fails, it refuses without another restart.
 #[expect(
     clippy::disallowed_methods,
     reason = "the descriptor door: reads the re-start marker and re-starts the controller"
