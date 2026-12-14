@@ -128,5 +128,45 @@ case "$target" in
     ;;
 esac
 
+# Lane GDOOR (KI-457, ruling 1 part C2): the review library refuses a child-producing call while
+# its process holds a descriptor above 2 that is open across `exec`, and a fuzz target that calls
+# it (journal_recover, council_analysis) is such a process. A hosted runner hands this script such
+# a descriptor, which reached the fuzzer: so every one this shell holds is closed before cargo
+# fuzz starts, and one line on standard error records how many there were before and after (with
+# their kinds, never a target). Off Linux (no /proc) nothing is counted or closed.
+inheritable_count=0
+inheritable_kinds=
+count_inheritable() {
+  local path n key value flags link
+  inheritable_count=0
+  inheritable_kinds=
+  for path in "/proc/$BASHPID/fd"/*; do
+    n=${path##*/}
+    [ "$n" -gt 2 ] 2>/dev/null || continue
+    flags=
+    while read -r key value; do
+      if [ "$key" = flags: ]; then flags=$value; fi
+    done 2>/dev/null <"/proc/$BASHPID/fdinfo/$n" || continue
+    [ -n "$flags" ] || continue
+    if (((8#$flags & 8#2000000) == 0)); then
+      inheritable_count=$((inheritable_count + 1))
+      link=$(readlink "$path" 2>/dev/null) || link=
+      case "$link" in /*) link=path ;; *) link=${link%%:*} ;; esac
+      inheritable_kinds="$inheritable_kinds ${link:-unknown}"
+      if [ "${1:-}" = close ]; then eval "exec $n>&-"; fi
+    fi
+  done
+}
+if [ -d "/proc/$BASHPID/fd" ]; then
+  count_inheritable close
+  before="$inheritable_count (${inheritable_kinds# })"
+  count_inheritable
+  echo "fuzz_target.sh: inheritable descriptors above 2 before the fuzzer: $before; after closing: $inheritable_count" >&2
+  if [ "$inheritable_count" -ne 0 ]; then
+    echo "fuzz_target.sh: an inheritable descriptor above 2 stayed open; the fuzzer is not started" >&2
+    exit 2
+  fi
+fi
+
 toolchain="${DDF_FUZZ_TOOLCHAIN:-nightly-2026-10-25}"
 cargo "+$toolchain" fuzz run "$target" "$corpus" -- -max_total_time="$seconds" -max_len="$max_len"

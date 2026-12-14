@@ -1020,9 +1020,9 @@ fn a_listing_without_a_held_descriptor_is_no_view_of_the_table() {
             testing::give_listing(move |names, held| {
                 let number = held[which];
                 seen.set(named(names, number));
-                names.retain(|name| {
-                    !matches!(name, Ok(name) if *name == number.to_string().into_bytes())
-                });
+                names.retain(
+                    |name| !matches!(name, Ok(name) if *name == number.to_string().into_bytes()),
+                );
             });
             assert_eq!(
                 inheritable(mode),
@@ -1059,7 +1059,10 @@ fn the_held_descriptors_listed_beside_a_control_return_the_control() {
         let mut found = inheritable(mode).unwrap();
         found.sort_unstable();
         let (held, present) = listed.get().expect("the listing was not given to the seam");
-        assert_eq!(present, [true; 3], "{mode:?}: the held descriptors {held:?} listed");
+        assert_eq!(
+            present, [true; 3],
+            "{mode:?}: the held descriptors {held:?} listed"
+        );
         assert_eq!(found, control, "{mode:?}: the control");
         assert!(
             held.iter().all(|number| !found.contains(number)),

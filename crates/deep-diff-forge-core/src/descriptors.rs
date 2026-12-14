@@ -239,6 +239,22 @@ fn flags(record: &[u8]) -> Result<OFlag, Uncertain> {
     Ok(OFlag::from_bits_retain(bits))
 }
 
+/// The bounds of one reading: [`BOUNDS`], or a test's (its `Bound` fault allows no entry; its
+/// bounds seam gives its own).
+fn reading_bounds(fault: Option<Uncertain>) -> Bounds {
+    let bounds = if fault == Some(Uncertain::Bound) {
+        Bounds {
+            entries: 0,
+            ..BOUNDS
+        }
+    } else {
+        BOUNDS
+    };
+    #[cfg(test)]
+    let bounds = testing::bounds().unwrap_or(bounds);
+    bounds
+}
+
 /// The inheritable descriptors above 2 the calling thread's descriptor table holds now, from one
 /// complete reading of `/proc/thread-self` under [`BOUNDS`], by the rule of `mode` (see the
 /// module).
@@ -258,16 +274,7 @@ pub fn inheritable(mode: Mode) -> Result<Vec<RawFd>, Uncertain> {
     #[cfg(not(test))]
     let fault: Option<Uncertain> = None;
     let start = std::time::Instant::now();
-    let bounds = if fault == Some(Uncertain::Bound) {
-        Bounds {
-            entries: 0,
-            ..BOUNDS
-        }
-    } else {
-        BOUNDS
-    };
-    #[cfg(test)]
-    let bounds = testing::bounds().unwrap_or(bounds);
+    let bounds = reading_bounds(fault);
     let directory = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
     #[cfg(test)]
     testing::opened(PROCFS);

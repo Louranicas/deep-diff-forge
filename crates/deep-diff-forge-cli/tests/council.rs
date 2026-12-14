@@ -4594,8 +4594,11 @@ exec '@REAL@' "$@"
 /// marker descriptors at numbers bash allocates (10 and up, open across `exec`): the write end of
 /// the pipe whose reader (waited for) copies what any holder writes into `mark-pipe`, and the file `mark-file`
 /// for appending; their targets go to `identity`, their numbers to `$GDOOR_MARKS`, the
-/// subshell's process id to `$GDOOR_WRAPPER`; the subshell's own table (by `$GDOOR_LISTER`) to
-/// `wrapper-fds`; the controller's exit status to `status`. All in the directory `$0`.
+/// subshell's process id to `$GDOOR_WRAPPER`. Then it closes every other descriptor above 2 it
+/// holds (what the test process handed down, as a hosted runner's does: lane GDOOR ruling 1,
+/// part C), so the clean run is clean and the marked run holds exactly its two markers by
+/// construction; its own table (by `$GDOOR_LISTER`) goes to `wrapper-fds`; the controller's exit
+/// status to `status`. All in the directory `$0`.
 const GDOOR_WRAPPER: &str = r#"d=$0; how=$1; shift
 exec 3>&1
 {
@@ -4607,6 +4610,11 @@ exec 3>&1
     GDOOR_MARKS="$pipe $file"
     printf '%s\n%s\n' "$(readlink /proc/$BASHPID/fd/$pipe)" "$(readlink /proc/$BASHPID/fd/$file)" > "$d/identity"
   fi
+  for p in /proc/$BASHPID/fd/*; do
+    n=${p##*/}
+    case " $GDOOR_MARKS " in *" $n "*) continue ;; esac
+    if [ "$n" -gt 2 ]; then eval "exec $n>&-"; fi
+  done
   /bin/bash "$GDOOR_LISTER" $BASHPID wrapper > "$d/wrapper-fds"
   "$@"
   echo $? > "$d/status"
@@ -4699,6 +4707,7 @@ fn no_child_holds_an_inherited_descriptor(family: &str, children: &[&str]) {
     if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
         return;
     }
+    gdoor_record_this_test_process();
     let mut runs = Vec::new();
     for how in ["marked", "clean"] {
         let f = Fixture::new();
@@ -4796,6 +4805,38 @@ fn no_child_holds_an_inherited_descriptor(family: &str, children: &[&str]) {
     gdoor_same_answer(family, &runs[0], &runs[1]);
 }
 
+/// Lane GDOOR ruling 1, part C: one line, once per test process, straight to standard error (the
+/// harness does not hold it back), with how many descriptors above 2 open across `exec` this test
+/// process held at its first descriptor member (a count, no target): a hosted runner's test process
+/// is started with some, which the wrapper's clean run closes.
+fn gdoor_record_this_test_process() {
+    use std::io::Write as _;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let count = fs::read_dir("/proc/thread-self/fd")
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().to_str()?.parse::<u32>().ok())
+            .filter(|number| *number > 2)
+            .filter(|number| {
+                fs::read_to_string(format!("/proc/thread-self/fdinfo/{number}"))
+                    .ok()
+                    .and_then(|info| {
+                        info.lines()
+                            .find_map(|line| line.strip_prefix("flags:"))
+                            .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+                    })
+                    .is_some_and(|flags| {
+                        flags & nix::fcntl::OFlag::O_CLOEXEC.bits().cast_unsigned() == 0
+                    })
+            })
+            .count();
+        let _ = writeln!(
+            std::io::stderr(),
+            "GDOOR-RECORD: this test process held {count} descriptors above 2 open across exec at its first descriptor member"
+        );
+    });
+}
+
 /// One family's marked and clean runs printed the same exit status, standard error and standard
 /// output, line by line after [`gdoor_normal`].
 fn gdoor_same_answer(
@@ -4890,7 +4931,7 @@ fn council_import_tuicr_gives_no_child_an_inherited_descriptor() {
 }
 
 /// Lane GDOOR (KI-457; Vesper's answer 0, section 3 and section 4, item 5): a restart marker in
-/// the caller's environment that names no live parent waiting for this controller (a process
+/// the caller's environment that does not name this controller's parent (a process
 /// that has ended, or one that is alive but not its parent) is refused with the words that say to
 /// unset it, exit 4, before any program: no stand-in is called and no run directory is made.
 #[test]

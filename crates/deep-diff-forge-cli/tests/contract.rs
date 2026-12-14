@@ -2919,11 +2919,12 @@ fn macx_neither_categorical_descriptor_sentence_is_retained() {
     }
 }
 
-/// Lane GDOOR (KI-457), Vesper's answers 0 and 1: her shipped texts, byte for byte.
-const GDOOR_SECURITY: &str = r"**Council child programs.** In 0.11.2, every council operation that may start Git, a reviewer, a provider probe, Podman or tuicr refuses on systems other than Linux before starting any program; council help and `example` remain available. On Linux, all seven child-producing council commands pass through the descriptor door before their first program. The door completely reads `/proc/self/fd` and each listed descriptor's `flags` record, refuses every entry, open, read, parse or bound uncertainty, and restarts the controller once with close actions for every descriptor above 2 that is open across `exec`; the restarted controller refuses unless a second complete reading finds none. Direct review-library calls make a fail-closed descriptor reading immediately before each child-program boundary, but the library does not stop another thread in the embedding process from creating or clearing close-on-exec on a descriptor after that reading. A multithreaded embedder must serialize inheritable-descriptor creation across the call or invoke the council CLI, whose pre-dispatch restart and second reading provide the supported containment boundary. Do not pass secret- or authority-bearing descriptors to a council controller or direct library call.";
-const GDOOR_RELEASE_NOTE: &str = r"On Linux, `council prepare`, `status` and `import` now enter the same inherited-descriptor door as `review`, `gate`, `export-tuicr` and `import-tuicr`. If the caller supplies a descriptor above 2 that is open across `exec`, the controller restarts once with a close action for it; ordinary output and exit status then come from the restarted controller. Every child-producing council command refuses before a program starts if the descriptor reading is unavailable, malformed or over its bounds, if restart fails, or if the restarted controller still finds an inheritable descriptor. A direct review-library call refuses rather than restarts when its pre-child reading finds one or is uncertain. This closes KI-457's measured Linux path, inherited from 0.11.1, in which `prepare`, `status` and `import` passed an inherited controller descriptor to Git. The multithreaded-library limit is stated in SECURITY.md.";
-const GDOOR_ROW_60: &str = r"On Linux, all seven child-producing council CLI commands completely check inherited descriptors before their first program, restart once with close actions when needed, and require the restarted controller's second complete check to find none. Direct review-library calls refuse before a child when their check finds an inheritable descriptor or is uncertain; their multithreaded look-to-spawn limit is stated in SECURITY.md. On systems other than Linux, every council operation that may start a program refuses before doing so.";
-const GDOOR_ADVISORY: &str = r"**Linux council Git children (KI-457).** In 0.11.1 and the 0.11.2 candidate before lane GDOOR, `council prepare`, `status` and `import` started Git outside the inherited-descriptor door. When their controller held a non-close-on-exec descriptor, those commands passed it to Git; an identity-bound pipe recorder reproduced the inheritance on every Linux control. DDF 0.11.2 repairs this path by putting all seven child-producing council CLI commands through a fail-closed `/proc` descriptor reading, one restart with close actions when needed, and a second complete reading in the restarted controller. Direct library calls refuse on a found descriptor or an uncertain reading and retain the multithreaded look-to-spawn limit stated in SECURITY.md. KI-457 is inherited from 0.11.1; it was not introduced by MACX.";
+/// Lane GDOOR (KI-457), Vesper's answers 0, 1 and 2 (ruling 1: her F texts and Astra's G texts as
+/// she accepted them): the shipped texts, byte for byte.
+const GDOOR_SECURITY: &str = r"**Council child programs.** In 0.11.2, every council operation that may start Git, a reviewer, a provider probe, Podman or tuicr refuses on systems other than Linux before starting any program; council help and `example` remain available. On Linux, all seven child-producing council commands pass through the descriptor door before their first program. The controller lists `/proc/thread-self/fd` and reads the `flags` field in `/proc/thread-self/fdinfo` for each listed descriptor above 2. A listing, entry, open, read, parse or limit error at this check stops the command. If the initial check finds any such descriptors open across `exec`, the controller restarts once with a close action for each. The restarted controller must complete the same check and find no inheritable descriptor above 2 before it can proceed. Direct review-library calls check descriptors before each child-program operation. Another thread can change the descriptor table between the check and the launch, so a multithreaded embedder must serialize descriptor changes with child creation or invoke the council CLI, which checks before dispatch and checks again if it restarts. Do not pass secret- or authority-bearing descriptors to a council controller or direct library call.";
+const GDOOR_RELEASE_NOTE: &str = r"On Linux, `council prepare`, `status` and `import` now enter the same inherited-descriptor door as `review`, `gate`, `export-tuicr` and `import-tuicr`. If the initial check finds inheritable descriptors above 2, the controller restarts once with a close action for each. The restarted controller supplies the ordinary output and exit status. The council refuses before starting Git, a reviewer, a provider probe, Podman or tuicr if either controller check cannot complete within its limits, the restart cannot be launched or the restarted controller still finds an inheritable descriptor above 2. A direct review-library call refuses the pending child launch if its check finds such a descriptor or returns an uncertain result. It does not restart the embedding process. This closes KI-457's measured Linux path, inherited from 0.11.1, in which `prepare`, `status` and `import` passed an inherited controller descriptor to Git. The multithreaded-library limit is stated in SECURITY.md.";
+const GDOOR_ROW_60: &str = r"On Linux, all seven child-producing council CLI commands check for inheritable descriptors above 2. If the first check finds any, the controller restarts once with a close action for each. The restarted controller must complete a second check and find no inheritable descriptor above 2. Direct review-library calls refuse a child launch if their check finds such a descriptor or is uncertain. See SECURITY.md for the limits of this check in a multithreaded process. On systems other than Linux, every council operation that may start a program refuses before doing so.";
+const GDOOR_ADVISORY: &str = r"**Linux council Git children (KI-457).** In 0.11.1 and the 0.11.2 candidate before lane GDOOR, `council prepare`, `status` and `import` started Git outside the inherited-descriptor door. When their controller held a non-close-on-exec descriptor, those commands passed it to Git; an identity-bound pipe recorder reproduced the inheritance on every Linux control. DDF 0.11.2 repairs this path by putting all seven child-producing council CLI commands through a fail-closed `/proc` descriptor reading, one restart with close actions when needed, and a second complete reading in the restarted controller. Direct library calls refuse the pending child launch if the check finds an inheritable descriptor above 2 or returns an uncertain result. SECURITY.md describes what other threads can change between the check and the launch. KI-457 is inherited from 0.11.1; it was not introduced by MACX.";
 /// Lane GDOOR, ruling 1 (Vesper's answer 1 on lane PDOOR's question, section 1): her exact
 /// direct-library limit, in `SECURITY.md` directly after [`GDOOR_LIBRARY_LIMIT`] and in the shared
 /// crate's descriptor module.
@@ -2936,11 +2937,158 @@ fn gdoor_security_as_placed() -> String {
         &format!("{GDOOR_LIBRARY_LIMIT} {GDOOR_SNAPSHOT_LIMIT}"),
     )
 }
-const GDOOR_LIBRARY_LIMIT: &str = r"Direct review-library calls make a fail-closed descriptor reading immediately before each child-program boundary, but the library does not stop another thread in the embedding process from creating or clearing close-on-exec on a descriptor after that reading. A multithreaded embedder must serialize inheritable-descriptor creation across the call or invoke the council CLI, whose pre-dispatch restart and second reading provide the supported containment boundary.";
-const GDOOR_DOOR_COMMENT: &str = r"On Linux, before argument parsing or any program start, the child-producing council commands completely read the process's descriptor table. A first controller with an inheritable descriptor above 2 restarts once with close actions for every such descriptor and waits; the restarted controller never restarts and refuses unless its own complete reading finds none. Every reading error or bound is a refusal. This CLI proof relies on the pre-dispatch process being single-threaded and creating or closing no inheritable descriptor between the reading and `posix_spawn`; members pin that interval and the restarted check. It does not claim an atomic boundary for direct calls to the review library.";
-const GDOOR_FOUND: &str = r"council: a direct library call holds an inherited descriptor outside standard input, output and error; no program was started";
+const GDOOR_LIBRARY_LIMIT: &str = r"Direct review-library calls check descriptors before each child-program operation. Another thread can change the descriptor table between the check and the launch, so a multithreaded embedder must serialize descriptor changes with child creation or invoke the council CLI, which checks before dispatch and checks again if it restarts.";
+const GDOOR_DOOR_COMMENT: &str = r"On Linux, after startup-option and help handling, before subcommand-specific processing or any council program start, the child-producing council commands completely read the process's descriptor table. A first controller with an inheritable descriptor above 2 restarts once with close actions for every such descriptor and waits; the restarted controller never restarts and refuses unless its own complete reading finds none. Every reading error or bound is a refusal. This CLI proof relies on the pre-dispatch process being single-threaded and creating or closing no inheritable descriptor between the reading and `posix_spawn`; members pin that interval and the restarted check. It does not claim an atomic boundary for direct calls to the review library.";
+const GDOOR_FOUND: &str = r"council: an inheritable descriptor was found outside standard input, output and error; the requested child was not started";
 const GDOOR_UNCERTAIN: &str =
+    r"council: inherited descriptors could not be checked; the requested child was not started";
+
+/// Lane GDOOR, ruling 1 (Vesper's answer 2, section 3): the CLI door's own uncertainty line, the
+/// restarted controller's line and the restart wrapper's format string.
+const GDOOR_CLI_UNCERTAIN: &str =
     r"council: inherited descriptors could not be checked; no program was started";
+const GDOOR_RESTARTED: &str = r"council: the restarted controller found an inheritable descriptor outside standard input, output and error; no council job was started";
+const GDOOR_WRAPPER: &str = r"council: controller restart or supervision failed: {error}";
+/// Lane GDOOR, ruling 1, W10: Astra's A-M1 paragraphs as Vesper's answer 2 amended them (the
+/// `/proc/thread-self` paths, her Linux 3.17 sentence, the CLI's line, her five-second sentence).
+const GDOOR_COMMANDS_LINUX: &str = r"On Linux, the seven commands above require readable procfs, including `/proc/thread-self/fd` and `/proc/thread-self/fdinfo`. This interface requires Linux 3.17 or later; an older, hidden or incompatible procfs fails closed for child-producing council commands. A sandbox that hides these directories cannot run them. If the controller cannot complete its initial descriptor check, the command exits 4 with empty standard output and prints `error: council: inherited descriptors could not be checked; no program was started` on standard error. Each descriptor reading has a five-second wall-time limit; exceeding it is an uncertain-reading refusal, including under host load.
+
+If the first check finds descriptors above 2 that would remain open across `exec`, the controller restarts once with a close action for each. The restarted controller checks again and refuses if it cannot complete the check or still finds such a descriptor. Leave `DDF_COUNCIL_RESTARTED_BY` unset. Council help and `council example` do not require this check.";
+/// Lane GDOOR, ruling 1, W11 and W12: Astra's A-L1 texts as Vesper's answer 2 accepted them.
+const GDOOR_GUIDE_RESTART: &str = r"On Linux, `prepare`, `status`, `review`, `gate`, `import`, `export-tuicr` and `import-tuicr` can restart the controller to close inheritable descriptors above 2. The waiting controller returns the restarted controller's exit code. If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. This is a signal result, outside the council's exit codes.";
+const GDOOR_GUIDE_EXIT_4: &str = r"Exit 4 covers malformed input, stale admission, an existing artifact, a protocol or I/O failure, an unsupported platform, or a failed controller descriptor check or restart.";
+const GDOOR_P39: &str = r"- **P39.** (CN) If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. Treat 128+N as a signal result.";
+const GDOOR_CHANGES_SIGNAL: &str = r"- If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. Leave `DDF_COUNCIL_RESTARTED_BY` unset. A value that does not name the parent causes a refusal.";
+const GDOOR_R59_CLAUSE: &str =
+    r"a `DDF_COUNCIL_RESTARTED_BY` value that does not name the parent is refused";
+
+/// Lane GDOOR, ruling 1: the value of the string constant `name` in `code`.
+fn const_value<'a>(code: &'a str, name: &str) -> &'a str {
+    let after = &code[code.find(&format!("const {name}: &str =")).unwrap()..];
+    after.split('"').nth(1).unwrap()
+}
+
+/// Lane GDOOR, ruling 1 (Vesper's answer 2; Astra's report 1 as she accepted it): every new text
+/// once in its place, the CLI's three lines in the review crate's code, and the shared reading's
+/// procfs directory `/proc/thread-self`.
+#[test]
+fn gdoor_ruling_1_texts_are_shipped_once() {
+    for (document, text, name) in [
+        (
+            "docs/reference/commands.md",
+            GDOOR_COMMANDS_LINUX,
+            "the Linux command-reference paragraphs",
+        ),
+        (
+            "docs/REVIEW_COUNCIL.md",
+            GDOOR_GUIDE_RESTART,
+            "the guide's restart sentences",
+        ),
+        (
+            "docs/REVIEW_COUNCIL.md",
+            GDOOR_GUIDE_EXIT_4,
+            "the guide's exit-4 sentence",
+        ),
+        ("docs/release-notes/0.11.2.md", GDOOR_P39, "P39"),
+        (
+            "docs/release-notes/0.11.2.md",
+            GDOOR_CHANGES_SIGNAL,
+            "the changes' signal line",
+        ),
+        (
+            "docs/release-notes/0.11.2.md",
+            GDOOR_R59_CLAUSE,
+            "R59's clause",
+        ),
+    ] {
+        assert_eq!(
+            repo_text(document).matches(text).count(),
+            1,
+            "{name}: not once in {document}"
+        );
+    }
+    assert!(
+        GDOOR_COMMANDS_LINUX.contains(&format!("`error: {GDOOR_CLI_UNCERTAIN}`")),
+        "the command reference quotes the CLI's line"
+    );
+    let cli = repo_text("crates/deep-diff-forge-review/src/cli.rs");
+    assert_eq!(
+        const_value(&cli, "ENTRY_UNCERTAIN"),
+        GDOOR_CLI_UNCERTAIN,
+        "the CLI's uncertainty line"
+    );
+    assert_eq!(
+        const_value(&cli, "STAYED_OPEN"),
+        GDOOR_RESTARTED,
+        "the restarted controller's line"
+    );
+    assert_eq!(
+        cli.matches(&format!("\"{GDOOR_WRAPPER}\"")).count(),
+        1,
+        "the restart wrapper's format string"
+    );
+    let shared = repo_text("crates/deep-diff-forge-core/src/descriptors.rs");
+    assert_eq!(
+        const_value(&shared, "PROCFS"),
+        "/proc/thread-self",
+        "the shared reading's procfs directory"
+    );
+}
+
+/// Lane GDOOR, ruling 1: the texts ruling 1 replaced are in no document and in no code or comment
+/// of the review crate's door, its lines and its library documentation; no document names the
+/// shared reading's former `/proc/self` paths.
+#[test]
+fn gdoor_ruling_1_former_texts_are_gone() {
+    let former = [
+        r"The door completely reads `/proc/self/fd` and each listed descriptor's `flags` record, refuses every entry, open, read, parse or bound uncertainty, and restarts the controller once with close actions for every descriptor above 2 that is open across `exec`; the restarted controller refuses unless a second complete reading finds none.",
+        r"Direct review-library calls make a fail-closed descriptor reading immediately before each child-program boundary, but the library does not stop another thread in the embedding process from creating or clearing close-on-exec on a descriptor after that reading. A multithreaded embedder must serialize inheritable-descriptor creation across the call or invoke the council CLI, whose pre-dispatch restart and second reading provide the supported containment boundary.",
+        r"If the caller supplies a descriptor above 2 that is open across `exec`, the controller restarts once with a close action for it; ordinary output and exit status then come from the restarted controller. Every child-producing council command refuses before a program starts if the descriptor reading is unavailable, malformed or over its bounds, if restart fails, or if the restarted controller still finds an inheritable descriptor. A direct review-library call refuses rather than restarts when its pre-child reading finds one or is uncertain.",
+        r"On Linux, all seven child-producing council CLI commands completely check inherited descriptors before their first program, restart once with close actions when needed, and require the restarted controller's second complete check to find none. Direct review-library calls refuse before a child when their check finds an inheritable descriptor or is uncertain; their multithreaded look-to-spawn limit is stated in SECURITY.md.",
+        r"Direct library calls refuse on a found descriptor or an uncertain reading and retain the multithreaded look-to-spawn limit stated in SECURITY.md.",
+        r"council: a direct library call holds an inherited descriptor outside standard input, output and error; no program was started",
+        r"council: an inherited descriptor outside standard input, output and error stayed open after the controller restarted itself; no program was started",
+        r"council: could not re-start the controller without its inherited descriptors: {error}",
+        r"A child-producing council command (`prepare`, `status`, `review`, `gate`, `import`, `export-tuicr` or `import-tuicr`) that re-started itself without the descriptors it inherited exits as the re-started controller exited; if a signal ended that one, it exits 128 plus the signal, which is not a council exit code.",
+        r"Exit 4 is malformed input, stale admission, existing artifact or protocol/IO failure.",
+        r"A controller ended by a signal after re-starting itself",
+        r"`DDF_COUNCIL_RESTARTED_BY` set in the caller's environment is refused",
+        r"before argument parsing or any program start",
+        r"before any argument is read",
+        r"no thread of this process exists yet",
+        r"names the live parent that waits",
+        r"`/proc/self/fd`",
+        r"`/proc/self/fdinfo`",
+    ];
+    let review = [
+        "crates/deep-diff-forge-review/src/cli.rs",
+        "crates/deep-diff-forge-review/src/descriptors.rs",
+        "crates/deep-diff-forge-review/src/lib.rs",
+    ]
+    .map(|file| {
+        let code = repo_text(file);
+        format!("{code}\n{}", comment_words(&code))
+    });
+    for words in former {
+        for document in [
+            "SECURITY.md",
+            "README.md",
+            "CHANGELOG.md",
+            "docs/release-notes/0.11.2.md",
+            "docs/reference/commands.md",
+            "docs/REVIEW_COUNCIL.md",
+            "docs/advisories/DDF-2026-013.md",
+        ] {
+            assert!(
+                !repo_text(document).contains(words),
+                "{document} retains {words:?}"
+            );
+        }
+        for code in &review {
+            assert!(!code.contains(words), "the review crate retains {words:?}");
+        }
+    }
+}
 
 /// `text` with each comment line's marker (`//!`, `///`, `//`) taken off and the lines joined by
 /// one space: a comment's words as one line.
