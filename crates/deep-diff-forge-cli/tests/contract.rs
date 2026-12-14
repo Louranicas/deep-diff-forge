@@ -2981,7 +2981,7 @@ const GDOOR_EXECUTABLE_UNPROVEN: &str =
     r"the executable to restart could not be bound to the running DDF image";
 const GDOOR_COMMANDS_POINTER: &str = r"See [SECURITY.md](../../SECURITY.md) under “Council child programs” for how DDF binds the executable used for a restart and when an explicit-loader, emulator or instrumentation-wrapper invocation is refused.";
 /// Lane GDOOR, ruling 1, W11 and W12: Astra's A-L1 texts as Vesper's answer 2 accepted them.
-/// Lane PDOOR, ruling 5: Astra's REVIEW_COUNCIL paragraph replaces the restart sentences.
+/// Lane PDOOR, ruling 5: Astra's `REVIEW_COUNCIL` paragraph replaces the restart sentences.
 const GDOOR_GUIDE_RESTART: &str = r"On Linux, `prepare`, `status`, `review`, `gate`, `import`, `export-tuicr` and `import-tuicr` share the CLI's one permitted restart. The waiting process returns the restarted process's ordinary exit code. If the restarted process dies from a signal, the waiting process raises the same signal on itself. It exits with 128 plus the signal number only if it survives that signal.";
 /// Lane PDOOR, ruling 5: the exit-4 list gains "a refused Linux startup check".
 const GDOOR_GUIDE_EXIT_4: &str = r"Exit 4 covers malformed input, stale admission, an existing artifact, a protocol or I/O failure, an unsupported platform, a refused Linux startup check, or a failed controller descriptor check or restart.";

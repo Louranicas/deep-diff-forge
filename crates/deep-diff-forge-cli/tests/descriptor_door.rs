@@ -40,7 +40,8 @@ const H2: &str = "inherited descriptors could not be checked completely";
 
 /// A repository with one committed file changed in the work tree, a recording `git` first on
 /// `PATH` (each call appends its marker, its parent's and grandparent's process ids, every
-/// descriptor's target, its arguments and its own process id to `calls.log`, then runs the real
+/// descriptor's target, its arguments, its own process id and the targets of its grandparent's
+/// descriptors above 2 to `calls.log`, then runs the real
 /// Git, or, while the file `hang` exists, sleeps for a minute in its place) and a home.
 struct Fixture {
     base: PathBuf,
@@ -120,7 +121,8 @@ impl Fixture {
             r#"#!/bin/sh
 grand=$(awk '{{print $4}}' /proc/$PPID/stat)
 targets=$(for f in /proc/$$/fd/*; do n=${{f##*/}}; [ "$n" -gt 2 ] && readlink "$f"; done | tr '\n' ' ')
-printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${{{MARKER}-unset}}" "$PPID" "$grand" "$targets" "$*" "$$" >> '{log}'
+above=$(for f in /proc/$grand/fd/*; do n=${{f##*/}}; [ "$n" -gt 2 ] && readlink "$f"; done 2>/dev/null | tr '\n' ' ')
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${{{MARKER}-unset}}" "$PPID" "$grand" "$targets" "$*" "$$" "$above" >> '{log}'
 [ -e '{hang}' ] && exec sleep 60
 exec '{real}' "$@"
 "#,
@@ -369,6 +371,211 @@ fn a_held_descriptor_costs_one_restart_and_changes_no_answer() {
         );
         assert_eq!(call[2], dirty_pid.to_string(), "one restart: {call:?}");
     }
+}
+
+/// Ruling 5, the manifest row of `envelope`'s start (reviewer M1, Vesper's answer 8, section 1):
+/// `envelope` passes the door, so with descriptor 7 open across `exec` it restarts before it
+/// starts the wrapped command. The wrapped command's own Git and that Git's grandparent (the
+/// restarted `envelope`, which started the wrapped command) hold no descriptor of the caller's;
+/// the answer is a run's without one. The plant that makes `envelope` child-free in the door's
+/// table leaves the wrapped command's own door to restart, so Git alone would still be clean:
+/// the grandparent's descriptors are what fall.
+#[test]
+fn the_envelope_starts_its_command_without_a_handed_descriptor() {
+    deep_diff_forge_testkit::clean_rerun!(
+        the_envelope_starts_its_command_without_a_handed_descriptor
+    );
+    let f = Fixture::new("envelope");
+    let held = f.held.to_str().unwrap().to_owned();
+    let args = ["envelope", "--", "--git-working-tree", "--json"];
+    let (clean, _) = f.run(&args, &[], "", None);
+    let clean_calls = f.calls();
+    let (dirty, dirty_pid) = f.run(&args, &[], "", Some(&f.held));
+    let dirty_calls = f.calls();
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert_eq!(dirty.status.code(), clean.status.code());
+    assert_eq!(dirty.stderr, clean.stderr);
+    assert!(!dirty_calls.is_empty() && dirty_calls.len() == clean_calls.len());
+    for call in &dirty_calls {
+        assert_eq!(call[0], "unset", "the marker reached Git: {call:?}");
+        assert!(
+            !call[3].contains(&held),
+            "Git held the caller's descriptor: {call:?}"
+        );
+        assert!(
+            !call[6].contains(&held),
+            "the process that started the wrapped command held the caller's descriptor: {call:?}"
+        );
+        assert_ne!(
+            call[2],
+            dirty_pid.to_string(),
+            "the first envelope started the wrapped command: {call:?}"
+        );
+    }
+}
+
+/// The programs a child-free form must not start, each a recording stand-in first on `PATH`:
+/// every child class the product starts today (Git is the fixture's recorder).
+const CHILD_CLASSES: [&str; 8] = [
+    "forge-warden",
+    "podman",
+    "tuicr",
+    "codex",
+    "claude",
+    "sh",
+    "bash",
+    "cargo",
+];
+
+/// The string list `name` of `src/door.rs` (`pub(crate) const NAME: &[&str] = &[…];`).
+fn door_list(name: &str) -> Vec<String> {
+    let door = include_str!("../src/door.rs");
+    let start = door
+        .find(&format!("pub(crate) const {name}: &[&str] = &["))
+        .unwrap_or_else(|| panic!("{name} is not in src/door.rs"));
+    let body = &door[start..];
+    let body = &body[body.find("&[").unwrap() + 2..body.find("];").unwrap()];
+    body.split(',')
+        .map(|word| word.trim().trim_matches('"').to_owned())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// The forms [`every_child_free_form_starts_no_program_with_a_handed_descriptor`] drives, with
+/// the patch it gives each on standard input (the fixture's work-tree change).
+fn child_free_forms(f: &Fixture) -> (Vec<Vec<String>>, String) {
+    let patch_file = f.base.join("change.diff");
+    let findings = f.base.join("findings.json");
+    let empty = f.base.join("empty");
+    let rankers = f.base.join("rankers");
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::create_dir(&rankers).unwrap();
+    std::fs::write(&findings, "[]\n").unwrap();
+    let patch = String::from_utf8(
+        Command::new("git")
+            .current_dir(&f.root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["diff"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    std::fs::write(&patch_file, &patch).unwrap();
+    let socket = f.home.join("d.sock");
+    let text = |p: &Path| p.to_str().unwrap().to_owned();
+    // Each command word of the door's table, with the arguments that run its body.
+    let word_forms: Vec<(String, Vec<String>)> = door_list("CHILD_FREE")
+        .into_iter()
+        .map(|word| {
+            let rest: Vec<String> = match word.as_str() {
+                "findings" => vec!["verify".into(), "--findings".into(), text(&findings)],
+                "eval" => vec!["--corpus".into(), text(&empty)],
+                "analyze" => vec![text(&patch_file), text(&empty), text(&empty)],
+                "semantic" | "highlight" => vec!["a.rs".into()],
+                "structural" => vec!["a.rs".into(), "a.rs".into()],
+                "review" => vec!["--probe".into()],
+                "explain" => vec!["3".into()],
+                _ => Vec::new(),
+            };
+            (word, rest)
+        })
+        .collect();
+    let mut forms: Vec<Vec<String>> = vec![Vec::new()];
+    for (word, rest) in word_forms {
+        forms.push(std::iter::once(word).chain(rest).collect());
+    }
+    for sub in door_list("DAEMON_CHILD_FREE") {
+        forms.push(vec!["daemon".into(), sub, "--socket".into(), text(&socket)]);
+    }
+    for sub in door_list("DEPLOY_CHILD_FREE") {
+        forms.push(vec!["deploy".into(), sub]);
+    }
+    for word in ["chain", "cluster", "loom"] {
+        forms.push(vec![word.into()]);
+    }
+    for council in [
+        &["council"][..],
+        &["council", "--help"],
+        &["council", "help"],
+        &["council", "example"],
+        &["council", "review", "--help"],
+    ] {
+        forms.push(council.iter().map(|word| (*word).to_owned()).collect());
+    }
+    forms.push(vec![
+        "agent".into(),
+        "setup".into(),
+        "--client".into(),
+        "claude".into(),
+    ]);
+    forms.push(vec!["agent".into(), "doctor".into()]);
+    forms.push(vec![
+        "agent".into(),
+        "hook".into(),
+        "seal-rankers".into(),
+        "--ranker-dir".into(),
+        text(&rankers),
+    ]);
+    (forms, patch)
+}
+
+/// Reviewer M1, layer 1 (Vesper's answer 3, section 4, on lane PDOOR; ruling 5): every form the
+/// door's classifier calls child-free, derived from its tables in `src/door.rs` (the command
+/// words, the `daemon` and `deploy` subcommands) and from its fixed forms (no command, the
+/// withdrawn words, `council` help and `example`, `agent setup`, `agent doctor` without
+/// `--gate`, the stop hook's seal helper), runs with descriptor 7 open across `exec` (an
+/// identity-bound file) and a recording stand-in first on `PATH` for every child class
+/// ([`CHILD_CLASSES`] and the fixture's Git): every recorder's count is zero. Each form is given
+/// the arguments that run its body (the member says which forms only reach their usage words).
+/// A command word added to a table without a form here fails the member.
+#[test]
+fn every_child_free_form_starts_no_program_with_a_handed_descriptor() {
+    deep_diff_forge_testkit::clean_rerun!(
+        every_child_free_form_starts_no_program_with_a_handed_descriptor
+    );
+    let f = Fixture::new("child-free");
+    let recorded = f.base.join("recorded.log");
+    for name in CHILD_CLASSES {
+        program(
+            &f.bin.join(name),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\t%s\\n' '{name}' \"$*\" >> '{log}'\nexit 0\n",
+                log = recorded.display()
+            ),
+        );
+    }
+    let (forms, patch) = child_free_forms(&f);
+    let mut started = Vec::new();
+    for form in &forms {
+        let args: Vec<&str> = form.iter().map(String::as_str).collect();
+        let (out, _) = f.run(&args, &[], &patch, Some(&f.held));
+        let git = f.calls();
+        let others = std::fs::read_to_string(&recorded).unwrap_or_default();
+        let _ = std::fs::remove_file(&recorded);
+        if !git.is_empty() || !others.is_empty() {
+            started.push(format!(
+                "{form:?} (exit {:?}): git {git:?}; others {others:?}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(
+        started.is_empty(),
+        "a child-free form started a program: {started:#?}"
+    );
+    // The control: the recorders record (a doored form through the same fixture).
+    let (_, _) = f.run(&["--git-working-tree"], &[], "", Some(&f.held));
+    assert!(
+        !f.calls().is_empty(),
+        "the recording Git recorded nothing for a doored form"
+    );
 }
 
 // ---- Lane PDOOR's per-surface matrix (Vesper's answer 0 on the lane's plan, sections 3, 8 and
