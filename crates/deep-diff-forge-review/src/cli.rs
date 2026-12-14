@@ -106,7 +106,8 @@ pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
 /// and `import-tuicr` enumerate `/proc/self/fd` and restart the controller with close actions for
 /// descriptors whose directory entry and metadata lookup both succeed. A directory-entry or
 /// metadata error is treated as absence; this release has not proved that such an error cannot
-/// omit a live descriptor on Linux. The descriptors a controller opens itself are close-on-exec (Rust's
+/// omit a live descriptor on Linux. `prepare`, `status`, and `import` start hardened Git outside
+/// that descriptor door, so Git may inherit a non-close-on-exec controller descriptor. The descriptors a controller opens itself are close-on-exec (Rust's
 /// standard library opens each so); the ones it was started with may not be, and would reach every
 /// program it starts. Closing or marking one in place needs a descriptor made from a number, which
 /// is `unsafe`, forbidden in this workspace. So a controller that holds any re-starts itself
