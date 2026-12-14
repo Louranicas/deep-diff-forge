@@ -874,12 +874,14 @@ fn a_refusal_at_the_second_reading_gives_no_answer_at_any_door() {
 
 /// Ruling 6 of the lane, C4 (the Claude reviewer's L3): one MCP server admits per request: the
 /// first `review_change` with an audited Git answers; the second, after the Git names a newer
-/// minor, is a tool error with no repository-dependent Git started. Plant MCP-REQ (no
-/// `begin_request()` in `mcp.rs`) turns the second request's assertion red.
+/// minor, is a tool error with no repository-dependent Git started. Both routes of the tool:
+/// `view: diagnostics` reaches the review from `mcp.rs` alone, the other views through the
+/// daemon's dispatch, which begins a request of its own (`handler.rs`). Plant MCP-REQ (no
+/// `begin_request()` in `mcp.rs`) turns the diagnostics row's second request red; plant
+/// MCP-DAEMON-REQ is held by `a_server_admits_per_request`.
 #[test]
 fn an_mcp_server_admits_per_request() {
     let s = Stand::new("mcp-per-request");
-    s.says("git version 2.56.1");
     let mut child = s
         .command(&["mcp", "--allow-repo", s.allowed.to_str().unwrap()], &[])
         .stdin(Stdio::piped())
@@ -899,26 +901,39 @@ fn an_mcp_server_admits_per_request() {
     let _ = send(
         &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
     );
-    let call = |id: u32| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "review_change", "arguments": {"repo": s.root, "selection": "working_tree"}}});
-    let first = send(&call(1));
-    assert_eq!(
-        first["result"]["isError"].as_bool(),
-        Some(false),
-        "(control) the first request: {first}"
-    );
-    s.says("git version 2.57.0");
-    let _ = s.calls();
-    let second = send(&call(2));
-    assert_eq!(
-        second["result"]["isError"].as_bool(),
-        Some(true),
-        "MCP PER REQUEST: the second request was answered with the first request's admission: {second}"
-    );
-    assert_eq!(
-        s.calls(),
-        Vec::<String>::new(),
-        "MCP PER REQUEST: Git ran at the second request"
-    );
+    // (the diagnostics view first: no request of the dispatch has cleared the admission yet)
+    for (row, view) in [
+        ("diagnostics view", Some("diagnostics")),
+        ("outline view", None),
+    ] {
+        let call = |id: u32| {
+            let mut arguments = json!({"repo": s.root, "selection": "working_tree"});
+            if let Some(view) = view {
+                arguments["view"] = json!(view);
+            }
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "review_change", "arguments": arguments}})
+        };
+        s.says("git version 2.56.1");
+        let first = send(&call(1));
+        assert_eq!(
+            first["result"]["isError"].as_bool(),
+            Some(false),
+            "(control) {row}: the first request: {first}"
+        );
+        s.says("git version 2.57.0");
+        let _ = s.calls();
+        let second = send(&call(2));
+        assert_eq!(
+            second["result"]["isError"].as_bool(),
+            Some(true),
+            "MCP PER REQUEST: {row}: the second request was answered with the first request's admission: {second}"
+        );
+        assert_eq!(
+            s.calls(),
+            Vec::<String>::new(),
+            "MCP PER REQUEST: {row}: Git ran at the second request"
+        );
+    }
     drop(send);
     let _ = child.kill();
     let _ = child.wait();
