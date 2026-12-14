@@ -1072,6 +1072,10 @@ fn execute(
 /// Refuses unadmitted or tampered reports, forge or unknown sessions, a different repository,
 /// unverifiable anchors (unless downgraded), sessions tuicr does not store or has open, tuicr
 /// failures and interrupted earlier exports; off Linux, every call (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn export_tuicr(
     directory: &Path,
     session_path: &Path,

@@ -3,6 +3,14 @@
 // Module index: docs/REVIEW_COUNCIL.md#cratesdeep-diff-forge-reviewsrclibrs
 //! Review roster and adversarial council, with controller-owned verification.
 //! Design: `docs/REVIEW_COUNCIL.md`.
+//!
+//! # Inherited descriptors
+//!
+//! Direct review-library calls make a fail-closed descriptor reading immediately before each
+//! child-program boundary, but the library does not stop another thread in the embedding process
+//! from creating or clearing close-on-exec on a descriptor after that reading. A multithreaded
+//! embedder must serialize inheritable-descriptor creation across the call or invoke the council
+//! CLI, whose pre-dispatch restart and second reading provide the supported containment boundary.
 pub mod cli;
 mod descriptors;
 mod execution;
@@ -259,8 +267,9 @@ pub(crate) mod child_programs_testing {
         )
     }
     /// The re-run itself (lane GDOOR; Vesper's answer 0, D8): this test binary, started through
-    /// `posix_spawn` with a close action for each descriptor above 2 it lists, standard input from `/dev/null`, standard output and error into files,
-    /// the marker [`RERUN`] naming the one test it runs, under a deadline of 120 s. Returns its
+    /// `posix_spawn` with a close action for each descriptor above 2 it lists, standard input from
+    /// `/dev/null`, standard output and error into files, the marker [`RERUN`] naming the one test
+    /// it runs, under a deadline of 120 s. Returns its
     /// exit code (`None` when a signal ended it or the deadline passed) and what it printed. A
     /// re-run never starts another (the marker is loop-proof).
     fn rerun_in(

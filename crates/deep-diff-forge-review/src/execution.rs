@@ -362,6 +362,10 @@ fn prompt(
 /// # Errors
 /// Refuses changed sources, invalid rounds/reports, incomplete blind round or duplicate execution;
 /// off Linux, every call (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Execution> {
     // Off Linux, refused before the run directory is read (KI-454, lane MACX).
     crate::child_programs_admitted()?;
@@ -1384,6 +1388,10 @@ fn refuse_another_image(directory: &Path, image_id: &str) -> Result<()> {
 /// # Errors
 /// Refuses stale sources, duplicate jobs and malformed mutation coverage results; off Linux, every
 /// call (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
     // Off Linux, refused before the run directory is read (KI-454, lane MACX).
     crate::child_programs_admitted()?;

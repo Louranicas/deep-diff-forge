@@ -434,6 +434,10 @@ pub(crate) const MUTATION_WITNESS: &str = "work/mutation-results/mutants.out/out
 /// # Errors
 /// Rejects non-Git workspaces, symlinks, non-UTF-8 names and sources above 64 MiB; off Linux,
 /// every call, at its first Git (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn source_fingerprint(repository: &Path) -> Result<String> {
     fingerprint_tree(repository, &inventory(repository)?)
 }
@@ -751,6 +755,10 @@ fn mountable_run_path(directory: &Path) -> Result<()> {
 /// # Errors
 /// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs;
 /// off Linux, every call with a usable request, at its first Git (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
     validate_request(&request)?;
     crate::execution::operator_names()?; // the operator's names (KI-022), before any run

@@ -1368,6 +1368,10 @@ fn ledger_temporaries(directory: &Path, session_id: &str, execute: bool) -> Resu
 /// the sealed snapshot; reviewed marks without, or with a changed, tuicr content hash; unsafe
 /// session content; a malformed, rewritten, truncated or oversized journal; events that would take
 /// the journal past its 64 MiB cap; a held import lock; and, off Linux, every call (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn import_tuicr(
     directory: &Path,
     session_path: &Path,
