@@ -380,64 +380,130 @@ pub(crate) fn run(args: &[String]) {
 
 /// Why the hooks hold (lane CFGHOOK of 0.11.2, register KI-429; Vesper's answers 1 to 3): a
 /// cause no stop can repair, which blocks every stop while it stands and is never UNJUDGED nor a
-/// pass.
+/// pass. Its cause and its phase are kept apart (Vesper's answer 8, section 3: "Keep the refusal
+/// behavior unchanged, but represent cause and phase separately"); the refusal is the same in
+/// every cause and phase, only its words differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Hold {
-    /// The effective Git configuration defines a hook (or its listing cannot be read for one),
-    /// found before any answer-producing repository command or judge ran.
-    Configuration,
-    /// The same, met during the event's reading: a hook may already have run, and what the
-    /// event read before it was met may be recorded (never as a pass).
-    ConfigurationOnTheWay,
-    /// The Git version is not admitted for hook-free repository reads.
+pub(crate) struct Hold {
+    cause: HoldCause,
+    phase: HoldPhase,
+}
+
+/// What a [`Hold`] stands on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HoldCause {
+    /// The effective Git configuration defines a hook.
+    Definition,
+    /// The configuration listing is not in Git's form: whether it defines a hook is not known.
+    Unreadable,
+    /// The Git version is not admitted for hook-free repository reads (its own words in every
+    /// phase).
     Version(deep_diff_forge_core::git_admission::Refusal),
 }
 
-/// Vesper's words for a stop held by a hook in the configuration (answer 2, item 3), verbatim.
+/// When a [`Hold`] was first met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldPhase {
+    /// Before any answer-producing repository command or judge ran ([`held_at`], a door).
+    Initial,
+    /// During the operation, where a launcher met it ([`Hold::met_on_the_way`]): a hook may
+    /// already have run, the answer is discarded, and earlier work and records may remain.
+    Late,
+}
+
+/// Vesper's words for a stop held by a hook in the configuration, found first (answer 2, item 3;
+/// answer 8, section 3, "Initial definition"), verbatim.
 const HOLD_CONFIGURATION: &str = "HOLD (this stop is blocked): the effective Git configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.";
+
+/// Vesper's words for an unreadable listing found first (answer 8, section 3, "Initial unreadable
+/// listing"), verbatim.
+const HOLD_UNREADABLE: &str = "HOLD (this stop is blocked): DDF could not read Git's configuration listing in the expected form. It cannot tell whether the configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Check the Git installation and configuration, then retry.";
+
+/// Vesper's words for a hook met during the operation (answer 8, section 3, "Late definition"),
+/// verbatim.
+const HOLD_LATE_DEFINITION: &str = "HOLD (this stop is blocked): DDF encountered a Git configuration hook during this operation. A hook may already have run. DDF discarded the answer. Earlier work and records may remain. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.";
+
+/// Vesper's words for an unreadable listing met during the operation (answer 8, section 3, "Late
+/// unreadable listing"), verbatim.
+const HOLD_LATE_UNREADABLE: &str = "HOLD (this stop is blocked): DDF could not read Git's configuration listing in the expected form during this operation. It cannot tell whether the configuration defines a hook, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry.";
+
+/// What the stop's words begin with; the other callers say the cause without it.
+const HOLD_STOP_PREFIX: &str = "HOLD (this stop is blocked): ";
+
+/// What a session's start and a tool's end add to the cause of an initial hold only (Vesper's
+/// answer 8, section 3), verbatim.
+const HOLD_RECORDED_NOTHING: &str = "This hook recorded nothing.";
+
+/// What a session's start and a tool's end add to the cause in both phases (Vesper's answer 8,
+/// sections 3 and 4), verbatim.
+const HOLD_NO_PASS: &str = "DDF recorded no pass. Each later Stop invocation that reaches this hook is blocked while the cause stands; the client may cap or override repeated blocks.";
 
 /// Vesper's words for the second response of a verified halt (answer 3, item 2), verbatim.
 const HALTED: &str = "DDF halted this agent turn because the repository cannot be judged safely: the previously reported Git configuration/version hold still stands. No pass was recorded. An operator must resolve the hold before a later turn can be judged.";
 
 impl Hold {
-    /// The hold a refusal met on the way stands for.
+    /// The cause of a refusal that says a hook may run or the Git is not admitted.
+    fn cause_of(error: &GitAcquireError) -> Option<HoldCause> {
+        match error {
+            GitAcquireError::ConfigurationHook { .. } => Some(HoldCause::Definition),
+            GitAcquireError::ConfigurationUnreadable => Some(HoldCause::Unreadable),
+            GitAcquireError::GitNotAdmitted(refusal) => Some(HoldCause::Version(refusal.clone())),
+            _ => None,
+        }
+    }
+
+    /// The hold a refusal met on the way stands for: phase [`HoldPhase::Late`].
     pub(crate) fn met_on_the_way(error: &GitAcquireError) -> Option<Self> {
-        match error {
-            GitAcquireError::ConfigurationHook { .. }
-            | GitAcquireError::ConfigurationUnreadable => Some(Self::ConfigurationOnTheWay),
-            GitAcquireError::GitNotAdmitted(refusal) => Some(Self::Version(refusal.clone())),
-            _ => None,
-        }
+        Self::cause_of(error).map(|cause| Self {
+            cause,
+            phase: HoldPhase::Late,
+        })
     }
 
-    /// The hold a refusal found by [`held_at`] stands for.
+    /// The hold a refusal found by [`held_at`] or a door stands for: phase
+    /// [`HoldPhase::Initial`].
     fn found_first(error: &GitAcquireError) -> Option<Self> {
-        match error {
-            GitAcquireError::ConfigurationHook { .. }
-            | GitAcquireError::ConfigurationUnreadable => Some(Self::Configuration),
-            GitAcquireError::GitNotAdmitted(refusal) => Some(Self::Version(refusal.clone())),
-            _ => None,
-        }
+        Self::cause_of(error).map(|cause| Self {
+            cause,
+            phase: HoldPhase::Initial,
+        })
     }
 
-    /// What a held stop says (Vesper's answer 2, item 3: her words for the configuration and for
-    /// a newer minor; for 2.54, the same shape in the lane's words; for another refused line and
-    /// for a hook met on the way, the lane's words, for a reader's wording).
+    /// When it was first met.
+    pub(crate) const fn phase(&self) -> HoldPhase {
+        self.phase
+    }
+
+    /// What a held stop says: for a hook definition and an unreadable listing, Vesper's four
+    /// texts by cause and phase (answer 8, section 3); for a version, her words for a newer minor
+    /// (answer 2, item 3), for 2.54 the same shape in the lane's words, for another refused line
+    /// the lane's words (for a reader's wording), the same in both phases.
     pub(crate) fn stop_words(&self) -> String {
         use deep_diff_forge_core::git_admission::Refusal;
-        match self {
-            Self::Configuration => HOLD_CONFIGURATION.to_owned(),
-            Self::ConfigurationOnTheWay => "HOLD (this stop is blocked): the effective Git configuration defined a hook during this stop's reading, so a hook may already have run and nothing this stop read is judged. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.".to_owned(),
-            Self::Version(Refusal::Newer { major, minor, .. }) => format!(
+        match (&self.cause, self.phase) {
+            (HoldCause::Definition, HoldPhase::Initial) => HOLD_CONFIGURATION.to_owned(),
+            (HoldCause::Unreadable, HoldPhase::Initial) => HOLD_UNREADABLE.to_owned(),
+            (HoldCause::Definition, HoldPhase::Late) => HOLD_LATE_DEFINITION.to_owned(),
+            (HoldCause::Unreadable, HoldPhase::Late) => HOLD_LATE_UNREADABLE.to_owned(),
+            (HoldCause::Version(Refusal::Newer { major, minor, .. }), _) => format!(
                 "HOLD (this stop is blocked): Git {major}.{minor} is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git {major}.{minor}, or use an audited Git version."
             ),
-            Self::Version(Refusal::Gap { shown }) => format!(
+            (HoldCause::Version(Refusal::Gap { shown }), _) => format!(
                 "HOLD (this stop is blocked): Git {shown} implements configuration hooks without an event-wide disable mechanism this DDF release admits. No repository-dependent Git command or judge ran. Use an audited Git version."
             ),
-            Self::Version(refusal) => format!(
+            (HoldCause::Version(refusal), _) => format!(
                 "HOLD (this stop is blocked): {refusal}. No repository-dependent Git command or judge ran."
             ),
         }
+    }
+
+    /// The cause as every caller but the stop says it: [`Self::stop_words`] without the stop's
+    /// own prefix.
+    pub(crate) fn cause_words(&self) -> String {
+        let words = self.stop_words();
+        words
+            .strip_prefix(HOLD_STOP_PREFIX)
+            .map_or_else(|| words.clone(), str::to_owned)
     }
 }
 
@@ -475,17 +541,20 @@ fn held_stop_by(
 }
 
 /// What a hook says under a [`Hold`]: the stop's decision ([`held_stop`]); at a session's start
-/// and after a tool, a message (the lane's words, for a reader's wording), with nothing recorded.
+/// and after a tool, a message: "deep-diff-forge: HOLD." (the lane's words), the cause, then
+/// Vesper's words (answer 8, section 3): "This hook recorded nothing." for an initial hold only,
+/// and her two-sentence suffix in both phases.
 fn held_output(event: Event, client: &str, input: &Input, hold: &Hold) -> String {
     match event {
         Event::Stop => held_stop(client, input.stop_hook_active, hold),
         Event::SessionStart | Event::PostTool => {
-            let cause = hold
-                .stop_words()
-                .trim_start_matches("HOLD (this stop is blocked): ")
-                .to_owned();
+            let cause = hold.cause_words();
+            let recorded = match hold.phase() {
+                HoldPhase::Initial => format!(" {HOLD_RECORDED_NOTHING}"),
+                HoldPhase::Late => String::new(),
+            };
             json!({"systemMessage": format!(
-                "deep-diff-forge: HOLD. {cause} This hook recorded nothing, and no stop of this session passes while the cause stands."
+                "deep-diff-forge: HOLD. {cause}{recorded} {HOLD_NO_PASS}"
             )})
             .to_string()
         }
@@ -551,13 +620,7 @@ impl DoorRefused {
     /// What the door says on its error stream, after `error: `, its own name first.
     pub(crate) fn words(&self) -> String {
         match self {
-            Self::Hold(hold) => {
-                let words = hold.stop_words();
-                format!(
-                    "HOLD: {}",
-                    words.trim_start_matches("HOLD (this stop is blocked): ")
-                )
-            }
+            Self::Hold(hold) => format!("HOLD: {}", hold.cause_words()),
             Self::Unlisted(why) | Self::Undiscovered { words: why, .. } => format!(
                 "the effective Git configuration could not be listed, so a hook it may define cannot be ruled out: {}",
                 deep_diff_forge_core::display_safe(why)
@@ -576,14 +639,14 @@ impl DoorRefused {
     }
 }
 
-/// What one door found at its one discovery (lane CFGHOOK of 0.11.2, Vesper's answers 5, 6 and
-/// 7): the identity for the door's configuration listing and the starting top-level path for
-/// every later repository read, answer or write at that door. It is made only by [`door`]: no
-/// function the door calls asks Git again which repository the directory it was asked in belongs
-/// to. In the `Repository` arm, shared acquisition and judge-patch code can ask Git again for the
-/// top level or the common directory from the top level found here, inside their own
-/// configuration listings; that repository is not bound to the one found here (stated limit L3b,
-/// register KI-438).
+/// What one door found at its one discovery: the identity for the door's configuration listing
+/// and the starting top-level path for later repository work. It is made only by `door`; the
+/// door does not repeat the three-option discovery. In the `Repository` arm, shared
+/// acquisition and judge-patch code can ask Git again for the top level or common directory
+/// from that starting path, inside their own configuration listings. Those re-resolved
+/// identities are not bound to the door's original `RepositoryDirs` (L3b, KI-438).
+///
+/// (Lane CFGHOOK of 0.11.2, Vesper's answers 5, 6, 7 and 8.)
 pub(crate) struct Door {
     dir: PathBuf,
     found: Discovered,
@@ -625,9 +688,9 @@ impl Door {
 /// once ([`deep_diff_forge_patch::repository_discovery`]), then one bounded effective-configuration
 /// listing of the repository that discovery named, as every later Git of the door runs it, before
 /// any later repository data is read. The [`Door`] it returns is what the door's later work reads
-/// its repository from. Unlike [`held_at`], every failure of the discovery or the listing refuses:
-/// the door has no later listing that would say it. Only `NoRepositoryAccepted` lists nothing, and
-/// then the [`Door`] has no place.
+/// its repository from. Unlike [`held_at`]: A failed discovery or initial listing refuses the
+/// repository arm. A successful no-repository classification returns a door without a
+/// repository or listing.
 pub(crate) fn door(dir: &Path) -> Result<Door, DoorRefused> {
     use deep_diff_forge_patch::RepositoryDiscovery;
     let mut options = Deadline::after(HOLD_LOOK_LIMIT).git();
@@ -21181,14 +21244,15 @@ mod tests {
     #[test]
     fn a_held_stop_blocks_every_stop_unless_the_clients_halt_is_verified() {
         use deep_diff_forge_core::git_admission::Refusal;
+        let newer = GitAcquireError::GitNotAdmitted(Refusal::Newer {
+            shown: "2.57.0".to_owned(),
+            major: 2,
+            minor: 57,
+        });
         let holds = [
-            Hold::Configuration,
-            Hold::ConfigurationOnTheWay,
-            Hold::Version(Refusal::Newer {
-                shown: "2.57.0".to_owned(),
-                major: 2,
-                minor: 57,
-            }),
+            Hold::found_first(&GitAcquireError::ConfigurationHook { after: false }).unwrap(),
+            Hold::met_on_the_way(&GitAcquireError::ConfigurationHook { after: true }).unwrap(),
+            Hold::found_first(&newer).unwrap(),
         ];
         assert_eq!(HALT_VERIFIED, &[("claude", false)], "a client switched on");
         for hold in &holds {
@@ -21214,7 +21278,7 @@ mod tests {
             assert_eq!(next_turn["decision"], "block");
         }
         assert_eq!(
-            Hold::Configuration.stop_words(),
+            holds[0].stop_words(),
             "HOLD (this stop is blocked): the effective Git configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration."
         );
         assert_eq!(

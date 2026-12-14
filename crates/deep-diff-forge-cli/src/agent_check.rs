@@ -108,11 +108,14 @@ pub(crate) fn run(args: &[String]) {
     crate::refusal::finish();
 }
 
-/// The check under a Git hold: the hold's words on stderr, nothing judged, exit 3.
+/// The check under a Git hold: on stderr Astra's phase-neutral line (Vesper's answer 8, section
+/// 3: "error: the check returned no judgement: HOLD: {cause}"), the hold's cause by its phase; no
+/// document; exit 3.
 fn held(hold: &crate::hook_run::Hold) -> ! {
-    let words = hold.stop_words();
-    let cause = words.trim_start_matches("HOLD (this stop is blocked): ");
-    eprintln!("error: the check judged nothing: HOLD: {cause}");
+    eprintln!(
+        "error: the check returned no judgement: HOLD: {}",
+        hold.cause_words()
+    );
     std::process::exit(exit::IO);
 }
 

@@ -20034,13 +20034,15 @@ fn doctor_gate_library_work_runs_only_in_the_repository_arm_inside_its_listings(
             !stand_in.bin.join("lib-hook").exists(),
             "(control) the stand-in did not reach library bracket {bracket}: {all:?}"
         );
-        let patch = doc.as_ref().map(|d| detail(d, "patch")).unwrap_or_default();
+        // (ruling 6 of lane CFGHOOK, A5a: a definition first met during the gate is a hold with
+        // its late words, exit 3 and no document, never a failed link of exit 7)
         assert!(
-            code == 7
-                && doc.as_ref().and_then(|d| d["ok"].as_bool()) == Some(false)
-                && stderr.contains("the chain is not ready")
-                && patch.contains("defines a hook"),
-            "a hook defined before library bracket {bracket} did not make the gate refuse: exit {code}, {stderr}, patch: {patch}"
+            code == 3
+                && doc.is_none()
+                && stderr.contains(
+                    "error: agent doctor --gate could not complete its repository checks: HOLD: DDF encountered a Git configuration hook during this operation."
+                ),
+            "a hook defined before library bracket {bracket} did not make the gate hold: exit {code}, {stderr}, document: {doc:?}"
         );
         assert!(
             !ran.exists(),
