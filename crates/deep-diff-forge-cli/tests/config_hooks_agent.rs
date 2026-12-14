@@ -838,8 +838,9 @@ impl Agent {
 /// hold as the base, with `by_start` false. Step 4: a stop after a further change names the range
 /// from `C` in her words, says her missing-start note, and says neither "when this session's hooks
 /// first ran" nor "changes since this session began"; `C` and what came before it are not named as
-/// judged. Plants C7-P1 (the old range words), C7-P2 (`by_start` true in the later-hook record)
-/// and C7-P4 (a base before `C`) each turn this member red on its own assertion.
+/// judged. Plants C7-P1a and C7-P1b restore the old wording, C7-P2 changes the baseline flag,
+/// C7-P3 omits the clean-stop note and C7-P4 removes the clause excluding commits already present.
+/// Each fails a named assertion.
 #[test]
 fn a_held_start_then_a_later_hook_records_the_base_where_head_then_was() {
     let a = Agent::new("held-start");

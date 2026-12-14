@@ -12,7 +12,7 @@
 //! hooks, HR-M-5).
 //!
 //! **One project and one base for a session.** The repository that is judged and the commit
-//! its changes are measured from are fixed by the session's first hook and kept in its state:
+//! its changes are measured from are fixed when a hook first records the session baseline and kept in its state:
 //! the project is the directory the client names (`CLAUDE_PROJECT_DIR`), else the one recorded,
 //! else the hook input's `cwd`; the base is the commit `HEAD` named then. Both used to be read
 //! at every stop from things the session itself moves, its current directory and `HEAD`, so a
@@ -1433,8 +1433,7 @@ struct Project {
     /// tree's own changes are judged. It is a state of its own, not an empty list: an empty
     /// list says "nothing was there", and every commit would be the session's.
     no_baseline: Option<String>,
-    /// A session-start hook recorded this. Otherwise the base is only where `HEAD` was when
-    /// the session's first hook ran.
+    /// A session-start hook recorded this. Otherwise the base is where `HEAD` was when a later hook recorded it.
     by_start: bool,
 }
 
