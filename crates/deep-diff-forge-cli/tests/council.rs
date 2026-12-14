@@ -4383,13 +4383,13 @@ fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) 
             String::from_utf8_lossy(&out.stdout)
         );
         assert!(!f.run.exists(), "{place}: a run directory off Linux");
-        for (door, log, calls) in &records {
-            assert_eq!(
-                calls,
-                &Vec::<String>::new(),
-                "{place}: {door} was started off Linux ({log})"
-            );
-        }
+        // Each door family's own assertion, all of them reported together.
+        let started: Vec<String> = records
+            .iter()
+            .filter(|(_, _, calls)| !calls.is_empty())
+            .map(|(door, log, calls)| format!("{door} was started off Linux ({log}: {calls:?})"))
+            .collect();
+        assert!(started.is_empty(), "{place}: {}", started.join("; "));
         assert_eq!(
             marks,
             Vec::<String>::new(),

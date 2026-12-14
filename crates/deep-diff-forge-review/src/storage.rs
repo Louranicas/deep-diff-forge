@@ -1231,27 +1231,58 @@ mod tests {
     }
 
     /// Lane MACX (KI-454; Vesper's answer 0, Q1 and Q4, door 5): off Linux no caller receives a
-    /// council Git command, and a council Git read is refused before the admission's `git version`
-    /// and the configuration listing, each with the one exact line. On Linux, without the test
-    /// seam, the command is made. (That no Git starts is measured with a stand-in Git in
-    /// `child_programs_tests` of the crate root and the CLI's members.)
+    /// council Git command, and a council Git read is refused with the one exact line before any
+    /// Git starts (the admission's `git version` and the configuration listing included): run
+    /// alone with a recording stand-in Git first on PATH, whose log stays empty. On Linux, without
+    /// the test seam, the same read starts the stand-in (the control).
     #[test]
     fn the_git_door_refuses_off_linux() {
-        use crate::child_programs_testing::off_linux;
-        match off_linux(|| git_command(Path::new("/"))) {
-            Err(ReviewFailure(words)) => {
-                assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "the Git command");
+        use crate::child_programs_testing::{
+            calls, is_rerun_of, make_stand_ins, off_linux, rerun_alone,
+        };
+        const MEMBER: &str = "storage::tests::the_git_door_refuses_off_linux";
+        if is_rerun_of(MEMBER) {
+            let repository = PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            if std::env::var_os("DDF_MACX_CONTROL").is_some() {
+                // (the control: Git starts; its answer outside a repository does not matter)
+                let _ = git_bytes(&repository, &["rev-parse", "HEAD"], 1024);
+            } else {
+                match off_linux(|| git_command(&repository)) {
+                    Err(ReviewFailure(words)) => {
+                        assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "the Git command");
+                    }
+                    Ok(made) => panic!("a Git command was made off Linux: {made:?}"),
+                }
+                match off_linux(|| git_bytes(&repository, &["rev-parse", "HEAD"], 1024)) {
+                    Err(ReviewFailure(words)) => {
+                        assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "a Git read");
+                    }
+                    Ok(bytes) => panic!("Git answered off Linux: {bytes:?}"),
+                }
             }
-            Ok(made) => panic!("a Git command was made off Linux: {made:?}"),
+            println!("MACX-RERUN-DONE");
+            return;
         }
-        match off_linux(|| git_bytes(Path::new("/"), &["rev-parse", "HEAD"], 1024)) {
-            Err(ReviewFailure(words)) => {
-                assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "a Git read");
-            }
-            Ok(bytes) => panic!("Git answered off Linux: {bytes:?}"),
-        }
+        let scratch = Scratch::new("macx-git-door");
+        let bin = scratch.join("bin");
+        fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let repository = scratch.join("repo");
+        fs::create_dir(&repository).unwrap();
+        let dir = ("DDF_MACX_DIR", repository.clone().into_os_string());
+        rerun_alone(MEMBER, &bin, std::slice::from_ref(&dir));
+        assert_eq!(
+            calls(&bin, "git"),
+            Vec::<String>::new(),
+            "the stand-in Git was started off Linux"
+        );
         if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
-            assert!(git_command(Path::new("/")).is_ok(), "control");
+            assert!(git_command(&repository).is_ok(), "(control) the Git command");
+            rerun_alone(MEMBER, &bin, &[dir, ("DDF_MACX_CONTROL", "1".into())]);
+            assert!(
+                !calls(&bin, "git").is_empty(),
+                "(control) the stand-in Git logged no call"
+            );
         }
     }
 
