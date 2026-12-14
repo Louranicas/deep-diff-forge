@@ -595,9 +595,12 @@ impl Runner<'_> {
     /// allowance is [`GitAcquireError::ConfigurationUnchecked`]. The listing after a command
     /// that ended in time has the read's deadline; one that does not complete is
     /// [`GitAcquireError::ConfigurationUnchecked`] too. A listing before a command that never
-    /// started keeps its own error. The allowance is given only after a command that started
-    /// and ran out of the read's time; past that deadline no command of the read is started, so
-    /// each read spends at most one.
+    /// started keeps its own error. The allowance is given only after an event-capable command that
+    /// started and ran out of the read's time. If its pre-command listing finishes at or after the
+    /// deadline, the check below prevents that event-capable command from starting, so each read
+    /// can start at most one allowance. A pre-command listing whose spawn races the deadline can
+    /// start and be killed at its first deadline poll; that listing is not event-capable and
+    /// returns no answer.
     fn output_reading(
         &self,
         command: &'static str,
