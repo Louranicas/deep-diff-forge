@@ -310,6 +310,9 @@ dependencies = [
 [[package]]
 name = "deep-diff-forge-testkit"
 version = "0.11.2"
+dependencies = [
+ "nix",
+]
 
 [[package]]
 name = "deep-diff-forge-tui"

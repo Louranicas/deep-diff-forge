@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod rerun;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the review council may start a program on the system the tests run on: Linux only
