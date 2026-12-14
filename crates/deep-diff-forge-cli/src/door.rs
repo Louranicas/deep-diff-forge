@@ -16,8 +16,10 @@
 //! again here (Vesper's answer 0, section 3, option (ii)). The restarted controller arms
 //! `pdeathsig` (it gets SIGTERM if the waiting controller ends), accepts the marker only when it
 //! names its live parent exactly, reads its own table again and refuses unless that reading is
-//! complete and finds none. It never restarts. Every uncertainty refuses before any program
-//! starts, on the command's own surface ([`Surface`]).
+//! complete and finds none.
+//! It never restarts. An uncertain descriptor reading prevents command dispatch.
+//! A failed wait is reported on the command's own surface ([`Surface`]) even if the
+//! replacement has already run the command or written output.
 //!
 //! Off Linux there is no door (Vesper's answer 0, section 7: macOS is unverified); the council
 //! keeps its own refusal there. `main` builds this module only on Linux and in tests, so the
@@ -104,8 +106,9 @@ impl Refusal {
 /// How a doored command refuses (Vesper's answer 0, section 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Surface {
-    /// Engine commands, `rpc`, `mcp` and `daemon start`: nothing on standard output, the one
-    /// line on standard error, exit 3 (`check_environment`).
+    /// Engine commands, `rpc`, `mcp` and `daemon start` report a refusal on standard error
+    /// and exit 3 (`check_environment`). A startup refusal leaves standard output empty.
+    /// If the wait fails, the replacement may already have written output.
     Engine,
     /// A hook: its event's did-not-run or UNJUDGED document on standard output, exit 0.
     Hook(Option<Event>),
@@ -254,7 +257,7 @@ fn refuse(surface: Surface, refusal: &Refusal) -> ! {
 }
 
 /// The door's decision: `None` to go on in this process, the restarted controller's end, or a
-/// refusal. The first reading is strict: no thread exists here, so every error of it refuses.
+/// refusal. Only the main thread is running at this check. Any reading error refuses dispatch.
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_methods,
