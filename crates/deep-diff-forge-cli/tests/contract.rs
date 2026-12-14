@@ -2922,7 +2922,7 @@ const POSTL_K1: &str = "During patch acquisition, DDF checks the Git configurati
 /// `SECURITY.md`, the listing after such a command (KI-451, KI-468).
 const POSTL_K2: &str = "Every acquisition command that can run a hook requires a configuration listing after it starts, including when the command times out (KI-451, KI-468). The listing follows the command and uses the same admitted Git, environment, directory and 1 MiB output cap. If the command timed out, DDF gives the listing a separate one-second deadline (`POST_TIMEOUT_LISTING_ALLOWANCE`). If the command ended in time, DDF uses the ordinary read deadline when at least one second remains. With less time left, including when that deadline has just passed, DDF gives that listing up to one second from its own start. Completing before the ordinary deadline consumes no extension. Completing at or after it consumes the top-level acquisition look's one extension, after which that look starts no later Git command that can run a hook. A clear listing keeps the command's own result, including its timeout (for a binary second reading, the documented `unread`). A hook definition (`ConfigurationHook`), a malformed listing (`ConfigurationUnreadable`) or a listing that cannot start or complete within its time and output limits, be read or be waited for (`ConfigurationUnchecked`) refuses the read without an answer. A listing before a command that never started keeps its own error.";
 /// `SECURITY.md`, the first sentence group of the one extension per look.
-const POSTL_K3: &str = "Each top-level acquisition look can consume at most one separate one-second listing extension, whether the command timed out or finished in time. Selecting the one-second deadline does not consume the extension when the listing completes before the ordinary deadline; work may continue and a later listing may select it again. A listing that completes at or after the ordinary deadline consumes it. No later Git command that can run a hook starts in that look, including from another helper read; commands that cannot run a hook remain subject to the ordinary deadline. Related helper reads share an explicit private allowance scope. Failure to read or update that scope refuses later hook-capable work.";
+const POSTL_K3: &str = "Each top-level acquisition look can consume at most one separate one-second listing extension, whether the command timed out or finished in time. Selecting the one-second deadline does not consume the extension when the listing completes before the ordinary deadline; work may continue and a later listing may select it again. A listing that completes at or after the ordinary deadline consumes it. No later Git command that can run a hook starts in that look, including from another helper read; commands that cannot run a hook remain subject to the ordinary deadline. Related helper reads share an explicit private allowance scope.";
 
 /// Lane POSTL of 0.11.2, ruling 3: each KI-468 text of the fix round byte for byte in its place,
 /// the member sentence after the kept member list (her answer 7's sentence, amended by the lane in
@@ -2932,7 +2932,7 @@ const POSTL_K3: &str = "Each top-level acquisition look can consume at most one 
 fn lane_postl_ki468_texts_stand_and_what_they_replaced_is_gone() {
     let commands = repo_text("docs/reference/commands.md");
     let security = repo_text("SECURITY.md");
-    let members = "KI-468 is covered by `an_in_time_listing_cut_by_the_reads_deadline_has_the_allowance_once`, `a_definition_at_the_allowance_listing_is_the_answer`, `an_allowance_listing_that_does_not_complete_refuses_with_no_answer`, `an_allowance_listing_not_in_gits_form_is_unreadable`, `a_status_with_more_than_a_second_left_takes_no_allowance`, `a_listing_that_completes_before_the_deadline_consumes_no_extension`, `a_listing_that_completes_past_the_deadline_consumes_the_extension`, `the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing`, `one_look_s_status_and_submodule_walk_share_one_extension` and `a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds`. The control is `out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook`. The Linux surface check is `an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface`.";
+    let members = "KI-468 is covered by `an_in_time_listing_cut_by_the_reads_deadline_has_the_allowance_once`, `a_definition_at_the_allowance_listing_is_the_answer`, `an_allowance_listing_that_does_not_complete_refuses_with_no_answer`, `an_allowance_listing_not_in_gits_form_is_unreadable`, `a_status_with_more_than_a_second_left_takes_no_allowance`, `a_listing_that_completes_before_the_deadline_consumes_no_extension`, `a_listing_that_completes_past_the_deadline_consumes_the_extension`, `the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing`, `a_timed_out_command_s_clear_listing_consumes_the_look_s_extension`, `one_look_s_status_and_submodule_walk_share_one_extension` and `a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds`. The control is `out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook`. The Linux surface check is `an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface`.";
     assert_eq!(
         commands
             .matches(&format!("\n{POSTL_K1} A binary section stays\n"))
@@ -2985,6 +2985,105 @@ fn lane_postl_ki468_texts_stand_and_what_they_replaced_is_gone() {
     ] {
         assert!(
             !text.contains(stale),
+            "{file}: a superseded string stands: {stale}"
+        );
+    }
+}
+
+/// Lane POSTL of 0.11.2, ruling 1 (its one fix round; Vesper's answers 8 and 8b): the KI-451
+/// sentence of her answer 8 section A in `CHANGELOG.md` and R77; the unnumbered KI-468 paragraph
+/// after R78, K15 after K14 and the complete count line (her section B); the `CHANGELOG.md` entry
+/// after the KI-451 entry for a completed command (section C); "required" for "ordinary" in that
+/// entry and R78 (section D); and none of the strings they replaced, nor the sentence on failing to
+/// read or update the scope (her answer 8b point 3), in the file that held it.
+#[test]
+fn lane_postl_fix_round_texts_stand_and_what_they_replaced_is_gone() {
+    const KI451: &str = "When a Git command that can run a hook times out during patch acquisition, DDF gives its required post-command configuration listing up to one second from the listing's own start. A clear listing that finishes at or after the ordinary deadline consumes the one extension shared by all helper reads in that top-level acquisition look. The look then starts no further Git command that can run a hook.";
+    const AFTER_R78: &str = "**Changed behaviour (POSTL, KI-468).** In an earlier 0.11.2 candidate, a Git command could finish in time but leave too little time for its required post-command configuration listing. During a submodule check this could block the whole Stop. If less than one second remains when DDF prepares the listing, it now gives the listing up to one second from its own start. A clear listing that finishes before the ordinary deadline leaves the extension available and work may continue. A clear listing that finishes at or after the deadline consumes the one extension shared by the entire top-level acquisition look. No further Git command that can run a hook starts in that look. A hook definition, a malformed listing or an incomplete listing still refuses the read without an answer. See K15 for the time cost.";
+    const K15: &str = "- **K15.** (POSTL, KI-468) The required post-command configuration listing can extend a top-level acquisition look past its ordinary deadline. The listing has up to one second from its own start; the extension is shared by all helper reads in that look as described after R78. In a Stop, that time counts against the remaining time for other trees. Process termination, launch, waiting and scheduling can add wall time.";
+    const LINE_43: &str = "entry). Counts: 79 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (167 entries). The [contract changes](#contract-changes) table covers the registered changes. See also the post-cut CFGHOOK entries R74–R78, A5, P67, P68 and K14, the post-cut MACX entry R79 and the post-cut POSTL entry K15. The tree review's second pass";
+    const CHANGELOG_KI468: &str = "- **Changed behaviour (KI-468).** A Git command could finish in time but leave too little time for its required post-command configuration listing. That could block an entire Stop during the submodule check. If less than one second remains when DDF prepares the listing, it now gives that listing up to one second from its own start. A listing that still completes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A hook definition, a malformed listing or an incomplete listing still refuses the read without an answer.";
+    const REQUIRED: &str = "When an event-capable Git command completes but its required post-command configuration listing fails to launch";
+    let security = repo_text("SECURITY.md");
+    let changelog = repo_text("CHANGELOG.md");
+    let notes = repo_text("docs/release-notes/0.11.2.md");
+    let placed: [(&str, &str, String); 8] = [
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("still return a review. {KI451} A clear listing preserves"),
+        ),
+        (
+            "release notes R77",
+            &notes,
+            format!("still return a review. {KI451} A clear listing preserves"),
+        ),
+        (
+            "release notes R78",
+            &notes,
+            format!("(CFGHOOK, KI-451) {REQUIRED}"),
+        ),
+        (
+            "release notes after R78",
+            &notes,
+            format!(
+                "keeps its existing refusal.\n\n{AFTER_R78}\n\n### Accepts where 0.11.1 refused\n"
+            ),
+        ),
+        (
+            "release notes K15",
+            &notes,
+            format!("\n{K15}\n\n## How to upgrade\n"),
+        ),
+        ("release notes line 43", &notes, format!("\n{LINE_43}\n")),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("after a completed command.** {REQUIRED}"),
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("keeps its existing refusal.\n{CHANGELOG_KI468}\n- **Git admission.**"),
+        ),
+    ];
+    for (file, text, place) in &placed {
+        assert_eq!(
+            text.matches(place.as_str()).count(),
+            1,
+            "{file}: not once in its place: {place}"
+        );
+    }
+    let gone: [(&str, &str, &str); 8] = [
+        ("CHANGELOG.md", &changelog, "at most once per read"),
+        ("release notes", &notes, "at most once per read"),
+        ("SECURITY.md", &security, "at most once per read"),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            "its ordinary post-command configuration listing",
+        ),
+        (
+            "release notes",
+            &notes,
+            "its ordinary post-command configuration listing",
+        ),
+        ("release notes", &notes, "14 costs (166 entries)"),
+        (
+            "release notes",
+            &notes,
+            "and K14, and the post-cut MACX entry R79.",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Failure to read or update that scope refuses later hook-capable work.",
+        ),
+    ];
+    for (file, text, stale) in gone {
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !joined.contains(stale),
             "{file}: a superseded string stands: {stale}"
         );
     }
