@@ -5275,7 +5275,7 @@ mod tests {
     /// Lane TUI-W5 fix round (ruling 1, Part A; Vesper's report 1, row M1; the Claude reviewer's
     /// report 1, row 1): a review whose first and last pairs are each 600,000 `\u{1}` characters
     /// long, over the released pair budget, so that neither pair's fresh judgement is kept (a
-    /// contextual result), with 64 keycap pairs between them.
+    /// contextual result), with 30 context rows and then 64 keycap pairs between them.
     fn two_pairs_over_the_pair_budget_review() -> ReviewApp {
         let heavy = "\u{1}".repeat(600_000);
         let mut body = vec![
@@ -5283,6 +5283,7 @@ mod tests {
             format!("-a{heavy}"),
             format!("+b{heavy}"),
         ];
+        body.extend((0..30).map(|i| format!(" y{i}")));
         for i in 0..64 {
             body.push(format!(" c{i}"));
             body.push(format!("-k{i} = 1\u{FE0F}\u{20E3}"));
