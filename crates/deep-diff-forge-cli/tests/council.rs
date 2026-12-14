@@ -4447,3 +4447,445 @@ fn an_oracle_container_that_is_not_proved_gone_is_not_read() {
     assert_eq!(qualification["outcome"], "failed");
     assert!(!f.run.join("jobs/gate-mutation").exists());
 }
+
+// ===== KI454 CI-ONLY MEASUREMENT (investigation MAC3, register KI-454): never merged. =====
+// Vesper's points 7, 8 and 9 (mac3-review/vesper-answer-0-the-filter-on-macos.md, section 2).
+// Every member is `#[ignore]`; the CI-only workflow runs them by name. Each prints lines that
+// start with `KI454-MEASURE`; the controllers' own trace (crate `deep-diff-forge-review`,
+// module `ki454`) is written only because these members set `DDF_KI454_TRACE_DIR`.
+
+/// Starts the controller with exactly the descriptors the spec names (`NUM:PATH:i` inheritable,
+/// `NUM:PATH:c` close-on-exec; the path `STDIN` is the wrapper's standard input, which the test
+/// makes the write end of a pipe it reads, and which is then replaced by `/dev/null`); every other
+/// descriptor above 2 the wrapper was itself handed is marked close-on-exec first and recorded
+/// (what the test process hands down, explanation N1).
+const KI454_WRAP: &str = r"import os,sys,json,resource
+spec,out=sys.argv[1],sys.argv[2]
+want={}
+for item in filter(None,spec.split(',')):
+    num,path,how=item.split(':')
+    want[int(num)]=(path,how)
+found=[]
+soft=resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+top=4096 if soft<0 or soft>4096 else soft
+for n in range(3,top):
+    if n in want:continue
+    try:
+        st=os.fstat(n)
+    except OSError:
+        continue
+    try:inh=os.get_inheritable(n)
+    except OSError:inh=None
+    found.append({'fd':n,'id':'%o/%d/%d'%(st.st_mode,st.st_dev,st.st_ino),'inheritable':inh})
+    try:os.set_inheritable(n,False)
+    except OSError:pass
+made={}
+for num,(path,how) in want.items():
+    fd=os.dup(0) if path=='STDIN' else os.open(path,os.O_RDONLY)
+    os.dup2(fd,num,inheritable=(how=='i'))
+    os.close(fd)
+    st=os.fstat(num)
+    made[num]={'id':'%o/%d/%d'%(st.st_mode,st.st_dev,st.st_ino),'inheritable':os.get_inheritable(num)}
+null=os.open('/dev/null',os.O_RDONLY);os.dup2(null,0);os.close(null)
+with open(out,'a') as f:f.write(json.dumps({'pid':os.getpid(),'ppid':os.getppid(),'handed_down':found,'made':{str(k):v for k,v in made.items()}})+'\n')
+os.execv(sys.argv[3],sys.argv[3:])
+";
+
+/// The provider: the stand-in of this file, which first appends what it holds at the given numbers
+/// (identity by `fstat`, the close-on-exec bit by `fcntl`) and writes a marker line to each
+/// (Vesper's point 7: a pipe marker; the test reads its own end of that pipe).
+fn ki454_provider(numbers: &[i32], out: &std::path::Path) -> String {
+    let recorder = format!(
+        r"import fcntl
+def _ki454():
+    rec={{'pid':os.getpid(),'ppid':os.getppid(),'argv1':sys.argv[1:2]}}
+    for k in {numbers:?}:
+        try:
+            st=os.fstat(k)
+            rec[str(k)]={{'id':'%o/%d/%d'%(st.st_mode,st.st_dev,st.st_ino),'cloexec':bool(fcntl.fcntl(k,fcntl.F_GETFD)&fcntl.FD_CLOEXEC)}}
+            try:os.write(k,('KI454-MARKER fd=%d pid=%d ppid=%d argv1=%s\n'%(k,os.getpid(),os.getppid(),sys.argv[1:2])).encode());rec[str(k)]['marker']='written'
+            except OSError as e:rec[str(k)]['marker']='errno %d'%e.errno
+        except OSError as e:
+            rec[str(k)]={{'errno':e.errno}}
+    with open({out:?},'a') as f:f.write(json.dumps(rec)+'\n')
+_ki454()
+",
+        out = out.display().to_string()
+    );
+    FAKE.replacen(
+        "import sys,json,os,time\n",
+        &format!("import sys,json,os,time\n{recorder}"),
+        1,
+    )
+}
+
+/// Every line of every trace file in `dir`, in file order.
+fn ki454_trace(dir: &std::path::Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return lines;
+    };
+    let mut files: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+    files.sort();
+    for file in files {
+        lines.extend(
+            fs::read_to_string(&file)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned),
+        );
+    }
+    lines
+}
+
+/// The value of `key=` in a trace line (up to the next space).
+fn ki454_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let at = line.find(&format!(" {key}="))? + key.len() + 2;
+    Some(line[at..].split(' ').next().unwrap_or(""))
+}
+
+struct Ki454Attempt {
+    trace: Vec<String>,
+    provider: Vec<serde_json::Value>,
+    wrap: Vec<serde_json::Value>,
+    markers: Vec<String>,
+    status: Option<i32>,
+    stderr: String,
+}
+
+/// One review in a run directory of its own, the controller started through the wrapper. With
+/// `pipe`, the wrapper's standard input is the write end of a pipe whose read end this test reads
+/// after the controller exited: the markers a provider wrote there.
+fn ki454_attempt(
+    f: &Fixture,
+    label: &str,
+    spec: &str,
+    env: &[(&str, &str)],
+    level: &str,
+    pipe: bool,
+) -> Ki454Attempt {
+    let run = f.root.join(format!("ki454-run-{label}"));
+    let trace = f.root.join(format!("ki454-trace-{label}"));
+    let provider = f.bin.join("ki454-provider.jsonl");
+    let wrap = f.root.join(format!("ki454-wrap-{label}.jsonl"));
+    let _ = fs::remove_file(&provider);
+    let prepared = f.call(
+        &["prepare", f.request.to_str().unwrap(), run.to_str().unwrap()],
+        "normal",
+    );
+    assert!(
+        prepared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    let inner = f.command(
+        &[
+            "review",
+            run.to_str().unwrap(),
+            "correctness-codex",
+            "independent",
+            "--execute",
+        ],
+        "normal",
+    );
+    let mut outer = Command::new("/usr/bin/python3");
+    outer
+        .arg("-I")
+        .arg("-c")
+        .arg(KI454_WRAP)
+        .arg(spec)
+        .arg(&wrap)
+        .arg(inner.get_program())
+        .args(inner.get_args());
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(value) => outer.env(key, value),
+            None => outer.env_remove(key),
+        };
+    }
+    outer
+        .env("DDF_KI454_TRACE_DIR", &trace)
+        .env("DDF_KI454_TRACE_LEVEL", level)
+        .env_remove("DDF_KI454_INJECT_FC_DROP")
+        .env_remove("DDF_KI454_INJECT_RC_DROP");
+    for (key, value) in env {
+        outer.env(key, value);
+    }
+    let reader = if pipe {
+        let (reader, writer) = std::io::pipe().unwrap();
+        outer.stdin(Stdio::from(writer));
+        Some(reader)
+    } else {
+        outer.stdin(Stdio::null());
+        None
+    };
+    let out = outer.output().unwrap();
+    // The test's copy of the write end goes with the command; then the read end sees its end.
+    drop(outer);
+    let markers = match reader {
+        None => Vec::new(),
+        Some(mut reader) => {
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(&mut reader, &mut text);
+                let _ = send.send(text);
+            });
+            match receive.recv_timeout(Duration::from_secs(30)) {
+                Ok(text) => text.lines().map(str::to_owned).collect(),
+                Err(_) => vec!["READER-TIMEOUT (a process still holds the write end)".to_owned()],
+            }
+        }
+    };
+    let read_jsonl = |path: &std::path::Path| -> Vec<serde_json::Value> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    };
+    Ki454Attempt {
+        trace: ki454_trace(&trace),
+        provider: read_jsonl(&provider),
+        wrap: read_jsonl(&wrap),
+        markers,
+        status: out.status.code(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// What one attempt shows, as one `KI454-MEASURE e2e` line and the trace; returns the outcome.
+/// "Reached" means a provider's marker came out of the test's own end of the pipe handed at `k`
+/// (the identity of the open pipe, not the number); "parent" is the marker's `ppid` against the
+/// controllers' pids in the trace.
+fn ki454_judge(case: &str, a: &Ki454Attempt, k: i32) -> String {
+    let pids = |role: &str| -> Vec<String> {
+        a.trace
+            .iter()
+            .filter(|l| l.starts_with(&format!("KI454-MEASURE door role={role} ")))
+            .filter_map(|l| ki454_field(l, "pid").map(str::to_owned))
+            .collect()
+    };
+    let first_pids = pids("first");
+    let rc_pids = pids("restarted");
+    let has = |prefix: &str| a.trace.iter().any(|l| l.starts_with(prefix));
+    let restarted = !rc_pids.is_empty();
+    let spawned = has("KI454-MEASURE spawned");
+    let fail_open_first = has("KI454-MEASURE FAIL-OPEN role=first");
+    let fail_open_rc = has("KI454-MEASURE FAIL-OPEN role=restarted");
+    let refused = has("KI454-MEASURE REFUSE");
+    let marker_parent = |marker: &str| -> &'static str {
+        let ppid = ki454_field(marker, "ppid").unwrap_or("");
+        if first_pids.iter().any(|p| p == ppid) {
+            "first"
+        } else if rc_pids.iter().any(|p| p == ppid) {
+            "restarted"
+        } else {
+            "other"
+        }
+    };
+    let markers: Vec<String> = a
+        .markers
+        .iter()
+        .filter(|m| m.starts_with("KI454-MARKER"))
+        .map(|m| format!("{m} parent={}", marker_parent(m)))
+        .collect();
+    let from = |parent: &str| markers.iter().any(|m| m.ends_with(&format!("parent={parent}")));
+    let outcome = if refused {
+        "refused"
+    } else if fail_open_first && from("first") && !restarted && !spawned {
+        "fail-open-first-proved"
+    } else if fail_open_rc && from("restarted") {
+        "fail-open-restarted-proved"
+    } else if fail_open_first || fail_open_rc {
+        "fail-open-traced-not-proved"
+    } else if !markers.is_empty() {
+        "reached-without-fail-open-trace"
+    } else if restarted {
+        "restarted-clean"
+    } else {
+        "no-restart-nothing-reached"
+    };
+    let provider: Vec<String> = a
+        .provider
+        .iter()
+        .map(|rec| format!("{}:ppid={}:at_k={}", rec["argv1"], rec["ppid"], rec[k.to_string()]))
+        .collect();
+    println!(
+        "KI454-MEASURE e2e case={case} k={k} outcome={outcome} exit={:?} first_pids={first_pids:?} restarted={restarted} spawned={spawned} rc_pids={rc_pids:?} markers={markers:?} other_pipe_lines={:?} provider=[{}] wrap={} stderr_tail={:?}",
+        a.status,
+        a.markers.iter().filter(|m| !m.starts_with("KI454-MARKER")).collect::<Vec<_>>(),
+        provider.join(";"),
+        serde_json::to_string(&a.wrap).unwrap_or_default(),
+        a.stderr.lines().last().unwrap_or("")
+    );
+    for line in &a.trace {
+        println!(
+            "KI454-MEASURE e2e-trace case={case} {}",
+            line.strip_prefix("KI454-MEASURE ").unwrap_or(line)
+        );
+    }
+    outcome.to_owned()
+}
+
+fn ki454_install_provider(f: &Fixture, numbers: &[i32]) {
+    let script = ki454_provider(numbers, &f.bin.join("ki454-provider.jsonl"));
+    for name in ["codex", "claude"] {
+        fs::write(f.bin.join(name), &script).unwrap();
+    }
+}
+
+/// Points 7 (controlled form), 8 (controlled form) and 9: seven cases, each once, each with its
+/// expected outcome; every case is printed before the one assertion at the end. `k` is the write
+/// end of a pipe the test reads (the only inheritable descriptor above 2 where the case names
+/// only `k`); `j` is `/dev/null`.
+#[test]
+#[ignore = "KI454 CI-only measurement"]
+fn ki454_e2e_controlled_cases() {
+    let f = Fixture::new();
+    let k = 140;
+    let j = 141;
+    ki454_install_provider(&f, &[k, j]);
+    let ks = k.to_string();
+    let inject_first = [("DDF_KI454_INJECT_FC_DROP", ks.as_str())];
+    let inject_both = [
+        ("DDF_KI454_INJECT_FC_DROP", ks.as_str()),
+        ("DDF_KI454_INJECT_RC_DROP", ks.as_str()),
+    ];
+    let none: &[(&str, &str)] = &[];
+    let inject_first: &[(&str, &str)] = &inject_first[..];
+    let inject_both: &[(&str, &str)] = &inject_both[..];
+    let cases: Vec<(&str, String, &[(&str, &str)], &str)> = vec![
+        // Point 9: no descriptor above 2 (the pipe is not handed on: the wrapper's stdin only).
+        ("none", String::new(), none, "no-restart-nothing-reached"),
+        // Point 9: the pipe at k, close-on-exec.
+        ("cloexec", format!("{k}:STDIN:c"), none, "no-restart-nothing-reached"),
+        // The door's ordinary work: k kept, the controller re-started without it.
+        ("restart", format!("{k}:STDIN:i"), none, "restarted-clean"),
+        // Point 7, controlled: exactly one inheritable descriptor, the first controller's look at
+        // k answers "not open" (injected); a marker through k proves the leak and no re-start.
+        ("inject-first-drop", format!("{k}:STDIN:i"), inject_first, "fail-open-first-proved"),
+        // Point 9, positive refusal: the first keeps j only; the re-started one finds k.
+        ("refusal-positive", format!("{k}:STDIN:i,{j}:/dev/null:i"), inject_first, "refused"),
+        // Point 8, controlled: as above, and the re-started controller's look at k also fails.
+        ("inject-both-drop", format!("{k}:STDIN:i,{j}:/dev/null:i"), inject_both, "fail-open-restarted-proved"),
+        // Point 9: an ordinary refusal without injection is not possible to make without a race;
+        // this case repeats "restart" with j as well (two kept, both closed).
+        ("restart-two", format!("{k}:STDIN:i,{j}:/dev/null:i"), none, "restarted-clean"),
+    ];
+    let mut wrong = Vec::new();
+    for (case, spec, env, expected) in &cases {
+        let a = ki454_attempt(&f, case, spec, env, "full", true);
+        let got = ki454_judge(case, &a, k);
+        println!(
+            "KI454-MEASURE e2e-expect case={case} expected={expected} got={got} match={}",
+            got == *expected
+        );
+        if got != *expected {
+            wrong.push(format!("{case}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Points 7 and 8, natural form: no injection. Sibling processes hold descriptor `k` open (on
+/// `/dev/null`) and look it up in `/dev/fd` in a loop (the same-number pressure of candidate C2a)
+/// while reviews run, each controller handed exactly one inheritable descriptor at `k`: the write
+/// end of a pipe this test reads. Each attempt is judged as in the controlled cases; counts are
+/// printed. `DDF_KI454_E2E_SECONDS` (default 240), `DDF_KI454_E2E_PRESSURE` (default 8),
+/// `DDF_KI454_E2E_FD` (default 140), `DDF_KI454_E2E_LEVEL` (default `minimal`).
+#[test]
+#[ignore = "KI454 CI-only measurement"]
+fn ki454_e2e_natural_under_same_number_pressure() {
+    let number = |name: &str, default: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let seconds = number("DDF_KI454_E2E_SECONDS", 240);
+    let pressure = number("DDF_KI454_E2E_PRESSURE", 8);
+    let k = i32::try_from(number("DDF_KI454_E2E_FD", 140)).unwrap();
+    let level = std::env::var("DDF_KI454_E2E_LEVEL").unwrap_or_else(|_| "minimal".to_owned());
+    let f = Fixture::new();
+    ki454_install_provider(&f, &[k]);
+    let stop = f.root.join("ki454-stop");
+    let looker = format!(
+        r"import os,sys,time
+fd=os.open('/dev/null',os.O_RDONLY);os.dup2(fd,{k},inheritable=False);os.close(fd)
+path='/dev/fd/{k}';n=0;errs={{}}
+stop={stop:?}
+end=time.time()+{limit}
+while time.time()<end and not os.path.exists(stop):
+    for _ in range(200):
+        n+=1
+        try:os.lstat(path)
+        except OSError as e:errs[e.errno]=errs.get(e.errno,0)+1
+print('KI454-MEASURE e2e-pressure pid=%d looks=%d errnos=%s'%(os.getpid(),n,sorted(errs.items())),flush=True)
+",
+        stop = stop.display().to_string(),
+        limit = seconds + 60
+    );
+    let lookers: Vec<_> = (0..pressure)
+        .map(|_| {
+            Command::new("/usr/bin/python3")
+                .arg("-I")
+                .arg("-c")
+                .arg(&looker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let started = Instant::now();
+    let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let mut attempt = 0_u32;
+    while started.elapsed() < Duration::from_secs(seconds) {
+        attempt += 1;
+        let label = format!("n{attempt}");
+        let a = ki454_attempt(&f, &label, &format!("{k}:STDIN:i"), &[], &level, true);
+        let outcome = ki454_judge(&label, &a, k);
+        *counts.entry(outcome).or_default() += 1;
+        let _ = fs::remove_dir_all(f.root.join(format!("ki454-run-{label}")));
+    }
+    fs::write(&stop, b"").unwrap();
+    for looker in lookers {
+        let done = looker.wait_with_output().unwrap();
+        print!("{}", String::from_utf8_lossy(&done.stdout));
+    }
+    println!(
+        "KI454-MEASURE e2e-natural attempts={attempt} seconds={} pressure={pressure} k={k} level={level} counts={counts:?}",
+        started.elapsed().as_secs()
+    );
+}
+
+/// The test process's own descriptors above 2 (what every controller a test starts may be handed;
+/// explanation N1), with identity by a duplicate made through `/dev/fd/N`.
+#[test]
+#[ignore = "KI454 CI-only measurement"]
+fn ki454_test_process_descriptors() {
+    use std::os::unix::fs::MetadataExt as _;
+    let listed: Vec<String> = fs::read_dir("/dev/fd")
+        .unwrap()
+        .map(|e| match e {
+            Ok(e) => e.file_name().to_string_lossy().into_owned(),
+            Err(e) => format!("ERR{:?}", e.raw_os_error()),
+        })
+        .collect();
+    println!(
+        "KI454-MEASURE testproc pid={} ppid_unknown listed={listed:?}",
+        std::process::id()
+    );
+    for n in 3..2048 {
+        let path = format!("/dev/fd/{n}");
+        let dup = fs::File::open(&path).or_else(|_| fs::OpenOptions::new().write(true).open(&path));
+        if let Ok(file) = dup {
+            let id = file
+                .metadata()
+                .map(|m| format!("{:o}/{}/{}", m.mode(), m.dev(), m.ino()))
+                .unwrap_or_else(|e| format!("err{:?}", e.raw_os_error()));
+            println!("KI454-MEASURE testproc fd={n} id={id}");
+        }
+    }
+}

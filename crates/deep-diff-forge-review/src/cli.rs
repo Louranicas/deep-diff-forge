@@ -115,8 +115,25 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
     use nix::sys::wait::{WaitStatus, waitpid};
     use std::os::unix::ffi::OsStringExt as _;
-    let inherited = inherited_descriptors()?;
+    // KI454 CI-ONLY MEASUREMENT: with DDF_KI454_TRACE_DIR unset, `trace` is None and the door runs
+    // exactly the code of 4ab18c74 (`inherited_descriptors`). With it set, the traced listing makes
+    // the same decision through the same `select_inherited` and records what it saw.
+    let mut trace = crate::ki454::Trace::begin(if std::env::var_os(RESTARTED_BY).is_some() {
+        "restarted"
+    } else {
+        "first"
+    });
+    let inherited = match trace.as_mut() {
+        Some(t) => t.inherited_descriptors()?,
+        None => inherited_descriptors()?,
+    };
+    if let Some(t) = trace.as_mut() {
+        t.after_decision(&inherited);
+    }
     if let Some(starter) = std::env::var_os(RESTARTED_BY) {
+        if let Some(t) = trace.as_mut() {
+            t.restarted_outcome(&inherited, &starter);
+        }
         // Stop when the controller that waits for this one stops.
         #[cfg(target_os = "linux")]
         nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM).map_err(spawn_failure)?;
@@ -133,6 +150,9 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
         return Ok(None);
     }
     if inherited.is_empty() {
+        if let Some(t) = trace.as_mut() {
+            t.first_goes_on();
+        }
         return Ok(None);
     }
     let c_string = |bytes: Vec<u8>| {
@@ -154,6 +174,13 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
     env.push(c_string(
         format!("{RESTARTED_BY}={}", nix::unistd::getpid()).into_bytes(),
     )?);
+    if trace.is_some() {
+        // KI454 CI-ONLY: the restarted controller's trace names the test process (this one's parent).
+        env.retain(|pair| !pair.as_bytes().starts_with(crate::ki454::TEST_PID_VAR.as_bytes()));
+        env.push(c_string(
+            format!("{}={}", crate::ki454::TEST_PID_VAR, nix::unistd::getppid()).into_bytes(),
+        )?);
+    }
     let mut actions = PosixSpawnFileActions::init().map_err(spawn_failure)?;
     for descriptor in &inherited {
         actions.add_close(*descriptor).map_err(spawn_failure)?;
@@ -165,8 +192,14 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
     } else {
         std::env::current_exe()?
     };
-    let child = posix_spawn(program.as_path(), &actions, &attributes, &args, &env)
-        .map_err(spawn_failure)?;
+    if let Some(t) = trace.as_mut() {
+        t.prespawn(&inherited);
+    }
+    let spawned = posix_spawn(program.as_path(), &actions, &attributes, &args, &env);
+    if let Some(t) = trace.as_mut() {
+        t.spawned(spawned.as_ref().map(|pid| pid.as_raw()).map_err(|e| *e as i32));
+    }
+    let child = spawned.map_err(spawn_failure)?;
     loop {
         match waitpid(child, None) {
             Ok(WaitStatus::Exited(_, code)) => return Ok(Some(code)),
@@ -181,18 +214,100 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
 /// The descriptors above 2 this process holds, from `/dev/fd` (Linux and macOS list a process's
 /// own there); the listing's own descriptor is closed again by the time they are returned.
 fn inherited_descriptors() -> Result<Vec<std::os::fd::RawFd>> {
-    let listed: Vec<std::os::fd::RawFd> = std::fs::read_dir("/dev/fd")?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+    Ok(select_inherited(
+        std::fs::read_dir("/dev/fd")?.map(|entry| entry.map(|entry| entry.file_name())),
+        |fd| {
+            Path::new(&format!("/dev/fd/{fd}"))
+                .symlink_metadata()
+                .map(|_| ())
+        },
+    ))
+}
+/// KI454 CI-ONLY SEAM (investigation MAC3; Vesper's point 10): the decision of 4ab18c74's
+/// `inherited_descriptors`, unchanged, with its two inputs passed in: the directory's entries (a
+/// `read_dir` item error is dropped by `entry.ok()?`, as there) and the metadata look (an error
+/// is taken as "not open", as there). The listing is consumed (and a `ReadDir` dropped) before
+/// the first metadata look, as there.
+pub(crate) fn select_inherited(
+    entries: impl Iterator<Item = std::io::Result<std::ffi::OsString>>,
+    still_open: impl Fn(std::os::fd::RawFd) -> std::io::Result<()>,
+) -> Vec<std::os::fd::RawFd> {
+    let listed: Vec<std::os::fd::RawFd> = entries
+        .filter_map(|entry| entry.ok()?.to_str()?.parse().ok())
         .collect();
-    Ok(listed
+    listed
         .into_iter()
-        .filter(|fd| {
-            *fd > 2
-                && Path::new(&format!("/dev/fd/{fd}"))
-                    .symlink_metadata()
-                    .is_ok()
-        })
-        .collect())
+        .filter(|fd| *fd > 2 && still_open(*fd).is_ok())
+        .collect()
+}
+/// KI454 CI-ONLY: Vesper's point 10, first half: today's selection drops a mid-stream
+/// directory-entry error and a metadata error on a descriptor that is open. These members pass
+/// when the drop happens (they document today's behaviour; a repair must refuse instead, which is
+/// the repair lane's to show).
+#[cfg(test)]
+mod ki454_seam_tests {
+    use super::select_inherited;
+    use std::ffi::OsString;
+    use std::os::fd::AsRawFd as _;
+    fn names(items: &[&str]) -> Vec<std::io::Result<OsString>> {
+        items
+            .iter()
+            .map(|item| {
+                if *item == "ERR" {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(OsString::from(*item))
+                }
+            })
+            .collect()
+    }
+    #[test]
+    fn ki454_a_mid_stream_entry_error_is_dropped_not_refused() {
+        let live = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = live.as_raw_fd();
+        let fd_name = fd.to_string();
+        // The error stands before the live descriptor's entry; an iterator that goes on after it.
+        let kept = select_inherited(
+            names(&["0", "1", "2", "ERR", fd_name.as_str()]).into_iter(),
+            |_| Ok(()),
+        );
+        println!(
+            "KI454-MEASURE seam case=entry-error-then-more live_fd={fd} kept={kept:?} refused=no"
+        );
+        assert_eq!(kept, vec![fd], "the error is skipped silently and the listing goes on");
+        // std's `ReadDir` ends its stream after an error: the entries after it are never seen.
+        let kept = select_inherited(names(&["0", "1", "2", "ERR"]).into_iter(), |_| Ok(()));
+        println!(
+            "KI454-MEASURE seam case=entry-error-ends-stream live_fd={fd} kept={kept:?} refused=no live_fd_dropped={}",
+            !kept.contains(&fd)
+        );
+        assert!(kept.is_empty(), "the live descriptor after the error is dropped, no refusal");
+        drop(live);
+    }
+    #[test]
+    fn ki454_a_metadata_error_on_a_live_descriptor_is_dropped_not_refused() {
+        let live = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = live.as_raw_fd();
+        let fd_name = fd.to_string();
+        // The descriptor is open (this test holds it); the metadata look fails as the race would.
+        let kept = select_inherited(
+            names(&["0", "1", "2", fd_name.as_str()]).into_iter(),
+            |n| {
+                if n == fd {
+                    Err(std::io::Error::from_raw_os_error(9))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let still_open = std::fs::metadata(format!("/dev/fd/{fd}")).is_ok() || live.metadata().is_ok();
+        println!(
+            "KI454-MEASURE seam case=metadata-error-on-live live_fd={fd} live_confirmed={still_open} kept={kept:?} refused=no decision={}",
+            if kept.is_empty() { "no-restart-goes-on" } else { "restart" }
+        );
+        assert!(still_open, "the control: the descriptor is open");
+        assert!(kept.is_empty(), "the live descriptor is dropped and the controller would go on");
+    }
 }
 fn spawn_failure(error: nix::errno::Errno) -> ReviewFailure {
     ReviewFailure(format!(

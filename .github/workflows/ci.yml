@@ -1,98 +1,31 @@
-# DDF integration: R39, R40, R41, R42, R43, R44, R45, R46, R57, R58, R59. Make checks fail closed, preserve fuzz crash evidence, use the actual build output path and gate tag publication on the quality workflow.
-# Design/status: docs/RECOMMENDATION_INTEGRATION.md#quality-gates
-# Module index: docs/RECOMMENDATION_INTEGRATION.md#quality-gates
+# KI454 CI-ONLY MEASUREMENT (investigation MAC3, register KI-454): never merged. This file
+# replaces the whole of ci.yml on this one branch: one macOS job, the measurement only. Every
+# line of evidence starts with `KI454-MEASURE`. Expected duration about 50 to 60 minutes.
 name: ci
 
 on:
-  # release.yml calls this workflow as its `quality` gate and passes `release: true`.
-  workflow_call:
-    inputs:
-      release:
-        description: "true when release.yml calls this as its quality gate"
-        type: boolean
-        default: false
   pull_request:
-  push:
-    branches: [main]
-  # Weekly (anchor B-11): a new RustSec advisory or a yanked dependency fails here even when
-  # nothing is merged that week. Monday 04:23 UTC, off the hour to avoid the scheduler's peak.
-  schedule:
-    - cron: "23 4 * * 1"
-  # A manual run, which also runs the macOS job.
   workflow_dispatch:
 
-# Least privilege: CI only needs to read the repository.
 permissions:
   contents: read
 
 env:
   CARGO_TARGET_DIR: target
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  secrets:
-    name: secret scan (gitleaks)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: gitleaks (pinned release, checksum-verified)
-        # Same version as the local pre-push hook. No GitHub attestation is published for it,
-        # so the release tarball is pinned by its SHA-256.
-        env:
-          GITLEAKS_VERSION: 8.30.1
-          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-        run: |
-          curl -fsSLo gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
-          tar -xzf gitleaks.tar.gz gitleaks
-          ./gitleaks git --no-banner --redact --exit-code 1 .
-
-  msrv:
-    name: declared Rust 1.88 compatibility
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: 1.88.0
-      - name: check on Rust 1.88
-        run: cargo check --workspace --all-targets --locked
-
-  # The whole suite on macOS, on every event: each pull request, each push to main, the weekly
-  # run, a manual run and a release (release.yml calls this workflow). release.yml has macOS
-  # targets, but releases are built locally since 0.8.4 (scripts/release_local.sh) and no macOS
-  # binary has shipped since 0.8.3; `cargo install deep-diff-forge-cli` builds there all the same.
-  # Every run on record from 2026-11-22 to 2026-11-24 was red here: 22 tests on the 0.11.0 tree,
-  # read to their cause, most of them tests that assumed Linux (flock(1), sha256sum, a short
-  # /tmp, file names that are not UTF-8), since made portable. It runs on every pull request
-  # rather than behind a path filter, which would miss a break that reaches the daemon or the
-  # socket code through another crate.
-  #
-  # The job took 39 minutes (run 45670721783) and 45 minutes (run 45701563166, PR #131), the whole
-  # suite in one pass, of the 60 it had. Its test step is now the gate's (scripts/test_step.sh),
-  # which adds a second pass: the tests LOAD_SENSITIVE names, alone on one thread. Those tests took
-  # at most 17 minutes on this runner in those two runs, measured from their test binary's start
-  # to their result line while the rest of the suite ran beside them (an upper bound: alone they
-  # are not slowed by the others). 45 + 17 = 62 minutes; the limit of 90 leaves 28 more, over four
-  # times the 6 minutes by which the two runs differed, so a slow run ends with its own result.
-  # `linux-arm64` keeps the one plain pass: it passed both runs, the listed tests included, in 19
-  # and 23 minutes of its 60 (its hook tests took 436 s, the graph crate's 326 s, against 1022 s
-  # and 544 s here).
   macos:
     name: macOS tests
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
         with:
@@ -100,376 +33,110 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
           toolchain: 1.99.1
-      # The gate's test step, as in the job `gate`: the workspace's tests less those
-      # crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE names, then those alone on one thread;
-      # both with --no-fail-fast (one run reports every failing test binary, not just the first).
-      # In PR #131's two runs one hook test of that list and four timing tests of the graph crate
-      # failed here only while the whole suite ran at once (the list gives each its run).
-      - name: test on macOS
-        run: scripts/test_step.sh
 
-  # Linux arm64 binaries ship from release.yml (since 2026-10-31, built and run on
-  # ubuntu-22.04-arm, the image the release builds on: on ubuntu-24.04-arm the binary needed
-  # GLIBC_2.39, over the declared 2.34 floor, measured in PR #79), so the suite runs there on every event
-  # too. Not a required check on pull requests (the required set lives in a GitHub ruleset), but
-  # it gates every release build through release.yml's `quality`.
-  linux-arm64:
-    name: Linux arm64 tests
-    runs-on: ubuntu-22.04-arm
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: 1.99.1
-      # 22.04's python3 is 3.10, without the tomllib that scripts/fuzz_target.sh parses
-      # fuzz/Cargo.toml with (measured in PR #82).
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: test on Linux arm64
-        run: cargo test --workspace --locked --no-fail-fast
-      # The release smoke checks the shipped (release) binary; this is the early warning on the
-      # debug binary the tests built.
-      - name: glibc floor of the arm64 binary
-        run: scripts/check_glibc_floor.sh target/debug/deep-diff-forge
-
-  # The launchd agent in contrib/ loaded by a real launchd: bootstrap, `daemon health`, restart
-  # after a crash, no restart after `daemon stop`, bootout (scripts/launchd_smoke.sh). Its own
-  # job, so the required `macOS tests` check does not depend on it. Not a required check, and
-  # skipped in release runs: until the smoke has a record on hosted runners, its timed waits
-  # must not block a release build (release.yml passes `release: true`). `linux-arm64` is not
-  # skipped there: it tests a target that ships, as `macos` does.
-  launchd:
-    name: macOS launchd agent
-    if: ${{ !inputs.release }}
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: 1.99.1
-      - name: build the CLI
-        run: cargo build --locked -p deep-diff-forge-cli
-      - name: load the launchd agent and check its lifecycle
-        timeout-minutes: 5
-        run: scripts/launchd_smoke.sh target/debug/deep-diff-forge
-
-  gate:
-    name: deploy gate-feature
-    runs-on: ubuntu-26.04
-    # Raised from 45: PR #131's runs took 38.5 and 37.3 minutes (runs 45670721783 and
-    # 45701563166), of which the test step 2,200 s and 2,131 s; no other step took over 22 s.
-    # 45 left 17% over the slower run. 60 leaves 21.5 minutes (56%), eighteen times the 1.2
-    # minutes by which the two runs differed. What used the old margin is the suite's growth, not
-    # runner noise: the test step took 98 s on 2026-11-21 (run 44953015980) and 1,526 s on
-    # 2026-11-24 (run 45449170576).
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-      # Pinned to the gate image's toolchain: a floating `stable` broke main when a new release
-      # deprecated `fetch_update` under `-D warnings`.
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: 1.99.1
-          components: rustfmt, clippy
-      - name: parsed antipattern policy and planted refusal controls
+      # 4a, point 1: the platform. Every step runs after a failure of an earlier one
+      # (`if: always()`), and each turns off the runner's `-e` and `pipefail`.
+      - name: KI454 facts
+        if: always()
         run: |
-          python3 scripts/security/review_policy_check.py --selftest
-          python3 scripts/security/review_policy_check.py
-      - name: exemption oracle unit tests
-        run: python3 -I crates/deep-diff-forge-review/policy/test_exemption_oracle.py
-      - name: format
-        run: cargo fmt --all --check
-      - name: compile
-        run: cargo check --workspace --locked
-      - name: lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: pedantic
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings -W clippy::pedantic
-      - name: pedantic (feature and fuzz coverage)
-        # The workspace pass builds default features only, and the fuzz crate is outside the workspace.
+          set +e +o pipefail
+          {
+            echo "step_start=$(date -u +%FT%TZ)"
+            sw_vers
+            uname -a
+            echo "ulimit_n_soft=$(ulimit -Sn) ulimit_n_hard=$(ulimit -Hn)"
+            rustc -Vv
+            cargo -V
+            echo "ImageOS=${ImageOS:-} ImageVersion=${ImageVersion:-}"
+            echo "shell_pid=$$ shell_ppid=$PPID"
+            ls -la /dev/fd/
+            /usr/sbin/lsof -nP -p $$ 2>&1 | head -80
+            /usr/sbin/lsof -nP -p $PPID 2>&1 | head -80
+            ps -o pid,ppid,comm -p $PPID 2>&1
+          } 2>&1 | sed 's/^/KI454-MEASURE facts-shell /'
+          python3 -I scripts/ki454.py facts
+
+      - name: KI454 build
+        if: always()
         run: |
-          cargo clippy -p deep-diff-forge-patch --no-default-features --all-targets --locked -- -D warnings -W clippy::pedantic
-          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings -W clippy::pedantic
-      - name: test
-        # The workspace's tests less those crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE names,
-        # then those alone on one thread; both with --no-fail-fast (one run reports every failing
-        # test binary, not just the first). scripts/ci_local.sh runs the same script.
-        run: scripts/test_step.sh
-      - name: docs
-        # Mirror the docs.rs build so a broken intra-doc link fails CI, not the
-        # public docs page after publish.
+          echo "KI454-MEASURE build start=$(date -u +%FT%TZ)"
+          cargo build --locked -p deep-diff-forge-cli --bins
+          cargo test --locked -p deep-diff-forge-cli --test council --test council_tuicr --no-run
+          cargo test --locked -p deep-diff-forge-review --lib --no-run
+          echo "KI454-MEASURE build end=$(date -u +%FT%TZ)"
+
+      # Point 10 (first half): the seam members, here on macOS too.
+      - name: KI454 seam (point 10)
+        if: always()
+        run: |
+          set +e +o pipefail
+          cargo test --locked -p deep-diff-forge-review --lib ki454_ -- --nocapture 2>&1 | grep -E 'KI454-MEASURE|^test |test result|panicked'
+
+      # 4a, points 1 to 3: posix_spawn's close action on a descriptor that is not open (ruling 0,
+      # item 5), then the kernel-level race probe (no product code).
+      - name: KI454 spawn close action
+        if: always()
+        run: python3 -I scripts/ki454.py spawnclose
+      - name: KI454 race probe (10 s per mode, 3 repeats)
+        if: always()
+        run: python3 -I scripts/ki454.py race 10 3
+
+      # Points 7, 8, 9: the test process's descriptors, the controlled cases, then the natural
+      # form under same-number pressure (240 s).
+      - name: KI454 end-to-end
+        if: always()
         env:
-          RUSTDOCFLAGS: -D warnings -D rustdoc::broken_intra_doc_links
-        run: cargo doc --workspace --no-deps --locked
-      - name: contracts
+          DDF_KI454_E2E_SECONDS: "240"
         run: |
-          cargo run --locked -p deep-diff-forge-cli -- --self-test
-          cargo run --locked -p deep-diff-forge-cli -- doctor
-          cargo run --locked -p deep-diff-forge-cli -- claude-code-contract
-          cargo run --locked -p deep-diff-forge-cli -- chain-contract
-          cargo run --locked -p deep-diff-forge-cli -- cluster-contract
-          cargo run --locked -p deep-diff-forge-cli -- loom-contract
-      - name: deploy status
-        run: cargo run --locked -p deep-diff-forge-cli -- deploy status --json
-      - name: fuzz harness compile gate
-        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
-      - name: daemon soak leak-check regressions
-        run: python3 -I scripts/security/test_daemon_soak.py
-      - name: bench comparison regressions
-        run: python3 -I scripts/test_bench_compare.py
-      - name: hostile daemon soak smoke
-        env:
-          DDF_SOAK_SECONDS: 10
-        run: python3 scripts/security/daemon_soak.py
-      - name: privacy probe failure regressions
-        run: python3 scripts/security/test_privacy_probe.py
-      - name: learning privacy probe
-        run: python3 scripts/security/privacy_probe.py
-      - name: python SDK against the built binary
-        run: |
-          cargo build --locked -p deep-diff-forge-cli
-          python3 -I sdk/python/test_deep_diff_forge.py
+          set +e +o pipefail
+          cargo test --locked -p deep-diff-forge-cli --test council -- --ignored --exact --nocapture --test-threads=1 \
+            ki454_test_process_descriptors ki454_e2e_controlled_cases ki454_e2e_natural_under_same_number_pressure 2>&1 \
+            | grep -E 'KI454-MEASURE|^test |test result|panicked|assertion'
 
-  review-controller-evidence:
-    name: review controller mutation and fuzz evidence
-    runs-on: ubuntu-26.04
-    # Raised from 30: the gate image build installs two Rust toolchains and compiles
-    # cargo-mutants and cargo-fuzz inside the image. What it holds (0.11.1): every step but the
-    # mutation took 8.6 to 10.9 minutes in the last three green runs (44953015980, 43870688071,
-    # 43087441253); the mutation's 22 mutants took 3 minutes locally, and at most 22 x (120 s
-    # floor + 30 s build) = 55 minutes if every one of them hung, so 66 in the worst case.
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: 1.99.1
-      - name: install pinned evidence tools
+      # Points 2, 3, 5, 6: the product's door at scale (20 s per mode, 2 repeats).
+      - name: KI454 stress of the door
+        if: always()
+        run: python3 -I scripts/ki454.py stress "$PWD/target/debug/deep-diff-forge" 20 2
+
+      # 4c, points 4, 5, 6: the test files of the two sightings, with the trace on (full, then
+      # minimal) and off (no instrumentation: refusals counted from the test output only).
+      - name: KI454 rounds
+        if: always()
         run: |
-          cargo install cargo-mutants --version 27.1.0 --locked
-          cargo install cargo-fuzz --version 0.13.2 --locked
-          rustup toolchain install nightly-2026-10-25 --profile minimal
-      - name: scoped mutation of admission and receipt qualification
-        # The review crate's admission (`identifier`, lib.rs) and receipt qualification
-        # (`check_execution`, policy.rs), judged by that crate's own tests. cargo-mutants 27.1.0
-        # times its baseline on the mutated package's tests alone (1 to 3 s here) whatever
-        # --test-workspace says, so with `--test-workspace true` every mutant ran the whole
-        # workspace (25 to 37 minutes on this runner since 2026-11-24) against a timeout set from
-        # that baseline or a fixed 300 s: PR #131's runs logged TIMEOUT for each mutant and were
-        # cancelled at 75 minutes. With `false` the mutants run what the baseline measured (all 22
-        # caught locally, 3 minutes, slowest mutant's tests 19 s). `--file` keeps the scope to the
-        # two functions: `--re` does not filter struct-field mutants, and without it the 24 of
-        # journal.rs ran too (22 of them are not caught by the crate's own tests).
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/ddf-review-mutation-target
-        run: cargo mutants --package deep-diff-forge-review --file crates/deep-diff-forge-review/src/lib.rs --file crates/deep-diff-forge-review/src/policy.rs --re 'identifier|check_execution' --test-workspace false --timeout-multiplier 5 --minimum-test-timeout 120
-      - name: instrumented fuzz smoke for every target
-        # Every target in fuzz/Cargo.toml runs here for 10 s (anchor B-06); before, four only ever
-        # compiled. The list comes from the manifest (scripts/fuzz_target.sh --list), so a new
-        # target cannot be added without running, and a target with no seeds fails. The weekly
-        # campaign (campaign.yml) runs the same script for an hour per target.
-        run: |
-          targets=$(scripts/fuzz_target.sh --list)
-          test -n "$targets"
-          for target in $targets; do
-            scripts/fuzz_target.sh "$target" 10
+          set +e +o pipefail
+          base="$RUNNER_TEMP/ki454/rounds"
+          mkdir -p "$base"
+          tuicr() { cargo test --locked -q -p deep-diff-forge-cli --test council_tuicr -- "$@" 2>&1; }
+          council() { cargo test --locked -q -p deep-diff-forge-cli --test council -- "$@" 2>&1; }
+          count() {
+            refusals=$(grep -c 'stayed open after the controller re-started' <<<"$2")
+            echo "KI454-MEASURE round name=$1 at=$(date -u +%T) refusals_in_output=$refusals result=$(grep -E '^test result' <<<"$2" | tail -1 | tr ' ' '_')"
+            grep -E 'stayed open after the controller re-started|^test .* FAILED|panicked at' <<<"$2" | head -20 | sed "s/^/KI454-MEASURE round-failure name=$1 | /"
+          }
+          for i in $(seq 1 15); do
+            out=$(DDF_KI454_TRACE_DIR="$base/tuicr-full-$i" DDF_KI454_TRACE_LEVEL=full tuicr); count "tuicr-full-$i" "$out"
           done
-      # Council quality gates only run inside the rootless Podman gate sandbox
-      # (docs/REVIEW_COUNCIL.md#gate-sandbox). The ubuntu runner images ship podman.
-      #
-      # Every job is pinned to ubuntu-26.04, the image this step was last measured on: on
-      # 2026-10-27 (PR #19, run 40475668326) Ubuntu 26.04.1 LTS, kernel 7.0.0-1017-azure and
-      # podman 5.7.0 started with kernel.apparmor_restrict_unprivileged_userns=1, as 24.04 did;
-      # the step below lifted it and all 12 planted-breach probes were refused. The pin is
-      # explicit (not ubuntu-latest), so the next image move is again its own measured change.
-      # Originally UNVERIFIED on GitHub-hosted runners: Ubuntu 23.10+ (so ubuntu-24.04)
-      # restricts unprivileged user namespaces through AppArmor, which can make rootless
-      # podman fail with "unshare(...): Operation not permitted". Ubuntu documents the switch
-      # kernel.apparmor_restrict_unprivileged_userns (set it to 0 to lift the restriction):
-      #   https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces
-      # The runner-images tracker records the 22.04 -> 24.04 breakage but no official fix:
-      #   https://github.com/actions/runner-images/issues/10443
-      # No GitHub-maintained recommendation for rootless podman on ubuntu-24.04 was found, so
-      # this relaxes the sysctl on the ephemeral runner VM only when it is present and set.
-      # The alternative is a per-binary AppArmor profile granting `userns,` (same Ubuntu post).
-      - name: allow rootless podman user namespaces (measured on ubuntu-24.04 2026-10-26, ubuntu-26.04 2026-10-27)
-        run: |
-          podman --version
-          # Ubuntu 26 trial: record the image, kernel and the restriction's starting value.
-          grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release
-          uname -r
-          echo "apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
-          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-      - name: build council gate image
-        run: |
-          # The Containerfile builds with --pull=never, so pull its digest-pinned base first.
-          base="$(sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]*\).*/\1/p' review-policy/sandbox/Containerfile | sort -u)"
-          test "$(printf '%s\n' "$base" | wc -l)" -eq 1
-          podman pull "$base"
-          podman build --pull=never -t localhost/ddf-council-gate:ci -f review-policy/sandbox/Containerfile review-policy/sandbox
-          podman image inspect --format '{{.Id}}' localhost/ddf-council-gate:ci
-      # The credential probes must have something to fail to read, or their refusal is vacuous
-      # (council_sandbox.rs asserts the files exist). A runner has no agent credentials, so plant
-      # canaries with no secret in them at the paths the probes target.
-      - name: plant canary credentials for the sandbox probes
-        run: |
-          mkdir -p "$HOME/.codex" "$HOME/.claude"
-          printf 'ddf-ci-canary\n' > "$HOME/.codex/auth.json"
-          printf 'ddf-ci-canary\n' > "$HOME/.claude/.credentials.json"
-          chmod 600 "$HOME/.codex/auth.json" "$HOME/.claude/.credentials.json"
-      - name: council gate sandbox integration
-        env:
-          DDF_COUNCIL_SANDBOX_IT: "1"
-          DDF_COUNCIL_PODMAN: podman
-          DDF_COUNCIL_GATE_IMAGE: localhost/ddf-council-gate:ci
-        run: cargo test --locked -p deep-diff-forge-cli --test council_sandbox -- --ignored --nocapture
-      # A failed probe run leaves its run directory behind; show why each job failed.
-      - name: sandbox diagnostics on failure
-        if: failure()
-        run: |
-          podman info --format 'network={{.Host.NetworkBackend}} pasta={{.Host.Pasta.Executable}} slirp={{.Host.Slirp4NetNS.Executable}}' || true
-          podman --version
-          for f in /tmp/ddf-council-sandbox-*/run/jobs/*/stderr.log /tmp/ddf-council-sandbox-*/run/jobs/*/protocol-error.txt /tmp/ddf-council-sandbox-*/run/jobs/*/qualification-error.txt; do
-            [ -f "$f" ] && { echo "== $f"; tail -n 40 "$f"; }
+          for i in $(seq 1 10); do
+            out=$(DDF_KI454_TRACE_DIR="$base/tuicr-minimal-$i" DDF_KI454_TRACE_LEVEL=minimal tuicr); count "tuicr-minimal-$i" "$out"
           done
-          true
-
-  diff-mutation:
-    # Anchor B-01: every pull request's changed Rust lines are mutated against its merge base, and
-    # one missed mutant or timeout fails. Sharded four ways so a large change still fits.
-    # Each mutant runs the whole workspace suite (council podman tests included). That suite now
-    # takes about 35 minutes on this runner: the gate job's test step ran it in 2,106 s and 2,043 s
-    # (runs 45670721783 and 45701563166), and a fixed `--timeout 300` cut the unmutated baseline
-    # itself, so every shard failed before testing a mutant. scripts/diff_mutation.sh derives the
-    # timeout from the baseline instead (twice the baseline, at least 40 minutes). A shard then
-    # holds the baseline (~35 minutes) and, in the rest of its 300 minutes, about seven mutants
-    # that run the whole suite (missed ones; a caught one stops at the first failing test binary);
-    # a change of more mutants than that (PR #131: 214 to 223 a shard, 859 and 891 in its two
-    # runs) does not finish in 300 minutes whatever the timeout. PR #83's shards (106-107 mutants, at about a minute
-    # each then) were cancelled at the old 120-minute limit (measured 2026-11-02). 300 stays under
-    # the hosted runners' 360-minute job cap; the shard names are unchanged because ruleset
-    # 25868121 requires them.
-    name: diff mutation (shard ${{ matrix.shard }}/4)
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: 1.99.1
-      - name: install cargo-mutants
-        run: cargo install cargo-mutants --version 27.1.0 --locked
-      - name: mutate the pull request's changed lines
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          SHARD: ${{ matrix.shard }}
-          DDF_MUTATION_OUT: ${{ runner.temp }}/ddf-diff-mutation
-          CARGO_TARGET_DIR: ${{ runner.temp }}/ddf-diff-mutation-target
-        run: scripts/diff_mutation.sh "origin/$BASE_REF" "$SHARD/4"
-
-  # Plan 2026-10-30 (M2): the pull request's head against its merge base, built and run on one
-  # runner, alternating three times; each workload's best median per side is compared
-  # (scripts/bench_compare.py: over 25% and over 0.2 ms slower fails). Required since 2026-10-31
-  # (owner decision; until then informational, with 0 false failures in its real comparisons).
-  bench:
-    name: bench (base vs head)
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: 1.99.1
-      - name: build the head and the merge base
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          cargo build --release --locked -p deep-diff-forge-cli
-          cp target/release/deep-diff-forge "$RUNNER_TEMP/head"
-          git worktree add "$RUNNER_TEMP/base-src" "$(git merge-base "origin/$BASE_REF" HEAD)"
-          (cd "$RUNNER_TEMP/base-src" && cargo build --release --locked -p deep-diff-forge-cli)
-          cp "$RUNNER_TEMP/base-src/target/release/deep-diff-forge" "$RUNNER_TEMP/base"
-      - name: base and head, alternating
-        run: |
-          if ! "$RUNNER_TEMP/base" bench --help > /dev/null 2>&1; then
-            echo "the merge base has no bench command: nothing to compare"
-            exit 0
-          fi
-          for round in 1 2 3; do
-            "$RUNNER_TEMP/base" bench --quick --json > "$RUNNER_TEMP/base-$round.json"
-            "$RUNNER_TEMP/head" bench --quick --json > "$RUNNER_TEMP/head-$round.json"
+          for i in $(seq 1 10); do
+            out=$(tuicr); count "tuicr-notrace-$i" "$out"
           done
-          python3 scripts/bench_compare.py --base "$RUNNER_TEMP"/base-*.json --head "$RUNNER_TEMP"/head-*.json
+          for i in $(seq 1 6); do
+            out=$(DDF_KI454_TRACE_DIR="$base/tuicr-minimal-t12-$i" DDF_KI454_TRACE_LEVEL=minimal tuicr --test-threads=12); count "tuicr-minimal-t12-$i" "$out"
+          done
+          for i in $(seq 1 6); do
+            out=$(DDF_KI454_TRACE_DIR="$base/tuicr-skip-input-$i" DDF_KI454_TRACE_LEVEL=minimal tuicr --skip a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record); count "tuicr-skip-input-$i" "$out"
+          done
+          for i in $(seq 1 3); do
+            out=$(DDF_KI454_TRACE_DIR="$base/council-minimal-$i" DDF_KI454_TRACE_LEVEL=minimal council); count "council-minimal-$i" "$out"
+          done
+          echo "KI454-MEASURE rounds end=$(date -u +%FT%TZ)"
 
-  supply-chain:
-    name: supply chain audit
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: 1.99.1
-      - name: cargo-deny (bans, licenses, sources, advisories)
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          command: check
-      - name: install host cargo-deny
-        run: cargo install cargo-deny --version 0.20.2 --locked
-      - name: cargo-deny fuzz harness
-        run: cargo deny --manifest-path fuzz/Cargo.toml --locked check
-      # cargo-deny does not fail on every informational unsoundness advisory, so
-      # cargo-audit is the strict, no-waiver advisory gate.
-      - name: install cargo-audit
-        run: cargo install cargo-audit --version 0.22.2 --locked
-      - name: cargo audit (strict advisory gate)
-        run: cargo audit --deny warnings
-      - name: cargo audit fuzz lockfile
-        run: cargo audit --deny warnings --file fuzz/Cargo.lock
-      - name: SPDX SBOM gate (regenerate + verify against committed baseline)
+      - name: KI454 summary
+        if: always()
         run: |
-          python3 scripts/security/generate_spdx_sbom.py
-          # Strip the timestamp-only field before comparing so a content-identical
-          # SBOM that differs only in creation time still passes the gate.
-          python3 - <<'EOF'
-          import re, sys
-          def strip_ts(text):
-              # sbom.spdx.json is SPDX-JSON, not tag-value; "created" is a JSON string field.
-              return re.sub(r'"created":\s*"[^"]*"', '"created": "<stripped>"', text)
-          with open('sbom.spdx.json') as f:
-              regen = f.read()
-          import subprocess, os
-          committed = subprocess.check_output(['git', 'show', 'HEAD:sbom.spdx.json'], text=True)
-          if strip_ts(regen) != strip_ts(committed):
-              print('SBOM DRIFT: regenerated SBOM differs from committed baseline.')
-              print('Run: python3 scripts/security/generate_spdx_sbom.py && git add sbom.spdx.json')
-              sys.exit(1)
-          print('SBOM OK: content matches committed baseline (timestamp ignored).')
-          EOF
+          set +e +o pipefail
+          shopt -s nullglob
+          python3 -I scripts/ki454.py summary "$RUNNER_TEMP"/ki454/rounds/*
+          echo "KI454-MEASURE done=$(date -u +%FT%TZ)"

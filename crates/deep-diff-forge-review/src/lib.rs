@@ -5,6 +5,8 @@
 //! Design: `docs/REVIEW_COUNCIL.md`.
 pub mod cli;
 mod execution;
+// KI454 CI-ONLY MEASUREMENT (investigation MAC3): never merged.
+mod ki454;
 mod journal;
 mod model;
 mod mutation_scope;

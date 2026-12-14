@@ -4,7 +4,7 @@
 name: codeql
 
 on:
-  pull_request:
+  # KI454 CI-ONLY MEASUREMENT: no pull_request trigger on this branch.
   push:
     branches: [main]
   schedule:
