@@ -120,7 +120,9 @@ pub struct Bounds {
 /// later); there is no other.
 const PROCFS: &str = "/proc/thread-self";
 
-/// The restart's proof of the running image (lane GDOOR ruling 1, Part L).
+/// The restart's proof of the running image (lane GDOOR ruling 1, Part L); Linux only, as the
+/// restart's binding is.
+#[cfg(target_os = "linux")]
 mod image;
 
 /// The bounds of every reading.
@@ -456,6 +458,7 @@ impl From<nix::errno::Errno> for RestartError {
 
 /// The out-of-line function of this module whose address the restart looks for among this
 /// process's mappings: the code it runs is in the mapping that holds it.
+#[cfg(target_os = "linux")]
 #[inline(never)]
 fn anchor() -> u64 {
     // The address of a function is a number in safe Rust; on every supported target it fits.
