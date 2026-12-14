@@ -8142,7 +8142,7 @@ exit 0
                     "KI468 M3 {way}, {row}"
                 );
                 if row == "time" {
-                    let least = LIMIT - std::time::Duration::from_millis(300)
+                    let least = LIMIT.saturating_sub(std::time::Duration::from_millis(300))
                         + POST_TIMEOUT_LISTING_ALLOWANCE;
                     assert!(
                         took + std::time::Duration::from_millis(100) >= least
