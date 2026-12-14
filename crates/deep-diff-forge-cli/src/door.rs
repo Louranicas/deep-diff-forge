@@ -20,11 +20,9 @@
 //! starts, on the command's own surface ([`Surface`]).
 //!
 //! Off Linux there is no door (Vesper's answer 0, section 7: macOS is unverified); the council
-//! keeps its own refusal there.
-#![cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "off Linux there is no door: nothing refuses")
-)]
+//! keeps its own refusal there. `main` builds this module only on Linux and in tests, so the
+//! product built for another system holds none of it (no module-level lint waiver: the gate's
+//! antipattern policy admits none).
 use crate::emit;
 use crate::hook::{self, Event};
 use deep_diff_forge_core::exit;

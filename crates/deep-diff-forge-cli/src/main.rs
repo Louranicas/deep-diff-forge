@@ -69,6 +69,7 @@ fn emit_pretty_json(document: &serde_json::Value) {
 mod agent;
 mod agent_check;
 mod doctor;
+#[cfg(any(target_os = "linux", test))]
 mod door;
 mod hook;
 mod hook_run;
@@ -125,7 +126,9 @@ fn main() {
     }
     refuse_arguments_to_bare_commands(command, rest.first());
     // The inherited-descriptor door (lane PDOOR, KI-460): before any command runs, every command
-    // that may start a program reads this process's descriptors and restarts or refuses.
+    // that may start a program reads this process's descriptors and restarts or refuses (on
+    // Linux: off Linux there is no door).
+    #[cfg(any(target_os = "linux", test))]
     door::pass(&args);
     match command {
         None | Some("--help" | "-h" | "help") => print_help(),

@@ -12,6 +12,10 @@
 //! returns. In the re-run the body runs. The marker is loop-proof: a re-run runs only the test it
 //! names and never starts another.
 //!
+//! Off Linux there is no `/proc/self/fd` to make the close plan from: the body runs in place, in
+//! the outer run, as the council's own helper does there (lane GDOOR, `54454033`); every member
+//! that needs a clean table is compiled on Linux only.
+//!
 //! It is a test helper only: this crate is never a normal dependency of a product crate.
 use std::ffi::{CString, OsString};
 use std::os::fd::RawFd;
@@ -41,6 +45,9 @@ pub fn test_name(path: &str) -> &str {
 #[must_use]
 #[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
 pub fn clean_here(path: &str) -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
     let name = test_name(path);
     if let Some(running) = std::env::var_os(MARKER) {
         assert!(
@@ -206,8 +213,8 @@ macro_rules! clean_rerun {
 }
 
 /// The helper's own members (Vesper's answer 0 on lane PDOOR's plan, section 6): loop-proof, its
-/// own malformed marker refused.
-#[cfg(test)]
+/// own malformed marker refused. They re-run, so they run on Linux only.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     /// Started only by [`a_rerun_of_another_test_is_refused`], with the marker naming another
     /// test; run plainly, it re-runs itself and passes.
