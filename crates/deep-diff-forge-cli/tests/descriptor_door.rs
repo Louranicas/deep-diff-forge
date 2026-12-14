@@ -1470,15 +1470,7 @@ fn hidden_procfs_answers(f: &Fixture) {
         said,
         serde_json::json!({ "systemMessage": format!("deep-diff-forge: UNJUDGED. The stop hook did not run: {H2}. Nothing was judged; that is not a pass.") })
     );
-    let council = f.base.join("council");
-    let out = run(&["council", "status", council.to_str().unwrap()], "");
-    assert_eq!(out.status.code(), Some(4));
-    assert_eq!(out.stdout, Vec::<u8>::new());
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        "error: council: inherited descriptors could not be checked; no program was started\n"
-    );
-    assert!(f.calls().is_empty(), "a Git started");
+    hidden_procfs_council(f, &run);
     for args in [
         vec!["--version"],
         vec!["schema", "exit-codes"],
@@ -1488,6 +1480,52 @@ fn hidden_procfs_answers(f: &Fixture) {
         let (outside, _) = f.run(&args, &[], "", None);
         assert_eq!(inside.status.code(), Some(0), "{args:?}");
         assert_eq!(inside.stdout, outside.stdout, "{args:?}");
+    }
+}
+
+/// The council part of [`hidden_procfs_answers`], which holds at the product-wide door what lane
+/// GDOOR's member `every_child_producing_command_reaches_the_strict_door_first` held at the
+/// council's own door before lane PDOOR folded it in (ruling 5; GDOOR ruling 1, L2): each of the
+/// seven child-producing council command names, with operands of its own shape that name nothing
+/// yet (GDOOR's rows), refuses with the council's uncertainty line, exit 4, before any
+/// subcommand-specific processing: nothing on standard output, no Git, nothing made in the
+/// directory its operands name.
+fn hidden_procfs_council(f: &Fixture, run: &dyn Fn(&[&str], &str) -> std::process::Output) {
+    let scratch = f.base.join("gdoor-dispatch");
+    std::fs::create_dir(&scratch).unwrap();
+    let at = |name: &str| scratch.join(name).display().to_string();
+    let (dir, request, report, session) = (
+        at("run"),
+        at("request.json"),
+        at("report.json"),
+        at("session.json"),
+    );
+    let rows: [(&str, Vec<&str>); 7] = [
+        ("prepare", vec![&request, &dir]),
+        ("status", vec![&dir]),
+        ("review", vec![&dir, "r1", "independent", "--execute"]),
+        ("gate", vec![&dir, "tests", "--execute"]),
+        ("import", vec![&dir, &report]),
+        ("export-tuicr", vec![&dir, "--session", &session]),
+        ("import-tuicr", vec![&dir, "--session", &session]),
+    ];
+    for (command, operands) in rows {
+        let mut args = vec!["council", command];
+        args.extend(operands);
+        let out = run(&args, "");
+        assert_eq!(out.status.code(), Some(4), "council {command}: {out:?}");
+        assert_eq!(out.stdout, Vec::<u8>::new(), "council {command}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "error: council: inherited descriptors could not be checked completely; no program was started\n",
+            "council {command}"
+        );
+        assert!(f.calls().is_empty(), "council {command}: a Git started");
+        assert_eq!(
+            std::fs::read_dir(&scratch).unwrap().count(),
+            0,
+            "council {command}: something was made before the door"
+        );
     }
 }
 
