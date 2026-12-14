@@ -3098,6 +3098,8 @@ fn gdoor_the_former_descriptor_texts_are_gone() {
         "close actions for those the inspection returns",
         "the inherited descriptors the inspection returns",
         "enumerates `/proc/self/fd` and treats a directory-entry or metadata error as absence",
+        "the descriptors it was started with that the inspection returns",
+        "A `review`, `gate`, `export-tuicr` or `import-tuicr` that re-started itself",
     ] {
         for document in [
             "SECURITY.md",
