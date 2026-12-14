@@ -21,7 +21,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 - `process::Limits` adds `post_exit_drain`, charged from observation of the child's exit at up to 10 ms per collection poll. Update existing literals that specify every field. `Limits::within(outer, stdout_bytes, stderr_bytes)` reserves the smaller of `outer` and `process::POST_EXIT_DRAIN` (250 ms) for collection and assigns the remainder to `time`. Exhaustive matches on `process::Stopped` must handle `PostExitDrainTimedOut { grace, status }`. `process::Finished` adds `pub input_written: bool`. Update struct literals that supply every field and patterns that destructure every field without `..`. The field is true for empty input or a completed write and false when the write ended with `BrokenPipe`. A completed write does not establish how much the child read. `Limits::within` is a `const fn`. The display text for `Stopped::TimedOut` uses seconds for whole-second limits and whole milliseconds for other limits.
 
-### Changed (`highlight`: a note when a cut parse leaves the text uncoloured)
+### Changed (`highlight` notes on stderr)
 
 - **`highlight` now reports a parse timeout on stderr** (KI-425). Colour is on by default when
   stdout is a terminal. `--color` also enables it through a pipe. `--no-color` wins over either
