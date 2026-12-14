@@ -1682,3 +1682,467 @@ fn the_staging_child_status_in_a_submodule_reads_its_configuration_and_fires_no_
     );
     assert!(made.is_ok(), "P2: {:?}", made.err());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Ruling 8 of lane CFGHOOK (KI-451; Vesper's answers 16 to 18): every Git command that can run a
+// hook gets its configuration listing after it. A command stopped at the read's deadline (the Git
+// process DDF started is killed and reaped) has that listing in a fixed one-second allowance of
+// its own (`POST_TIMEOUT_LISTING_ALLOWANCE`): clear, the command's timeout stands (a binary second
+// reading's `unread`); a hook, a listing not in Git's form, or a listing that does not complete,
+// and the read has no answer. After a command that ended in time, a listing that does not complete
+// is `ConfigurationUnchecked`. The stand-in Git of these members starts no process of its own: a
+// call that hangs is the stand-in itself, turned into `sleep` by `exec`, so the process DDF kills
+// is the whole of it; each such process id is kept in `outside/pids` and every member checks that
+// none of them is left.
+
+/// How long the reads of these members may take: room for the commands before the one that
+/// hangs on a loaded machine, short enough for a member that waits for it.
+const TIMEOUT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a read that ran out of its time may take beyond its limit, besides the allowance: the
+/// kill and reap of the Git process, the start of the listing's own process and the return,
+/// measured under the lane gate's load (see the hand-back of ruling 8).
+const SCHEDULER_TOLERANCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The absolute path of `program` on this machine's `PATH`.
+fn program_path(program: &str) -> String {
+    let found = Command::new("sh")
+        .args(["-c", "command -v \"$1\"", "sh", program])
+        .output()
+        .unwrap();
+    assert!(found.status.success(), "no {program} on PATH");
+    String::from_utf8(found.stdout).unwrap().trim().to_owned()
+}
+
+/// A repository whose working tree changes the tracked binary files `b.bin` and `c.bin` (so the
+/// read reads each again with `--text`, in that order), and the stand-in Git `outside/git`. It
+/// records every call's arguments in `outside/calls`, and acts on flag files in `outside/`:
+/// `hang-text` (the second reading hangs), `hang-next` (the next call that is neither a version
+/// question nor a configuration listing hangs; the flag is taken), `hang-noindex` (a `--no-index
+/// --text` reading hangs), `hook-at-hang` (a definition is written into the repository's own
+/// configuration before a call hangs), at a completed second reading `garbage-at-text`,
+/// `list-hang-at-text`, `list-big-at-text` (each sets `garbage`, `list-hang`, `list-big`), and at
+/// a listing `garbage` (bytes not in Git's form), `list-hang` (the listing hangs), `list-big` (two
+/// million bytes, over the listing's 1 MiB budget).
+fn timeout_repo(name: &str) -> (Repo, GitAcquireOptions) {
+    let r = Repo::new(name);
+    for file in ["b.bin", "c.bin"] {
+        std::fs::write(r.root.join(file), b"a\0b\n").unwrap();
+    }
+    git(&r.root, &[], &["add", "b.bin", "c.bin"]);
+    git(&r.root, &[], &["commit", "-q", "-m", "binaries"]);
+    for file in ["b.bin", "c.bin"] {
+        std::fs::write(r.root.join(file), b"a\0c\n").unwrap();
+    }
+    let body = format!(
+        r#"#!/bin/sh
+o='{outside}'
+printf '%s\n' "$*" >> "$o/calls"
+hang() {{
+  if [ -f "$o/hook-at-hang" ]; then printf '[hook "evil"]\n\tcommand = true\n\tevent = post-index-change\n' >> "$PWD/.git/config"; fi
+  echo $$ >> "$o/pids"
+  exec '{sleep}' 600
+}}
+case " $* " in
+  *" version "*) exec '{real}' "$@";;
+  *" --list "*"--show-scope"*)
+    if [ -f "$o/list-hang" ]; then echo $$ >> "$o/pids"; exec '{sleep}' 600; fi
+    if [ -f "$o/list-big" ]; then exec '{head}' -c 2000000 /dev/zero; fi
+    if [ -f "$o/garbage" ]; then printf 'local'; printf '\0'; printf 'core.bare'; exit 0; fi
+    exec '{real}' "$@";;
+esac
+if [ -f "$o/hang-next" ]; then rm -f "$o/hang-next"; hang; fi
+case " $* " in
+  *" --no-index "*)
+    case " $* " in *" --text "*) if [ -f "$o/hang-noindex" ]; then hang; fi;; esac;;
+  *" --text "*)
+    if [ -f "$o/garbage-at-text" ]; then : > "$o/garbage"; fi
+    if [ -f "$o/list-hang-at-text" ]; then : > "$o/list-hang"; fi
+    if [ -f "$o/list-big-at-text" ]; then : > "$o/list-big"; fi
+    if [ -f "$o/hang-text" ]; then hang; fi;;
+esac
+exec '{real}' "$@"
+"#,
+        outside = r.outside.display(),
+        real = program_path("git"),
+        sleep = program_path("sleep"),
+        head = program_path("head"),
+    );
+    let program = r.outside.join("git");
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            &body,
+            program.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let options = GitAcquireOptions {
+        git_program: program.into_os_string(),
+        time_limit: TIMEOUT_LIMIT,
+        ..r.options(&[])
+    };
+    (r, options)
+}
+
+/// The stand-in's recorded calls, in order.
+fn calls(r: &Repo) -> Vec<String> {
+    std::fs::read_to_string(r.outside.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `call` is a second reading of a tracked file (`--text`, no `--no-index`).
+fn is_second_reading(call: &str) -> bool {
+    call.contains("--text") && !call.contains("--no-index")
+}
+
+/// Whether `call` is the configuration listing.
+fn is_listing(call: &str) -> bool {
+    call.contains("--list") && call.contains("--show-scope")
+}
+
+/// The calls after the first one `first` matches.
+fn calls_after(r: &Repo, first: fn(&str) -> bool) -> Vec<String> {
+    let all = calls(r);
+    let at = all
+        .iter()
+        .position(|call| first(call))
+        .unwrap_or_else(|| panic!("no such call among {all:#?}"));
+    all[at + 1..].to_vec()
+}
+
+/// No process the stand-in turned into `sleep` is left (each was the Git process DDF started).
+fn none_left(r: &Repo) {
+    let pids = std::fs::read_to_string(r.outside.join("pids")).unwrap_or_default();
+    assert!(!pids.trim().is_empty(), "(control) no call hung");
+    for pid in pids.lines() {
+        let alive = Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the hung process {pid} is left");
+    }
+}
+
+/// The label of the binary change at `path` in an answer.
+fn label_of(
+    got: &deep_diff_forge_patch::GitAcquisition,
+    path: &str,
+) -> Option<deep_diff_forge_core::DiffSuppression> {
+    got.diff()
+        .changes()
+        .iter()
+        .find(|change| {
+            change
+                .review_path()
+                .is_some_and(|at| at.display_lossy() == path)
+        })
+        .unwrap_or_else(|| panic!("no change at {path}"))
+        .diff_suppressed
+}
+
+/// Read `r` with `options`, timed.
+fn timed(
+    r: &Repo,
+    options: &GitAcquireOptions,
+) -> (
+    Result<deep_diff_forge_patch::GitAcquisition, GitAcquireError>,
+    std::time::Duration,
+) {
+    let start = std::time::Instant::now();
+    let got = r.acquire(options);
+    (got, start.elapsed())
+}
+
+/// Answer 16, section 3, member 1 (the library row): a definition written while the second
+/// reading of `b.bin` runs, which then hangs until the read's deadline: the listing after it runs
+/// in its allowance and finds the definition; the read returns exactly `ConfigurationHook { after:
+/// true }`, no answer, and `c.bin` is not read again. Plant N5-P1 (the early return that skipped
+/// the listing after a timed-out command) turns the variant assertion red.
+#[test]
+fn a_timed_out_second_reading_with_a_persistent_definition_returns_the_refusal() {
+    let (r, options) = timeout_repo("timeout-hook");
+    flag(&r.root, "hang-text");
+    flag(&r.root, "hook-at-hang");
+    let (got, _) = timed(&r, &options);
+    assert_eq!(
+        got.as_ref().err(),
+        Some(&GitAcquireError::ConfigurationHook { after: true }),
+        "N5 TIMED OUT, HOOK: not the allowance listing's refusal alone: {:?}",
+        got.as_ref().map(|_| "an answer")
+    );
+    let after = calls_after(&r, is_second_reading);
+    assert!(
+        after.iter().any(|call| is_listing(call)),
+        "N5 TIMED OUT, HOOK: no listing after the timed-out command: {after:#?}"
+    );
+    assert!(
+        !after.iter().any(|call| is_second_reading(call)),
+        "N5 TIMED OUT, HOOK: a later binary was read again: {after:#?}"
+    );
+    none_left(&r);
+}
+
+/// Answer 16, section 3, member 2: with no definition, the second reading of `b.bin` hangs until
+/// the read's deadline; the listing after it completes clear in its allowance, so the timeout
+/// stands: the answer is returned, `b.bin` and `c.bin` are `unread`, no other second reading
+/// started, and the read took no more than its limit plus the allowance plus
+/// [`SCHEDULER_TOLERANCE`] (the overrun is printed).
+#[test]
+fn a_timed_out_second_reading_with_a_clear_listing_keeps_unread_within_the_allowance() {
+    use deep_diff_forge_core::DiffSuppression;
+    let (r, options) = timeout_repo("timeout-clear");
+    flag(&r.root, "hang-text");
+    let (got, took) = timed(&r, &options);
+    let got = got.unwrap_or_else(|e| panic!("N5 CLEAR: no answer: {e}"));
+    assert_eq!(label_of(&got, "b.bin"), Some(DiffSuppression::Unread));
+    assert_eq!(label_of(&got, "c.bin"), Some(DiffSuppression::Unread));
+    let after = calls_after(&r, is_second_reading);
+    assert!(
+        after.iter().any(|call| is_listing(call)),
+        "N5 CLEAR: no listing after the timed-out command: {after:#?}"
+    );
+    assert!(
+        !after.iter().any(|call| is_second_reading(call)),
+        "N5 CLEAR: a later binary was read again: {after:#?}"
+    );
+    let overrun = took.saturating_sub(TIMEOUT_LIMIT);
+    eprintln!(
+        "N5 CLEAR: the read took {took:?}: {overrun:?} past its limit of {TIMEOUT_LIMIT:?} (allowance {:?}, tolerance {SCHEDULER_TOLERANCE:?})",
+        deep_diff_forge_patch::POST_TIMEOUT_LISTING_ALLOWANCE
+    );
+    assert!(
+        took >= TIMEOUT_LIMIT,
+        "(control) the read ended before its limit: {took:?}"
+    );
+    assert!(
+        overrun <= deep_diff_forge_patch::POST_TIMEOUT_LISTING_ALLOWANCE + SCHEDULER_TOLERANCE,
+        "N5 CLEAR: {overrun:?} past the limit"
+    );
+    none_left(&r);
+}
+
+/// Answer 16, section 3, member 3, and answer 18: after the timed-out second reading the listing
+/// in its allowance is not in Git's form (`ConfigurationUnreadable`), or hangs past the allowance
+/// (`ConfigurationUnchecked`, within the allowance plus [`SCHEDULER_TOLERANCE`] of the deadline);
+/// neither answers, neither is `unread`. Plant N5-P2 (a listing that ran out of the allowance
+/// taken for the command's own timeout) turns the hanging row red.
+#[test]
+fn an_allowance_listing_that_is_not_clear_gives_no_answer() {
+    let (r, options) = timeout_repo("allowance-unreadable");
+    flag(&r.root, "hang-text");
+    flag(&r.root, "garbage-at-text");
+    let (got, _) = timed(&r, &options);
+    assert_eq!(
+        got.as_ref().err(),
+        Some(&GitAcquireError::ConfigurationUnreadable),
+        "N5 ALLOWANCE UNREADABLE: {:?}",
+        got.as_ref().map(|_| "an answer")
+    );
+    none_left(&r);
+    let (r, options) = timeout_repo("allowance-hangs");
+    flag(&r.root, "hang-text");
+    flag(&r.root, "list-hang-at-text");
+    let (got, took) = timed(&r, &options);
+    assert_eq!(
+        got.as_ref().err(),
+        Some(&GitAcquireError::ConfigurationUnchecked),
+        "N5 ALLOWANCE HANGS: not ConfigurationUnchecked: {:?}",
+        got.as_ref().map(|_| "an answer")
+    );
+    assert!(
+        took.saturating_sub(TIMEOUT_LIMIT)
+            <= deep_diff_forge_patch::POST_TIMEOUT_LISTING_ALLOWANCE + SCHEDULER_TOLERANCE,
+        "N5 ALLOWANCE HANGS: the read took {took:?}"
+    );
+    none_left(&r);
+}
+
+/// Records the first command that can run a hook (`outside/first-able`) and makes it hang
+/// (`hang-next`): the stand-in's next call that is neither a version question nor a listing is
+/// that command.
+fn hang_the_first_able(at: SeamAt, top: &Path, args: &[&OsStr]) {
+    let outside = top.parent().unwrap().join("outside");
+    if at == SeamAt::BeforeAdmission && !outside.join("first-able").exists() {
+        let shown: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        std::fs::write(outside.join("first-able"), shown.join(" ")).unwrap();
+        std::fs::write(outside.join("hang-next"), "").unwrap();
+    }
+}
+
+/// Answer 16, section 3, member 4: the first command of the read that can run a hook hangs until
+/// the deadline. With a definition written as it hangs, the listing in its allowance refuses:
+/// `ConfigurationHook { after: true }`; with none, the command's own timeout stands. Neither
+/// answers.
+#[test]
+fn the_first_command_that_can_run_a_hook_has_the_same_allowance() {
+    let (r, options) = timeout_repo("first-hook");
+    let options = GitAcquireOptions {
+        seam: Some(hang_the_first_able),
+        ..options
+    };
+    flag(&r.root, "hook-at-hang");
+    let (got, _) = timed(&r, &options);
+    let first = std::fs::read_to_string(r.outside.join("first-able")).unwrap();
+    assert_eq!(
+        got.as_ref().err(),
+        Some(&GitAcquireError::ConfigurationHook { after: true }),
+        "N5 FIRST COMMAND, HOOK ({first}): {:?}",
+        got.as_ref().map(|_| "an answer")
+    );
+    none_left(&r);
+    let (r, options) = timeout_repo("first-clear");
+    let options = GitAcquireOptions {
+        seam: Some(hang_the_first_able),
+        ..options
+    };
+    let (got, _) = timed(&r, &options);
+    assert!(
+        matches!(got, Err(GitAcquireError::TimedOut { .. })),
+        "N5 FIRST COMMAND, CLEAR: not the command's own timeout: {:?}",
+        got.as_ref().map(|_| "an answer")
+    );
+    let first = std::fs::read_to_string(r.outside.join("first-able")).unwrap();
+    let all = calls(&r);
+    let at = all
+        .iter()
+        .position(|call| call.ends_with(&first))
+        .unwrap_or_else(|| panic!("(control) the first command {first:?} never ran: {all:#?}"));
+    assert!(
+        all[at + 1..].iter().any(|call| is_listing(call)),
+        "N5 FIRST COMMAND, CLEAR: no listing after the timed-out command {first:?}: {all:#?}"
+    );
+    none_left(&r);
+}
+
+/// Answer 16, section 3, member 5: the second reading of an untracked binary file
+/// (`git diff --no-index --text`, which can run no hook) hangs until the deadline: no listing
+/// follows it, no allowance is spent, and the file is `unread` in the answer.
+#[test]
+fn a_no_index_second_reading_that_times_out_has_no_listing() {
+    use deep_diff_forge_core::DiffSuppression;
+    let (r, options) = timeout_repo("no-index");
+    git(&r.root, &[], &["checkout", "--", "b.bin", "c.bin"]);
+    std::fs::write(r.root.join("u.bin"), b"u\0v\n").unwrap();
+    flag(&r.root, "hang-noindex");
+    let options = GitAcquireOptions {
+        include_untracked: true,
+        ..options
+    };
+    let (got, took) = timed(&r, &options);
+    let got = got.unwrap_or_else(|e| panic!("N5 NO-INDEX: no answer: {e}"));
+    assert_eq!(label_of(&got, "u.bin"), Some(DiffSuppression::Unread));
+    let after = calls_after(&r, |call| {
+        call.contains("--no-index") && call.contains("--text")
+    });
+    assert!(
+        !after.iter().any(|call| is_listing(call)),
+        "N5 NO-INDEX: a listing followed the --no-index reading: {after:#?}"
+    );
+    assert!(
+        took.saturating_sub(TIMEOUT_LIMIT) <= SCHEDULER_TOLERANCE,
+        "N5 NO-INDEX: an allowance was spent: {took:?}"
+    );
+    none_left(&r);
+}
+
+/// Makes the stand-in Git unrunnable (mode 000) once the second reading has ended, so the
+/// listing after it cannot be started.
+fn unrunnable_after_the_second_reading(at: SeamAt, top: &Path, args: &[&OsStr]) {
+    if at == SeamAt::AfterCommand && second_reading(args) {
+        let program = top.parent().unwrap().join("outside/git");
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+    }
+}
+
+/// Makes the stand-in Git unrunnable before the second reading's listing before it.
+fn unrunnable_before_the_second_reading(at: SeamAt, top: &Path, args: &[&OsStr]) {
+    if at == SeamAt::BeforeAdmission && second_reading(args) {
+        let program = top.parent().unwrap().join("outside/git");
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+    }
+}
+
+/// Answer 18, section (c), rows 1 to 4 (the library): the second reading of `b.bin` completes,
+/// then its listing cannot be started, hangs until the read's deadline, or writes more than its
+/// 1 MiB budget: each is exactly `ConfigurationUnchecked`, with no answer. The controls, first, so
+/// a plant that turns a row red has passed them: a clear listing answers; a listing that completes
+/// not in Git's form is `ConfigurationUnreadable`; a listing before the second reading that cannot
+/// be started keeps its old degradation (the answer, `b.bin` `unread`, the second reading not
+/// started). Plants N5-P3 (the variant left out
+/// of `refuses_the_read`) and N5-P4 (the listing's own errors returned as they were) turn the
+/// three rows red: the answer was returned with `b.bin` `unread`.
+#[test]
+fn a_completed_command_whose_listing_does_not_complete_gives_no_answer() {
+    use deep_diff_forge_core::DiffSuppression;
+    let unchecked =
+        |row: &str, got: Result<deep_diff_forge_patch::GitAcquisition, GitAcquireError>| {
+            assert_eq!(
+                got.as_ref().err(),
+                Some(&GitAcquireError::ConfigurationUnchecked),
+                "N5 COMPLETED, {row}: {:?}",
+                got.as_ref().map(|got| label_of(got, "b.bin"))
+            );
+        };
+    // (control) a clear listing after it: the answer
+    let (r, options) = timeout_repo("completed-clear");
+    r.acquire(&options)
+        .unwrap_or_else(|e| panic!("(control) N5 COMPLETED, CLEAR: {e}"));
+    assert!(calls(&r).iter().any(|call| is_second_reading(call)));
+    // (control) a malformed completed listing keeps its own refusal
+    let (r, options) = timeout_repo("completed-malformed");
+    flag(&r.root, "garbage-at-text");
+    assert_eq!(
+        r.acquire(&options).err(),
+        Some(GitAcquireError::ConfigurationUnreadable),
+        "(control) N5 COMPLETED, MALFORMED"
+    );
+    // (control) a listing before the command that cannot be started: the old degradation
+    let (r, options) = timeout_repo("before-launch");
+    let options = GitAcquireOptions {
+        seam: Some(unrunnable_before_the_second_reading),
+        ..options
+    };
+    let got = r.acquire(&options);
+    assert!(
+        !calls(&r).iter().any(|call| is_second_reading(call)),
+        "(control) N5 BEFORE, LAUNCH: the second reading started"
+    );
+    let got = got.unwrap_or_else(|e| panic!("(control) N5 BEFORE, LAUNCH: {e}"));
+    assert_eq!(label_of(&got, "b.bin"), Some(DiffSuppression::Unread));
+    // launch
+    let (r, options) = timeout_repo("completed-launch");
+    let options = GitAcquireOptions {
+        seam: Some(unrunnable_after_the_second_reading),
+        ..options
+    };
+    unchecked("LAUNCH", r.acquire(&options));
+    // time: the listing hangs until the read's deadline
+    let (r, options) = timeout_repo("completed-time");
+    flag(&r.root, "list-hang-at-text");
+    unchecked("TIME", r.acquire(&options));
+    none_left(&r);
+    // the listing's budget
+    let (r, options) = timeout_repo("completed-budget");
+    flag(&r.root, "list-big-at-text");
+    unchecked("BUDGET", r.acquire(&options));
+}
