@@ -846,7 +846,9 @@ fn ended_directly(how: &str, ignored: Option<&str>) -> std::process::ExitStatus 
         .arg("-c")
         .arg(format!(
             "{}exec \"$0\" descriptors::tests::the_ending_half --exact --quiet --test-threads=1",
-            ignored.map(|name| format!("trap '' {name}; ")).unwrap_or_default()
+            ignored
+                .map(|name| format!("trap '' {name}; "))
+                .unwrap_or_default()
         ))
         .arg(exe)
         .env(ENDS, how)

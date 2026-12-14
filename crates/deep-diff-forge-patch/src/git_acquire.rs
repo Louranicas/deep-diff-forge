@@ -2763,8 +2763,7 @@ const IGNORE_FIELD_MOST: usize = 64 * 1024;
 /// library call's last reading before a Git start found an inheritable descriptor above 2.
 pub(crate) const DESCRIPTOR_FOUND: &str = "patch: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started";
 /// Her line D5b (there, with "completely"): that reading did not complete.
-pub(crate) const DESCRIPTORS_UNCHECKED: &str =
-    "patch: inherited descriptors could not be checked completely; the requested Git process was not started";
+pub(crate) const DESCRIPTORS_UNCHECKED: &str = "patch: inherited descriptors could not be checked completely; the requested Git process was not started";
 
 /// The one start of every Git this crate runs (lane PDOOR, KI-460; Vesper's answer 0 on its plan,
 /// section 9): the last fail-closed reading of this process's descriptors

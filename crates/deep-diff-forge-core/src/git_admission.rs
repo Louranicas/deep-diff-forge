@@ -504,8 +504,7 @@ fn launcher(program: impl AsRef<OsStr>) -> std::process::Command {
 /// verbatim).
 pub const DESCRIPTOR_FOUND: &str = "git admission: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started";
 /// The admission's refusal when that reading does not complete (her line W6 there, verbatim).
-pub const DESCRIPTORS_UNCHECKED: &str =
-    "git admission: inherited descriptors could not be checked completely; the requested Git process was not started";
+pub const DESCRIPTORS_UNCHECKED: &str = "git admission: inherited descriptors could not be checked completely; the requested Git process was not started";
 
 /// The admission's descriptor reading (lane PDOOR, KI-460; Vesper's answer 0 on its plan,
 /// section 9), at every [`require`] and [`require_within`] call and again in [`bounded`],
@@ -1267,7 +1266,10 @@ mod descriptor_boundary_tests {
     /// harness alone it does nothing. Its descriptor readings answer clean through the seam: the
     /// member is about the environment.
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "test: reads where its recorder is")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads where its recorder is"
+    )]
     fn the_marker_half() {
         let Some(dir) = std::env::var_os(MARKER_HALF_DIR) else {
             return;

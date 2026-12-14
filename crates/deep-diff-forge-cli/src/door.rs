@@ -40,18 +40,19 @@ pub(crate) const UNCHECKED: &str = "deep-diff-forge: inherited descriptors could
 /// Line C3: the restart could not be made (its executable could not be bound to the running DDF
 /// image, a spawn or a wait failed) or the restarted controller could not arm its parent-death
 /// signal.
-pub(crate) const RESTART_FAILED: &str = "deep-diff-forge: the command could not complete restart or supervision";
+pub(crate) const RESTART_FAILED: &str =
+    "deep-diff-forge: the command could not complete restart or supervision";
 /// Line C4: a marker that does not name this process's waiting controller.
 pub(crate) const MARKER: &str = "deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started";
 
 /// Her hook reasons H1 to H4, verbatim (H1 and H3 her answer 4, section 1), for the hook's existing
 /// did-not-run or UNJUDGED document.
-pub(crate) const HOOK_SURVIVOR: &str = "the restarted hook found an inheritable descriptor outside standard input, output and error";
+pub(crate) const HOOK_SURVIVOR: &str =
+    "the restarted hook found an inheritable descriptor outside standard input, output and error";
 /// H2.
 pub(crate) const HOOK_UNCHECKED: &str = "inherited descriptors could not be checked completely";
 /// H3.
-pub(crate) const HOOK_RESTART_FAILED: &str =
-    "the hook could not complete restart or supervision";
+pub(crate) const HOOK_RESTART_FAILED: &str = "the hook could not complete restart or supervision";
 /// H4.
 pub(crate) const HOOK_MARKER: &str =
     "DDF_RESTARTED_BY does not name this hook's waiting controller; unset it";
