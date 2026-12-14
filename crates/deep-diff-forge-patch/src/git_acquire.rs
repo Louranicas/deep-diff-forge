@@ -540,6 +540,11 @@ impl Runner<'_> {
         cmd.envs(deep_diff_forge_core::git::ENV_SET.iter().copied());
         cmd.envs(self.options.env.iter().map(|(k, v)| (k, v)));
         cmd.envs(self.config_env.iter().map(|(k, v)| (k, v)));
+        // Removed again, last (lane CFGHOOK of 0.11.2; Vesper's condition on the inherited source:
+        // "If any command path constructs or mutates its child environment after the removal,
+        // that path must remove the variable last or repeat the removal"): the two overlays above
+        // are applied after the removal, so neither can put `GIT_CONFIG_PARAMETERS` back.
+        cmd.env_remove("GIT_CONFIG_PARAMETERS");
         cmd
     }
 
@@ -3966,6 +3971,54 @@ mod runner_tests {
     use super::*;
     use deep_diff_forge_testkit::Scratch;
     use std::os::unix::fs::PermissionsExt as _;
+
+    /// Lane CFGHOOK of 0.11.2, Vesper's condition on the inherited `GIT_CONFIG_PARAMETERS`: an
+    /// environment overlay applied after the removal (the caller's options, the runner's
+    /// configuration environment) does not put the variable back into the child's environment.
+    #[test]
+    fn no_overlay_puts_git_config_parameters_back() {
+        let parameters = (
+            OsString::from("GIT_CONFIG_PARAMETERS"),
+            OsString::from("'hook.p.command'='true' 'hook.p.event'='post-index-change'"),
+        );
+        let options = GitAcquireOptions {
+            env: vec![parameters.clone()],
+            ..GitAcquireOptions::default()
+        };
+        let runner = Runner {
+            options: &options,
+            cwd: PathBuf::from("/"),
+            deadline: deadline_after(std::time::Duration::from_secs(60)),
+            config_env: vec![parameters],
+        };
+        let command = runner.command(&[OsStr::new("status")]);
+        let last = command
+            .get_envs()
+            .filter(|(name, _)| *name == "GIT_CONFIG_PARAMETERS")
+            .last()
+            .map(|(_, value)| value);
+        assert_eq!(
+            last,
+            Some(None),
+            "an environment overlay put GIT_CONFIG_PARAMETERS back into Git's environment"
+        );
+        // (control) another overlaid name reaches the child
+        let options = GitAcquireOptions {
+            env: vec![(OsString::from("DDF_PROBE"), OsString::from("1"))],
+            ..GitAcquireOptions::default()
+        };
+        let runner = Runner {
+            options: &options,
+            ..runner
+        };
+        assert!(
+            runner
+                .command(&[])
+                .get_envs()
+                .any(|(name, value)| name == "DDF_PROBE" && value == Some(OsStr::new("1"))),
+            "(control) an overlaid name did not reach the child"
+        );
+    }
 
     #[expect(
         clippy::disallowed_methods,

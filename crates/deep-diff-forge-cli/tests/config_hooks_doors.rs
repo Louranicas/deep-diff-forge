@@ -123,6 +123,7 @@ impl Doors {
         let script = format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{calls}'
+printf '%s\n' "${{GIT_CONFIG_PARAMETERS-unset}}" >> '{calls}.parameters'
 case " $* " in *" config --list "*) [ -f '{bin}/garble' ] && {{ printf 'local'; exit 0; }};; esac
 exec '{real}' "$@"
 "#,
@@ -191,6 +192,15 @@ exec '{real}' "$@"
     fn calls(&self) -> Vec<String> {
         let text = std::fs::read_to_string(&self.calls).unwrap_or_default();
         let _ = std::fs::remove_file(&self.calls);
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// `GIT_CONFIG_PARAMETERS` as each recorded call saw it (`unset` where it was not set), since
+    /// the last look, cleared.
+    fn parameters(&self) -> Vec<String> {
+        let path = self.calls.with_extension("log.parameters");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
         text.lines().map(str::to_owned).collect()
     }
 
@@ -342,8 +352,8 @@ fn is_listing(args: &str) -> bool {
     args.ends_with("config --list --includes --show-scope --null --name-only")
 }
 
-/// The sources that define a hook Git honours (the ten), and the one the product removes before
-/// any Git starts (lane CFGHOOK, commit 2): `GIT_CONFIG_PARAMETERS`.
+/// The ten effective sources, refused; the one inherited source, `GIT_CONFIG_PARAMETERS`, is
+/// neutralized before Git starts (lane CFGHOOK, commit 2) and is its own cell.
 const EFFECTIVE: [&str; 10] = [
     "local",
     "worktree",
@@ -400,12 +410,15 @@ fn one_door_listing(door: &str, calls: &[String]) {
     }
 }
 
-/// Vesper's answer 4, item 1, the member and plant 1: for each of the ten sources that define a
-/// hook Git honours, `agent verify-branch` takes the door listing and refuses (exit 3, no document,
-/// the hold's words) before `merge-base`, `rev-list` or the ledger, and the canary does not run;
-/// the same cell's plain Git runs it. `GIT_CONFIG_PARAMETERS` (the eleventh source of the lane's
-/// matrix) is removed before any Git starts: plain Git runs its hook, the door answers as with no
-/// hook, and the canary does not run. With no hook the door answers (exit 7, `no_record`: no
+/// Vesper's answer 4, item 1, the member and plant 1, over ten effective sources refused plus one
+/// inherited source neutralized before Git starts: for each of the ten sources that define a hook
+/// Git honours, `agent verify-branch` takes the door listing and refuses (exit 3, no document, the
+/// hold's words) before `merge-base`, `rev-list` or the ledger, and the canary does not run; the
+/// same cell's plain Git runs it. The inherited `GIT_CONFIG_PARAMETERS` (Vesper's answer 6,
+/// section 2: "ACCEPT. Do not refuse merely because `GIT_CONFIG_PARAMETERS` is present."): plain Git
+/// with the variable runs the canary; verify-branch removes it from every Git child's final
+/// environment (by the recording `git`), starts no hook, and answers byte for byte as the
+/// no-variable control (exit code, stdout, stderr). With no hook the door answers (exit 7, `no_record`: no
 /// ledger) with exactly one door listing and no listing around the commands classed as unable.
 #[test]
 fn verify_branch_lists_the_configuration_once_before_the_range_and_refuses_a_hook() {
@@ -463,13 +476,25 @@ fn verify_branch_lists_the_configuration_once_before_the_range_and_refuses_a_hoo
         1,
         "(control) GIT_CONFIG_PARAMETERS: plain Git did not run the configuration hook"
     );
+    let _ = d.parameters();
     let out = verify(&extra);
-    let _ = d.calls();
+    let calls = d.calls();
+    let parameters = d.parameters();
+    assert!(
+        !calls.is_empty() && parameters.len() == calls.len(),
+        "(control) GIT_CONFIG_PARAMETERS: the recording saw {} calls and {} environments",
+        calls.len(),
+        parameters.len()
+    );
     assert_eq!(
-        (out.status.code(), &out.stdout),
-        (control.status.code(), &control.stdout),
+        (out.status.code(), &out.stdout, &out.stderr),
+        (control.status.code(), &control.stdout, &control.stderr),
         "GIT_CONFIG_PARAMETERS: not the answer with no hook ({})",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        parameters.iter().all(|seen| seen == "unset"),
+        "GIT_CONFIG_PARAMETERS reached a Git of verify-branch: {parameters:?}"
     );
     assert_eq!(
         d.runs(),
