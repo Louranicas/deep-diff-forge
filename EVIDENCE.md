@@ -1764,7 +1764,7 @@ under the rule that there is one fix round: Astra (a Codex model) and a fresh Cl
     boundary; judging such commits under the ledger baseline's policy is the first item
     after this release.
   - *What the ledger's reader checks (both reviewers).* The sentences said every member has
-    "a value this build writes". The digests in a stop's seals are checked as strings only,
+    "a value this build writes". The digests in a stop's seals are checked as strings or nulls only,
     and damage that leaves a whole record is not seen (a fail whose commit id is damaged into
     another full id no longer speaks against its commit: 69 of 2,302 single-byte damages in
     the Claude reviewer's run; 1,351 refuse the ledger; 882 leave the commit's verified state

@@ -1,9 +1,8 @@
 # Tests that fail for a cause outside the code under test, each with its cause written above it
 # (the file keeps its name of 0.11.1: the first cause looked for was the host's load). A name
-# whose cause is not measured is marked so. One test a line, by the name its test binary prints
-# and `--exact` matches: a test of this directory by its function name, as it is written after
-# `fn`; a unit test of a library by its path in that library (`module::tests::name`). `#` starts a
-# comment, and blank lines are skipped.
+# whose cause is not measured is marked so. One test per line, using the name the test binary prints and `--exact` matches.
+# Use a bare function name for an integration test and a qualified path
+# such as `module::tests::name` for a library unit test. `#` starts a comment, and blank lines are skipped.
 #
 # Who reads it: the gate's test step, scripts/test_step.sh (the step `test` of ci.yml's job `gate`
 # and of scripts/ci_local.sh, and the step `test on macOS` of the job `macos`). It runs the
@@ -15,8 +14,10 @@
 # showed it (a command and its log) and its cause, while the test passes on the same tree
 # otherwise; it comes off by a measurement that the cause is gone. A name that is here because
 # the code is slow is a finding about the code, not an entry. The test
-# `the_load_sensitive_list_names_tests_that_exist` (in agent_hook.rs) fails when a name here is
-# no test function of this directory or of the library its path names, or is here twice.
+# `the_load_sensitive_list_names_tests_that_exist` in agent_hook.rs rejects
+# duplicate list entries. For a bare name it requires exactly one occurrence
+# of `fn NAME()` across `crates/*/tests/*.rs`. For a qualified name it checks
+# for a source match in at least one crate.
 #
 # Five names (a `.git` above the hooks' state directory, lane P5b's M7) came off with package P5c of 0.11.1 by its measurement M-LS: 5 of 5 pass alone, one thread, with an empty `.git`, a repository, a linked tree's `.git` file above TMPDIR and at the default; 0 of 5 with P5c undone (lane logs ~/.cache/ddf-t/w111P5c/logs/mls-*.log, 2026-11-25).
 
@@ -92,3 +93,13 @@ lexical::tests::hostile_rust_lines_scan_in_linear_time
 evidence::tests::long_lines_of_every_trigger_rank_in_bounded_time
 # run 2: one JavaScript word 3.15 (74.6 ms at size 160000, 235.0 ms at 320000)
 lexical::tests::a_long_javascript_word_scans_in_linear_time
+
+# Cause inferred and not measured (the Claude reviewer's words, report 4 of lane CFGHOOK, note N8;
+# the reviewer's inference: the one-second allowance running out under load). This member of the
+# patch crate (crates/deep-diff-forge-patch/tests/config_hooks.rs) was red once with
+# `ConfigurationUnchecked` where it expects `ConfigurationUnreadable`, run with four test threads
+# beside another probe batch (/var/mnt/storage/ddf-tmp/rev-cfghook/logs4/turn3.log); alone it
+# passed 5 of 5 at io pressure 85 to 91 % (the same note). Vesper's rule (answer 20, section 2):
+# one isolated green rerun closes a load-induced failure; a repeated isolated
+# `ConfigurationUnchecked` is a real failure.
+an_allowance_listing_that_is_not_clear_gives_no_answer
