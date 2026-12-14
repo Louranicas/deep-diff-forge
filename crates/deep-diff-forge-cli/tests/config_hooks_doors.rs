@@ -598,7 +598,7 @@ fn doctor_gate_and_policy_accept_list_the_configuration_before_the_policy() {
         (
             "agent doctor --gate",
             &["agent", "doctor", "--gate"],
-            "error: agent doctor --gate checked nothing: HOLD: ",
+            "error: agent doctor --gate could not complete its repository checks: HOLD: ",
         ),
         (
             "agent policy-accept",
@@ -677,7 +677,7 @@ const THREE: [(&str, &[&str], &str); 3] = [
     (
         "agent doctor --gate",
         &["agent", "doctor", "--gate", "--json"],
-        "error: agent doctor --gate checked nothing: ",
+        "error: agent doctor --gate could not complete its repository checks: ",
     ),
     (
         "agent policy-accept",
