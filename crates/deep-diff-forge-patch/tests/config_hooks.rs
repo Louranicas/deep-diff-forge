@@ -1699,9 +1699,10 @@ fn the_staging_child_status_in_a_submodule_reads_its_configuration_and_fires_no_
 /// hangs on a loaded machine, short enough for a member that waits for it.
 const TIMEOUT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What a read that ran out of its time may take beyond its limit, besides the allowance: the
-/// kill and reap of the Git process, the start of the listing's own process and the return,
-/// measured under the lane gate's load (see the hand-back of ruling 8).
+/// Test-only timing slack for process kill and reap, listing launch and return, and scheduler delay
+/// beyond the product's one-second deadline. The 1500 ms was chosen for loaded CI; two lane runs
+/// under about 98% I/O pressure observed 18.58 ms and 16.75 ms, while the gate run passed without
+/// reporting its overrun.
 const SCHEDULER_TOLERANCE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The absolute path of `program` on this machine's `PATH`.
