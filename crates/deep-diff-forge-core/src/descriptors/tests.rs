@@ -3,7 +3,7 @@ use nix::fcntl::OFlag;
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// A record with `flags` as its flags line.
@@ -272,19 +272,12 @@ fn the_errors_name_no_descriptor() {
 
 /// The variable that marks a test's clean re-run: its value is the test's name.
 const RERUN: &str = "DDF_GDOOR_CORE_RERUN";
-/// Where the re-run writes its name when its body ran to the end.
-const MARK: &str = "DDF_GDOOR_CORE_MARK";
-/// Where the re-started half of a seam member writes what its own reading found.
-const HALF_OUT: &str = "DDF_GDOOR_CORE_HALF_OUT";
+/// What the re-started half of a seam member must find: its own reading, as `{:?}` prints it.
+const HALF_EXPECTS: &str = "DDF_GDOOR_CORE_HALF_EXPECTS";
+/// The exit status of a re-run whose body ran to its end: the harness's own are 0 (also when no
+/// test was run) and 101.
+const RAN: i32 = 42;
 
-/// A scratch path for one file of this test process.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test: a one-file scratch path in the test's TMPDIR"
-)]
-fn scratch(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("ddf-gdoor-core-{}-{name}", std::process::id()))
-}
 /// `bytes` as a C string.
 fn c(bytes: impl Into<Vec<u8>>) -> CString {
     CString::new(bytes).unwrap()
@@ -307,19 +300,14 @@ fn environment(set: &[(&str, OsString)]) -> Vec<CString> {
         })
         .collect()
 }
-/// The test `name` of this binary run alone, its output into `log`, through `/bin/sh` (which
-/// opens only the log, on 1 and 2).
-fn alone(name: &str, log: &Path) -> Vec<CString> {
+/// The arguments that run the test `name` of this binary alone.
+fn alone(name: &str) -> Vec<CString> {
     let exe = std::env::current_exe().unwrap();
     vec![
-        c("sh"),
-        c("-c"),
-        c("exec \"$@\" > \"$0\" 2>&1"),
-        c(log.as_os_str().to_owned().into_vec()),
         c(exe.into_os_string().into_vec()),
         c(name),
         c("--exact"),
-        c("--nocapture"),
+        c("--quiet"),
         c("--test-threads=1"),
     ]
 }
@@ -341,41 +329,31 @@ fn listed() -> Vec<RawFd> {
 }
 /// `true` in the clean re-run of the test `name`, where its body runs and ends with [`ran`];
 /// otherwise run it again, alone, through [`restart`] with a close action for every descriptor
-/// above 2 this process lists (a superset of the inheritable ones), panic unless it exited 0
-/// after [`ran`], and `false`: the caller returns. The marker is loop-proof: a re-run never
-/// re-runs.
+/// above 2 this process lists (a superset of the inheritable ones), panic unless its body ran to
+/// its end, and `false`: the caller returns. The marker is loop-proof: a re-run never re-runs.
 #[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
 fn clean(name: &str) -> bool {
     if let Some(running) = std::env::var_os(RERUN) {
         assert_eq!(running, name, "the re-run of another test reached this one");
         return true;
     }
-    let mark = scratch(&format!("{}.mark", name.replace("::", "-")));
-    let log = scratch(&format!("{}.log", name.replace("::", "-")));
+    let exe = std::env::current_exe().unwrap();
     let code = restart(
         &listed(),
-        Path::new("/bin/sh"),
-        &alone(name, &log),
-        &environment(&[(RERUN, name.into()), (MARK, mark.clone().into())]),
+        &exe,
+        &alone(name),
+        &environment(&[(RERUN, name.into())]),
     )
     .unwrap();
-    let marked = std::fs::read_to_string(&mark);
-    let words = std::fs::read_to_string(&log).unwrap_or_default();
-    let _ = std::fs::remove_file(&mark);
-    let _ = std::fs::remove_file(&log);
-    assert_eq!(code, 0, "the clean re-run of {name}:\n{words}");
     assert_eq!(
-        marked.ok().as_deref(),
-        Some(name),
-        "the clean re-run of {name} did not run to its end:\n{words}"
+        code, RAN,
+        "the clean re-run of {name} (its words are above)"
     );
     false
 }
-/// The end of a clean re-run's body.
-#[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
-fn ran() {
-    let name = std::env::var(RERUN).unwrap();
-    std::fs::write(std::env::var_os(MARK).unwrap(), name).unwrap();
+/// The end of a clean re-run's body: the process ends with [`RAN`].
+fn ran() -> ! {
+    std::process::exit(RAN)
 }
 /// An inheritable pipe (nix's `pipe`: no close-on-exec), both ends.
 fn inheritable_pipe() -> (OwnedFd, OwnedFd) {
@@ -398,10 +376,9 @@ fn this_process_s_own_table_is_read_completely() {
         Ok(vec![]),
         "a close-on-exec pipe was returned"
     );
-    let path = scratch("canary");
-    std::fs::write(&path, "canary").unwrap();
     let (read, write) = inheritable_pipe();
-    let file = nix::fcntl::open(&path, OFlag::O_RDONLY, nix::sys::stat::Mode::empty()).unwrap();
+    let file =
+        nix::fcntl::open("/dev/null", OFlag::O_RDONLY, nix::sys::stat::Mode::empty()).unwrap();
     let mut expected = vec![read.as_raw_fd(), write.as_raw_fd(), file.as_raw_fd()];
     expected.sort_unstable();
     let mut found = inheritable().unwrap();
@@ -412,26 +389,30 @@ fn this_process_s_own_table_is_read_completely() {
         assert_eq!(inheritable(), Err(kind), "the fault {kind:?}");
     }
     drop((read, write, file));
-    let _ = std::fs::remove_file(&path);
     assert_eq!(inheritable(), Ok(vec![]), "after the close");
     drop((cloexec_read, cloexec_write));
     ran();
 }
 
-/// The re-started half of the seam members: run by [`restart`] with `HALF_OUT` set, it writes
-/// what its own complete reading found (the numbers, or the error). Run by the harness alone it
+/// The re-started half of the seam members: run by [`restart`] with `HALF_EXPECTS` set, its own
+/// complete reading must find what that names; it ends with [`RAN`]. Run by the harness alone it
 /// does nothing.
 #[test]
-#[expect(clippy::disallowed_methods, reason = "test: reads where to write")]
+#[expect(clippy::disallowed_methods, reason = "test: reads what it must find")]
 fn the_restarted_half() {
-    let Some(out) = std::env::var_os(HALF_OUT) else {
+    let Some(expects) = std::env::var_os(HALF_EXPECTS) else {
         return;
     };
-    let words = match inheritable() {
+    let found = match inheritable() {
         Ok(found) => format!("{found:?}"),
         Err(uncertain) => format!("{uncertain:?}"),
     };
-    std::fs::write(out, words).unwrap();
+    assert_eq!(
+        Some(found.as_str()),
+        expects.to_str(),
+        "what the restarted half's own reading found"
+    );
+    ran();
 }
 
 /// Item 6 (a deterministic seam between the plan and the spawn): a restart plans its close
@@ -495,36 +476,36 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
             }
             _ => {}
         }
-        let out = scratch(&format!("half-{case}"));
-        let log = scratch(&format!("half-{case}.log"));
-        let _ = std::fs::remove_file(&out);
-        let code = restart(
-            &plan,
-            Path::new("/bin/sh"),
-            &alone(HALF, &log),
-            &environment(&[(HALF_OUT, out.clone().into()), (RERUN, HALF.into())]),
-        );
-        let words = std::fs::read_to_string(&log).unwrap_or_default();
-        assert_eq!(code.ok(), Some(0), "{case}: the half:\n{words}");
-        let seen = std::fs::read_to_string(&out).unwrap_or_else(|e| panic!("{case}: {e}\n{words}"));
-        // The kept descriptors (the step's) keep their numbers; the restarted half's own are close-on-exec.
-        let mut made = made.borrow().clone();
-        made.sort_unstable();
+        // The step's pipe takes the two lowest free numbers: the ones a probe pipe takes now.
         let expected = if case == "made" {
-            format!("{made:?}")
+            let (probe_read, probe_write) = inheritable_pipe();
+            let mut numbers = vec![probe_read.as_raw_fd(), probe_write.as_raw_fd()];
+            numbers.sort_unstable();
+            format!("{numbers:?}")
         } else {
             "[]".to_owned()
         };
-        if case == "made" {
-            assert_ne!(made, Vec::<RawFd>::new(), "made: the step made nothing");
-        }
-        assert_eq!(
-            seen, expected,
-            "{case}: what the restarted half's reading found"
+        let exe = std::env::current_exe().unwrap();
+        let code = restart(
+            &plan,
+            &exe,
+            &alone(HALF),
+            &environment(&[
+                (HALF_EXPECTS, expected.clone().into()),
+                (RERUN, HALF.into()),
+            ]),
         );
+        assert_eq!(
+            code.ok(),
+            Some(RAN),
+            "{case}: the restarted half must find {expected} (its words are above)"
+        );
+        if case == "made" {
+            let mut made = made.borrow().clone();
+            made.sort_unstable();
+            assert_eq!(format!("{made:?}"), expected, "made: the step's pipe");
+        }
         drop((a, b, kept));
-        let _ = std::fs::remove_file(&out);
-        let _ = std::fs::remove_file(&log);
     }
     ran();
 }
