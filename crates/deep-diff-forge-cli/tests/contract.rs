@@ -3073,7 +3073,7 @@ const CARRY_K1: &str = "During patch acquisition, DDF checks the Git configurati
 /// Her answer 7a, section 3: `SECURITY.md`, the listing after such a command (KI-451, KI-468).
 const CARRY_K2: &str = "Every acquisition command that can run a hook requires a configuration listing after it starts, including when the command times out (KI-451, KI-468). The listing follows the command and uses the same admitted Git, environment, directory and 1 MiB output cap. If the command timed out, DDF gives the listing a separate one-second deadline (`POST_TIMEOUT_LISTING_ALLOWANCE`). If the command ended in time, DDF uses the ordinary read deadline when at least one second remains. With less time left, including when that deadline has just passed, DDF gives that listing up to one second from its own start. Completing before the ordinary deadline consumes no extension. Completing at or after it consumes the top-level acquisition look's one extension, after which that look starts no later Git command that can run a hook. A clear listing keeps the command's own result, including its timeout (for a binary second reading, the documented `unread`). A hook definition (`ConfigurationHook`), a malformed listing (`ConfigurationUnreadable`) or a listing that cannot start or complete within its time and output limits, be read or be waited for (`ConfigurationUnchecked`) refuses the read without an answer. A listing before a command that never started keeps its own error.";
 /// Her answer 7a, section 3: `SECURITY.md`, the first sentence group of the one extension per look.
-const CARRY_K3: &str = "Each top-level acquisition look can consume at most one separate one-second listing extension, whether the command timed out or finished in time. Selecting the one-second deadline does not consume the extension when the listing completes before the ordinary deadline; work may continue and a later listing may select it again. A listing that completes at or after the ordinary deadline consumes it. No later Git command that can run a hook starts in that look, including from another helper read; commands that cannot run a hook remain subject to the ordinary deadline. Related helper reads share an explicit private allowance scope. Failure to read or update that scope refuses later hook-capable work.";
+const CARRY_K3: &str = "Each top-level acquisition look can consume at most one separate one-second listing extension, whether the command timed out or finished in time. Selecting the one-second deadline does not consume the extension when the listing completes before the ordinary deadline; work may continue and a later listing may select it again. A listing that completes at or after the ordinary deadline consumes it. No later Git command that can run a hook starts in that look, including from another helper read; commands that cannot run a hook remain subject to the ordinary deadline. Related helper reads share an explicit private allowance scope.";
 /// Her answer 7a, section 3: the changed behaviour of KI-468 in `[Unreleased]`.
 const CARRY_K4: &str = "- **Changed behaviour (KI-468).** A Git command could finish in time but leave too little time for its required configuration listing. That could block an entire Stop during the submodule check. If less than one second remains when DDF prepares the listing, it now gives that listing up to one second from its own start. A listing that still completes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A hook definition, a malformed listing or an incomplete listing still prevents an answer.";
 /// Astra's Q-A as her answer 7 settled it: `SECURITY.md`, Apple Git's admission.
@@ -3111,7 +3111,7 @@ fn lane_carry_fix_round_texts_stand_in_their_places() {
     let probe = repo_text("crates/deep-diff-forge-core/src/git_admission/probe.rs");
     let platforms = repo_text("docs/reference/supported-platforms.md");
     let cli_tests = repo_text("crates/deep-diff-forge-cli/tests/git_admission.rs");
-    let members = "KI-468 is covered by `an_in_time_listing_cut_by_the_reads_deadline_has_the_allowance_once`, `a_definition_at_the_allowance_listing_is_the_answer`, `an_allowance_listing_that_does_not_complete_refuses_with_no_answer`, `an_allowance_listing_not_in_gits_form_is_unreadable`, `a_status_with_more_than_a_second_left_takes_no_allowance`, `a_listing_that_completes_before_the_deadline_consumes_no_extension`, `a_listing_that_completes_past_the_deadline_consumes_the_extension`, `the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing`, `one_look_s_status_and_submodule_walk_share_one_extension` and `a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds`. The control is `out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook`. The Linux surface check is `an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface`.";
+    let members = "KI-468 is covered by `an_in_time_listing_cut_by_the_reads_deadline_has_the_allowance_once`, `a_definition_at_the_allowance_listing_is_the_answer`, `an_allowance_listing_that_does_not_complete_refuses_with_no_answer`, `an_allowance_listing_not_in_gits_form_is_unreadable`, `a_status_with_more_than_a_second_left_takes_no_allowance`, `a_listing_that_completes_before_the_deadline_consumes_no_extension`, `a_listing_that_completes_past_the_deadline_consumes_the_extension`, `the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing`, `a_timed_out_command_s_clear_listing_consumes_the_look_s_extension`, `one_look_s_status_and_submodule_walk_share_one_extension` and `a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds`. The control is `out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook`. The Linux surface check is `an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface`.";
     let placed: [(&str, &str, String); 14] = [
         (
             "commands.md",
@@ -3144,7 +3144,7 @@ fn lane_carry_fix_round_texts_stand_in_their_places() {
             "CHANGELOG.md",
             &changelog,
             format!(
-                "## [Unreleased]\n\n### Changed behaviour (lane CARRY, KI-468 and KI-461)\n\n{CARRY_K4}\n{CARRY_QD}\n\n"
+                "## [Unreleased]\n\n### Changed behaviour (KI-468 and KI-461)\n\n{CARRY_K4}\n{CARRY_QD}\n\n"
             ),
         ),
         (
@@ -3294,4 +3294,79 @@ fn lane_carry_fix_round_replaced_strings_are_gone() {
         !cli_tests.contains("selecting an Apple-family Git makes\n/// every DDF path"),
         "tests/git_admission.rs: the off-Linux member's superseded comment stands"
     );
+}
+
+/// Lane CARRY of 0.11.3, ruling 4 (the closing; Vesper's answers 8, 8a and 8b): the KI-451
+/// sentence of her answer 8 section A in place of the "at most once per read" sentence, in
+/// `CHANGELOG.md` and in the release notes' R77; "required" for "ordinary" in the KI-451 entry
+/// after a completed command (`CHANGELOG.md` and R78; her section D); the sentence on failing to
+/// read or update the scope gone from `SECURITY.md` (her answer 8b point 3).
+#[test]
+fn lane_carry_closing_texts_stand_and_what_they_replaced_is_gone() {
+    const KI451: &str = "When a Git command that can run a hook times out during patch acquisition, DDF gives its required post-command configuration listing up to one second from the listing's own start. A clear listing that finishes at or after the ordinary deadline consumes the one extension shared by all helper reads in that top-level acquisition look. The look then starts no further Git command that can run a hook.";
+    const REQUIRED: &str = "When an event-capable Git command completes but its required post-command configuration listing fails to launch";
+    let security = repo_text("SECURITY.md");
+    let changelog = repo_text("CHANGELOG.md");
+    let notes = repo_text("docs/release-notes/0.11.2.md");
+    let placed: [(&str, &str, String); 4] = [
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("still return a review. {KI451} A clear listing preserves"),
+        ),
+        (
+            "release notes R77",
+            &notes,
+            format!("still return a review. {KI451} A clear listing preserves"),
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("after a completed command.** {REQUIRED}"),
+        ),
+        (
+            "release notes R78",
+            &notes,
+            format!("(CFGHOOK, KI-451) {REQUIRED}"),
+        ),
+    ];
+    for (file, text, place) in &placed {
+        assert_eq!(
+            text.matches(place.as_str()).count(),
+            1,
+            "{file}: not once in its place: {place}"
+        );
+    }
+    let gone: [(&str, &str, &str); 7] = [
+        ("CHANGELOG.md", &changelog, "at most once per read"),
+        ("release notes", &notes, "at most once per read"),
+        ("SECURITY.md", &security, "at most once per read"),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            "its ordinary post-command configuration listing",
+        ),
+        (
+            "release notes",
+            &notes,
+            "its ordinary post-command configuration listing",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Failure to read or update that scope refuses later hook-capable work.",
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            "### Changed behaviour (lane CARRY, KI-468 and KI-461)",
+        ),
+    ];
+    for (file, text, stale) in gone {
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !joined.contains(stale),
+            "{file}: a superseded string stands: {stale}"
+        );
+    }
 }

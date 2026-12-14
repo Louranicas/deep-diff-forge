@@ -704,27 +704,26 @@ impl Runner<'_> {
 
     /// [`Self::run`], keeping the exit code and the first [`STDERR_CAP`] bytes of stderr for a
     /// caller that must judge them too. A command that can run a hook ([`able_to_run_a_hook`]) has
-    /// the configuration listing immediately before it and immediately after it, with the same
-    /// Git, environment, directory and deadline (lane CFGHOOK of 0.11.2; Vesper's answer 2, item 1):
-    /// a hook key before refuses it unstarted; a hook key after discards its answer, whatever it
-    /// was, with words that say a hook may already have run. Neither listing can stop a writer
-    /// that adds a hook after the first and removes it before the second (`SECURITY.md`, L3b).
+    /// the configuration listing immediately before it and immediately after it, with the same Git,
+    /// environment and directory, and with the ordinary deadline or the fixed post-command
+    /// allowance described below (lane CFGHOOK of 0.11.2; Vesper's answer 2, item 1): a hook key
+    /// before refuses it unstarted; a hook key after discards its answer, whatever it was, with
+    /// words that say a hook may already have run. Neither listing can stop a writer that adds a
+    /// hook after the first and removes it before the second (`SECURITY.md`, L3b).
     ///
-    /// Every command of that kind gets its listing after it (ruling 8 of the lane: Vesper's
-    /// answers 16 to 18, KI-451). A command stopped at the deadline (the Git process DDF started
-    /// is killed and reaped; a process it started may survive, as `SECURITY.md` states) has its
-    /// listing under [`POST_TIMEOUT_LISTING_ALLOWANCE`] of its own, with the same Git, environment,
-    /// directory and output cap: clear, the command's own timeout is returned; a hook, or a
-    /// listing not in Git's form, is that refusal; a listing that does not complete in the
-    /// allowance is [`GitAcquireError::ConfigurationUnchecked`]. The listing after a command
-    /// that ended in time has the read's deadline; one that does not complete is
-    /// [`GitAcquireError::ConfigurationUnchecked`] too. A listing before a command that never
-    /// started keeps its own error. The allowance is given after an event-capable command that
-    /// started and ran out of the read's time. If its pre-command listing finishes at or after the
-    /// deadline, the check below prevents that event-capable command from starting, so each read
-    /// can start at most one allowance. A pre-command listing whose spawn races the deadline can
-    /// start and be killed at its first deadline poll; that listing is not event-capable and
-    /// returns no answer.
+    /// Every command of that kind gets its listing after it (ruling 8 of the lane: Vesper's answers
+    /// 16 to 18, KI-451). A command stopped at the deadline (the Git process DDF started is killed
+    /// and reaped; a process it started may survive, as `SECURITY.md` states) has its listing under
+    /// [`POST_TIMEOUT_LISTING_ALLOWANCE`] of its own, with the same Git, environment, directory and
+    /// output cap: clear, the command's own timeout is returned; a hook, or a listing not in Git's
+    /// form, is that refusal; a listing that does not complete in the allowance is
+    /// [`GitAcquireError::ConfigurationUnchecked`]. A listing after a command that ended in time
+    /// follows the KI-468 deadline rule in the following paragraph. A listing before a command that
+    /// never started keeps its own error. A clear listing after a timed-out command necessarily
+    /// completes at or after that runner's ordinary deadline and consumes the top-level look's
+    /// shared extension; after that, no later hook-capable command in the look starts. A
+    /// pre-command listing whose spawn races the deadline can start and be killed at its first
+    /// deadline poll; that listing is not event-capable and returns no answer.
     ///
     /// The listing after a command that ended in time has the read's deadline when at least
     /// [`POST_TIMEOUT_LISTING_ALLOWANCE`] of it is left; with less, that one listing has the
@@ -770,9 +769,11 @@ impl Runner<'_> {
         if let Some(seam) = self.options.seam {
             seam(SeamAt::BeforeCommand, &self.cwd, args);
         }
-        // Past the read's deadline the command is not started (it would be killed at once, with
-        // the same error): so no command of a read starts after the one the deadline stopped, and
-        // the read has at most one allowance below.
+        // A hook-capable command is not started after this runner's ordinary deadline (it would be
+        // killed at once with the same error). This also catches a pre-command listing that used
+        // the remaining ordinary time. The top-level look's shared extension is governed separately
+        // by `out_of_ordinary_time` and the post-command listing below; it is not counted per
+        // helper read.
         if time_left(self.deadline).is_zero() {
             return Err(GitAcquireError::TimedOut {
                 command,
@@ -788,10 +789,11 @@ impl Runner<'_> {
     }
 
     /// The listing after an event-capable command that started, always (KI-451; lane CARRY of
-    /// 0.11.3 for the streamed one): after a command stopped at the deadline (`timed_out`), in
-    /// [`POST_TIMEOUT_LISTING_ALLOWANCE`] of its own; otherwise under the read's deadline. A hook
-    /// or a listing not in Git's form is that refusal; a listing that does not complete refuses
-    /// the read as [`GitAcquireError::ConfigurationUnchecked`], whatever the command did.
+    /// 0.11.3 for the streamed one): under [`POST_TIMEOUT_LISTING_ALLOWANCE`] from its own start
+    /// after a command stopped at the deadline (`timed_out`), and after a command that ended in
+    /// time when less than that allowance remains; otherwise under the read's deadline. A hook or a
+    /// listing not in Git's form is that refusal; a listing that does not complete refuses the read
+    /// as [`GitAcquireError::ConfigurationUnchecked`], whatever the command did.
     ///
     /// After a command that ended in time with less than [`POST_TIMEOUT_LISTING_ALLOWANCE`] of the
     /// read left, the listing has that allowance from its own start (KI-468; Vesper's answer 6,
@@ -8471,6 +8473,49 @@ exit 0
                 unrelated.run("git status", &args, &[0], 4096),
                 Ok(b"x\0".to_vec()),
                 "KI468 shared scope {way}: a read of another look"
+            );
+        }
+    }
+
+    /// The shared scope after a timeout (Vesper's answer 7a, section 2: "A timed-out command's
+    /// successful post-timeout listing consumes that same scope. Once consumed, no later
+    /// hook-capable command from either helper read starts."): the look's first status is
+    /// stopped at the read's deadline and the listing after it is clear, so the status is the
+    /// read's timeout and the look's extension is consumed; a status of a helper read of the same
+    /// look, with all of its own time left and a stand-in that would answer, is the look's
+    /// timeout and starts nothing. (Proposed by the Claude reviewer, report 2 on `90000945`; its
+    /// plant "the listing after a command stopped at the deadline does not consume" falls here.)
+    #[test]
+    fn a_timed_out_command_s_clear_listing_consumes_the_look_s_extension() {
+        for (streamed, way) in WAYS {
+            let read = Read::new(&format!("m6t-{way}"), None, Vec::new());
+            AFTER.with(|after| *after.borrow_mut() = None);
+            flags(read.dir.path(), &[("mode", "hang")]);
+            assert_eq!(
+                read.status(streamed).0,
+                Err(TIMED_OUT),
+                "KI468 timed out {way}: the status stopped at the read's deadline"
+            );
+            assert_eq!(
+                read.calls(),
+                (1, 1),
+                "(control) {way}: the listing after the timed-out status did not run once"
+            );
+            assert!(
+                read.scope.consumed(),
+                "KI468 timed out {way}: the clear listing after a command stopped at the deadline consumed nothing"
+            );
+            flags(read.dir.path(), &[("mode", "normal")]);
+            let helper = read.status_until(streamed, deadline_after(LIMIT)).0;
+            assert_eq!(
+                helper,
+                Err(TIMED_OUT),
+                "KI468 timed out {way}: the status of a helper read of the look"
+            );
+            assert_eq!(
+                read.calls(),
+                (1, 1),
+                "KI468 timed out {way}: a helper read started a command after the extension was consumed"
             );
         }
     }
