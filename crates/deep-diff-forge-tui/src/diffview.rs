@@ -4780,7 +4780,7 @@ mod tests {
             );
             for (walk, last) in [(&returns[..], 82), (&returns[..], 83), (&no_return[..], 82)] {
                 let label = format!(
-                    "budget {budget}, side {side}, {} views, then width {last}",
+                    "budget {budget}, side {side}, {} visits at width 81, then width {last}",
                     walk.len()
                 );
                 let oracle = oracle(&app, &dark, last);
@@ -4874,7 +4874,7 @@ mod tests {
         set_test_budgets(None);
         assert!(
             found.differ && found.counted,
-            "the fixture: at budget 3,000 no trusted note of the landed control is counted on the tip"
+            "the fixture: at budget 3,000 expected different completed sets and a pair with a trusted note on the one-view control left unfinished on the tip"
         );
         assert_eq!(
             found.identical, 5,
@@ -4900,7 +4900,7 @@ mod tests {
         }
         set_test_budgets(None);
         println!(
-            "budgets 118; width 82 after returns: completed sets differ at {differ}, a landed note counted on the tip at {counted}; first visits byte-identical {identical}"
+            "budgets 118, side-by-side width 82 after returns: completed sets differ at {differ} budgets, the tip leaves a pair with a one-view note unfinished at {counted} budgets, byte-identical first visits across all histories {identical}"
         );
         assert!(
             differ > 0,
@@ -5032,8 +5032,8 @@ mod tests {
     /// within the kept answers' reach (A, B, C, A: three palettes of one width and layout, for two
     /// widths and three combinations of layout and wrap). The first visits are the landed store's
     /// frames (one view) byte for byte, and the landed store's return to A is its first visit; the
-    /// tip's return keeps the rules of [`assert_a_return_keeps_its_rules`], and some return reuses
-    /// retained work.
+    /// tip's return keeps the rules of [`assert_a_return_keeps_its_rules`], and at least one return
+    /// reduces the displayed count.
     #[test]
     fn a_return_within_four_views_keeps_the_landed_first_visits() {
         let windows: (&[usize], &[usize]) = (&[3, 25], &[0, 1, 8, 55, 1000]);
@@ -5082,7 +5082,7 @@ mod tests {
         set_test_budgets(None);
         assert!(
             gained > 0,
-            "no return within four views reused retained work"
+            "no return within four views reduced the displayed count"
         );
     }
 
@@ -5146,11 +5146,11 @@ mod tests {
             patches += 1;
         }
         println!(
-            "patches {patches}; returns that reused retained work {gained}; documents longer than the whole frame, compared on the coordinates it shows {cut}"
+            "patches {patches}, returns with a lower displayed count {gained}, patches with a truncated fresh or floor frame {cut}"
         );
         assert!(
             gained > 0,
-            "no return within four views reused retained work"
+            "no return within four views reduced the displayed count"
         );
     }
 
