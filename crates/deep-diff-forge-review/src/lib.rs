@@ -685,6 +685,142 @@ mod child_programs_tests {
         rerun_alone(NAME, &bin, &[("DDF_MACX_DIR", scratch.path().into())]);
     }
 
+    /// [`each_program_door_reads_first_on_its_own`]'s six doors, each called once on `dir`: what
+    /// each answered (`Ok(())`, or its failure's words).
+    fn program_doors(
+        dir: &std::path::Path,
+    ) -> Vec<(&'static str, std::result::Result<(), String>)> {
+        let failure = |failure: ReviewFailure| failure.0;
+        vec![
+            (
+                "job_command (provider)",
+                execution::job_command("codex", false, &[], &dir.join("job/stderr"))
+                    .map(drop)
+                    .map_err(failure),
+            ),
+            (
+                "job_command (gate)",
+                execution::job_command("podman", true, &[], &dir.join("job/stderr"))
+                    .map(drop)
+                    .map_err(failure),
+            ),
+            (
+                "record_provider",
+                execution::record_provider(&dir.join("job"), "codex", dir, &[]).map_err(failure),
+            ),
+            (
+                "tuicr",
+                tuicr::tuicr(&dir.join("bin/tuicr"), dir, &["--version"], b"")
+                    .map(drop)
+                    .map_err(|error| match error {
+                        tuicr::TuicrExportError::Run(failure) => failure.0,
+                        other => other.to_string(),
+                    }),
+            ),
+            (
+                "git_input_unlisted",
+                storage::git_input_unlisted(&dir.join("repo"), &["rev-parse", "HEAD"], b"", 1024)
+                    .map(drop)
+                    .map_err(failure),
+            ),
+            (
+                "sandbox command",
+                sandbox::Sandbox::with_runtime(
+                    vec![dir.join("bin/podman").display().to_string()],
+                    "image".to_owned(),
+                )
+                .and_then(|sandbox| sandbox.command())
+                .map(drop)
+                .map_err(failure),
+            ),
+        ]
+    }
+
+    /// Lane PDOOR ruling 5 (the process-start manifest; Vesper's answer 8, section 1: a caller is
+    /// not collapsed behind a shared wrapper unless its own named assertion falls): each of the
+    /// crate's program doors, called on its own beside an inheritable pipe, refuses with the one
+    /// found line before its command is made, and no stand-in logs a call: the job's command
+    /// (provider and gate), the provider's `--version` record, tuicr, the unlisted Git input and
+    /// the gate sandbox's command. An entry point's first door (the storage Git) refuses before
+    /// the later ones are reached, so the entry-point member alone cannot show a later door's own
+    /// reading. After the pipe is closed each door reaches its command (the clean control).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables and makes a scratch repository with the real Git"
+    )]
+    fn each_program_door_reads_first_on_its_own() {
+        use child_programs_testing::{STAND_INS, calls, is_rerun_of, make_stand_ins, rerun_alone};
+        const NAME: &str = "child_programs_tests::each_program_door_reads_first_on_its_own";
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        if is_rerun_of(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            let bin = dir.join("bin");
+            let repository = dir.join("repo");
+            let job = dir.join("job");
+            std::fs::create_dir_all(&job).unwrap();
+            let (read, write) = nix::unistd::pipe().unwrap();
+            for (door, outcome) in program_doors(&dir) {
+                assert_eq!(
+                    outcome,
+                    Err(crate::descriptors::FOUND.to_owned()),
+                    "{door} beside an inheritable pipe"
+                );
+            }
+            for name in STAND_INS {
+                assert_eq!(
+                    calls(&bin, name),
+                    Vec::<String>::new(),
+                    "{name} was started"
+                );
+            }
+            drop((read, write));
+            for (door, outcome) in program_doors(&dir) {
+                assert_eq!(outcome, Ok(()), "(control) {door} after the pipe is closed");
+            }
+            assert!(
+                !calls(&bin, "git").is_empty(),
+                "(control) the Git stand-in was started"
+            );
+            let _ = repository;
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let scratch = deep_diff_forge_testkit::Scratch::new("pdoor-each-door");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        std::fs::write(repository.join("x.rs"), "fn b() {}\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "x.rs"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            // The real Git: the stand-ins' directory is not on this process's PATH.
+            let made = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repository)
+                .status()
+                .unwrap();
+            assert!(made.success(), "{args:?}");
+        }
+        rerun_alone(NAME, &bin, &[("DDF_MACX_DIR", scratch.path().into())]);
+    }
+
     /// Every file under `dir` but its stand-ins' directory `bin`, with its length.
     fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
         let mut files = Vec::new();

@@ -175,7 +175,7 @@ fn run(
     clippy::disallowed_methods,
     reason = "the council execution door: names the program a job starts"
 )]
-fn job_command(
+pub(crate) fn job_command(
     program: &str,
     gate: bool,
     provider_env: &[(OsString, OsString)],
@@ -602,7 +602,7 @@ pub(crate) fn provider_environment(provider: Provider) -> Result<Vec<(OsString, 
     clippy::disallowed_methods,
     reason = "the provider door: runs the provider's `--version` under a deadline"
 )]
-fn record_provider(
+pub(crate) fn record_provider(
     jobdir: &Path,
     name: &str,
     cwd: &Path,

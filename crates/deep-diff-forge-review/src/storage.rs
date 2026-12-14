@@ -377,7 +377,12 @@ fn refuse_configuration_hooks(repository: &Path, after: bool) -> Result<()> {
     }
 }
 /// [`git_input`] without the configuration listings.
-fn git_input_unlisted(repository: &Path, args: &[&str], input: &[u8], cap: u64) -> Result<Vec<u8>> {
+pub(crate) fn git_input_unlisted(
+    repository: &Path,
+    args: &[&str],
+    input: &[u8],
+    cap: u64,
+) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
     let limits = Limits {
         time: GIT_TIME_LIMIT,

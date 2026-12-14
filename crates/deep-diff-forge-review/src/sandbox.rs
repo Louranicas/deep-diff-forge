@@ -106,7 +106,7 @@ impl Sandbox {
     /// Resolve the runtime's program to an absolute path once (KI-023): the gate command line
     /// starts it by that path, so neither it nor a control command looks in a relative `PATH`
     /// entry or the working directory.
-    fn with_runtime(mut runtime: Vec<String>, image: String) -> Result<Self> {
+    pub(crate) fn with_runtime(mut runtime: Vec<String>, image: String) -> Result<Self> {
         let program = crate::program(&runtime[0])
             .and_then(|path| path.to_str().map(str::to_owned))
             .ok_or_else(|| {
@@ -122,7 +122,7 @@ impl Sandbox {
         clippy::disallowed_methods,
         reason = "the gate-sandbox door: spawns the container runtime"
     )]
-    fn command(&self) -> Result<Command> {
+    pub(crate) fn command(&self) -> Result<Command> {
         crate::child_programs_admitted()?;
         // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before the runtime's command
         // is made.

@@ -806,7 +806,7 @@ fn tuicr_binary() -> Result<PathBuf> {
     clippy::disallowed_methods,
     reason = "the tuicr door: spawns the review TUI"
 )]
-fn tuicr(binary: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn tuicr(binary: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Stopped, run_bounded};
     crate::child_programs_admitted()?;
     // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before tuicr's command is made.

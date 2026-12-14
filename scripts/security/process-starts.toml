@@ -214,7 +214,7 @@ class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "git_admission::bounded, which calls git_admission::descriptors_checked() immediately before run_bounded"
 member = ["every_admission_call_reads_first", "a_kept_decision_s_call_reads_first", "the_start_of_git_version_reads_again"]
-plant = "remove descriptors_checked()? from bounded: the_start_of_git_version_reads_again falls"
+plant = "remove descriptors_checked()? from bounded: the_start_of_git_version_reads_again falls (plant core-bounded-without-its-reading)"
 
 [[start]]
 file = "crates/deep-diff-forge-core/src/git_admission.rs"
@@ -491,8 +491,8 @@ count = 2
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor", "council_gate_gives_no_child_an_inherited_descriptor"]
-plant = "remove refuse_inheritable() from job_command: the entry points review and gate fall"
+member = ["each_program_door_reads_first_on_its_own", "every_published_entry_point_refuses_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from job_command: each_program_door_reads_first_on_its_own falls on job_command (the entry-point member alone stays green: the storage Git refuses first)"
 
 [[start]]
 file = "crates/deep-diff-forge-review/src/execution.rs"
@@ -502,8 +502,8 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor"]
-plant = "remove refuse_inheritable() from record_provider"
+member = ["each_program_door_reads_first_on_its_own", "every_published_entry_point_refuses_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from record_provider: each_program_door_reads_first_on_its_own falls on record_provider"
 
 [[start]]
 file = "crates/deep-diff-forge-review/src/execution.rs"
@@ -513,7 +513,7 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor"]
+member = "each_program_door_reads_first_on_its_own"
 plant = "as record_provider's Command::new row"
 
 [[start]]
@@ -524,7 +524,7 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "execution::job_command's refuse_inheritable() (run starts only the command job_command returned)"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor"]
+member = "each_program_door_reads_first_on_its_own"
 plant = "as job_command's row"
 
 [[start]]
@@ -535,14 +535,14 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "execution::job_command's refuse_inheritable() (supervise starts the command job_command returned)"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_review_gives_no_child_an_inherited_descriptor"]
+member = "each_program_door_reads_first_on_its_own"
 plant = "as job_command's row"
 
 [[start]]
 file = "crates/deep-diff-forge-review/src/lib.rs"
 symbol = "#[cfg(test)]"
 primitive = "*"
-count = 8
+count = 10
 class = "test-only"
 note = "code under #[cfg(test)] in this file"
 
@@ -562,8 +562,8 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_gate_gives_no_child_an_inherited_descriptor"]
-plant = "remove refuse_inheritable() from Sandbox::command: the gate entry point falls"
+member = ["each_program_door_reads_first_on_its_own", "every_published_entry_point_refuses_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from Sandbox::command: each_program_door_reads_first_on_its_own falls on the sandbox command"
 
 [[start]]
 file = "crates/deep-diff-forge-review/src/sandbox.rs"
@@ -573,7 +573,7 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "Sandbox::command's refuse_inheritable() (control starts the command Sandbox::command returned)"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_gate_gives_no_child_an_inherited_descriptor"]
+member = "each_program_door_reads_first_on_its_own"
 plant = "as Sandbox::command's row"
 
 [[start]]
@@ -600,7 +600,7 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "storage::git_input_unlisted's refuse_inheritable() (git_command only builds; every start is git_input_unlisted's)"
-member = ["the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version", "council_prepare_gives_no_child_an_inherited_descriptor", "council_status_gives_no_child_an_inherited_descriptor", "council_import_gives_no_child_an_inherited_descriptor"]
+member = ["each_program_door_reads_first_on_its_own", "the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version"]
 plant = "as git_input_unlisted's row"
 
 [[start]]
@@ -611,8 +611,8 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
-member = ["the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version", "council_prepare_gives_no_child_an_inherited_descriptor"]
-plant = "remove refuse_inheritable() from git_input_unlisted: prepare, status and import fall"
+member = ["each_program_door_reads_first_on_its_own", "the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version"]
+plant = "remove refuse_inheritable() from git_input_unlisted: each_program_door_reads_first_on_its_own and the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version fall"
 
 [[start]]
 file = "crates/deep-diff-forge-review/src/tuicr.rs"
@@ -622,8 +622,8 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_export_tuicr_gives_no_child_an_inherited_descriptor"]
-plant = "remove refuse_inheritable() from tuicr: the tuicr entry points fall"
+member = ["each_program_door_reads_first_on_its_own", "every_published_entry_point_refuses_an_inherited_descriptor"]
+plant = "remove refuse_inheritable() from tuicr: each_program_door_reads_first_on_its_own and the tuicr entry points fall"
 
 [[start]]
 file = "crates/deep-diff-forge-review/src/tuicr.rs"
@@ -633,7 +633,7 @@ count = 1
 class = "descriptor-checked-external-start"
 custody = "none (KI-465 open)"
 check = "crate::descriptors::refuse_inheritable() in the same function, immediately before the command is made"
-member = ["every_published_entry_point_refuses_an_inherited_descriptor", "council_export_tuicr_gives_no_child_an_inherited_descriptor"]
+member = "each_program_door_reads_first_on_its_own"
 plant = "as tuicr's Command::new row"
 
 [[start]]
