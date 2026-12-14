@@ -36,3 +36,9 @@ workspace = true
 
 [dev-dependencies]
 deep-diff-forge-testkit.workspace = true
+
+# CI-only measurement (lane GDOOR ruling 2 step 1), not for merge.
+[[test]]
+name = "h2_measure"
+path = "tests/h2_measure.rs"
+harness = false
