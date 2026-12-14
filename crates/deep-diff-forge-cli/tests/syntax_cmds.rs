@@ -120,11 +120,11 @@ fn no_color_is_the_safe_plain_text_and_stderr_is_empty() {
     );
 }
 
-/// KI-425: every other cause the checked outcome names prints with `--color` what it printed
-/// before the note existed: the same bytes as `--no-color`, exit 0, nothing on stderr
-/// (unsupported language, the byte bound, an empty and a blank file). An unavailable query
-/// cannot be made from outside the process (the query is compiled in); it is held in-process,
-/// `highlight_text`.
+/// KI-425: for an unsupported extension, an input over the byte limit, an empty file
+/// and a blank file, both colour settings produce the same terminal-safe plain text,
+/// exit 0 and empty stderr. The in-process renderer tests inject the node-limit,
+/// depth-limit and unavailable-query outcomes. The CLI uses bundled query text
+/// and offers no option to supply a different query.
 #[test]
 fn every_other_cause_prints_the_plain_text_with_colour_and_says_nothing() {
     let scratch = Scratch::new("hl-causes");
