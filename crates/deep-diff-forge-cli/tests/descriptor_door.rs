@@ -658,6 +658,256 @@ fn a_sigbus_the_restarted_controller_ends_by_compared_with_a_run_without_a_resta
     a_runtime_signal_compared("l1-bus", nix::sys::signal::Signal::SIGBUS);
 }
 
+// ---- The explicit loader on lane PDOOR's surfaces (ruling 5, A1; Vesper's answers 3, section 3,
+// members 3 and 4, and 3a, section 3: a required restart through an explicit loader refuses).
+
+/// Vesper's line C3 and reason H3 (her answer 4 on lane PDOOR's three readers, section 1).
+const C3: &str = "deep-diff-forge: the command could not complete restart or supervision";
+const H3: &str = "the hook could not complete restart or supervision";
+
+/// One run of DDF from `cwd` for the loader matrix: through `prefix` (an explicit loader and its
+/// options, or nothing), with `args` and `input`; with descriptor 7 open across `exec` when
+/// `hold`; `private` first on `PATH`, then the fixture's recording Git.
+fn loader_run(
+    f: &Fixture,
+    cwd: &Path,
+    private: &Path,
+    prefix: &[String],
+    args: &[&str],
+    input: &str,
+    hold: bool,
+) -> Output {
+    let mut command = if hold {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exec 7<\"$1\"; shift; exec \"$@\"", "sh"])
+            .arg(&f.held)
+            .args(prefix)
+            .arg(BIN);
+        command
+    } else if let Some((first, rest)) = prefix.split_first() {
+        let mut command = Command::new(first);
+        command.args(rest).arg(BIN);
+        command
+    } else {
+        Command::new(BIN)
+    };
+    let mut child = command
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", &f.home)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}:{}",
+                private.display(),
+                f.bin.display(),
+                f.real_path
+            ),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// What a refused loader case must show on `surface`: the engine's C3 alone on standard error,
+/// nothing on standard output, exit 3; or the hook's Stop document with reason H3, exit 0.
+fn loader_refused(case: &str, out: &Output, hook: bool) {
+    if hook {
+        assert_eq!(out.status.code(), Some(0), "{case}: the exit status");
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{case}: {e}: {:?}", String::from_utf8_lossy(&out.stdout)));
+        assert_eq!(
+            said,
+            serde_json::json!({ "systemMessage": format!("deep-diff-forge: UNJUDGED. The stop hook did not run: {H3}. Nothing was judged; that is not a pass.") }),
+            "{case}: the hook's document"
+        );
+    } else {
+        assert_eq!(out.status.code(), Some(3), "{case}: the exit status");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{C3}\n"),
+            "{case}: standard error"
+        );
+        assert!(out.stdout.is_empty(), "{case}: standard output");
+    }
+}
+
+/// Ruling 5, A1 (Vesper's answer 3, section 3, members 3 and 4; answer 3a, section 3): DDF run
+/// through its own program interpreter as an explicit loader, by a caller that holds descriptor 7
+/// open across `exec`, refuses on each of lane PDOOR's surfaces before any program: the one-shot
+/// file pair (`LOADER DDF OLD NEW`, OLD an executable canary), `rpc`, `mcp`, `daemon start`,
+/// `agent check` and the Stop hook give C3 (the hook its document with H3), start no Git and
+/// execute no canary; canaries named `deep-diff-forge` and the first positional token stand in the
+/// working directory and in a private directory first on `PATH` (also the loader's library
+/// directory in the `--library-path` case). The file pair refuses the same way with
+/// `--library-path DIR`, `--preload libc.so.6` and `--argv0 rpc`. Without the descriptor each
+/// loader run answers as the direct run does (the daemon: it listens, and `daemon stop` ends it);
+/// the direct run with the descriptor restarts once and answers as without it (the file pair).
+/// One `PDOOR-L-RECORD` line per case.
+#[test]
+fn an_explicit_loader_run_refuses_a_required_restart_on_every_surface() {
+    deep_diff_forge_testkit::clean_rerun!(
+        an_explicit_loader_run_refuses_a_required_restart_on_every_surface
+    );
+    let program = PathBuf::from(BIN);
+    let Some(loader) = deep_diff_forge_testkit::interpreter(&program) else {
+        deep_diff_forge_testkit::rerun::record(&format!(
+            "PDOOR-L-RECORD case=all interpreter=none arch={} exit=not-run",
+            std::env::consts::ARCH
+        ));
+        return;
+    };
+    let loader = loader.to_str().unwrap().to_owned();
+    let help = Command::new(&loader)
+        .arg("--help")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let f = Fixture::new("loader");
+    let (cwd, private) = (f.base.join("canary-cwd"), f.base.join("canary-private"));
+    for dir in [&cwd, &private] {
+        std::fs::create_dir(dir).unwrap();
+        for name in ["deep-diff-forge", "rpc", "mcp", "daemon", "agent", "old"] {
+            let _ = deep_diff_forge_testkit::place_canary(dir, name);
+        }
+    }
+    std::fs::write(cwd.join("new"), b"another file\n").unwrap();
+    let socket = f.base.join("d").join("d.sock");
+    let stop = stop_input(&f);
+    let surfaces: [(&str, Vec<&str>, &str, bool); 6] = [
+        ("file-pair", vec!["./old", "./new"], "", false),
+        ("rpc", vec!["rpc"], "", false),
+        ("mcp", vec!["mcp"], "", false),
+        (
+            "daemon",
+            vec!["daemon", "start", "--foreground", "--socket", socket.to_str().unwrap()],
+            "",
+            false,
+        ),
+        ("agent-check", vec!["agent", "check"], "", false),
+        ("hook-stop", vec!["agent", "hook", "stop", "--client", "claude"], &stop, true),
+    ];
+    let record = |case: &str, out: &Output| {
+        deep_diff_forge_testkit::rerun::record(&format!(
+            "PDOOR-L-RECORD case={case} interpreter={loader} arch={} exit={:?}",
+            std::env::consts::ARCH,
+            out.status.code()
+        ));
+    };
+    let plain = [loader.clone()];
+    let _ = f.calls();
+    for (name, args, input, hook) in &surfaces {
+        let case = format!("{name}/loader-dirty");
+        let out = loader_run(&f, &cwd, &private, &plain, args, input, true);
+        record(&case, &out);
+        loader_refused(&case, &out, *hook);
+        assert!(f.calls().is_empty(), "{case}: a Git started");
+        let started = deep_diff_forge_testkit::canaries_started(&[&cwd, &private]);
+        assert!(started.is_empty(), "{case}: a canary was executed: {started:?}");
+        assert!(!socket.exists(), "{case}: the daemon made its socket");
+    }
+    let options: [(&str, Vec<String>); 3] = [
+        (
+            "--library-path",
+            vec![loader.clone(), "--library-path".into(), private.to_str().unwrap().into()],
+        ),
+        ("--preload", vec![loader.clone(), "--preload".into(), "libc.so.6".into()]),
+        ("--argv0", vec![loader.clone(), "--argv0".into(), "rpc".into()]),
+    ];
+    for (option, prefix) in &options {
+        let case = format!("file-pair/loader{option}-dirty");
+        if !help.contains(option) {
+            deep_diff_forge_testkit::rerun::record(&format!(
+                "PDOOR-L-RECORD case={case} interpreter={loader} arch={} exit=not-run (no {option})",
+                std::env::consts::ARCH
+            ));
+            continue;
+        }
+        let out = loader_run(&f, &cwd, &private, prefix, &["./old", "./new"], "", true);
+        record(&case, &out);
+        loader_refused(&case, &out, false);
+        let started = deep_diff_forge_testkit::canaries_started(&[&cwd, &private]);
+        assert!(started.is_empty(), "{case}: a canary was executed: {started:?}");
+    }
+    // The controls: without the descriptor the loader run answers as the direct run.
+    for (name, args, input, _) in surfaces.iter().filter(|(name, ..)| *name != "daemon") {
+        let direct = loader_run(&f, &cwd, &private, &[], args, input, false);
+        let _ = f.calls();
+        let via = loader_run(&f, &cwd, &private, &plain, args, input, false);
+        let _ = f.calls();
+        record(&format!("{name}/loader-clean"), &via);
+        // The hook names the program it runs as (the loader, under it) in its advice.
+        let named = std::fs::canonicalize(&loader).unwrap();
+        let as_direct = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes).replace(named.to_str().unwrap(), BIN)
+        };
+        assert_eq!(
+            (via.status.code(), as_direct(&via.stdout), as_direct(&via.stderr)),
+            (direct.status.code(), as_direct(&direct.stdout), as_direct(&direct.stderr)),
+            "{name}: the loader run without a descriptor answers as the direct run"
+        );
+    }
+    let direct_dirty = loader_run(&f, &cwd, &private, &[], &["./old", "./new"], "", true);
+    let direct_clean = loader_run(&f, &cwd, &private, &[], &["./old", "./new"], "", false);
+    record("file-pair/direct-dirty", &direct_dirty);
+    assert_eq!(
+        (direct_dirty.status.code(), &direct_dirty.stdout, &direct_dirty.stderr),
+        (direct_clean.status.code(), &direct_clean.stdout, &direct_clean.stderr),
+        "the direct run with the descriptor restarts and answers as without it"
+    );
+    let started = deep_diff_forge_testkit::canaries_started(&[&cwd, &private]);
+    assert!(started.is_empty(), "the controls: a canary was executed: {started:?}");
+    // The daemon's control: through the loader without a descriptor it listens; `daemon stop`
+    // ends it.
+    let (mut child, _) = {
+        let mut command = Command::new(&loader);
+        command
+            .arg(BIN)
+            .args(["daemon", "start", "--foreground", "--socket", socket.to_str().unwrap()])
+            .current_dir(&cwd)
+            .env_clear()
+            .env("HOME", &f.home)
+            .env("PATH", format!("{}:{}", f.bin.display(), f.real_path))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        (child, pid)
+    };
+    let listened = until(std::time::Duration::from_secs(30), || {
+        std::os::unix::net::UnixStream::connect(&socket).is_ok()
+    });
+    let stopped = Command::new(BIN)
+        .args(["daemon", "stop", "--socket", socket.to_str().unwrap()])
+        .env_clear()
+        .env("HOME", &f.home)
+        .env("PATH", &f.real_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let status = ended(&mut child, std::time::Duration::from_secs(20));
+    assert!(listened, "daemon/loader-clean: it did not listen");
+    assert_eq!(stopped.status.code(), Some(0), "daemon/loader-clean: the stop");
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(0),
+        "daemon/loader-clean: its end"
+    );
+}
+
 /// The daemon's two controllers (her answer 0, section 10, note 3): the first one, `pid`, has one
 /// child, one thread, the caller's descriptor `held` and neither a listener nor the lock `lock`;
 /// its child, the restarted controller (returned), holds the lock and a listener and not `held`.
