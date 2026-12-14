@@ -443,10 +443,13 @@ fn listed() -> Vec<RawFd> {
 /// process, and a re-run started by [`clean`] receives every descriptor this process holds open
 /// across `exec` at its spawn that [`listed`] did not list. Each member that, outside a clean
 /// re-run, holds such a descriptor or calls [`restart`] or [`restart_ended`] takes this lock for
-/// its whole body; [`clean`] holds it from its listing to the end of its re-run.
+/// its whole body; [`clean`] holds it from before its listing through its re-run and the check of
+/// the re-run's result. A guard poisoned by a failing member is recovered.
+static INHERITABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The guard of [`INHERITABLE`].
 pub(crate) fn inheritable_held() -> std::sync::MutexGuard<'static, ()> {
-    static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    HELD.lock()
+    INHERITABLE
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 /// `true` in the clean re-run of the test `name`, where its body runs and ends with [`ran`];
@@ -459,19 +462,18 @@ fn clean(name: &str) -> bool {
         assert_eq!(running, name, "the re-run of another test reached this one");
         return true;
     }
-    let code = {
-        let _held = inheritable_held();
-        restart(
-            &listed(),
-            &alone(name),
-            &environment(&[(RERUN, name.into())]),
-        )
-    }
+    let held = inheritable_held();
+    let code = restart(
+        &listed(),
+        &alone(name),
+        &environment(&[(RERUN, name.into())]),
+    )
     .unwrap_or_else(|error| panic!("the clean re-run of {name} was not started: {error:?}"));
     assert_eq!(
         code, RAN,
         "the clean re-run of {name} (its words are above)"
     );
+    drop(held);
     false
 }
 /// The end of a clean re-run's body: the process ends with [`RAN`].
