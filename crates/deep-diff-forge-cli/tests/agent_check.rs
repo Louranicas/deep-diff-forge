@@ -103,7 +103,23 @@ fn check(home: &Path, cwd: &Path, args: &[&str], path: Option<&Path>) -> (i32, S
     let mut command = ddf(home, cwd);
     command.args(["agent", "check"]).args(args);
     if let Some(path) = path {
+        #[cfg(not(target_os = "macos"))]
         command.env("PATH", format!("{}:/usr/bin:/bin", path.display()));
+        // On macOS `/usr/bin/git` is Apple's Git, which the strict default refuses (KI-461): the
+        // runner's own non-Apple Git goes ahead of `/usr/bin` (`non_apple_git_dir`).
+        #[cfg(target_os = "macos")]
+        command.env(
+            "PATH",
+            format!(
+                "{}:{}:/usr/bin:/bin",
+                path.display(),
+                deep_diff_forge_testkit::non_apple_git_dir(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                    &home.with_file_name("non-apple-git"),
+                )
+                .display()
+            ),
+        );
     }
     finish(command, "")
 }

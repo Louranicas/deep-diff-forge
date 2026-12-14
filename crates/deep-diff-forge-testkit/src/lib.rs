@@ -159,6 +159,92 @@ pub fn hold_lock(path: &Path, go: &Path) -> std::process::Child {
     child
 }
 
+/// A directory, `into`, that holds one entry: `git`, a link to the first `git` in an absolute
+/// entry of `search` (a test passes its own inherited `PATH`), which must not be Apple's Git.
+///
+/// For tests that give the product a `PATH` with `/usr/bin` in it, on macOS only (lane CARRY of
+/// 0.11.3). There `/usr/bin/git` is Apple's Git, and the strict default refuses it before any
+/// Git starts (KI-461), so those tests no longer exercise `/usr/bin/git` on macOS: they put this
+/// directory ahead of `/usr/bin`, so the product selects the runner's own non-Apple Git, and no
+/// other program they find by `PATH` changes. The refusal of Apple's Git itself is held by the
+/// members `apples_line_is_refused_before_any_git_start_at_every_door` and
+/// `apple_system_git_is_refused_on_macos_and_a_non_apple_git_is_admitted` (`tests/git_admission.rs`)
+/// and `apples_line_holds_every_stop_under_the_strict_policy` (`tests/config_hooks_agent.rs`).
+/// Calling it again with the same `into` returns the same directory.
+///
+/// # Panics
+///
+/// If no executable `git` is in an absolute entry of `search`; if it does not answer
+/// `git version`; if its answer names Apple Git (the message names the path and the line); or if
+/// `into` cannot be made or holds anything but that one link. There is no fallback to
+/// `/usr/bin/git` and no skip.
+#[cfg(unix)]
+#[must_use = "the directory to put ahead of `/usr/bin` on the PATH"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test helper: asks the found Git its `git version` line, once, from a test"
+)]
+pub fn non_apple_git_dir(search: &std::ffi::OsStr, into: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let found = std::env::split_paths(search)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("git"))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no executable `git` in an absolute entry of the inherited PATH {}",
+                search.display()
+            )
+        });
+    let answer = std::process::Command::new(&found)
+        .arg("version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("{} did not start for `git version`: {e}", found.display()));
+    let line = String::from_utf8_lossy(&answer.stdout)
+        .trim_end()
+        .to_owned();
+    assert!(
+        answer.status.success() && line.starts_with("git version "),
+        "{} did not answer `git version`: {:?}, {line:?}",
+        found.display(),
+        answer.status
+    );
+    assert!(
+        !line.contains("Apple Git"),
+        "{} answers `git version` with {line:?}: Apple's Git, which the strict default refuses on \
+         macOS (KI-461); put a non-Apple Git first on the PATH these tests inherit",
+        found.display()
+    );
+    std::fs::create_dir_all(into).unwrap_or_else(|e| panic!("make {}: {e}", into.display()));
+    let in_dir = into.join("git");
+    match std::fs::read_link(&in_dir) {
+        Ok(target) => assert_eq!(
+            target,
+            found,
+            "{} already leads to another Git",
+            in_dir.display()
+        ),
+        Err(_) => std::os::unix::fs::symlink(&found, &in_dir)
+            .unwrap_or_else(|e| panic!("link {} to {}: {e}", in_dir.display(), found.display())),
+    }
+    let entries: Vec<_> = std::fs::read_dir(into)
+        .unwrap_or_else(|e| panic!("read {}: {e}", into.display()))
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|e| panic!("read {}: {e}", into.display()));
+    assert_eq!(
+        entries,
+        ["git"],
+        "{} holds more than the one link",
+        into.display()
+    );
+    into.to_owned()
+}
+
 /// The system temp dir (`$TMPDIR`, else `/tmp`): the one reviewed door to it.
 #[expect(
     clippy::disallowed_methods,
@@ -354,6 +440,68 @@ mod tests {
         std::fs::remove_file(&go).unwrap();
         assert!(holder.wait().unwrap().success());
         assert_eq!(try_lock(), Some(0), "the lock outlived its holder");
+    }
+
+    /// A stand-in `git` in `dir` that answers `git version` with `line`, written by a child
+    /// process (the test process never opens it for writing: ETXTBSY, KI-443).
+    #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test: a child writes the stand-in program"
+    )]
+    fn stand_in_git(dir: &Path, line: &str) {
+        let made = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\necho \"%s\"\\n' \"$2\" > \"$1/git\" && chmod 755 \"$1/git\"",
+                "sh",
+            ])
+            .arg(dir)
+            .arg(line)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_git_on_the_path_is_linked_alone_and_again_the_same() {
+        let scratch = Scratch::new("testkit-git-dir");
+        let bin = scratch.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        stand_in_git(&bin, "git version 2.56.1");
+        let later = scratch.join("later");
+        std::fs::create_dir(&later).unwrap();
+        stand_in_git(&later, "git version 2.39.5 (Apple Git-154)");
+        // a relative entry first is never searched
+        let search = std::env::join_paths([Path::new("later"), &bin, &later]).unwrap();
+        let into = scratch.join("git-dir");
+        assert_eq!(non_apple_git_dir(&search, &into), into);
+        assert_eq!(
+            std::fs::read_link(into.join("git")).unwrap(),
+            bin.join("git")
+        );
+        assert_eq!(non_apple_git_dir(&search, &into), into);
+        assert_eq!(std::fs::read_dir(&into).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "Apple's Git, which the strict default refuses on macOS (KI-461)")]
+    fn an_apple_git_first_on_the_path_is_refused() {
+        let scratch = Scratch::new("testkit-apple-git");
+        stand_in_git(scratch.path(), "git version 2.39.5 (Apple Git-154)");
+        let search = std::env::join_paths([scratch.path()]).unwrap();
+        let _ = non_apple_git_dir(&search, &scratch.join("git-dir"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "no executable `git` in an absolute entry")]
+    fn no_git_on_the_path_is_refused() {
+        let scratch = Scratch::new("testkit-no-git");
+        let search = std::env::join_paths([scratch.path()]).unwrap();
+        let _ = non_apple_git_dir(&search, &scratch.join("git-dir"));
     }
 
     #[test]

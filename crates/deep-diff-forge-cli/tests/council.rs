@@ -3648,7 +3648,22 @@ fn a_relative_path_entry_is_never_searched() {
             &format!("#!/bin/sh\necho {name} >> '{}'\nexit 0\n", marker.display()),
         );
     }
+    #[cfg(not(target_os = "macos"))]
     let path = ".:/usr/bin:/bin";
+    // On macOS `/usr/bin/git` is Apple's Git, which the strict default refuses (KI-461): the
+    // runner's own non-Apple Git goes between the relative entry and `/usr/bin`
+    // (`non_apple_git_dir`); the relative entry stays first.
+    #[cfg(target_os = "macos")]
+    let on_macos = format!(
+        ".:{}:/usr/bin:/bin",
+        deep_diff_forge_testkit::non_apple_git_dir(
+            &std::env::var_os("PATH").unwrap_or_default(),
+            &f.root.join("non-apple-git"),
+        )
+        .display()
+    );
+    #[cfg(target_os = "macos")]
+    let path = on_macos.as_str();
     let gate = f
         .command(
             &["gate", f.run.to_str().unwrap(), "format", "--execute"],
