@@ -1775,9 +1775,11 @@ pub(crate) fn stop_judged(
     stop_judged_with(exit, verdict, None, said, sealed).0
 }
 
-/// [`stop_judged`], with the [`ValidatedVerdict`] of `collected` (the digest of the exact
-/// output `verdict` was read from) when the base validator accepted that document for its exit
-/// and seals (register KI-434). The document is validated once, here; S3.21's FAIL of an exit 7
+/// What a stop takes from a judge's answer, as `stop_judged` (kept for the tests) describes it:
+/// [`judged`], except that exit 7 holds the stop when its document is no verdict (S3.21); with
+/// the [`ValidatedVerdict`] of `collected` (the digest of the exact output `verdict` was read
+/// from) when the base validator accepted that document for its exit and seals (register
+/// KI-434). The document is validated once, here; S3.21's FAIL of an exit 7
 /// whose document is no verdict, the final answer and the stop's block never make one.
 pub(crate) fn stop_judged_with(
     exit: Option<i32>,
