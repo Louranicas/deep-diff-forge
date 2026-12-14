@@ -554,3 +554,19 @@ fn a_reserved_marker_is_listed_once() {
         1
     );
 }
+
+/// The reading decides by the typed constant (Vesper's answer 0, G1): the module's code names
+/// `OFlag::O_CLOEXEC` where it decides and spells the bit as no number, in octal, decimal or
+/// hexadecimal (the pin of its value is this file's, on two architectures).
+#[test]
+fn the_reading_names_the_typed_constant_and_no_number_for_it() {
+    let code = include_str!("../descriptors.rs");
+    assert!(
+        code.contains("flags(&bytes)?.contains(OFlag::O_CLOEXEC)"),
+        "the decision does not name the typed constant"
+    );
+    let spelled: String = code.chars().filter(|c| *c != '_').collect();
+    for number in ["0o2000000", "02000000", "524288", "0x80000"] {
+        assert!(!spelled.contains(number), "the bit is spelled as {number}");
+    }
+}
