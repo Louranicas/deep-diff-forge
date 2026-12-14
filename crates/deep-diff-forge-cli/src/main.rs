@@ -69,6 +69,7 @@ fn emit_pretty_json(document: &serde_json::Value) {
 mod agent;
 mod agent_check;
 mod doctor;
+mod door;
 mod hook;
 mod hook_run;
 mod ledger;
@@ -123,6 +124,9 @@ fn main() {
         return;
     }
     refuse_arguments_to_bare_commands(command, rest.first());
+    // The inherited-descriptor door (lane PDOOR, KI-460): before any command runs, every command
+    // that may start a program reads this process's descriptors and restarts or refuses.
+    door::pass(&args);
     match command {
         None | Some("--help" | "-h" | "help") => print_help(),
         Some("--version" | "-V" | "version") => print_version(),
@@ -734,23 +738,22 @@ const CURRENT_MATURITY: deep_diff_forge_core::MaturityLevel =
 /// UDS JSON-RPC review daemon.
 const DAEMON_USAGE: &str = "deep-diff-forge daemon {path|start [--allow-unaudited-git-minor MAJOR.MINOR] [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]";
 
+/// The arguments `daemon` takes; the descriptor door reads its subcommand the same way.
+const DAEMON_SPEC: args::Spec = args::Spec {
+    flags: &["--foreground"],
+    valued: &[
+        "--socket",
+        "--allow-repo",
+        "--log-format",
+        "--format",
+        "--out",
+    ],
+    positionals: 1,
+};
+
 fn daemon_cmd(opts: &[String]) {
     use deep_diff_forge_daemon::SocketLocation;
-    let positionals = args::admit_or_exit(
-        opts,
-        &args::Spec {
-            flags: &["--foreground"],
-            valued: &[
-                "--socket",
-                "--allow-repo",
-                "--log-format",
-                "--format",
-                "--out",
-            ],
-            positionals: 1,
-        },
-        DAEMON_USAGE,
-    );
+    let positionals = args::admit_or_exit(opts, &DAEMON_SPEC, DAEMON_USAGE);
     let sub = positionals.first().copied();
     // Validate the subcommand first, so an unknown one reports usage whatever the environment.
     // `start` always serves in the foreground (a supervisor such as systemd owns the process);
@@ -1919,17 +1922,16 @@ fn read_findings_or_exit(path: &str) -> String {
 const DEPLOY_USAGE: &str =
     "deep-diff-forge deploy {status|release|doctor} [--json] [--socket PATH]";
 
+/// The arguments `deploy` takes; the descriptor door reads its subcommand the same way.
+const DEPLOY_SPEC: args::Spec = args::Spec {
+    flags: &["--json"],
+    valued: &["--socket"],
+    positionals: 1,
+};
+
 /// Dispatch `deploy` subcommands.
 fn deploy_cmd(opts: &[String]) {
-    let positionals = args::admit_or_exit(
-        opts,
-        &args::Spec {
-            flags: &["--json"],
-            valued: &["--socket"],
-            positionals: 1,
-        },
-        DEPLOY_USAGE,
-    );
+    let positionals = args::admit_or_exit(opts, &DEPLOY_SPEC, DEPLOY_USAGE);
     let json = opts.iter().any(|a| a == "--json");
     let socket = flag_value(opts, "--socket");
     let sub = positionals.first().copied();

@@ -130,7 +130,7 @@ impl Sandbox {
         let mut command = Command::new(&self.runtime[0]);
         command
             .args(&self.runtime[1..])
-            .env_remove(crate::cli::RESTARTED_BY);
+            .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
         Ok(command)
     }
     /// Run one runtime control command under [`CONTROL_DEADLINE`]; `None` means it did not finish.

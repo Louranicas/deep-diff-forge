@@ -279,7 +279,7 @@ fn git_command(repository: &Path) -> Result<Command> {
     crate::child_programs_admitted()?;
     let mut command = Command::new("git");
     command
-        .env_remove(crate::cli::RESTARTED_BY)
+        .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY)
         .args(deep_diff_forge_core::git::ARGS)
         .envs(deep_diff_forge_core::git::ENV_SET.iter().copied())
         .current_dir(repository);

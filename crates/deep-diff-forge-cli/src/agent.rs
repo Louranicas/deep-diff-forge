@@ -423,6 +423,12 @@ fn checks() -> Vec<Check> {
     checks
 }
 
+/// Whether `agent doctor`'s arguments ask for `--gate`: only then does it start a program (the
+/// descriptor door reads it the same way: lane PDOOR, KI-460).
+pub(crate) fn gated(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--gate")
+}
+
 fn doctor(args: &[String]) {
     crate::args::admit_or_exit(
         args,
@@ -440,7 +446,7 @@ fn doctor(args: &[String]) {
     let mut checks = checks();
     let surfaces_agree = checks.iter().all(|c| c.ok);
     // `--gate`: also every link a judged stop depends on, in this directory's repository.
-    if args.iter().any(|a| a == "--gate") {
+    if gated(args) {
         let cwd = std::env::current_dir().unwrap_or_else(|e| {
             eprintln!("error: cannot find the current directory: {e}");
             std::process::exit(exit::IO);

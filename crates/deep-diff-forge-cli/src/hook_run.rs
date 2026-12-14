@@ -301,11 +301,29 @@ fn patch_words(error: &JudgePatchError) -> String {
 const GIT_WORDS_KEPT: &str =
     "Git's words are not repeated here: run the command in the repository to see them";
 
+/// The arguments `agent hook` takes.
+const SPEC: crate::args::Spec = crate::args::Spec {
+    flags: &[],
+    valued: &["--client", "--judge", "--policy", "--ranker-dir"],
+    positionals: 1,
+};
+
+/// The event `agent hook`'s arguments name, as far as it can be read before anything is refused.
+pub(crate) fn named_event(args: &[String]) -> Option<Event> {
+    args.iter().find_map(|word| Event::named(word))
+}
+
+/// Whether `agent hook`'s arguments start the stop hook's own helper, which starts no program
+/// (the descriptor door reads it the same way: lane PDOOR, KI-460).
+pub(crate) fn is_seal_helper(args: &[String]) -> bool {
+    crate::args::admit(args, &SPEC).is_ok_and(|words| words.first().copied() == Some(SEAL_WORD))
+}
+
 /// `agent hook <event> --client claude […]`.
 pub(crate) fn run(args: &[String]) {
     // The event as far as it can be read before anything is refused: a stop that does not run
     // says UNJUDGED.
-    let named = args.iter().find_map(|word| Event::named(word));
+    let named = named_event(args);
     // A command line that cannot be read is said like every other failure, with exit 0. It
     // used to end with exit 2, which Claude Code reads from a Stop hook as a block with the
     // usage text as the reason: a mistyped settings entry held every stop (HR-M-5).
@@ -315,19 +333,12 @@ pub(crate) fn run(args: &[String]) {
             hook::did_not_run_output(named, &format!("{reason} (usage: {USAGE})"))
         );
     };
-    let words = match crate::args::admit(
-        args,
-        &crate::args::Spec {
-            flags: &[],
-            valued: &["--client", "--judge", "--policy", "--ranker-dir"],
-            positionals: 1,
-        },
-    ) {
+    let words = match crate::args::admit(args, &SPEC) {
         Ok(words) => words,
         Err(reason) => return refused(&reason),
     };
     // The stop hook's own helper, started by it as a child (see [`sealed_rankers`]).
-    if words.first().copied() == Some(SEAL_WORD) {
+    if is_seal_helper(args) {
         seal_rankers(args);
         return;
     }

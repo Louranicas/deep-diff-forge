@@ -815,7 +815,7 @@ fn tuicr(binary: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u
     command
         .args(args)
         .current_dir(cwd)
-        .env_remove(crate::cli::RESTARTED_BY);
+        .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
     let output = run_bounded(&mut command, input, TUICR_LIMITS).map_err(|stop| match stop {
         Stopped::Spawn(e) => TuicrExportError::TuicrUnavailable(e.to_string()),
         stopped => TuicrExportError::TuicrFailed {

@@ -3828,7 +3828,8 @@ fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
 
 /// Lane CN closing, row 6: the re-start marker reaches no program the council starts (here the
 /// runtime, with the controller re-started for an inherited descriptor), and a stray marker in
-/// the caller's environment is refused with words that say to unset it.
+/// the caller's environment is refused with words that say to unset it. Since lane PDOOR
+/// (KI-460) the restart and its marker `DDF_RESTARTED_BY` are the product's one door's.
 #[test]
 fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
     let Some(f) = Fixture::started() else { return };
@@ -3866,7 +3867,7 @@ fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
     let seen = fs::read_to_string(f.bin.join("runtime-env.log")).unwrap();
     assert_ne!(seen.lines().count(), 0, "the runtime recorded no call");
     assert!(
-        !seen.contains("DDF_COUNCIL_RESTARTED_BY"),
+        !seen.contains("DDF_RESTARTED_BY"),
         "the marker reached the runtime"
     );
     let stray = f
@@ -3874,13 +3875,13 @@ fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
             &["gate", f.run.to_str().unwrap(), "format", "--execute"],
             "normal",
         )
-        .env("DDF_COUNCIL_RESTARTED_BY", "1")
+        .env("DDF_RESTARTED_BY", "1")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&stray.stderr);
     assert_eq!(stray.status.code(), Some(4), "{stderr}");
     assert!(
-        stderr.contains("DDF_COUNCIL_RESTARTED_BY is set in the caller's environment"),
+        stderr.contains("DDF_RESTARTED_BY is set in the caller's environment"),
         "{stderr}"
     );
 }
@@ -4526,7 +4527,7 @@ case "$1" in --version) log='@DIR@/calls-@NAME@-version.log' ;; esac
 printf '%s\n' "$*" >> "$log"
 /bin/bash '@DIR@/lister' $$ @NAME@ >> '@DIR@/fds.log'
 for m in $GDOOR_MARKS; do if (true >&$m) 2>/dev/null; then printf '%s @NAME@\n' "$$" >&$m; fi; done
-if [ -n "${DDF_COUNCIL_RESTARTED_BY+set}" ]; then echo "@NAME@ $$ marker" >> '@DIR@/fds.log'; fi
+if [ -n "${DDF_RESTARTED_BY+set}" ]; then echo "@NAME@ $$ marker" >> '@DIR@/fds.log'; fi
 if [ @NAME@ = git ]; then
   /bin/sleep 5 & c=$!
   s=$(readlink -f /bin/sleep); i=0
@@ -4835,7 +4836,8 @@ fn council_import_tuicr_gives_no_child_an_inherited_descriptor() {
 /// Lane GDOOR (KI-457; Vesper's answer 0, section 3 and section 4, item 5): a restart marker in
 /// the caller's environment that names no live parent waiting for this controller (a process
 /// that has ended, or one that is alive but not its parent) is refused with the words that say to
-/// unset it, exit 4, before any program: no stand-in is called and no run directory is made.
+/// unset it, exit 4, before any program: no stand-in is called and no run directory is made. Since
+/// lane PDOOR (KI-460) the marker is the product's one door's, `DDF_RESTARTED_BY`.
 #[test]
 fn a_restart_marker_naming_no_waiting_parent_is_refused_before_any_program() {
     let Some(f) = Fixture::started() else { return };
@@ -4861,14 +4863,14 @@ fn a_restart_marker_naming_no_waiting_parent_is_refused_before_any_program() {
                 ],
                 "normal",
             )
-            .env("DDF_COUNCIL_RESTARTED_BY", &marker)
+            .env("DDF_RESTARTED_BY", &marker)
             .stdin(Stdio::null())
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(4), "{marker}: {stderr}");
         assert!(
-            stderr.contains("DDF_COUNCIL_RESTARTED_BY is set in the caller's environment"),
+            stderr.contains("DDF_RESTARTED_BY is set in the caller's environment"),
             "{marker}: {stderr}"
         );
         assert!(out.stdout.is_empty(), "{marker}: a result was printed");

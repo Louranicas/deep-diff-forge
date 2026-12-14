@@ -2009,6 +2009,11 @@ const PASS_THROUGH_EXITS: &[(&str, &str, &str)] = &[
         "watch_signals",
         "128 + the signal that ended the drain",
     ),
+    (
+        "deep-diff-forge-core/src/descriptors.rs",
+        "end_as",
+        "the restarted controller's own code (each refusal its own door's), or 128 + its signal after the signal itself (lane PDOOR)",
+    ),
 ];
 
 /// F7.h2: exit 7 has one door. A constant of value 7 appears in a `process::exit` (or

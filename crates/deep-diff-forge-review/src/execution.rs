@@ -186,7 +186,7 @@ fn job_command(
     crate::descriptors::refuse_inheritable()?;
     if gate {
         let mut command = Command::new(program);
-        command.env_remove(crate::cli::RESTARTED_BY);
+        command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
         return Ok(Some(command));
     }
     if let Some(path) = crate::program(program) {
