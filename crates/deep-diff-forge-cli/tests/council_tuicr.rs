@@ -270,7 +270,9 @@ else:
 ";
 /// Records argv/stdin; `review add` appends to the session file like tuicr's store does. In the
 /// modes `noread0` and `noreadwell` (register KI-432, lane INPUT) `review add` reads none of its
-/// input and writes nothing to the session: it prints nothing, or a well-formed comment.
+/// input and writes nothing to the session: it prints nothing, or, at its Nth `review add`, the
+/// reply that names exactly the Nth target of `targets.json` beside it (the planned notes' targets,
+/// in plan order, written there by the test).
 const FAKE_TUICR: &str = r"#!/usr/bin/python3
 import json,os,sys
 log=os.environ['DDF_FAKE_TUICR_LOG'];mode=os.environ.get('DDF_FAKE_TUICR_MODE','normal')
@@ -278,7 +280,10 @@ args=sys.argv[1:]
 if mode in('noread0','noreadwell') and args[:2]==['review','add']:
     with open(log,'a') as f:f.write(json.dumps({'argv':args,'stdin':None})+'\n')
     if mode=='noread0':sys.exit(0)
-    print(json.dumps({'id':'fake-%d'%sum(1 for _ in open(log)),'location':'x','path':None,'start_line':None,'end_line':None,'side':None,'comment_type':'note','author':'x','lifecycle_state':'local_draft','created_at':'now','content':'x'}));sys.exit(0)
+    n=sum(1 for l in open(log) if json.loads(l)['argv'][:2]==['review','add'])
+    t=json.load(open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),'targets.json')))[n-1]
+    path=t.get('file');start=t.get('start_line',t.get('line'));end=t.get('end_line',t.get('line'))
+    print(json.dumps({'id':'fake-%d'%n,'location':'x','path':path,'start_line':start,'end_line':end,'side':'new' if path else None,'comment_type':'note','author':'x','lifecycle_state':'local_draft','created_at':'now','content':'x'}));sys.exit(0)
 data=sys.stdin.read()
 with open(log,'a') as f:f.write(json.dumps({'argv':args,'stdin':data})+'\n')
 if args[:3]==['review','list','--repo'] and len(args)==4:
@@ -627,6 +632,23 @@ fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
     ] {
         let f = Fixture::new();
         let session = f.session("session.json", |_| {});
+        if mode == "noreadwell" {
+            // (Vesper, report 1, M1) the planned targets, in plan order, so that the fake's reply
+            // names exactly the requested draft of every note without reading its input
+            let plan = json(&f.export(&session, &[], "normal"));
+            let targets: Vec<serde_json::Value> = plan["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["target"].clone())
+                .collect();
+            assert_eq!(targets.len(), NOTES, "{plan}");
+            fs::write(
+                f.fake_tuicr.join("targets.json"),
+                serde_json::to_vec(&targets).unwrap(),
+            )
+            .unwrap();
+        }
         let out = f.export(&session, &["--execute"], mode);
         if refusal.is_empty() {
             let result = json(&out);
@@ -646,15 +668,20 @@ fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
             continue;
         }
         assert!(
-            stderr(&out).contains(refusal),
-            "{mode}: a tuicr that read no input was not refused by {refusal:?}: {}",
-            stderr(&out)
-        );
-        assert_eq!(out.status.code(), Some(4), "{mode}: {}", stderr(&out));
-        assert!(
             !f.ledger_files().iter().any(|name| is_record(name)),
             "{mode}: a ledger record was written for a comment tuicr did not read: {:?}",
             f.ledger_files()
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "{mode}: the export of a tuicr that read no input did not stop: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains(refusal),
+            "{mode}: a tuicr that read no input was not refused by {refusal:?}: {}",
+            stderr(&out)
         );
     }
 }
