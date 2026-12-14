@@ -4773,13 +4773,17 @@ fn gdoor_same_answer(
 }
 
 /// `text` with what differs between two fixtures' runs of one command replaced: the fixture's
-/// root, the run's id, commit, tree and output digests (40 or 64 hexadecimal digits in quotes)
-/// and the time a run took.
+/// root (in its resolved form, which the product prints where the scratch directory is reached
+/// through a link, and as made), the run's id, commit, tree and output digests (40 or 64
+/// hexadecimal digits in quotes) and the time a run took.
 fn gdoor_normal(f: &Fixture, text: &[u8]) -> String {
     let manifest = fs::read(f.run.join("manifest.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let mut text = String::from_utf8_lossy(text).replace(f.root.to_str().unwrap(), "<ROOT>");
+    let resolved = fs::canonicalize(&f.root).unwrap();
+    let mut text = String::from_utf8_lossy(text)
+        .replace(resolved.to_str().unwrap(), "<ROOT>")
+        .replace(f.root.to_str().unwrap(), "<ROOT>");
     if let Some(id) = manifest.as_ref().and_then(|m| m["run_id"].as_str()) {
         text = text.replace(id, "<RUN>");
     }
