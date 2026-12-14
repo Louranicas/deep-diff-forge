@@ -6,6 +6,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed behaviour (KI-432, advice from another admitted ranker)
+
+- When policy admits a ranker other than this binary, `agent check` compares its labels with this binary's labels after judging the unit. The new checks affect advice only. The unit keeps its judged outcome. If the comparison cannot be made, `advice_only` is `null` and `advice_unread` gives the reason. An empty list means the comparison found no additional labels.
+- Previously the comparison could use a ranking even if the patch write was incomplete or the document lacked a matching digest. A failed exit still takes precedence. After exit 0, if the pipe closed before the write completed, the reason begins “the admitted ranker closed its input before deep-diff-forge could write the whole patch”.
+- After a complete write and exit 0, a parsed `deep-diff-forge.rank.v0` document must carry `input_sha256` as the lowercase hexadecimal SHA-256 of the exact unit patch bytes. A missing or unequal value gives “the admitted ranker's rank document is not for this patch”. Older or custom rankers that omit this field can no longer supply the comparison. A matching digest and a complete write do not prove the ranker read or used the patch. A small patch can fit in the pipe even if the ranker reads nothing.
+- Only the unsuccessful-exit and incomplete-write reasons gain the suffix “; the admitted ranker also wrote standard error, which is not repeated because it may quote the patch”, and only when the finished run returned nonempty standard error. The check never repeats that stream.
+- The API documentation for `deep_diff_forge_core::process::Finished::input_written` now explains the limits of a completed pipe write.
+
 ### Fixed (KI-434, the ledger's verdict digest)
 
 - A commit’s ledger record now carries a verdict digest only for an accepted verdict. In 0.11.1 and the 0.11.2 candidate (`4c044fa1`), the stop could record the SHA-256 of the selected run’s collected stdout whenever it decoded as UTF-8, passed the duplicate-key check and parsed as JSON. This included `{}`, `[]`, an unknown schema, a missing summary, a wrong policy, patch or ranker seal, a verdict inconsistent with the exit, a malformed rule, complete output from a judge that then died by signal and, in bound mode, either a verdict naming another commit pair or a v2 verdict with no `seals.claims` member. The digest covers the exact collected output DDF accepted as the verdict for the run's exit and inputs and, in bound mode, whose claims name the commit and its parent. A new member `seals.verdict_sha256_status` says `accepted` (with the digest), `no_accepted_verdict` (with null) or `omitted_for_tree`. Records stay `v` 1. The stop's decisions are unchanged.

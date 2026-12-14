@@ -1170,10 +1170,16 @@ fn require_pass_refuses_when_there_is_no_unit() {
 /// input is `then`, and a stand-in judge (`admit`) that admits that ranker alone (exit 4 for any
 /// other, this binary included) and fails a silenced lint. The judge and the directory.
 fn admitting(scratch: &Scratch, then: &str) -> (PathBuf, PathBuf) {
+    admitting_body(scratch, &format!("cat >/dev/null\n{then}"))
+}
+
+/// [`admitting`], the stand-in ranker's whole body being `body`: it reads its input only if
+/// `body` does.
+fn admitting_body(scratch: &Scratch, body: &str) -> (PathBuf, PathBuf) {
     let dir = scratch.join("rankers");
     std::fs::create_dir(&dir).unwrap();
     let ranker = dir.join("ranker");
-    write_program(&ranker, &format!("#!/bin/sh\ncat >/dev/null\n{then}\n"));
+    write_program(&ranker, &format!("#!/bin/sh\n{body}\n"));
     let judge_path = scratch.join("judge");
     judge(&judge_path, "admit", None);
     let digest = deep_diff_forge_core::sha256_hex(&std::fs::read(&ranker).unwrap());
@@ -1181,8 +1187,23 @@ fn admitting(scratch: &Scratch, then: &str) -> (PathBuf, PathBuf) {
     (judge_path, dir)
 }
 
-/// What a ranker that raises no label on `a.rs` prints.
-const NO_LABEL: &str = r#"printf '%s\n' '{"schema":"deep-diff-forge.rank.v0","ranked":[{"path":"a.rs","signals":[]}]}'"#;
+/// The input seal of the patch the stand-in judge of [`admitting`] hashed last, as a shell word:
+/// the unit's patch, which the check gives the admitted ranker next (it judges a unit, then asks
+/// the ranker about the same bytes). A stand-in ranker can name it without reading its input.
+const JUDGED_SEAL: &str = r#""$(sed -n '$p' "$(dirname "$0")/../judge.patches")""#;
+
+/// A stand-in ranker's line that prints a rank document raising `signals` on `a.rs`, its input
+/// seal the shell word `seal` (lane INPUT: a rank document names the patch it is about).
+fn rank_line(signals: &str, seal: &str) -> String {
+    format!(
+        r#"printf '{{"schema":"deep-diff-forge.rank.v0","input_sha256":"%s","ranked":[{{"path":"a.rs","signals":[{signals}]}}]}}\n' {seal}"#
+    )
+}
+
+/// What a ranker that raises no label on `a.rs` prints, for the patch it was given.
+fn no_label() -> String {
+    rank_line("", JUDGED_SEAL)
+}
 
 /// F3.f: the policy admits a ranker of the ranker directory and not this binary: the stop and
 /// the check are judged with that one, the check says so, and the label this binary raises that
@@ -1191,7 +1212,7 @@ const NO_LABEL: &str = r#"printf '%s\n' '{"schema":"deep-diff-forge.rank.v0","ra
 fn check_runs_the_admitted_ranker() {
     let scratch = Scratch::new("agent-check-admitted");
     let (home, root) = repository(&scratch);
-    let (judge_path, dir) = admitting(&scratch, NO_LABEL);
+    let (judge_path, dir) = admitting(&scratch, &no_label());
     install_with(&home, &judge_path, Some(&dir));
     let (code, _, _) = hook(
         &home,
@@ -1270,6 +1291,201 @@ fn a_ranker_that_hangs_fails_or_is_unreadable_leaves_the_advice_unknown() {
                 .is_some_and(|why| why.starts_with(said)),
             "{then}: {doc}"
         );
+    }
+}
+
+/// Expected reason for a successful exit with an incomplete patch write.
+const CLOSED_EARLY: &str =
+    "the admitted ranker closed its input before deep-diff-forge could write the whole patch";
+
+/// A parsed rank.v0 document lacks the exact lowercase digest string for this patch.
+/// This check precedes validation of the ranked entries.
+const OTHER_PATCH: &str = "the admitted ranker's rank document is not for this patch";
+
+/// Append only to the unsuccessful-exit or incomplete-write reason when
+/// the finished run returned nonempty stderr. Never repeat its contents.
+const STDERR_CLAUSE: &str = "; the admitted ranker also wrote standard error, which is not repeated because it may quote the patch";
+
+/// Size of the added file, 4 MiB. The early-close cases assume the resulting
+/// patch exceeds the test host's pipe capacity. The fixture does not resize it.
+const BEYOND_THE_PIPE: usize = 4 * 1024 * 1024;
+
+/// Add an untracked text file of [`BEYOND_THE_PIPE`] bytes to the unit.
+fn beyond_the_pipe(root: &Path) {
+    let line = format!("{}\n", "x".repeat(63));
+    std::fs::write(
+        root.join("big.txt"),
+        line.repeat(BEYOND_THE_PIPE / line.len()),
+    )
+    .unwrap();
+}
+
+/// `agent check --json` with the judge and the ranker directory of [`admitting`]: its unit.
+fn advice_unit(home: &Path, root: &Path, judge: &Path, dir: &Path) -> Value {
+    let args = [
+        "--judge",
+        judge.to_str().unwrap(),
+        "--ranker-dir",
+        dir.to_str().unwrap(),
+    ];
+    let doc = check_json(home, root, &args, None);
+    doc["units"][0].clone()
+}
+
+/// KI-432 (Q1). Both stand-ins print the same correctly sealed ranking.
+/// With this large patch the non-reader should leave the write incomplete
+/// and the advice unknown. The reader should yield the expected label.
+#[test]
+fn a_successful_ranker_that_closes_early_leaves_advice_unknown() {
+    let (reads, unread) = (format!("cat >/dev/null\n{}", no_label()), no_label());
+    for (body, closed) in [(reads.as_str(), false), (unread.as_str(), true)] {
+        let scratch = Scratch::new("agent-check-ranker-closes-early");
+        let (home, root) = repository(&scratch);
+        let (judge_path, dir) = admitting_body(&scratch, body);
+        silence_a_lint(&root);
+        beyond_the_pipe(&root);
+        let unit = advice_unit(&home, &root, &judge_path, &dir);
+        assert_eq!(unit["outcome"], "fail", "{body}: {unit}");
+        if closed {
+            assert_eq!(
+                unit["advice_unread"], CLOSED_EARLY,
+                "expected the incomplete-write reason after exit 0: {unit}"
+            );
+            assert_eq!(unit["advice_only"], Value::Null, "{unit}");
+        } else {
+            assert_eq!(
+                unit["advice_only"],
+                json!([{"path": "a.rs", "label": "check_suppressed"}]),
+                "(control) expected check_suppressed on a.rs after a complete read: {unit}"
+            );
+        }
+    }
+}
+
+/// KI-432 (Q2). Expect the digest reason and null advice for a different
+/// 64-hex value, a missing field and this fixture's uppercased digest.
+#[test]
+fn a_rank_document_for_another_patch_is_not_advice() {
+    let other = format!("'{}'", "a".repeat(64));
+    let capitals = r#""$(sed -n '$p' "$(dirname "$0")/../judge.patches" | tr a-f A-F)""#;
+    let missing = r#"printf '%s\n' '{"schema":"deep-diff-forge.rank.v0","ranked":[{"path":"a.rs","signals":[]}]}'"#;
+    for (case, then) in [
+        ("different 64-hex value", rank_line("", &other)),
+        ("no digest", missing.to_owned()),
+        ("this patch's digest in capitals", rank_line("", capitals)),
+    ] {
+        let scratch = Scratch::new("agent-check-ranker-other-patch");
+        let (home, root) = repository(&scratch);
+        let (judge_path, dir) = admitting(&scratch, &then);
+        silence_a_lint(&root);
+        let unit = advice_unit(&home, &root, &judge_path, &dir);
+        assert_eq!(
+            unit["advice_unread"], OTHER_PATCH,
+            "{case}: expected the patch-digest reason: {unit}"
+        );
+        assert_eq!(unit["advice_only"], Value::Null, "{case}: {unit}");
+    }
+}
+
+/// KI-432 (Q1). The non-reader exits 3 on the large fixture. Its exit
+/// status must take precedence over any incomplete write.
+#[test]
+fn a_failing_ranker_that_closes_early_keeps_its_exit() {
+    let scratch = Scratch::new("agent-check-ranker-fails-early");
+    let (home, root) = repository(&scratch);
+    let (judge_path, dir) = admitting_body(&scratch, "exit 3");
+    silence_a_lint(&root);
+    beyond_the_pipe(&root);
+    let unit = advice_unit(&home, &root, &judge_path, &dir);
+    assert_eq!(
+        unit["advice_unread"], "the admitted ranker exited 3",
+        "expected exit 3 to take precedence over an incomplete write: {unit}"
+    );
+    assert_eq!(unit["advice_only"], Value::Null, "{unit}");
+}
+
+/// KI-432 (Q3). Look for the sentinel, patch-like line and raw ESC and BEL
+/// in both output streams in text and JSON modes. Check the reason in JSON.
+/// Only exit 3 and the incomplete write should carry the stderr clause here.
+#[test]
+fn ranker_stderr_is_not_repeated() {
+    const SENTINEL: &str = "INPUT-SENTINEL-5d2c";
+    const QUOTED: &str = "+fn quoted_patch_line_4b1e() {}";
+    let wrote = format!(r"printf '%s\033[31m\007%s\n' '{SENTINEL}' '{QUOTED}' >&2");
+    for (case, read, then, big, want) in [
+        (
+            "failed",
+            true,
+            "exit 3".to_owned(),
+            false,
+            Some(format!("the admitted ranker exited 3{STDERR_CLAUSE}")),
+        ),
+        (
+            "closed early",
+            false,
+            no_label(),
+            true,
+            Some(format!("{CLOSED_EARLY}{STDERR_CLAUSE}")),
+        ),
+        (
+            "printed no rank document",
+            true,
+            "echo not a ranking".to_owned(),
+            false,
+            Some("the admitted ranker printed no rank document".to_owned()),
+        ),
+        ("succeeded", true, no_label(), false, None),
+        ("stopped", true, "exec yes".to_owned(), false, None),
+    ] {
+        let scratch = Scratch::new("agent-check-ranker-stderr");
+        let (home, root) = repository(&scratch);
+        let body = format!(
+            "{}{wrote}\n{then}",
+            if read { "cat >/dev/null\n" } else { "" }
+        );
+        let (judge_path, dir) = admitting_body(&scratch, &body);
+        silence_a_lint(&root);
+        if big {
+            beyond_the_pipe(&root);
+        }
+        let args = [
+            "--judge",
+            judge_path.to_str().unwrap(),
+            "--ranker-dir",
+            dir.to_str().unwrap(),
+        ];
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(&args);
+        let (_, json_out, json_err) = check(&home, &root, &json_args, None);
+        let (_, text_out, text_err) = check(&home, &root, &args, None);
+        for (what, said) in [
+            ("JSON", &json_out),
+            ("JSON stderr", &json_err),
+            ("text", &text_out),
+            ("text stderr", &text_err),
+        ] {
+            for repeated in [SENTINEL, QUOTED, "\u{1b}", "\u{7}"] {
+                assert!(
+                    !said.contains(repeated),
+                    "{case}: the ranker's standard error ({repeated:?}) was repeated in the {what}: {said}"
+                );
+            }
+        }
+        let unit = &serde_json::from_str::<Value>(&json_out).unwrap()["units"][0];
+        match (case, &want) {
+            ("stopped", _) => assert!(
+                unit["advice_unread"]
+                    .as_str()
+                    .is_some_and(|why| why.starts_with("the admitted ranker gave no ranking")
+                        && !why.contains(STDERR_CLAUSE)),
+                "{case}: {unit}"
+            ),
+            (_, Some(words)) => assert_eq!(unit["advice_unread"], words.as_str(), "{case}: {unit}"),
+            (_, None) => {
+                assert_eq!(unit["advice_unread"], Value::Null, "{case}: {unit}");
+                assert!(!json_out.contains(STDERR_CLAUSE), "{case}: {json_out}");
+            }
+        }
     }
 }
 
@@ -2291,7 +2507,7 @@ fn the_admitted_ranker_is_started_without_the_widening_variables() {
     let seen = scratch.join("ranker-environment");
     let (judge_path, dir) = admitting(
         &scratch,
-        &format!("/usr/bin/env > '{}'\n{NO_LABEL}", seen.display()),
+        &format!("/usr/bin/env > '{}'\n{}", seen.display(), no_label()),
     );
     install_with(&home, &judge_path, Some(&dir));
     let (code, _, _) = hook(
