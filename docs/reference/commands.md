@@ -6,9 +6,9 @@
 
 ```bash
 deep-diff-forge --stdin-patch [MODE] [--require-files] [--require-hunks] [--allow-empty]
-deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--repo PATH] [MODE | --acquisition-json] [--require-files] [--require-hunks]
-deep-diff-forge [--] <old> <new> [MODE] [--require-files] [--require-hunks]
-# MODE: --json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST]
+deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--allow-unaudited-git-minor MAJOR.MINOR] [--repo PATH] [MODE | --acquisition-json] [--require-files] [--require-hunks]
+deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [MODE] [--require-files] [--require-hunks]
+# MODE: --json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]]
 #       | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side
 #       | --outline | --hunks [--address A]... [--path P]...   (both: [--max-bytes N] [--cursor C])
 ```
@@ -18,6 +18,10 @@ selects the JSON form of `--rank`, `--diagnostics` and `--cluster` (and is accep
 `--outline` and `--hunks`, which always print JSON). An option that takes one value is
 refused when given twice; here only `--address` and `--path` repeat (and `--allow-repo` and
 `--workload` repeat on their own commands).
+
+Before repository work DDF checks the selected Git version. A refused version, a hook definition in the effective configuration, a malformed configuration listing or failure to complete a required post-command listing stops a one-shot Git read with exit 3. RPC and daemon `review.change` return error 3 for a refused Git version and -32602 for those configuration refusals. MCP `review_change` reports each refusal in a tool result with `isError: true`. None of these refusals returns a review. Council preparation reports its own refusal. See [Git admission](../../SECURITY.md) for the version table and risks.
+
+To admit one exact newer minor for this process, give `--allow-unaudited-git-minor MAJOR.MINOR` once after the Git selection, `rpc`, `mcp`, `daemon start` or `council`. Only a direct file comparison takes it first. The agent commands have no override. After finding a repository, `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` make an initial configuration listing. A refused version, a hook definition at that check or a failed listing gives exit 3 without a document.
 
 | Mode | Output |
 | --- | --- |
@@ -30,15 +34,15 @@ refused when given twice; here only `--address` and `--path` repeat (and `--allo
 | `--layout inline` / `--layout side-by-side` | Text projections with old and new line numbers, as wide as the file's largest. A `\` note row follows what a row cannot show: a non-UTF-8 line shown lossily, `\ No newline at end of file`, and a removed/added pair whose printed text looks the same (a tab against the spaces it advances to, a literal `\x1b` against a raw `ESC`, a trailing or no-break space, or in side-by-side a change past the column width). Inline prints tabs raw and judges them by 8-column tab stops; side-by-side shows a tab as four spaces. Letters that only look alike (Cyrillic `а` against Latin `a`) are not noted. |
 | `--require-files` | Refuse a patch with 0 files: exit 7, empty stdout, `refused: 0 files in input (--require-files)`. |
 | `--require-hunks` | Refuse a patch with 0 hunks or 0 changed lines (header-only, rename-only, context-only): exit 7, `refused: 0 hunks in input (--require-hunks)`. |
-| `--fail-on LIST` | With `--rank` or `--diagnostics` only (any other mode: exit 2, `error: --fail-on needs --rank or --diagnostics`), on `--stdin-patch`, the Git selections and `<old> <new>`. A gate on the ranking, with one verdict under both modes: `LIST` is comma-separated, no spaces, each token a class (`security`, `integrity`, `shape`) or a label `deep-diff-forge schema signals` lists; any other token, an empty one included, is exit 2 before the input is read. The ranking or the diagnostics are printed as without the flag; then the command exits 7 when any file's `signals[]` holds a selected label (`refused: N files carry a label of LIST (--fail-on)`) or when any file's evidence list was cut at 32 rows, whatever the list (`refused: the evidence of N files was cut at 32 rows (--fail-on evidence_truncated)`), each reason line followed by the files it names, and exits 7 even when the reader closed stdout. It reads `signals[]`, not the evidence rows, so a label with no row (`hazardous_text`) or one whose rows were cut still refuses. On a patch read from stdin, a file given as binary is judged by its shape only; use `--git-*`, which reads Git's attributes and raises `diff_suppressed`, or add `binary_change` to `--fail-on`. |
+| `--fail-on LIST` | With `--rank` or `--diagnostics` only (any other mode: exit 2, `error: --fail-on needs --rank or --diagnostics`), on `--stdin-patch`, the Git selections and `<old> <new>`. A gate on the ranking, with one verdict under both modes: `LIST` is comma-separated, no spaces, each token a class (`security`, `integrity`, `shape`) or a label `deep-diff-forge schema signals` lists; any other token, an empty one included, is exit 2 before the input is read. The ranking or the diagnostics are printed as without the flag; then the command exits 7 when any file's `signals[]` holds a selected label (`refused: N files carry a label of LIST (--fail-on)`) or when any file's evidence list was cut at 32 rows, whatever the list (`refused: the evidence of N files was cut at 32 rows (--fail-on evidence_truncated)`), each reason line followed by the files it names, and exits 7 even when the reader closed stdout. It reads `signals[]`, not the evidence rows, so a label with no row (`hazardous_text`) or one whose rows were cut still refuses. A list that names a class, or a label of class security or integrity, also refuses a file whose content the product did not read (a binary section no text of which was read, a submodule pointer, a rename or copy at 100 % or with no hunks and no similarity line): `refused: N files were not read, so LIST cannot say what they hold (--fail-on unread)`, then the files with their kind, up to 32 paths per reason or acceptance note, followed by the omitted count, then what makes the product read them ([Diagnostics](diagnostics.md#gates---fail-on)). |
+| `--accept-unread KINDS` | With `--fail-on` only (without it: exit 2, `error: --accept-unread needs --fail-on`). `KINDS` is comma-separated, each `binary`, `submodule` or `renamed` (any other token, an empty one included, is exit 2): files of those kinds are not refused for being unread; they are listed in a `note: N files were not read and are accepted (--accept-unread)` on stderr, up to 32 paths per reason or acceptance note, followed by the omitted count. An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. |
 | `--allow-empty` | `--stdin-patch` only, Git's flag with Git's meaning: input in which Git finds no patch (zero bytes, whitespace, prose, a commit message alone) is an empty change, exit 0 with 0 files. Without it that input is refused as `git apply` refuses it: exit 4, empty stdout, stderr `error: no_patch_in_input: …`. The Git selections on a clean tree and a file pair of identical files still answer 0 files with exit 0. |
 | `--outline` | `deep-diff-forge.review-outline.v0`: files in review-risk order, each hunk's address, ranges, `@@` heading and counts, no line text. |
 | `--hunks [--address A]... [--path P]...` | `deep-diff-forge.review-hunks.v0`: the chosen hunks verbatim (all, by address or by path). A long hunk continues at a line (`complete: false`). |
-| `--max-bytes N` · `--cursor C` | For `--outline` / `--hunks`: the most bytes the answer may take (1 KiB–16 MiB, default 64 KiB), and the `next_cursor` of the previous page. The page prints as one line of JSON, the daemon's page byte for byte. |
+| `--max-bytes N` · `--cursor C` | For `--outline` / `--hunks`: the most bytes the answer may take (1 KiB–16 MiB, default 64 KiB), and the `next_cursor` of the previous page (a cursor of another engine, an earlier release's included, exits 2: `invalid cursor: it belongs to another engine…`); required metadata can exceed the budget even when the listing is empty (that page is marked and has no next cursor); for a nonempty listing, a page is over its budget only when its smallest step (for `--outline` one file's entry with its first hunk (a file with no hunks is a step by itself), or one hunk of a file continued; for `--hunks` one hunk's header with its first line, or one line of a hunk continued; with the page's own members) is larger than the budget; it then holds that one step, is marked `over_budget: true`, and, if more items remain, `next_cursor` continues after that step; otherwise it is null. The page prints as one line of JSON, the daemon's page byte for byte. |
 | `--acquisition-json` | Git input only: the `deep-diff-forge.git-acquisition.v0` identity of what Git returned. |
 
-Git selections run Git with a fixed argv and stop it after 120 s (`TimedOut`, exit 3), so a
-stalled filesystem or hook cannot hang the caller. A repository's own content filters (from its
+One-shot Git selections use fixed arguments and a 120 s acquisition deadline. A timeout that ends the read gives `TimedOut` and exit 3. The second-reading fallback and separate configuration-listing allowance are described below. A repository's own content filters (from its
 local or worktree configuration and their includes) never run; the user's global and system
 filters, such as Git LFS, stay on by decision, and nothing else they configure runs
 ([SECURITY.md](../../SECURITY.md#residual-risks-and-non-goals)). A filter name that is not UTF-8
@@ -70,16 +74,10 @@ S3.27.h: a reading under that bound, text with a few stray bytes, is decoded los
 for code evidence beside the binary change, and a file it gives evidence for carries
 `"diff_suppressed": "content"`, as does every such change on a path of a language the readers
 read, whatever its share of odd bytes; nothing of the decoding reaches a document but positions
-and labels). A
-second reading (or `git check-attr`) that the byte budget or the 120 s limit cuts off never
-leaves a binary change silent and never fails the review: the file stays `binary_changed`, and
-the attribute label stands, else it carries `"diff_suppressed": "unread"`. A `git check-attr`
-that fails in another way (its 64 KiB output cap included), or a path that cannot be passed to
-it, counts as an attribute (`"diff_suppressed": "attribute"`). Paths are read again
-in Git's order, each within the budget less every other section as it stands, so a large file
-that does not fit is `unread` and the files after it are still read; once the time limit has
-run out, every binary change not yet read again is `unread`. A binary by content whose text
-form passes the 64 MiB budget is therefore labelled `unread`. A binary section stays
+and labels).
+If the byte budget cuts short a binary file's second reading or the 120 s deadline cuts short that reading or `git check-attr`, the file stays `binary_changed` unless DDF must refuse the read. It keeps an established `"diff_suppressed": "attribute"` label. Otherwise it gets `"diff_suppressed": "unread"`. If DDF cannot pass the path to `git check-attr` or that command fails for another reason, including exceeding its 64 KiB output cap, DDF counts an attribute unless the failure requires refusal. DDF takes paths in Git's order, allowing each the space left by all other sections as they stand. A byte cut leaves later paths eligible. Once time runs out, DDF starts no further second reading and marks the remaining binary changes `unread`.
+
+During patch acquisition, DDF checks the Git configuration again after each command that can run a hook. If the command times out, or if less than one second remains when DDF prepares the check after a command that finished in time, the listing gets up to one second from its own start. Otherwise it uses the rest of the read's time. A listing that finishes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A clear listing preserves the command's result, including a timeout. A hook definition, a malformed listing or a listing that does not complete stops the read without a review. In a Stop, time spent on the listing counts against the shared deadline for looking at trees. A binary section stays
 unlabelled only when no attribute covers it and Git's second reading of it succeeded, is
 not valid UTF-8 (nor UTF-16 or UTF-32), and is either over the bound above or gives no code
 evidence when read lossily, and its path names no language the readers read. A change Git
@@ -99,11 +97,13 @@ binary.
 ### Compare two files
 
 `deep-diff-forge <old> <new>` reviews two regular files: Git writes the patch with
-`git diff --no-index`, and DDF seals those exact bytes and prints any MODE above. Git runs from
+`git diff --no-index`, and DDF seals those exact bytes and prints any MODE above. A direct file-pair comparison also requires an admitted Git because DDF starts `git diff --no-index`. On the audited Git rows that command is non-event-capable and takes no repository configuration listing. An operator may place `--allow-unaudited-git-minor MAJOR.MINOR` before `--` or the two paths to admit exactly one newer minor with the stated unaudited-minor residual; the admission does not disable any other control. Git runs from
 `/` on the canonical paths, with no attributes file and no CRLF conversion, so neither a
 repository around the files nor the user's attributes can run a filter or change the bytes
 compared. File headers therefore name the canonical path without its leading `/`
-(`a/home/me/old.rs`). Put `--` first when a path is also a command name
+(`a/home/me/old.rs`). Two different paths are Git's rename of the old file's canonical path to
+the new one's (status `renamed`, also when the names are equal and the directories differ), and
+the signals that read a path read the new file's canonical path. Put `--` first when a path is also a command name
 (`deep-diff-forge -- doctor notes.txt`).
 
 | Refusal | Exit |
@@ -127,7 +127,7 @@ A gate should **always pass both guards**. When both fail, the files guard repor
 ## The review cockpit
 
 ```bash
-git diff | deep-diff-forge review                    # interactive (needs a terminal)
+git diff | deep-diff-forge review                    # interactive: needs a terminal on standard output (redirected, exit 2)
 git diff | deep-diff-forge review --side             # start side by side
 git diff | deep-diff-forge review --findings found.jsonl   # load verified agent findings as notes
 git diff | deep-diff-forge review --probe            # one headless frame for CI and agents
@@ -146,13 +146,25 @@ git diff | deep-diff-forge review --probe --cols 120 --rows 40 --cmd rank
 | `T` | cycle theme (dark · midnight · mono) |
 | `:` · `?` | command palette · key help |
 | `Ctrl-d` / `Ctrl-u` · `PageDown` / `PageUp` | scroll the diff |
-| `q` · `Esc` | quit · close the overlay |
+| `q` · `Ctrl-C` · `Esc` | quit · quit · close the overlay |
 
 The mouse works too: the wheel scrolls, and clicks select the file on the row clicked, focus
 the diff when inside its pane and open menus; a click on a border or the status bar does
 nothing. The palette (`:` in the app, or `--palette` / `--cmd NAME` headless) runs `rank`,
 `outline`, `cluster`, `summary`, `notes`, `review`, `daemon`, `learning` and `maturity`
-against the loaded review. An unknown name or a non-numeric size is a usage error (exit 2).
+against the loaded review; the wheel moves through it. An unknown name or a non-numeric size is
+a usage error (exit 2); `--cols` or `--rows` without `--probe`, and `--palette` with `--cmd`, have
+no effect and say so in one `note:` line on stderr.
+
+SIGTERM, SIGHUP and SIGINT give the terminal back as `q` does and exit with 128 plus the signal's
+number. The cockpit shows the `\ No newline at end of file` and `\ non-UTF-8 line, shown lossily`
+notes wherever the layouts print them (a context line that carries one is never folded); the
+look-alike note (`\ differs from its pair only in bytes shown alike`) is judged by the cells each
+surface shows, so `--layout` and the cockpit can differ on it in either direction. The judgement
+compares each line's text as the cockpit lays it out; a character the terminal library paints in
+no cell (a combining mark with no base before it) is not seen by it, so two lines that differ only
+in such characters carry no note, as in 0.11.1. A note's title
+reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
 ## Source files
 
@@ -173,15 +185,15 @@ text passes through a control-character sanitiser, so the only raw escapes are f
 deep-diff-forge envelope -- <command…>          # any command as one ddf.result.v1 object
 deep-diff-forge schema [result|exit-codes|signals|diagnostics]  # the envelope's JSON Schema, the registry, the signal vocabulary, or the JSON Schema of diagnostics.v0
 deep-diff-forge explain {<code> [--family engine|council] | signal <label> [--audience agent|person]} [--json]
-deep-diff-forge mcp [--allow-repo PATH]...      # read-only MCP server over stdio; --allow-repo lets review_change read those repositories
-deep-diff-forge rpc [--allow-repo PATH]...      # the daemon's JSON-RPC over stdio, no daemon; --allow-repo as for mcp
-deep-diff-forge agent setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # print the MCP registration and the hooks, never written (agent-hooks.md)
+deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...      # read-only MCP server over stdio; --allow-repo lets review_change read those repositories
+deep-diff-forge rpc [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...      # the daemon's JSON-RPC over stdio, no daemon; --allow-repo as for mcp
+deep-diff-forge agent setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # print the MCP registration and the hooks, never written; --hooks with --client claude only (codex: exit 2) (agent-hooks.md)
 deep-diff-forge agent doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # the agent surfaces agree; --gate: every link a judged stop needs
 deep-diff-forge agent hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]  # the hook commands agent setup --hooks prints
-deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]  # the units a stop judges, judged with its judge and policy (agent-hooks.md)
+deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]  # the working-tree, staged and selected commit units the check reconstructs, judged with the selected judge and base policy (agent-hooks.md: which, with a session, by default and by an option)
 deep-diff-forge agent verify-branch BASE..HEAD [--json]  # every commit of the range passed by a stop in the project's ledger, else exit 7 (agent-hooks.md)
 deep-diff-forge agent policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe]  # record an acceptance of the policy at C: a local convention any process running as this user can invoke, not authentication (agent-hooks.md)
-deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]
+deep-diff-forge daemon {path|start [--allow-unaudited-git-minor MAJOR.MINOR] [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]
 ```
 
 ## Learning, analysis, deployment and diagnostics
@@ -189,11 +201,11 @@ deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-
 ```bash
 deep-diff-forge findings verify --findings FILE [--require-all] [--require-findings] [--require-files] [--require-hunks]  # verified-agent-findings.md
 deep-diff-forge bench [--quick] [--workload NAME]... [--json]   # evaluation.md (deep-diff-forge.bench.v0)
-deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md (deep-diff-forge.eval.v0; exit 7 on failure)
+deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md (deep-diff-forge.eval.v0; exit 7 on failure); the default corpus is fixtures/eval under the current directory: run it from a clone's root or give --corpus DIR (else exit 3, MANIFEST.json not found)
 deep-diff-forge learn status [--json]                 # local receipts, scores, trust verdict
 echo '<receipt>' | deep-diff-forge learn record --stdin
 deep-diff-forge analyze <patch-file> <base-dir> <candidate-dir>   # deep-diff-forge.analysis.v1
-deep-diff-forge deploy status [--json]                # declared maturity and gate stack
+deep-diff-forge deploy status [--json]                # declared maturity and gate stack; the gates it names run from a clone (scripts/ci_local.sh, or just ci)
 deep-diff-forge deploy release [--json]               # per-target publication posture
 deep-diff-forge deploy doctor [--json] [--socket PATH] # can this machine run the daemon and Git? exit 6 if not
 deep-diff-forge doctor                                # runtime, cache, state and socket paths
@@ -221,10 +233,11 @@ settings that change what Git writes are in
 ## Review council
 
 ```bash
-deep-diff-forge council {example|prepare|review|gate|status|import|export-tuicr|import-tuicr}
+deep-diff-forge council [--allow-unaudited-git-minor MAJOR.MINOR] {example|prepare|review|gate|status|import|export-tuicr|import-tuicr}
 ```
 
-See [Review council and evidence gates](quality-gates.md#review-council-and-evidence-gates).
+Council help and `council example` remain available on all supported systems. The other seven council subcommands require Linux, including both tuicr commands without `--execute`. Off Linux, once the CLI has parsed startup options and handled help, those subcommands exit 4 before starting any program. The diagnostic is `council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started`. See
+[Review council and evidence gates](quality-gates.md#review-council-and-evidence-gates).
 
 ---
 

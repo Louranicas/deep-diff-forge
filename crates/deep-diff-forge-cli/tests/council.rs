@@ -92,6 +92,35 @@ impl Fixture {
             _scratch: scratch,
         }
     }
+    /// A fixture for a member whose council starts programs (KI-454, lane MACX). On Linux the
+    /// fixture. Off Linux it calls `prepare` of the fixture's request, the call such a member makes
+    /// first or before its own, requires the council's refusal ([`refusal_mismatches`], and no run
+    /// directory made), records a mismatch for the report when the fixture drops, and gives `None`:
+    /// the member ends there.
+    fn started() -> Option<Self> {
+        let f = Self::new();
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return Some(f);
+        }
+        f.refuses_prepare();
+        None
+    }
+    /// [`Fixture::started`]'s check off Linux.
+    fn refuses_prepare(&self) {
+        let out = self.call(
+            &[
+                "prepare",
+                self.request.to_str().unwrap(),
+                self.run.to_str().unwrap(),
+            ],
+            "normal",
+        );
+        let mut wrong = refusal_mismatches(self, &out, &[]);
+        if fs::symlink_metadata(&self.run).is_ok() {
+            wrong.push("a run directory was made".to_owned());
+        }
+        record_off_linux(&wrong, &out, "prepare");
+    }
     /// The controller process. Providers still see `DDF_FAKE_MODE`; sandboxed gates never do.
     fn command(&self, args: &[&str], mode: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
@@ -99,6 +128,9 @@ impl Fixture {
             .arg("council")
             .args(args)
             .env("DDF_FAKE_MODE", mode)
+            // Providers get an allow-listed environment only; the fake's mode is named by the
+            // operator's list, as any further variable a provider needs is (KI-022).
+            .env("DDF_COUNCIL_PROVIDER_ENV", "DDF_FAKE_MODE")
             .env("CARGO_TARGET_DIR", self.root.join("normal-target"))
             .env("DDF_COUNCIL_PODMAN", self.bin.join("podman"))
             .env("DDF_COUNCIL_GATE_IMAGE", "fake-gate")
@@ -241,8 +273,295 @@ impl Fixture {
         self.call(&["status", self.run.to_str().unwrap()], "normal")
     }
 }
+
+/// KI-454 (lane MACX): off Linux every council command that may start a program, `gate`
+/// included, refuses with this one line on standard error, exit 4, before any program starts
+/// (`CHILD_PROGRAMS_REFUSAL` in the review crate's `lib.rs`). Before lane MACX a gate there asked
+/// the runtime `image inspect` and was then refused by KI-342's sentence (`judge_platform` in
+/// `sandbox.rs`), which the CLI no longer reaches.
+const OFF_LINUX_REFUSAL: &str = deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE;
+
+thread_local! {
+    /// Each member's mismatch with the refusal off Linux, reported whole at the end of the test
+    /// (see [`Fixture`]'s `Drop`), so one run shows every member.
+    static OFF_LINUX_MISMATCHES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// While a [`Members`] guard is held, dropping a fixture does not report: a test with a fixture
+    /// per member reports once, after its last member.
+    static MEMBERS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Report the members that did not end in the council's refusal off Linux. Never on Linux, where
+/// none is recorded.
+fn report_off_linux_mismatches() {
+    let mismatches = OFF_LINUX_MISMATCHES.take();
+    assert!(
+        mismatches.is_empty() || std::thread::panicking(),
+        "{} member(s) did not end in the council's refusal off Linux (KI-454):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if MEMBERS_HELD.get() == 0 {
+            report_off_linux_mismatches();
+        }
+    }
+}
+
+/// Held by a test with a fixture per member: its members off Linux are reported together when it
+/// drops.
+struct Members;
+fn members() -> Members {
+    MEMBERS_HELD.set(MEMBERS_HELD.get() + 1);
+    Members
+}
+impl Drop for Members {
+    fn drop(&mut self) {
+        MEMBERS_HELD.set(MEMBERS_HELD.get() - 1);
+        report_off_linux_mismatches();
+    }
+}
+
+/// The stand-in runtime's call log so far (each call's first two words, one JSON line each); an
+/// absent log is no call yet.
+fn runtime_calls(f: &Fixture) -> std::io::Result<Vec<String>> {
+    match fs::read_to_string(f.bin.join("runtime-calls.log")) {
+        Ok(log) => Ok(log.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The calls logged before a gate call, for [`gate_ran`]'s comparison (lane MAC2, ruling 2 row 4).
+fn calls_before(f: &Fixture) -> Vec<String> {
+    runtime_calls(f).unwrap_or_else(|error| panic!("the runtime's call log: {:?}", error.kind()))
+}
+
+/// What the council's refusal off Linux (KI-454, lane MACX) requires of one council call (each
+/// piece of evidence read: an unreadable one is a mismatch, never an empty one; lane MAC2, ruling
+/// 2 row 4): exit 4, a standard error that is exactly the line and nothing on standard output
+/// (`council_off_linux_mismatches` of the testkit); where the run directory exists, a jobs
+/// directory that can be read, every entry of it too, with no gate or sandbox job; since `before`
+/// (the runtime's call log before the call) no call of the runtime; and no record of a provider
+/// stand-in (its environment or descriptors). Returns the mismatches.
+fn refusal_mismatches(f: &Fixture, out: &Output, before: &[String]) -> Vec<String> {
+    let mut wrong = deep_diff_forge_testkit::council_off_linux_mismatches(
+        out.status.code(),
+        &out.stdout,
+        &out.stderr,
+    );
+    let run = match fs::symlink_metadata(&f.run) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            wrong.push(format!(
+                "the run directory could not be looked at: {:?}",
+                error.kind()
+            ));
+            false
+        }
+    };
+    if run {
+        match fs::read_dir(f.run.join("jobs")) {
+            Err(error) => wrong.push(format!(
+                "the jobs directory could not be read: {:?}",
+                error.kind()
+            )),
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Err(error) => wrong.push(format!(
+                            "an entry of the jobs directory could not be read: {:?}",
+                            error.kind()
+                        )),
+                        Ok(entry) => {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name.starts_with("gate-") || name.starts_with("sandbox-") {
+                                wrong.push(format!("a job was made: {name}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match runtime_calls(f) {
+        Err(error) => wrong.push(format!(
+            "the runtime's call log could not be read: {:?}",
+            error.kind()
+        )),
+        Ok(calls) => {
+            if calls.len() < before.len() || calls[..before.len()] != *before {
+                wrong.push("the runtime's call log changed before this call".to_owned());
+            } else if calls.len() > before.len() {
+                wrong.push(format!(
+                    "the runtime was asked {:?}, expected nothing",
+                    &calls[before.len()..]
+                ));
+            }
+        }
+    }
+    for record in PROVIDER_RECORDS {
+        match fs::symlink_metadata(f.bin.join(record)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => wrong.push(format!(
+                "a provider record could not be looked at: {record}: {:?}",
+                error.kind()
+            )),
+            Ok(_) => wrong.push(format!("a provider stand-in ran: {record}")),
+        }
+    }
+    wrong
+}
+
+/// What the stand-in providers write when they run (`FAKE`): the environment of a review, the
+/// descriptors of a review and of a `--version` run.
+const PROVIDER_RECORDS: [&str; 6] = [
+    "env-codex.json",
+    "env-claude.json",
+    "fds-codex.json",
+    "fds-claude.json",
+    "fds-codex-version.json",
+    "fds-claude-version.json",
+];
+
+/// Record `wrong`, the mismatches of one call's `out` with the council's refusal off Linux, for the
+/// report at the end of the test (`member` names the call).
+fn record_off_linux(wrong: &[String], out: &Output, member: &str) {
+    if !wrong.is_empty() {
+        OFF_LINUX_MISMATCHES.with_borrow_mut(|list| {
+            list.push(format!(
+                "{} / {member}: {}; stderr: {}",
+                std::thread::current().name().unwrap_or("?"),
+                wrong.join("; "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        });
+    }
+}
+
+/// A gate member's output. On Linux: true, and the member goes on to its own expectations,
+/// unchanged. Off Linux the platform's true expectation is the council's refusal
+/// ([`refusal_mismatches`], `before` the runtime's call log before the call): KI-342's from lane
+/// MAC2, KI-454's since lane MACX; a mismatch is recorded for the report at the end of the test,
+/// and false ends the member there. (Since lane MACX a member that needs a prepared run ends off
+/// Linux at [`Fixture::started`], before its gate call.)
+fn gate_ran(f: &Fixture, out: &Output, before: &[String], member: &str) -> bool {
+    if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        return true;
+    }
+    record_off_linux(&refusal_mismatches(f, out, before), out, member);
+    false
+}
+
+/// A gate member: `ran!(&f, f.gate("tests"), "member", return)` is the gate's output on Linux;
+/// off Linux it checks the council's refusal ([`gate_ran`], against the runtime's call log read
+/// before the gate call) and ends the member with the given words (`return`, `continue`, or
+/// `break 'label`).
+macro_rules! ran {
+    ($f:expr, $out:expr, $member:expr, $($end:tt)+) => {{
+        let before = calls_before($f);
+        let out = $out;
+        if !gate_ran($f, &out, &before, $member) {
+            $($end)+;
+        }
+        out
+    }};
+}
+
+/// Lane MAC2 (ruling 2, row 4), with lane MACX's evidence (KI-454): the check of the council's
+/// refusal off Linux fails without its evidence, on every system (it is used off Linux only).
+/// Control: exit 4, the one line on standard error, nothing on standard output, a readable empty
+/// jobs directory, a runtime call log unchanged since `before` (and none at all), no provider
+/// record: no mismatch. Each member takes one piece away or changes it and must be named by its
+/// own words.
+#[test]
+fn the_refusal_check_needs_its_evidence() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let f = Fixture::new();
+    let jobs = f.run.join("jobs");
+    let log = f.bin.join("runtime-calls.log");
+    let inspect = "[\"image\", \"inspect\"]";
+    let out = |code: i32, stdout: &str, stderr: &str| Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    let line = format!("{OFF_LINUX_REFUSAL}\n");
+    let refused = |code: i32, stderr: &str| out(code, "", stderr);
+    fs::create_dir_all(&jobs).unwrap();
+    assert_eq!(
+        refusal_mismatches(&f, &refused(4, &line), &[]),
+        Vec::<String>::new(),
+        "(control, no call log)"
+    );
+    fs::write(&log, format!("{inspect}\n")).unwrap();
+    let before = vec![inspect.to_owned()];
+    assert_eq!(
+        refusal_mismatches(&f, &refused(4, &line), &before),
+        Vec::<String>::new(),
+        "(control, a call before)"
+    );
+    let words = |out: &Output, before: &[String]| refusal_mismatches(&f, out, before).join("; ");
+    assert!(words(&refused(0, &line), &before).contains("expected Some(4)"));
+    let appended = format!("{OFF_LINUX_REFUSAL} and more\n");
+    assert!(words(&refused(4, &appended), &before).contains("not the one line"));
+    let two = format!("note: something\n{OFF_LINUX_REFUSAL}\n");
+    assert!(words(&refused(4, &two), &before).contains("not the one line"));
+    assert!(words(&out(4, "{}", &line), &before).contains("standard output is not empty"));
+    assert!(words(&refused(4, &line), &[]).contains("the runtime was asked"));
+    let other = vec!["[\"rm\", \"--force\"]".to_owned()];
+    assert!(words(&refused(4, &line), &other).contains("changed before this call"));
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("call log could not be read"));
+    fs::remove_dir(&log).unwrap();
+    fs::write(f.bin.join("fds-codex-version.json"), "{}").unwrap();
+    assert!(
+        words(&refused(4, &line), &[]).contains("a provider stand-in ran: fds-codex-version.json")
+    );
+    fs::remove_file(f.bin.join("fds-codex-version.json")).unwrap();
+    fs::create_dir(jobs.join("gate-tests")).unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("a job was made: gate-tests"));
+    fs::remove_dir(jobs.join("gate-tests")).unwrap();
+    fs::remove_dir(&jobs).unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("jobs directory could not be read"));
+    fs::remove_dir(&f.run).unwrap();
+    assert_eq!(
+        refusal_mismatches(&f, &refused(4, &line), &[]),
+        Vec::<String>::new(),
+        "(control, no run directory)"
+    );
+}
+
+/// The stand-in provider. It records the descriptors it holds: from `/proc/self/fd` (Linux), or,
+/// where that is absent (macOS, lane MAC2), from `/dev/fd`, whose entries there are not links, so
+/// each is shown as `open` when it is still open after the listing closed its own, else null.
 const FAKE: &str = r"#!/usr/bin/python3
 import sys,json,os,time
+here=os.path.dirname(os.path.abspath(sys.argv[0]))
+def fds(tag):
+    if os.path.isdir('/proc/self/fd'):
+        seen={}
+        for fd in os.listdir('/proc/self/fd'):
+            try:seen[fd]=os.readlink('/proc/self/fd/'+fd)
+            except OSError:seen[fd]=None
+    elif os.path.isdir('/dev/fd'):
+        seen={}
+        for fd in os.listdir('/dev/fd'):
+            try:os.fstat(int(fd));seen[fd]='open'
+            except OSError:seen[fd]=None
+    else:return
+    try:nine=os.read(9,64).decode()
+    except OSError as e:nine='errno %d'%e.errno
+    with open(os.path.join(here,'fds-'+os.path.basename(sys.argv[0])+tag+'.json'),'w') as f:json.dump({'fds':seen,'fd9':nine},f)
+fds('-version' if sys.argv[1:]==['--version'] else '')
+if sys.argv[1:]==['--version']:print('fake-provider 9.9.9');sys.exit(0)
+with open(os.path.join(here,'env-'+os.path.basename(sys.argv[0])+'.json'),'w') as seen:json.dump(dict(os.environ),seen)
+if os.environ.get('DDF_FAKE_MODE')=='exit':sys.exit(3)
 prompt=sys.stdin.read()
 parts=prompt.splitlines()[0].split()
 reviewer=parts[3];run=parts[6].rstrip('.');phase=parts[8].rstrip('.')
@@ -267,7 +586,7 @@ else:
 ";
 #[test]
 fn two_providers_are_blind_then_cross_review_and_quality_remains_required() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     assert_eq!(
         f.review("correctness-codex", "challenge", "normal")
@@ -322,7 +641,7 @@ fn exit_zero_with_malformed_stale_or_error_output_never_qualifies() {
         ("correctness-codex", "stale"),
         ("security-claude", "denied"),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         let r = f.review(reviewer, "independent", mode);
         assert_eq!(r.status.code(), Some(7));
@@ -333,7 +652,7 @@ fn exit_zero_with_malformed_stale_or_error_output_never_qualifies() {
 }
 #[test]
 fn changed_candidate_manifest_or_accepted_report_cannot_reuse_results() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     assert!(
         f.review("correctness-codex", "independent", "normal")
@@ -345,7 +664,7 @@ fn changed_candidate_manifest_or_accepted_report_cannot_reuse_results() {
     report["summary"] = "tampered".into();
     fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
     assert_eq!(f.status().status.code(), Some(4));
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     fs::write(f.repository.join("x.rs"), "fn changed() {}\n").unwrap();
     assert_eq!(f.status().status.code(), Some(7));
@@ -355,7 +674,7 @@ fn changed_candidate_manifest_or_accepted_report_cannot_reuse_results() {
             .code(),
         Some(4)
     );
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     fs::write(f.repository.join("x.rs"), "fn unrelated() {}\n").unwrap();
     assert_eq!(
         f.call(
@@ -373,7 +692,7 @@ fn changed_candidate_manifest_or_accepted_report_cannot_reuse_results() {
 }
 #[test]
 fn timeouts_are_recorded_and_unexecuted_requests_are_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     assert_eq!(
         f.call(
@@ -411,7 +730,7 @@ fn timeouts_are_recorded_and_unexecuted_requests_are_refused() {
 }
 #[test]
 fn subtree_and_symlink_source_capture_are_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let mut request: Request = serde_json::from_slice(&fs::read(&f.request).unwrap()).unwrap();
     let sub = f.repository.join("sub");
     fs::create_dir(&sub).unwrap();
@@ -430,7 +749,7 @@ fn subtree_and_symlink_source_capture_are_refused() {
         .code(),
         Some(4)
     );
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     fs::remove_file(f.repository.join("x.rs")).unwrap();
     std::os::unix::fs::symlink(f.root.join("decision.md"), f.repository.join("x.rs")).unwrap();
     assert_eq!(
@@ -450,7 +769,7 @@ fn subtree_and_symlink_source_capture_are_refused() {
 
 #[test]
 fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let output = f.review("correctness-codex", "independent", "output_limit");
     assert_eq!(output.status.code(), Some(7));
@@ -472,7 +791,13 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 /// `orphan_inspect` (answers, then leaves a descendant holding the output pipe), `linger`
 /// (the container never goes away) and `hang_exists`; `mode:job` limits a removal fault to containers
 /// whose name contains `job`. A name listed in `fake-bin/occupied-names` is
-/// refused as in use, like a container another invocation still holds.
+/// refused as in use, like a container another invocation still holds. `info` answers rootless
+/// (`rootful`: not), the rootless probe container reports the caller's uid (`root_probe`: 0) and
+/// maps it to id 0 of Podman's namespace (`stand_in_map`: its uid map is `0 5000 1`), shows the
+/// mounts Podman 6.2.1 makes (`extra_mount`: and a bind at `/ddf-cn-hostile`; `device`: and
+/// `/dev/fuse`; `host_shm`: its `/dev/shm` on a device of the caller's own mount table, the only
+/// mode that reads `/proc/self/mountinfo`), and `other_image` resolves the tag to another image ID.
+/// The first two words of every call go to `fake-bin/runtime-calls.log` (one JSON line each).
 const FAKE_RUNTIME: &str = r"#!/usr/bin/python3
 import json,os,re,shutil,subprocess,sys,time
 args=sys.argv[1:]
@@ -481,6 +806,8 @@ mode,_,only=os.environ.get('DDF_FAKE_RUNTIME','normal').partition(':')
 image_id='0123456789abcdef'*4
 def control():
     with open(os.path.join(here,'runtime-control.log'),'a') as log:log.write(json.dumps(args)+'\n')
+with open(os.path.join(here,'runtime-env.log'),'a') as seen:seen.write(' '.join(sorted(os.environ))+'\n')
+with open(os.path.join(here,'runtime-calls.log'),'a') as calls:calls.write(json.dumps(args[:2])+'\n')
 if args[:2]==['image','inspect']:
     if mode=='hang_inspect':time.sleep(120)
     if args[-1]!='fake-gate':sys.exit(125)
@@ -493,7 +820,12 @@ if args[:2]==['image','inspect']:
             time.sleep(120);os._exit(0)
         # Exit only once the descendant is recorded, so the controller cannot kill it first.
         while not os.path.exists(pidfile):time.sleep(0.01)
-    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+image_id);sys.exit(0)
+    shown='fedcba9876543210'*4 if mode=='other_image' else image_id
+    declared='not json' if mode=='bad_env_json' else json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8'])
+    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+shown+' '+declared);sys.exit(0)
+if args[:1]==['info']:
+    maps=json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}],'gidmap':[{'container_id':0,'host_id':os.getegid(),'size':1}]})
+    print(('false ' if mode=='rootful' else 'true ')+maps);sys.exit(0)
 if args[:1]==['rm']:control();sys.exit(0)
 if args[:2]==['container','exists']:
     control()
@@ -501,6 +833,18 @@ if args[:2]==['container','exists']:
     if mode=='hang_exists':time.sleep(120)
     sys.exit(0 if mode=='linger' else 1)
 assert args[0]=='run',args
+if any(a.startswith('--name=') and '-rootless-probe-' in a for a in args):
+    if mode=='probe_fail':sys.exit(125)
+    uid=0 if mode=='root_probe' else os.geteuid();gid=os.getegid()
+    own='0 5000 1' if mode=='stand_in_map' else '0 1 %d\n%d 0 1'%(uid,uid)
+    MOUNTS=[('/run/secrets','tmpfs','/c/userdata/run/secrets'),('/etc/hostname','tmpfs','/c/userdata/hostname'),('/etc/hosts','tmpfs','/c/userdata/hosts'),('/dev/shm','tmpfs','/'),('/etc/passwd','btrfs','/c/userdata/passwd'),('/etc/group','btrfs','/c/userdata/group'),('/run/.containerenv','tmpfs','/c/userdata/.containerenv'),('/dev/null','devtmpfs','/null'),('/dev/zero','devtmpfs','/zero'),('/dev/full','devtmpfs','/full'),('/dev/tty','devtmpfs','/tty'),('/dev/random','devtmpfs','/random'),('/dev/urandom','devtmpfs','/urandom'),('/','overlay','/'),('/run','tmpfs','/'),('/tmp','tmpfs','/'),('/proc','proc','/'),('/dev','tmpfs','/'),('/sys','sysfs','/'),('/var/tmp','tmpfs','/'),('/dev/pts','devpts','/'),('/dev/mqueue','mqueue','/'),('/sys/fs/cgroup','cgroup2','/'),('/proc/acpi','tmpfs','/'),('/proc/scsi','tmpfs','/'),('/proc/kcore','devtmpfs','/null'),('/proc/keys','devtmpfs','/null'),('/proc/latency_stats','devtmpfs','/null'),('/sys/devices/virtual/powercap','tmpfs','/'),('/proc/timer_list','devtmpfs','/null'),('/sys/firmware','tmpfs','/'),('/sys/fs/selinux','tmpfs','/'),('/proc/interrupts','devtmpfs','/null'),('/proc/asound','proc','/asound'),('/proc/bus','proc','/bus'),('/proc/fs','proc','/fs'),('/proc/irq','proc','/irq'),('/proc/sys','proc','/sys'),('/proc/sysrq-trigger','proc','/sysrq-trigger')]
+    if mode=='extra_mount':MOUNTS.append(('/ddf-cn-hostile','ext4','/x'))
+    if mode=='device':MOUNTS.append(('/dev/fuse','devtmpfs','/fuse'))
+    host=open('/proc/self/mountinfo').read().split()[2] if mode=='host_shm' else None
+    dev=lambda i,p:host if mode=='host_shm' and p=='/dev/shm' else '0:%d'%(90000+i)
+    src=lambda p,k:'shm' if p=='/dev/shm' else k
+    mi='\n'.join('%d 1 %s %s %s ro - %s %s rw'%(i,dev(i,p),r,p,k,src(p,k)) for i,(p,k,r) in enumerate(MOUNTS))
+    print('==> /proc/self/status <==\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n\n==> /proc/self/uid_map <==\n%s\n\n==> /proc/self/gid_map <==\n0 1 %d\n%d 0 1\n\n==> /proc/self/mountinfo <==\n%s'%(uid,uid,uid,uid,gid,gid,gid,gid,own,gid,gid,mi));sys.exit(0)
 mounts={};env={};workdir=None;name=None;i=1
 while args[i].startswith('--'):
     flag,_,value=args[i].partition('=')
@@ -675,6 +1019,7 @@ else:
 ";
 #[test]
 fn empty_mutation_fuzz_or_test_runs_are_inconclusive_even_at_exit_zero() {
+    let _members = members();
     for (gate, mode) in [
         ("mutation", "empty"),
         ("mutation", "caption_only"),
@@ -684,11 +1029,11 @@ fn empty_mutation_fuzz_or_test_runs_are_inconclusive_even_at_exit_zero() {
         // Two maximal candidate captions: an overflowing sum is unmeasured, not a panic or a wrap.
         ("tests", "overflow"),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.long_budget();
         f.prepare();
         f.install_gate(mode);
-        let result = f.gate(gate);
+        let result = ran!(&f, f.gate(gate), &format!("{gate}/{mode}"), continue);
         assert_eq!(
             result.status.code(),
             Some(7),
@@ -703,8 +1048,9 @@ fn empty_mutation_fuzz_or_test_runs_are_inconclusive_even_at_exit_zero() {
 
 #[test]
 fn a_mutation_base_scopes_mutation_to_a_sealed_diff_and_a_changed_diff_is_refused() {
+    let _members = members();
     for tamper in [false, true] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         let head = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&f.repository)
@@ -726,7 +1072,7 @@ fn a_mutation_base_scopes_mutation_to_a_sealed_diff_and_a_changed_diff_is_refuse
         );
         if tamper {
             fs::write(f.run.join("mutation.diff"), "").unwrap();
-            let result = f.gate("mutation");
+            let result = ran!(&f, f.gate("mutation"), "tampered diff", continue);
             assert_eq!(result.status.code(), Some(4));
             assert!(
                 String::from_utf8_lossy(&result.stderr)
@@ -737,7 +1083,7 @@ fn a_mutation_base_scopes_mutation_to_a_sealed_diff_and_a_changed_diff_is_refuse
             assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
             continue;
         }
-        let result = f.gate("mutation");
+        let result = ran!(&f, f.gate("mutation"), "sealed diff", continue);
         assert_eq!(
             result.status.code(),
             Some(0),
@@ -785,7 +1131,7 @@ fn prepare_with_mutation_base(f: &Fixture, setup: impl Fn(&Fixture)) -> Output {
 #[test]
 fn a_relative_run_directory_seals_the_snapshot_it_names() {
     for planted in [false, true] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.commit("y.rs", "fn old() {}\n");
         let head = git(&f, &["rev-parse", "HEAD"]);
         let mut spec: serde_json::Value =
@@ -826,7 +1172,7 @@ fn a_relative_run_directory_seals_the_snapshot_it_names() {
 
 #[test]
 fn index_flags_attributes_and_untracked_files_cannot_shrink_the_mutation_scope() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("hidden.rs", "pub fn hidden() {}\n");
     f.commit("binary.rs", "pub fn binary() {}\n");
     f.commit(
@@ -900,6 +1246,11 @@ fn analysis_admission_binds_the_review_id_and_refuses_unusable_analyses() {
         spec["reviewers"] =
             serde_json::to_value(deep_diff_forge_review::cli::example().reviewers).unwrap();
     }
+    if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        // Off Linux the member is the council's refusal of `prepare` (KI-454, lane MACX).
+        assert!(Fixture::started().is_none());
+        return;
+    }
     let prepare = |edit: &Edit| -> (Fixture, Output) {
         let f = Fixture::new();
         let path = f.root.join("analysis.json");
@@ -971,14 +1322,15 @@ fn analysis_admission_binds_the_review_id_and_refuses_unusable_analyses() {
 const ORACLE_LIB: &str =
     "pub fn shipped() -> u32 {\n    1\n}\npub fn hidden() -> u32 {\n    2\n}\n";
 
-fn oracle_fixture(mode: &str) -> Fixture {
-    let f = Fixture::new();
+/// Off Linux `None`, after [`Fixture::started`]'s check (KI-454).
+fn oracle_fixture(mode: &str) -> Option<Fixture> {
+    let f = Fixture::started()?;
     f.commit("src/lib.rs", ORACLE_LIB);
     f.commit("src/hidden.txt", "pub fn hidden() -> u32 {\n    3\n}\n");
     f.long_budget();
     f.prepare();
     f.install_gate(mode);
-    f
+    Some(f)
 }
 
 fn oracle_witness(f: &Fixture) -> serde_json::Value {
@@ -994,11 +1346,14 @@ fn oracle_witness(f: &Fixture) -> serde_json::Value {
 
 #[test]
 fn exclusions_other_than_cfg_test_are_refused_without_building() {
+    let _members = members();
     for mode in ["exempt", "exempt_txt"] {
         // The strict listing still names `hidden`: something other than `#[cfg(test)]` or a bare
         // `#[test]` hid it, so no build can clear it (council r16).
-        let f = oracle_fixture(mode);
-        let result = f.gate("mutation");
+        let Some(f) = oracle_fixture(mode) else {
+            return;
+        };
+        let result = ran!(&f, f.gate("mutation"), mode, continue);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
         assert!(
@@ -1023,8 +1378,10 @@ fn exclusions_other_than_cfg_test_are_refused_without_building() {
 
 #[test]
 fn allow_listed_test_code_passes() {
-    let f = oracle_fixture("hidden_test");
-    let result = f.gate("mutation");
+    let Some(f) = oracle_fixture("hidden_test") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "hidden_test", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -1040,9 +1397,12 @@ fn allow_listed_test_code_passes() {
 #[test]
 fn allow_listed_code_compiled_into_shipped_units_is_refused() {
     // A shadowed `#[test]`, a build script setting cfg(test), or either only in release.
+    let _members = members();
     for (mode, configuration) in [("shadowed", "gate"), ("release_ships", "release")] {
-        let f = oracle_fixture(mode);
-        let result = f.gate("mutation");
+        let Some(f) = oracle_fixture(mode) else {
+            return;
+        };
+        let result = ran!(&f, f.gate("mutation"), mode, continue);
         assert_eq!(
             result.status.code(),
             Some(4),
@@ -1064,16 +1424,21 @@ fn allow_listed_code_compiled_into_shipped_units_is_refused() {
 
 #[test]
 fn a_non_test_unit_that_stops_building_counts_as_shipping() {
-    let f = oracle_fixture("neutral_fails");
-    assert_eq!(f.gate("mutation").status.code(), Some(4));
+    let Some(f) = oracle_fixture("neutral_fails") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "neutral_fails", return);
+    assert_eq!(result.status.code(), Some(4));
     assert_eq!(oracle_witness(&f)["state"], "refused");
 }
 
 #[test]
 fn a_test_harness_that_stops_building_is_still_test_code() {
     // A neutralised test-only `const fn` used in a test constant breaks only the harness.
-    let f = oracle_fixture("harness_fails");
-    let result = f.gate("mutation");
+    let Some(f) = oracle_fixture("harness_fails") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "harness_fails", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -1085,8 +1450,11 @@ fn a_test_harness_that_stops_building_is_still_test_code() {
 
 #[test]
 fn a_build_that_does_not_reproduce_is_inconclusive_and_refused() {
-    let f = oracle_fixture("unreproducible");
-    assert_eq!(f.gate("mutation").status.code(), Some(4));
+    let Some(f) = oracle_fixture("unreproducible") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "unreproducible", return);
+    assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
     assert_eq!(witness["state"], "inconclusive", "{witness}");
     assert_eq!(witness["reproducible"], false);
@@ -1096,8 +1464,11 @@ fn a_build_that_does_not_reproduce_is_inconclusive_and_refused() {
 #[test]
 fn a_build_that_restores_a_neutralised_file_is_inconclusive() {
     // Unchanged MIR proves nothing if the build put the original body back (council r17).
-    let f = oracle_fixture("restores");
-    assert_eq!(f.gate("mutation").status.code(), Some(4));
+    let Some(f) = oracle_fixture("restores") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "restores", return);
+    assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
     assert_eq!(witness["state"], "inconclusive", "{witness}");
     assert!(
@@ -1112,8 +1483,11 @@ fn a_build_that_restores_a_neutralised_file_is_inconclusive() {
 #[test]
 fn the_mutation_job_emits_mir_like_the_oracle() {
     // The flag the oracle needs is in both jobs' environment, so it tells a build script nothing.
-    let f = oracle_fixture("hidden_test");
-    assert_eq!(f.gate("mutation").status.code(), Some(0));
+    let Some(f) = oracle_fixture("hidden_test") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "hidden_test", return);
+    assert_eq!(result.status.code(), Some(0));
     for job in ["sandbox-exemption-oracle", "gate-mutation"] {
         let argv = f.runtime_argv(job).concat();
         assert!(
@@ -1127,8 +1501,11 @@ fn the_mutation_job_emits_mir_like_the_oracle() {
 #[test]
 fn drift_on_a_passing_comparison_is_inconclusive() {
     // History that leaves the neutralised builds looking unchanged would otherwise pass (council r19).
-    let f = oracle_fixture("drift_on_pass");
-    assert_eq!(f.gate("mutation").status.code(), Some(4));
+    let Some(f) = oracle_fixture("drift_on_pass") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "drift_on_pass", return);
+    assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
     assert_eq!(witness["state"], "inconclusive", "{witness}");
     assert_eq!(witness["shipping_configurations"], serde_json::json!([]));
@@ -1141,8 +1518,11 @@ fn drift_on_a_passing_comparison_is_inconclusive() {
 #[test]
 fn a_registry_unit_that_reads_the_tree_is_refused() {
     // A non-path package compiling a snapshot file is out of the neutralisation's reach (council r19).
-    let f = oracle_fixture("foreign_reads_tree");
-    assert_eq!(f.gate("mutation").status.code(), Some(4));
+    let Some(f) = oracle_fixture("foreign_reads_tree") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "foreign_reads_tree", return);
+    assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
     assert_eq!(witness["state"], "refused", "{witness}");
     assert_eq!(
@@ -1154,6 +1534,7 @@ fn a_registry_unit_that_reads_the_tree_is_refused() {
 
 #[test]
 fn dep_info_is_an_allow_list_and_missing_evidence_is_inconclusive() {
+    let _members = members();
     // Council r20: the dep-info check failed open and only denied named places.
     for (mode, state, needle) in [
         (
@@ -1168,8 +1549,11 @@ fn dep_info_is_an_allow_list_and_missing_evidence_is_inconclusive() {
         ("empty_dep_info", "inconclusive", "names no input"),
         ("missing_generated", "inconclusive", "no longer exists"),
     ] {
-        let f = oracle_fixture(mode);
-        assert_eq!(f.gate("mutation").status.code(), Some(4), "{mode}");
+        let Some(f) = oracle_fixture(mode) else {
+            return;
+        };
+        let result = ran!(&f, f.gate("mutation"), mode, continue);
+        assert_eq!(result.status.code(), Some(4), "{mode}");
         let witness = oracle_witness(&f);
         assert_eq!(witness["state"], state, "{mode}: {witness}");
         assert!(witness.to_string().contains(needle), "{mode}: {witness}");
@@ -1181,7 +1565,7 @@ fn dep_info_is_an_allow_list_and_missing_evidence_is_inconclusive() {
 fn a_complete_witness_with_a_zero_exit_passes() {
     // The positive control for the forged-witness refusals above.
     let witness = r#"{"state":"passed","hidden_functions":1,"refused":[],"reasons":[],"shipping_configurations":[],"control":{"mir_changed":true,"configurations":{"gate":{"function":"f"},"release":{"function":"f"}}},"reproducible":true,"configurations":{"gate":"built","release":"built"}}"#;
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.long_budget();
     f.prepare();
     f.install_gate("valid");
@@ -1194,7 +1578,7 @@ fn a_complete_witness_with_a_zero_exit_passes() {
     )
     .unwrap();
     fs::set_permissions(&oracle, fs::Permissions::from_mode(0o700)).unwrap();
-    let result = f.gate("mutation");
+    let result = ran!(&f, f.gate("mutation"), "complete witness", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -1207,8 +1591,11 @@ fn a_complete_witness_with_a_zero_exit_passes() {
 fn a_path_dependency_outside_the_workspace_is_observed() {
     // `cargo metadata --no-deps` lists members only; a `#[path]` include in a non-member path
     // dependency still ships the code (council r18).
-    let f = oracle_fixture("path_dep_ships");
-    assert_eq!(f.gate("mutation").status.code(), Some(4));
+    let Some(f) = oracle_fixture("path_dep_ships") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "path_dep_ships", return);
+    assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
     assert_eq!(witness["state"], "refused", "{witness}");
     assert_eq!(witness["refused"][0]["function"], "hidden", "{witness}");
@@ -1216,8 +1603,11 @@ fn a_path_dependency_outside_the_workspace_is_observed() {
 
 #[test]
 fn a_build_script_setting_cfg_test_is_refused_from_cargos_report() {
-    let f = oracle_fixture("build_script_cfg");
-    assert_eq!(f.gate("mutation").status.code(), Some(4));
+    let Some(f) = oracle_fixture("build_script_cfg") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "build_script_cfg", return);
+    assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
     assert_eq!(witness["state"], "refused", "{witness}");
     assert_eq!(
@@ -1232,8 +1622,10 @@ fn a_build_script_setting_cfg_test_is_refused_from_cargos_report() {
 fn incremental_history_does_not_read_as_shipped_test_code() {
     // Council r18's false refusal: after the control's edit was restored, incremental reuse moved
     // unchanged code's MIR. Each build starts without incremental state.
-    let f = oracle_fixture("incremental_history");
-    let result = f.gate("mutation");
+    let Some(f) = oracle_fixture("incremental_history") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "incremental_history", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -1250,8 +1642,11 @@ fn incremental_history_does_not_read_as_shipped_test_code() {
 
 #[test]
 fn a_comparison_that_drifted_is_inconclusive_not_a_refusal_of_test_code() {
-    let f = oracle_fixture("drifts");
-    assert_eq!(f.gate("mutation").status.code(), Some(4));
+    let Some(f) = oracle_fixture("drifts") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "drifts", return);
+    assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
     assert_eq!(witness["state"], "inconclusive", "{witness}");
     assert!(
@@ -1263,8 +1658,10 @@ fn a_comparison_that_drifted_is_inconclusive_not_a_refusal_of_test_code() {
 
 #[test]
 fn a_comparison_the_positive_control_cannot_move_is_inconclusive_and_refused() {
-    let f = oracle_fixture("mir_blind");
-    let result = f.gate("mutation");
+    let Some(f) = oracle_fixture("mir_blind") else {
+        return;
+    };
+    let result = ran!(&f, f.gate("mutation"), "mir_blind", return);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(4), "{stderr}");
     assert!(stderr.contains("inconclusive"), "{stderr}");
@@ -1282,6 +1679,7 @@ sys.exit(@CODE@)
 
 #[test]
 fn the_controller_checks_the_oracle_witness_as_well_as_its_exit() {
+    let _members = members();
     // A zero exit cannot pass a vacuous witness, and a passing witness cannot pass a failed exit.
     for (witness, code) in [
         (
@@ -1336,7 +1734,7 @@ fn the_controller_checks_the_oracle_witness_as_well_as_its_exit() {
             0,
         ),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.long_budget();
         f.prepare();
         f.install_gate("valid");
@@ -1349,7 +1747,7 @@ fn the_controller_checks_the_oracle_witness_as_well_as_its_exit() {
         )
         .unwrap();
         fs::set_permissions(&oracle, fs::Permissions::from_mode(0o700)).unwrap();
-        let result = f.gate("mutation");
+        let result = ran!(&f, f.gate("mutation"), witness, continue);
         assert_eq!(
             result.status.code(),
             Some(4),
@@ -1372,7 +1770,7 @@ fn git(f: &Fixture, args: &[&str]) -> String {
 
 #[test]
 fn replacement_refs_cannot_substitute_a_base_blob() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("swapped.rs", "pub fn original() {}\n");
     let result = prepare_with_mutation_base(&f, |f| {
         fs::write(f.repository.join("swapped.rs"), "pub fn changed() {}\n").unwrap();
@@ -1392,7 +1790,7 @@ fn replacement_refs_cannot_substitute_a_base_blob() {
 
 #[test]
 fn a_forged_base_object_is_refused_before_any_run_exists() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("forged.rs", "pub fn real() {}\n");
     let result = prepare_with_mutation_base(&f, |f| {
         // The candidate changes the file, so its base blob must be read; then the base blob's
@@ -1427,7 +1825,7 @@ fn a_forged_base_object_is_refused_before_any_run_exists() {
 
 #[test]
 fn a_binary_base_file_turned_into_rust_is_in_scope() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     // The base holds a non-UTF-8 blob at the path the candidate turns into Rust.
     fs::write(f.repository.join("module.rs"), [0xff, b'\n']).unwrap();
     git(&f, &["add", "module.rs"]);
@@ -1464,7 +1862,7 @@ fn a_binary_base_file_turned_into_rust_is_in_scope() {
 
 #[test]
 fn a_submodule_replaced_by_a_file_diffs_against_empty() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     // A gitlink in the base tree: its ID names a commit, not a blob.
     let head = git(&f, &["rev-parse", "HEAD"]);
     git(
@@ -1513,7 +1911,7 @@ fn path_characters_that_could_confuse_a_diff_parser_are_refused() {
         ("plain space.rs", true),
         ("plain-name.rs", false),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         let result = prepare_with_mutation_base(&f, |f| {
             fs::write(f.repository.join(name), "pub fn named() {}\n").unwrap();
         });
@@ -1539,7 +1937,7 @@ fn path_characters_that_could_confuse_a_diff_parser_are_refused() {
 #[test]
 fn a_changed_binary_file_needs_no_header_safe_name() {
     // A changed non-UTF-8 file is out of scope and gets no header (council r15).
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("assets/My Logo.png", "old");
     let result = prepare_with_mutation_base(&f, |f| {
         fs::write(
@@ -1561,7 +1959,7 @@ fn only_changed_files_need_header_safe_names() {
     // An unchanged file with a space in its name gets no header, so it cannot block the diff scope
     // (council r13); a control character still breaks the line-oriented hashing of every path.
     for (name, refused) in [("docs/Design Notes.md", false), ("tab\tname.md", true)] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.commit(name, "unchanged\n");
         let result = prepare_with_mutation_base(&f, |f| {
             fs::write(f.repository.join("changed.rs"), "pub fn changed() {}\n").unwrap();
@@ -1577,7 +1975,7 @@ fn only_changed_files_need_header_safe_names() {
 
 #[test]
 fn a_symlink_replaced_by_a_file_with_its_target_bytes_is_in_scope() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     // A symlink's blob holds its target; a regular file with those bytes hashes the same.
     std::os::unix::fs::symlink("target.rs", f.repository.join("link.rs")).unwrap();
     git(&f, &["add", "link.rs"]);
@@ -1611,7 +2009,7 @@ fn a_symlink_replaced_by_a_file_with_its_target_bytes_is_in_scope() {
 
 #[test]
 fn binary_files_are_out_of_scope_and_control_characters_in_paths_are_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let result = prepare_with_mutation_base(&f, |f| {
         fs::write(f.repository.join("asset.bin"), [0xff, 0xfe, b'\n']).unwrap();
         fs::write(f.repository.join("text.rs"), "pub fn text() {}\n").unwrap();
@@ -1628,7 +2026,7 @@ fn binary_files_are_out_of_scope_and_control_characters_in_paths_are_refused() {
         "{sealed}"
     );
     // A name with a newline could forge a header line; it is refused, not escaped.
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let result = prepare_with_mutation_base(&f, |f| {
         fs::write(
             f.repository.join("evil\n@@ -1,1 +1,1 @@.rs"),
@@ -1648,7 +2046,7 @@ fn binary_files_are_out_of_scope_and_control_characters_in_paths_are_refused() {
 
 #[test]
 fn a_mutation_base_that_is_not_an_ancestor_of_head_is_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let result = prepare_with_mutation_base(&f, |f| {
         // Rewrite history so the recorded base is no longer an ancestor of HEAD.
         assert!(
@@ -1682,11 +2080,11 @@ fn a_mutation_base_that_is_not_an_ancestor_of_head_is_refused() {
 
 #[test]
 fn mutation_jobs_own_a_build_cache_and_cannot_contaminate_normal_tests() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.long_budget();
     f.prepare();
     f.install_gate("valid");
-    let result = f.gate("mutation");
+    let result = ran!(&f, f.gate("mutation"), "mutation", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -1761,12 +2159,13 @@ fn mutation_jobs_own_a_build_cache_and_cannot_contaminate_normal_tests() {
 
 #[test]
 fn qualification_cannot_restore_pass_over_a_refusal_marker() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     // The marker comes from qualifying a finished job; one timed out on a loaded host gets none.
     f.long_budget();
     f.prepare();
     f.install_gate("empty");
-    assert_eq!(f.gate("tests").status.code(), Some(7));
+    let result = ran!(&f, f.gate("tests"), "empty tests", return);
+    assert_eq!(result.status.code(), Some(7));
     let job = f.run.join("jobs/gate-tests");
     assert!(job.join("qualification-error.txt").is_file());
     let gate_reason = |output: &Output| {
@@ -1797,7 +2196,7 @@ fn qualification_cannot_restore_pass_over_a_refusal_marker() {
 
 #[test]
 fn ignored_candidate_files_are_refused_at_prepare() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     assert!(
         Command::new("git")
             .args(["rm", "-q", "--cached", "x.rs"])
@@ -1827,24 +2226,26 @@ fn ignored_candidate_files_are_refused_at_prepare() {
 
 #[test]
 fn gates_run_on_the_sealed_snapshot_and_refuse_a_tampered_one() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     fs::write(f.run.join("source/x.rs"), "fn forged() {}\n").unwrap();
-    let result = f.gate("tests");
-    assert_eq!(result.status.code(), Some(4));
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("gate snapshot does not match"),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    'tampered: {
+        let result = ran!(&f, f.gate("tests"), "tampered snapshot", break 'tampered);
+        assert_eq!(result.status.code(), Some(4));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("gate snapshot does not match"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     // Refused at admission: not even the vendoring job got a slot.
     assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
 
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
-    let result = f.gate("tests");
+    let result = ran!(&f, f.gate("tests"), "sealed snapshot", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -1879,7 +2280,7 @@ fn gates_run_on_the_sealed_snapshot_and_refuse_a_tampered_one() {
 
 #[test]
 fn antipattern_gate_runs_the_controllers_pinned_checker() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let planted = f.repository.join("scripts/security");
     fs::create_dir_all(&planted).unwrap();
     fs::write(
@@ -1909,7 +2310,7 @@ fn antipattern_gate_runs_the_controllers_pinned_checker() {
         );
     }
     f.prepare();
-    let result = f.gate("antipatterns");
+    let result = ran!(&f, f.gate("antipatterns"), "antipatterns", return);
     assert_eq!(
         result.status.code(),
         Some(7),
@@ -1937,7 +2338,7 @@ fn antipattern_gate_runs_the_controllers_pinned_checker() {
 #[test]
 fn gates_refuse_without_a_sandbox() {
     for image in [None, Some("absent-image")] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
         let mut command = f.command(
@@ -1965,7 +2366,7 @@ fn gates_refuse_without_a_sandbox() {
 #[test]
 fn an_empty_runtime_or_image_is_refused_as_configuration() {
     for (runtime, image) in [(Some(" \t "), "fake-gate"), (None, "")] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
         // A runtime that records being asked anything (`image inspect` included, which the
@@ -2008,7 +2409,7 @@ fn an_empty_runtime_or_image_is_refused_as_configuration() {
 
 #[test]
 fn relative_run_paths_resolve_before_provider_working_directory_changes() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let result = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .args([
@@ -2044,6 +2445,7 @@ fn receipts(output: &Output) -> serde_json::Value {
 
 #[test]
 fn candidate_toolchain_configuration_is_refused_before_any_job_slot() {
+    let _members = members();
     for planted in [
         ".cargo/config.toml",
         ".cargo/config",
@@ -2051,7 +2453,7 @@ fn candidate_toolchain_configuration_is_refused_before_any_job_slot() {
         "rust-toolchain",
         "fuzz/.cargo/config.toml",
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.commit(
             planted,
             "[build]\nrustc-wrapper = \"/work/src/wrapper\"\n[toolchain]\npath = \"/work/evil\"\n",
@@ -2059,7 +2461,7 @@ fn candidate_toolchain_configuration_is_refused_before_any_job_slot() {
         f.prepare();
         f.install_gate("valid");
         for gate in ["tests", "antipatterns"] {
-            let result = f.gate(gate);
+            let result = ran!(&f, f.gate(gate), &format!("{planted}/{gate}"), continue);
             assert_eq!(result.status.code(), Some(4), "{planted}/{gate}");
             assert!(
                 String::from_utf8_lossy(&result.stderr)
@@ -2075,13 +2477,14 @@ fn candidate_toolchain_configuration_is_refused_before_any_job_slot() {
 
 #[test]
 fn sealed_paths_under_the_fuzz_artifact_mountpoint_are_refused_before_any_job_slot() {
+    let _members = members();
     for (planted, deleted) in [
         ("fuzz/artifacts/council_report/x.rs", false),
         ("fuzz/artifacts", false),
         // Deleted but inventoried: the controller would create the mountpoint over the deletion.
         ("fuzz/artifacts", true),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.commit(planted, "pub fn sealed() {}\n");
         if deleted {
             f.commit("fuzz/keep.rs", "pub fn kept() {}\n");
@@ -2090,7 +2493,7 @@ fn sealed_paths_under_the_fuzz_artifact_mountpoint_are_refused_before_any_job_sl
         f.prepare();
         f.install_gate("valid");
         for gate in ["fuzz", "tests"] {
-            let result = f.gate(gate);
+            let result = ran!(&f, f.gate(gate), &format!("{planted}/{gate}"), continue);
             assert_eq!(result.status.code(), Some(4), "{planted}/{gate}");
             assert!(
                 String::from_utf8_lossy(&result.stderr).contains(&format!(
@@ -2107,7 +2510,7 @@ fn sealed_paths_under_the_fuzz_artifact_mountpoint_are_refused_before_any_job_sl
 
 #[test]
 fn deleted_toolchain_configuration_selects_nothing_and_is_not_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit(
         ".cargo/config.toml",
         "[build]\nrustc-wrapper = \"/work/wrapper\"\n",
@@ -2116,7 +2519,7 @@ fn deleted_toolchain_configuration_selects_nothing_and_is_not_refused() {
     fs::remove_file(f.repository.join(".cargo/config.toml")).unwrap();
     f.prepare();
     f.install_gate("valid");
-    let result = f.gate("tests");
+    let result = ran!(&f, f.gate("tests"), "deleted configuration", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -2127,6 +2530,7 @@ fn deleted_toolchain_configuration_selects_nothing_and_is_not_refused() {
 
 #[test]
 fn vendoring_output_is_sealed_and_planted_links_or_fifos_are_never_mounted() {
+    let _members = members();
     for mode in [
         "vendor_symlink",
         "vendor_root_symlink",
@@ -2134,7 +2538,7 @@ fn vendoring_output_is_sealed_and_planted_links_or_fifos_are_never_mounted() {
         // Empty directories count against the entry budget, like files.
         "vendor_dirs",
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         // The refusal must come from the seal, not the clock: a vendoring job that times out is
         // refused as `timed_out` with no `qualification-error.txt`. At load 60 the other modes
         // passed 2 s, and creating 100,001 directories inside the job took 45 s, so `install_gate`
@@ -2142,7 +2546,7 @@ fn vendoring_output_is_sealed_and_planted_links_or_fifos_are_never_mounted() {
         f.long_budget();
         f.prepare();
         f.install_gate(mode);
-        let result = f.gate("tests");
+        let result = ran!(&f, f.gate("tests"), mode, continue);
         assert_eq!(
             result.status.code(),
             Some(4),
@@ -2184,10 +2588,11 @@ fn vendoring_output_is_sealed_and_planted_links_or_fifos_are_never_mounted() {
     }
 
     // A sealed copy changed after vendoring is re-measured and refused before the next gate's slot.
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
-    assert_eq!(f.gate("tests").status.code(), Some(0));
+    let result = ran!(&f, f.gate("tests"), "sealed copy changed", return);
+    assert_eq!(result.status.code(), Some(0));
     fs::write(f.run.join("vendor/crate-1.0.0/added.rs"), "// planted\n").unwrap();
     let result = f.gate("check");
     assert_eq!(result.status.code(), Some(4));
@@ -2201,12 +2606,13 @@ fn vendoring_output_is_sealed_and_planted_links_or_fifos_are_never_mounted() {
 
 #[test]
 fn a_fifo_or_symlinked_directory_mutation_witness_is_refused_without_hanging() {
+    let _members = members();
     for mode in ["fifo", "symlinked_dir"] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.long_budget();
         f.prepare();
         f.install_gate(mode);
-        let result = f.gate("mutation");
+        let result = ran!(&f, f.gate("mutation"), mode, continue);
         assert_eq!(
             result.status.code(),
             Some(7),
@@ -2229,11 +2635,12 @@ fn a_fifo_or_symlinked_directory_mutation_witness_is_refused_without_hanging() {
 
 #[test]
 fn a_container_that_is_not_provably_removed_never_qualifies() {
+    let _members = members();
     for runtime in ["linger:gate-tests", "hang_exists:gate-tests"] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
-        let result = f.gate_with("tests", runtime);
+        let result = ran!(&f, f.gate_with("tests", runtime), runtime, continue);
         assert_eq!(
             result.status.code(),
             Some(7),
@@ -2259,10 +2666,15 @@ fn a_container_that_is_not_provably_removed_never_qualifies() {
         assert_eq!(f.status().status.code(), Some(7), "{runtime}");
     }
     // The vendoring job is held to the same rule: nothing it left is sealed or mounted.
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
-    let result = f.gate_with("tests", "linger:sandbox-vendor");
+    let result = ran!(
+        &f,
+        f.gate_with("tests", "linger:sandbox-vendor"),
+        "linger:sandbox-vendor",
+        return
+    );
     assert_eq!(result.status.code(), Some(4));
     assert!(!f.run.join("jobs/sandbox-vendor/vendor-seal.json").exists());
     assert!(!f.run.join("vendor").exists());
@@ -2271,7 +2683,7 @@ fn a_container_that_is_not_provably_removed_never_qualifies() {
 #[test]
 fn an_unresolvable_or_hanging_image_lookup_is_refused_before_any_job_slot() {
     for runtime in ["bad_id", "hang_inspect"] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
         let start = Instant::now();
@@ -2289,19 +2701,28 @@ fn an_unresolvable_or_hanging_image_lookup_is_refused_before_any_job_slot() {
 
 #[test]
 fn a_control_command_descendant_is_killed_when_the_runtime_exits() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let start = Instant::now();
+    let before = calls_before(&f);
     let result = f.gate_with("tests", "orphan_inspect");
-    assert_eq!(
-        result.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    // Off Linux the gate is refused (KI-342) after the image lookup this member is about, so the
+    // lookup's own bound is still checked there.
+    if gate_ran(&f, &result, &before, "orphan_inspect") {
+        assert_eq!(
+            result.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     // Without the group kill, the held pipe would stall the lookup until its 30 s deadline.
     assert!(start.elapsed() < Duration::from_secs(25));
+    if !cfg!(target_os = "linux") {
+        // The descendant's end is read from `/proc`, which only Linux has.
+        return;
+    }
     let pid = fs::read_to_string(f.bin.join("orphan.pid")).unwrap();
     // SIGKILL is immediate, but the orphan's /proc entry lasts until its new parent reaps it.
     let proc = PathBuf::from(format!("/proc/{}", pid.trim()));
@@ -2314,10 +2735,10 @@ fn a_control_command_descendant_is_killed_when_the_runtime_exits() {
 
 #[test]
 fn gates_launch_the_resolved_image_id_with_read_only_inputs_and_bounded_resources() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
-    let result = f.gate("tests");
+    let result = ran!(&f, f.gate("tests"), "tests", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -2380,11 +2801,11 @@ fn gates_launch_the_resolved_image_id_with_read_only_inputs_and_bounded_resource
 
 #[test]
 fn fuzz_jobs_get_a_scratch_artifact_mount_over_the_read_only_source() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("fuzz/Cargo.toml", "[package]\nname = \"fixture-fuzz\"\n");
     f.prepare();
     f.install_gate("valid");
-    let result = f.gate("fuzz");
+    let result = ran!(&f, f.gate("fuzz"), "fuzz", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -2403,25 +2824,32 @@ fn fuzz_jobs_get_a_scratch_artifact_mount_over_the_read_only_source() {
 
 #[test]
 fn a_changed_workspace_or_held_lock_is_refused_before_any_job_slot() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     fs::write(f.repository.join("x.rs"), "fn changed() {}\n").unwrap();
-    let result = f.gate("tests");
-    assert_eq!(result.status.code(), Some(4));
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("workspace changed"),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    'changed: {
+        let result = ran!(&f, f.gate("tests"), "workspace changed", break 'changed);
+        assert_eq!(result.status.code(), Some(4));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("workspace changed"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
     assert!(!f.run.join("controller.lock").exists());
 
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     fs::write(f.run.join("controller.lock"), "another controller\n").unwrap();
-    assert_eq!(f.gate("tests").status.code(), Some(4));
+    // Off Linux the refusal of every gate comes first; the lock is still left alone.
+    let before = calls_before(&f);
+    let result = f.gate("tests");
+    if gate_ran(&f, &result, &before, "held lock") {
+        assert_eq!(result.status.code(), Some(4));
+    }
     assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
     // The other controller's lock is not ours to remove.
     assert!(f.run.join("controller.lock").exists());
@@ -2429,7 +2857,7 @@ fn a_changed_workspace_or_held_lock_is_refused_before_any_job_slot() {
 
 #[test]
 fn container_names_carry_a_per_invocation_nonce() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let manifest: serde_json::Value =
@@ -2440,7 +2868,7 @@ fn container_names_carry_a_per_invocation_nonce() {
     );
     // Another invocation with the same run ID still holds the name the controller used to derive.
     fs::write(f.bin.join("occupied-names"), format!("{prefix}\n")).unwrap();
-    let result = f.gate("tests");
+    let result = ran!(&f, f.gate("tests"), "occupied name", return);
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -2467,7 +2895,7 @@ fn container_names_carry_a_per_invocation_nonce() {
 /// no-op survived diff mutation (wave 3, review/cli.rs `import`).
 #[test]
 fn a_manual_import_is_stored_unverified_and_a_foreign_report_is_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(f.run.join("manifest.json")).unwrap()).unwrap();
@@ -2521,7 +2949,7 @@ fn a_manual_import_is_stored_unverified_and_a_foreign_report_is_refused() {
 /// each result); `prepare` keeps the manifest's own.
 #[test]
 fn every_council_result_names_its_schema() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let schema_of = |out: &Output| -> serde_json::Value {
         assert!(
             out.status.code().is_some_and(|c| c == 0 || c == 7),
@@ -2556,14 +2984,16 @@ fn every_council_result_names_its_schema() {
         "deep-diff-forge.council-status.v1"
     );
     f.install_gate("valid");
-    let gate = schema_of(&f.gate("check"));
-    let results = gate.as_array().expect("gate prints one result per gate");
-    assert_ne!(results.len(), 0);
-    for result in results {
-        assert_eq!(
-            result["schema"], "deep-diff-forge.council-gate.v1",
-            "{gate}"
-        );
+    'gate: {
+        let gate = schema_of(&ran!(&f, f.gate("check"), "check", break 'gate));
+        let results = gate.as_array().expect("gate prints one result per gate");
+        assert_ne!(results.len(), 0);
+        for result in results {
+            assert_eq!(
+                result["schema"], "deep-diff-forge.council-gate.v1",
+                "{gate}"
+            );
+        }
     }
     // `example` is a template for `prepare` to read, which refuses unknown fields: no schema.
     let example = f.call(&["example"], "normal");
@@ -2573,7 +3003,7 @@ fn every_council_result_names_its_schema() {
 
 #[test]
 fn prepare_accepts_a_bare_relative_run_directory_against_dot() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let output = f
         .command(&["prepare", "request.json", "bare-run"], "normal")
         .current_dir(&f.root)
@@ -2589,7 +3019,7 @@ fn prepare_accepts_a_bare_relative_run_directory_against_dot() {
 
 #[test]
 fn manual_import_refuses_a_slot_with_an_existing_qualification() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(f.run.join("manifest.json")).unwrap()).unwrap();
@@ -2629,7 +3059,7 @@ fn manual_import_refuses_a_slot_with_an_existing_qualification() {
 
 #[test]
 fn council_errors_are_terminal_safe_and_bounded() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let mut request: serde_json::Value =
         serde_json::from_slice(&fs::read(&f.request).unwrap()).unwrap();
     request["profile"] = format!("\u{1b}[31m{}", "x".repeat(1000)).into();
@@ -2646,4 +3076,1472 @@ fn council_errors_are_terminal_safe_and_bounded() {
     assert!(!output.stderr.contains(&0x1b));
     assert!(output.stderr.len() < 400, "{}", output.stderr.len());
     assert!(String::from_utf8_lossy(&output.stderr).contains("bytes omitted"));
+}
+
+/// KI-322 (lane AGY-1 of 0.11.2; the idea from `2b94af5c` of pull request 137): council storage's
+/// Git calls (`prepare` captures the repository, `status` fingerprints it) run with the system
+/// attributes file off, also when the controller inherits `GIT_ATTR_NOSYSTEM=0`. A `git` first
+/// in `PATH` records the value of every call, then runs the real Git.
+#[test]
+fn council_git_calls_never_read_the_system_attributes_file() {
+    let Some(f) = Fixture::started() else { return };
+    let log = f.root.join("git-calls.log");
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s %s\\n' \"${{GIT_ATTR_NOSYSTEM-unset}}\" \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        log.display(),
+        real.trim()
+    );
+    // Written by a child process (ETXTBSY: see the fixture's other programs).
+    assert!(
+        Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "sh",
+                &script,
+                f.bin.join("git").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        vec![
+            "prepare",
+            f.request.to_str().unwrap(),
+            f.run.to_str().unwrap(),
+        ],
+        vec!["status", f.run.to_str().unwrap()],
+    ] {
+        let out = f
+            .command(&args, "normal")
+            .env("GIT_ATTR_NOSYSTEM", "0")
+            .output()
+            .unwrap();
+        assert!(
+            matches!(out.status.code(), Some(0 | 7)),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        calls.lines().count() >= 2,
+        "(control) council made no Git call through the recording git: {calls}"
+    );
+    let on: Vec<&str> = calls
+        .lines()
+        .filter(|line| !line.starts_with("1 "))
+        .collect();
+    assert!(
+        on.is_empty(),
+        "a council Git call ran without GIT_ATTR_NOSYSTEM=1 (an inherited 0 or none), so it read the system attributes file: {on:?}"
+    );
+}
+
+/// KI-020: the fake runtime is handed the whole container environment as `--env` values (and the
+/// flags that switch off every source Podman adds), and those values are exactly the job record's
+/// `environment`. The real container's own environment is compared in `council_sandbox.rs`.
+#[test]
+fn the_gate_container_environment_is_the_recorded_list() {
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    f.install_gate("valid");
+    let result = ran!(&f, f.gate("tests"), "tests", return);
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for job in ["sandbox-vendor", "gate-tests"] {
+        let argv = f.runtime_argv(job).concat();
+        for flag in ["--http-proxy=false", "--env-host=false", "--unsetenv-all"] {
+            assert!(argv.iter().any(|a| a == flag), "{job}: {flag}: {argv:?}");
+        }
+        let passed = argv
+            .iter()
+            .filter_map(|a| a.strip_prefix("--env="))
+            .map(serde_json::Value::from)
+            .collect::<Vec<_>>();
+        let environment: serde_json::Value = serde_json::from_slice(
+            &fs::read(f.run.join("jobs").join(job).join("environment.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::from(passed),
+            environment["environment"],
+            "{job}"
+        );
+        // The image's own variables are passed and recorded too.
+        assert_eq!(
+            environment["image_environment"],
+            serde_json::json!(["PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+        );
+        assert_eq!(environment["inherited_environment"], "none");
+        assert_eq!(
+            environment["rootless"]["podman_rootless"], true,
+            "{environment}"
+        );
+    }
+}
+
+/// KI-021: rootless is judged before any job slot; a rootful Podman, a probe container that runs
+/// as root, or one whose own map does not lead its uid to the controller's (lane CN round 2, row 3)
+/// refuses with words and makes no job directory. The judged values are recorded.
+#[test]
+fn a_gate_runs_only_under_measured_rootless_podman() {
+    let _members = members();
+    for (mode, words) in [
+        ("rootful", "Podman reports rootless=false"),
+        ("root_probe", "the probe container ran as 0:"),
+        ("stand_in_map", "the probe container's maps put its"),
+        ("extra_mount", "/ddf-cn-hostile (ext4)"),
+        ("device", "/dev/fuse (devtmpfs)"),
+        ("host_shm", "/dev/shm (tmpfs, on host device "),
+        (
+            "probe_fail",
+            "the rootless probe container exited with status 125",
+        ),
+        ("linger:rootless-probe", "-rootless-probe-"),
+        (
+            "bad_env_json",
+            "declared environment (`Config.Env` of `podman image inspect`)",
+        ),
+    ] {
+        let Some(f) = Fixture::started() else { return };
+        f.prepare();
+        f.install_gate("valid");
+        let before = calls_before(&f);
+        let result = f.gate_with("tests", mode);
+        // `bad_env_json` is refused at `image inspect`, before the platform is judged (KI-342):
+        // its own words on every system.
+        if mode != "bad_env_json" && !gate_ran(&f, &result, &before, mode) {
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
+        assert!(stderr.contains(words), "{mode}: {stderr}");
+        assert_eq!(
+            fs::read_dir(f.run.join("jobs")).unwrap().count(),
+            0,
+            "{mode}"
+        );
+    }
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    f.install_gate("valid");
+    let result = ran!(&f, f.gate("tests"), "measured rootless", return);
+    assert_eq!(result.status.code(), Some(0));
+    let environment: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.run.join("jobs/gate-tests/environment.json")).unwrap())
+            .unwrap();
+    let rootless = &environment["rootless"];
+    assert_eq!(rootless["podman_rootless"], true);
+    assert_eq!(rootless["container_uid"], rootless["controller_uid"]);
+    assert_ne!(rootless["container_uid"], 0);
+    // KI-307: the probe's mounts were judged; the list is Podman's own.
+    assert_eq!(rootless["probe_mounts"].as_array().unwrap().len(), 39);
+    // The probe container was proved gone like every gate container.
+    assert!(
+        f.control_log()
+            .iter()
+            .any(|c| c[..2] == ["container", "exists"] && c[2].contains("-rootless-probe-"))
+    );
+}
+
+/// Lane CN round 2, row 4: Podman's documented remote selectors, in the controller's environment
+/// or in the runtime's words, refuse the gate before any job slot.
+#[test]
+fn a_remote_podman_selector_refuses_the_gate_before_a_slot() {
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    f.install_gate("valid");
+    let remote = format!("{} --remote", f.bin.join("podman").display());
+    for (key, value) in [
+        ("CONTAINER_HOST", "unix:///run/cn-remote.sock"),
+        ("CONTAINER_CONNECTION", "cn-remote"),
+        ("DDF_COUNCIL_PODMAN", remote.as_str()),
+    ] {
+        let out = f
+            .command(
+                &["gate", f.run.to_str().unwrap(), "tests", "--execute"],
+                "normal",
+            )
+            .env(key, value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{key}: {stderr}");
+        // Lane CN closing, row 4: the remedy is where the CLI's cut keeps it.
+        assert!(
+            stderr.contains("council gates run only through a local Podman"),
+            "{key}: {stderr}"
+        );
+        assert_eq!(
+            fs::read_dir(f.run.join("jobs")).unwrap().count(),
+            0,
+            "{key}"
+        );
+    }
+}
+
+/// KI-023: with a relative entry first on `PATH`, a planted `podman` or `codex` in the working
+/// directory is never run; the council finds programs in absolute entries only.
+#[test]
+fn a_relative_path_entry_is_never_searched() {
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    let planted = f.root.join("cwd");
+    fs::create_dir(&planted).unwrap();
+    let marker = f.root.join("planted-ran");
+    for name in ["podman", "codex"] {
+        let p = planted.join(name);
+        fs::write(
+            &p,
+            format!("#!/bin/sh\necho {name} >> '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = ".:/usr/bin:/bin";
+    let gate = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "format", "--execute"],
+            "normal",
+        )
+        .env_remove("DDF_COUNCIL_PODMAN")
+        .env("PATH", path)
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert_eq!(
+        gate.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&gate.stderr)
+    );
+    let review = f
+        .command(
+            &[
+                "review",
+                f.run.to_str().unwrap(),
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            "normal",
+        )
+        .env("PATH", path)
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert_eq!(
+        review.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&review.stderr).contains("the provider ran"),
+        "a provider that never started was said to have run: {}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "a planted program ran: {}",
+        fs::read_to_string(&marker).unwrap()
+    );
+    let log = fs::read_to_string(
+        f.run
+            .join("jobs/review-correctness-codex-independent/stderr.log"),
+    )
+    .unwrap();
+    assert!(log.contains("codex is neither an absolute path"), "{log}");
+    // A relative runtime named by the operator is refused the same way.
+    let relative = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "format", "--execute"],
+            "normal",
+        )
+        .env("DDF_COUNCIL_PODMAN", "./podman")
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&relative.stderr)
+            .contains("runtime ./podman is neither an absolute path"),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    assert!(!marker.exists());
+}
+
+/// The names of a hand-over the macOS wrapper of `a_provider_gets_only_the_allow_listed_environment`
+/// recorded (lane MAC2, ruling 2 row 3): per start of the provider, a line `argc N LAST` (the
+/// wrapper's argument count and its last argument), then the wrapper's own `ps -E -ww -o command=`
+/// line: the command (`/bin/sh`, the wrapper's path, its N arguments: one token each, none holds a
+/// space), then the environment the product started it with, each `NAME=value`, separated by
+/// spaces. Per start: the sorted names of every token after the command (each must hold `=`; no
+/// identifier filter), and whether the test's own control token `DDF_CN_OPERATOR_NAME=operator-control`
+/// is among them. The framing is checked: the token before the environment is the last argument,
+/// and the first token of the environment holds `=`. A token after the command with no `=` (a value
+/// holding a space) is an error, so it fails loudly rather than passing. An error names the
+/// record's index, positions and counts; nothing read from the record is printed. (A value holding a
+/// space and an `=`, `A=one label=two`, gives a "name" `label`: such a record does not equal the
+/// declared names, and [`hand_over_verdict`] says so by counts alone.)
+fn hand_over_names(record: &str) -> Result<Vec<(Vec<String>, bool)>, String> {
+    let mut starts = Vec::new();
+    let mut lines = record.lines();
+    while let Some(head) = lines.next() {
+        let rest = head
+            .strip_prefix("argc ")
+            .ok_or_else(|| format!("record {}: no `argc` line", starts.len()))?;
+        let (argc, last) = rest.split_once(' ').unwrap_or((rest, ""));
+        let argc = argc
+            .parse::<usize>()
+            .map_err(|_| format!("record {}: the argument count does not parse", starts.len()))?;
+        let line = lines
+            .next()
+            .ok_or_else(|| format!("record {}: no `ps -E` line", starts.len()))?;
+        let tokens = line.split(' ').collect::<Vec<_>>();
+        let command = argc + 2;
+        if tokens.len() <= command {
+            return Err(format!(
+                "record {}: {} tokens, none after a command of {command}",
+                starts.len(),
+                tokens.len()
+            ));
+        }
+        if argc > 0 && tokens[command - 1] != last {
+            return Err(format!(
+                "record {}: the token before the environment (at {}) is not the last argument",
+                starts.len(),
+                command - 1
+            ));
+        }
+        let mut names = Vec::new();
+        let mut control = false;
+        for (at, token) in tokens.iter().enumerate().skip(command) {
+            let Some((name, _)) = token.split_once('=') else {
+                return Err(format!(
+                    "record {}: the token at {at} holds no `=` (a value holding a space?)",
+                    starts.len()
+                ));
+            };
+            control |= *token == "DDF_CN_OPERATOR_NAME=operator-control";
+            names.push(name.to_owned());
+        }
+        names.sort();
+        starts.push((names, control));
+    }
+    Ok(starts)
+}
+
+/// One start of a hand-over ([`hand_over_names`]) against the declared names (lane MAC2, ruling 3):
+/// the control token is required and the names must equal `declared`. A failure names the start and
+/// a fixed reason, with counts; nothing read from the record is printed (CI's logs are public).
+fn hand_over_verdict(
+    at: usize,
+    start: &(Vec<String>, bool),
+    declared: &[String],
+) -> Result<(), String> {
+    let (names, control) = start;
+    if !control {
+        return Err(format!(
+            "start {at}: the control token is missing from the kernel's record ({} names)",
+            names.len()
+        ));
+    }
+    if names.as_slice() != declared {
+        return Err(format!(
+            "start {at}: the kernel's record holds {} names, {} declared, and they differ",
+            names.len(),
+            declared.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Lane MAC2 (ruling 2, row 3): how `hand_over_names` reads a record, on every system (the macOS
+/// branch that uses it runs on macOS only). Records written here, with values that stand for no
+/// real environment: an argument holding `=` stays in the command; every name after it is taken,
+/// a name that is no identifier too; the control is per record; a cut framing, a missing line or
+/// a token without `=` is an error that names no value. Ruling 3: a value holding a space and an
+/// `=` (Astra's case, `A=one label=two`) makes the record differ from the declared names, and the
+/// rendered failure holds nothing of the value; a missing control and a matching record likewise.
+#[test]
+fn the_hand_over_record_is_read_by_names_and_its_framing_is_checked() {
+    let good = "argc 2 -\n/bin/sh /f/codex -c=x - ZED=1 A.B=2 DDF_CN_OPERATOR_NAME=operator-control\nargc 1 --version\n/bin/sh /f/codex --version ZED=1\n";
+    assert_eq!(
+        hand_over_names(good),
+        Ok(vec![
+            (
+                vec![
+                    "A.B".to_owned(),
+                    "DDF_CN_OPERATOR_NAME".to_owned(),
+                    "ZED".to_owned()
+                ],
+                true
+            ),
+            (vec!["ZED".to_owned()], false),
+        ])
+    );
+    assert_eq!(hand_over_names(""), Ok(Vec::new()));
+    let declared = ["A".to_owned(), "DDF_CN_OPERATOR_NAME".to_owned()];
+    let fragment = hand_over_names(
+        "argc 0 \n/bin/sh /f/codex A=one label=two DDF_CN_OPERATOR_NAME=operator-control\n",
+    )
+    .unwrap();
+    let why = hand_over_verdict(0, &fragment[0], &declared).unwrap_err();
+    assert!(
+        why.contains("they differ"),
+        "the value's fragment was taken as declared"
+    );
+    for part in ["label", "one", "two"] {
+        assert!(!why.contains(part), "a part of the value was shown: {part}");
+    }
+    let without = hand_over_names("argc 0 \n/bin/sh /f/codex A=one label=two\n").unwrap();
+    let why = hand_over_verdict(1, &without[0], &declared).unwrap_err();
+    assert!(why.contains("control token is missing"));
+    for part in ["label", "one", "two"] {
+        assert!(!why.contains(part), "a part of the value was shown: {part}");
+    }
+    let matching =
+        hand_over_names("argc 0 \n/bin/sh /f/codex A=one DDF_CN_OPERATOR_NAME=operator-control\n")
+            .unwrap();
+    assert_eq!(
+        hand_over_verdict(2, &matching[0], &declared),
+        Ok(()),
+        "(control)"
+    );
+    for (case, record, words) in [
+        (
+            "a value holding a space",
+            "argc 0 \n/bin/sh /f/codex A=SECRET-VALUE more\n",
+            "holds no `=`",
+        ),
+        (
+            "the command longer than counted",
+            "argc 1 -\n/bin/sh /f/codex extra - A=SECRET-VALUE\n",
+            "not the last argument",
+        ),
+        ("no ps line", "argc 1 -\n", "no `ps -E` line"),
+        (
+            "no argc line",
+            "/bin/sh /f/codex A=SECRET-VALUE\n",
+            "no `argc` line",
+        ),
+        (
+            "nothing after the command",
+            "argc 1 -\n/bin/sh /f/codex -\n",
+            "none after a command",
+        ),
+    ] {
+        let why = hand_over_names(record).unwrap_err();
+        assert!(why.contains(words), "{case}: {why}");
+        assert!(!why.contains("SECRET-VALUE"), "{case}: a value was shown");
+    }
+}
+
+/// KI-022: a provider starts with the allow-listed environment only: the built-in exact names,
+/// the operator's exact names, `PATH` cut to absolute entries; never an unrelated or a
+/// secret-shaped variable of the controller. The job records the names (no value) and the CLI's
+/// version; a provider that fails is told which names it had and how to add one.
+#[test]
+fn a_provider_gets_only_the_allow_listed_environment() {
+    // Lane MAC2 (KI-342): on macOS the stand-in's own interpreter adds names inside its process
+    // (seen on CI's macos-26 runner: these five; `/usr/bin/python3` there is the command-line
+    // tools' launcher).
+    const INTERPRETER_ADDS: [&str; 5] = [
+        "CPATH",
+        "LIBRARY_PATH",
+        "MANPATH",
+        "SDKROOT",
+        "__CF_USER_TEXT_ENCODING",
+    ];
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    let canaries = [
+        ("UNRELATED_HOST_VAR", "cn022-unrelated-canary"),
+        ("GITHUB_TOKEN", "ghp_cn022canaryNOTASECRET0000000000000"),
+        ("AWS_SECRET_ACCESS_KEY", "cn022-aws-canary-not-a-secret"),
+    ];
+    // So off Linux a `/bin/sh` wrapper stands in front of the stand-in (which runs from
+    // `fake-bin/py`) and records two things before any interpreter runs: the kernel's copy of
+    // the environment the product started it with (`ps -E` of the wrapper's own process, which
+    // the shell's start-up does not change), and what the shell hands on to its children
+    // (`/usr/bin/env`), for both of the provider's runs (the review and `--version`, started with
+    // the same environment), appended. Run 47033031363 showed the shell adds `PWD` and `SHLVL`.
+    let records = if cfg!(target_os = "linux") {
+        f.bin.clone()
+    } else {
+        let py = f.bin.join("py");
+        fs::create_dir(&py).unwrap();
+        fs::rename(f.bin.join("codex"), py.join("codex")).unwrap();
+        fs::write(
+            f.bin.join("codex"),
+            "#!/bin/sh\nlast=\nfor last; do :; done\nprintf 'argc %s %s\\n' \"$#\" \"$last\" >> \"${0%/*}/env-start-codex.txt\"\n/bin/ps -E -ww -o command= -p $$ >> \"${0%/*}/env-start-codex.txt\"\n/usr/bin/env >> \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(f.bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
+        py
+    };
+    let review = f
+        .command(
+            &[
+                "review",
+                f.run.to_str().unwrap(),
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            "normal",
+        )
+        .envs(canaries)
+        .env(
+            "DDF_COUNCIL_PROVIDER_ENV",
+            "DDF_FAKE_MODE, DDF_CN_OPERATOR_NAME",
+        )
+        .env("DDF_CN_OPERATOR_NAME", "operator-control")
+        .env("HTTPS_PROXY", "http://proxy.invalid:1")
+        .env("OPENAI_API_KEY", "cn022-provider-prefix-control")
+        .env(
+            "PATH",
+            format!(
+                "relative-dir:{}:{}",
+                f.bin.display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(
+        review.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    let seen: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read(records.join("env-codex.json")).unwrap()).unwrap();
+    for (name, _) in canaries {
+        assert!(
+            !seen.contains_key(name),
+            "{name} reached the provider; it had: {:?}",
+            seen.keys().collect::<Vec<_>>()
+        );
+    }
+    for name in [
+        "DDF_COUNCIL_GATE_IMAGE",
+        "DDF_COUNCIL_PROVIDER_ENV",
+        "CARGO_TARGET_DIR",
+    ] {
+        assert!(!seen.contains_key(name), "{name} reached the provider");
+    }
+    assert_eq!(seen["DDF_CN_OPERATOR_NAME"], "operator-control");
+    assert_eq!(seen["OPENAI_API_KEY"], "cn022-provider-prefix-control");
+    assert_eq!(seen["HTTPS_PROXY"], "http://proxy.invalid:1");
+    assert!(seen.contains_key("HOME"));
+    let path = seen["PATH"].as_str().unwrap();
+    assert!(path.split(':').all(|d| d.starts_with('/')), "{path}");
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            f.run
+                .join("jobs/review-correctness-codex-independent/provider-environment.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Python may coerce a C locale by setting LC_CTYPE itself (PEP 538): not a passed name.
+    let recorded = record["environment_names"].as_array().unwrap();
+    let mut names = seen
+        .keys()
+        .filter(|k| *k != "LC_CTYPE" || recorded.iter().any(|r| r == "LC_CTYPE"))
+        .cloned()
+        .collect::<Vec<_>>();
+    names.sort();
+    if !cfg!(target_os = "linux") {
+        // The kernel's copy of what the product started the wrapper with, one record per start
+        // of the provider (the review and `--version`), parsed by `hand_over_names` and judged
+        // by `hand_over_verdict`: a failure names the start and a fixed reason; nothing read
+        // from the record is printed (CI's logs are public: a value the product passed by
+        // mistake must not be shown by the test). The control, on the test's own value, is
+        // required in each record, so an empty or cut record cannot pass.
+        let start = fs::read_to_string(f.bin.join("env-start-codex.txt")).unwrap();
+        let starts = hand_over_names(&start)
+            .unwrap_or_else(|why| panic!("the kernel's record of the hand-over: {why}"));
+        assert!(
+            starts.len() == 2,
+            "{} records, expected one per start of the provider (2)",
+            starts.len()
+        );
+        let declared = recorded
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        for (at, start) in starts.iter().enumerate() {
+            if let Err(why) = hand_over_verdict(at, start, &declared) {
+                panic!("{why}");
+            }
+        }
+        // What the shell hands on to its children: beyond the record, the shell's own (the
+        // kernel's records equal the record).
+        let mut handed = fs::read_to_string(f.bin.join("env-sh-codex.txt"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect::<Vec<_>>();
+        handed.sort();
+        handed.dedup();
+        // Each name the stand-in saw beyond the record was added after the hand-over: by the
+        // shell (it hands the name on), or by the interpreter (one of the five, which the shell
+        // does not hand on). Exactly those are left out of the comparison below.
+        let extra = names
+            .iter()
+            .filter(|name| !recorded.iter().any(|r| r == *name))
+            .filter(|name| !handed.contains(name) && !INTERPRETER_ADDS.contains(&name.as_str()))
+            .collect::<Vec<_>>();
+        assert!(
+            extra.is_empty(),
+            "{} names neither the shell nor the interpreter was shown to add",
+            extra.len()
+        );
+        names.retain(|name| recorded.iter().any(|r| r == name));
+    }
+    assert_eq!(record["environment_names"], serde_json::json!(names));
+    assert!(
+        !record.to_string().contains("operator-control"),
+        "a value was recorded"
+    );
+    assert_eq!(record["cli_version"], "fake-provider 9.9.9");
+    assert_eq!(record["cli_version_status"], "exit 0");
+    // A failing provider is told the names it had and the way to add one.
+    let failed = f.review("security-claude", "independent", "exit");
+    assert_eq!(failed.status.code(), Some(7));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("the provider ran with only these environment variables:")
+            && stderr.contains("HOME")
+            && stderr.contains("DDF_COUNCIL_PROVIDER_ENV"),
+        "{stderr}"
+    );
+}
+
+/// KI-022 (lane CN round 2, row 2): by default a reviewer gets the base list and its own
+/// provider's exact names (`codex`: `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`,
+/// `CODEX_HOME`; `claude`: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
+/// `CLAUDE_CONFIG_DIR`): no variable of a calling agent's session, none of the other provider and
+/// no other name with a provider's prefix. A name the operator lists reaches both. Messages name
+/// variables, never their values.
+#[test]
+fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
+    const CODEX: [&str; 4] = [
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "OPENAI_BASE_URL",
+        "CODEX_HOME",
+    ];
+    const CLAUDE: [&str; 4] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CONFIG_DIR",
+    ];
+    const NEVER: [&str; 12] = [
+        "CODEX_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_TOOL_CALL_ID",
+        "CODEX_PERMISSION_PROFILE",
+        "CODEX_SANDBOX",
+        "CLAUDECODE",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_PID",
+        "CODEX_X",
+        "OPENAI_X",
+        "ANTHROPIC_X",
+    ];
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    let seen = |id: &str, program: &str| {
+        let review = f
+            .command(
+                &[
+                    "review",
+                    f.run.to_str().unwrap(),
+                    id,
+                    "independent",
+                    "--execute",
+                ],
+                "normal",
+            )
+            .envs(
+                NEVER
+                    .iter()
+                    .chain(&CODEX)
+                    .chain(&CLAUDE)
+                    .map(|name| (name, format!("cn022-{name}"))),
+            )
+            .env("DDF_CN_OPERATOR_NAME", "operator-control")
+            .env(
+                "DDF_COUNCIL_PROVIDER_ENV",
+                "DDF_FAKE_MODE, DDF_CN_OPERATOR_NAME",
+            )
+            .output()
+            .unwrap();
+        assert_eq!(review.status.code(), Some(0), "{id}");
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
+            &fs::read(f.bin.join(format!("env-{program}.json"))).unwrap(),
+        )
+        .unwrap()
+    };
+    for (id, program, own, other) in [
+        ("correctness-codex", "codex", CODEX, CLAUDE),
+        ("security-claude", "claude", CLAUDE, CODEX),
+    ] {
+        let got = seen(id, program);
+        for name in NEVER.iter().chain(&other) {
+            assert!(!got.contains_key(*name), "{name} reached {program}");
+        }
+        for name in own {
+            assert_eq!(
+                got.get(name),
+                Some(&format!("cn022-{name}").into()),
+                "{name} did not reach {program}"
+            );
+        }
+        assert_eq!(
+            got.get("DDF_CN_OPERATOR_NAME"),
+            Some(&"operator-control".into()),
+            "the listed name did not reach {program}"
+        );
+    }
+}
+
+/// Lane CN closing, row 6: the re-start marker reaches no program the council starts (here the
+/// runtime, with the controller re-started for an inherited descriptor), and a stray marker in
+/// the caller's environment is refused with words that say to unset it.
+#[test]
+fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    f.install_gate("valid");
+    let inner = f.command(
+        &["gate", f.run.to_str().unwrap(), "tests", "--execute"],
+        "normal",
+    );
+    let mut outer = Command::new("/bin/sh");
+    outer
+        .arg("-c")
+        .arg("exec 9</dev/null; exec \"$@\"")
+        .arg("sh")
+        .arg(inner.get_program())
+        .args(inner.get_args());
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(value) => outer.env(key, value),
+            None => outer.env_remove(key),
+        };
+    }
+    let before = calls_before(&f);
+    let gate = outer.output().unwrap();
+    // Off Linux the re-started controller refuses the gate (KI-342) after asking the runtime for
+    // the image, so the marker is still looked for in what the runtime saw.
+    if gate_ran(&f, &gate, &before, "re-started controller") {
+        assert_eq!(
+            gate.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&gate.stderr)
+        );
+    }
+    let seen = fs::read_to_string(f.bin.join("runtime-env.log")).unwrap();
+    assert_ne!(seen.lines().count(), 0, "the runtime recorded no call");
+    assert!(
+        !seen.contains("DDF_COUNCIL_RESTARTED_BY"),
+        "the marker reached the runtime"
+    );
+    let stray = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "format", "--execute"],
+            "normal",
+        )
+        .env("DDF_COUNCIL_RESTARTED_BY", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&stray.stderr);
+    assert_eq!(stray.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("DDF_COUNCIL_RESTARTED_BY is set in the caller's environment"),
+        "{stderr}"
+    );
+}
+
+/// Lane CN round 2, row 1: a provider starts, in its review and in its `--version` run, with
+/// descriptors 0, 1 and 2 only, whatever the controller was started with. Here the controller is
+/// started with descriptor 9 open on a canary file and inheritable; the control shows that a
+/// program started that way reads the canary.
+#[test]
+fn a_provider_starts_with_no_descriptor_of_the_controller() {
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    let canary = f.root.join("fd-canary");
+    fs::write(&canary, "cn-r2-fd-canary").unwrap();
+    // `exec 9<file` opens descriptor 9 without close-on-exec, and `exec "$@"` keeps it.
+    let with_nine = |inner: &Command| {
+        let mut outer = Command::new("/bin/sh");
+        outer
+            .arg("-c")
+            .arg("exec 9<\"$0\"; exec \"$@\"")
+            .arg(&canary)
+            .arg(inner.get_program())
+            .args(inner.get_args());
+        for (key, value) in inner.get_envs() {
+            match value {
+                Some(value) => outer.env(key, value),
+                None => outer.env_remove(key),
+            };
+        }
+        outer
+    };
+    let record = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(f.bin.join(name)).unwrap()).unwrap()
+    };
+    let mut control = Command::new(f.bin.join("codex"));
+    control.arg("--version");
+    assert!(with_nine(&control).output().unwrap().status.success());
+    assert_eq!(record("fds-codex-version.json")["fd9"], "cn-r2-fd-canary");
+    fs::remove_file(f.bin.join("fds-codex-version.json")).unwrap();
+    let review = with_nine(&f.command(
+        &[
+            "review",
+            f.run.to_str().unwrap(),
+            "correctness-codex",
+            "independent",
+            "--execute",
+        ],
+        "normal",
+    ))
+    .output()
+    .unwrap();
+    assert_eq!(
+        review.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    for name in ["fds-codex.json", "fds-codex-version.json"] {
+        let seen = record(name);
+        assert_eq!(
+            seen["fd9"], "errno 9",
+            "{name}: descriptor 9 reached the provider"
+        );
+        // Every descriptor but 0, 1 and 2 is the listing's own, closed again when read.
+        for (fd, target) in seen["fds"].as_object().unwrap() {
+            assert!(
+                ["0", "1", "2"].contains(&fd.as_str()) || target.is_null(),
+                "{name}: descriptor {fd} -> {target} reached the provider"
+            );
+        }
+    }
+}
+
+/// Lane CN round 2, row 12: a provider whose answer is malformed (a protocol error) is not told
+/// which environment names it had: the environment is not what failed.
+#[test]
+fn a_malformed_answer_gets_no_environment_remedy() {
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    let malformed = f.review("security-claude", "independent", "malformed");
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert_eq!(malformed.status.code(), Some(7), "{stderr}");
+    assert!(!stderr.contains("the provider ran with only"), "{stderr}");
+    assert!(
+        f.run
+            .join("jobs/review-security-claude-independent/protocol-error.txt")
+            .exists()
+    );
+}
+
+/// KI-022: the operator's list holds exact variable names only; a pattern or another word is
+/// refused at `prepare` with words, before any run exists.
+#[test]
+fn a_provider_environment_name_that_is_not_a_variable_name_is_refused_at_prepare() {
+    for bad in ["AWS_*", "GOOGLE_APPLICATION-CREDENTIALS", "1X"] {
+        let Some(f) = Fixture::started() else { return };
+        let result = f
+            .command(
+                &[
+                    "prepare",
+                    f.request.to_str().unwrap(),
+                    f.run.to_str().unwrap(),
+                ],
+                "normal",
+            )
+            .env("DDF_COUNCIL_PROVIDER_ENV", format!("DDF_FAKE_MODE {bad}"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{bad}: {stderr}");
+        assert!(
+            stderr.contains("DDF_COUNCIL_PROVIDER_ENV holds")
+                && stderr.contains("not a variable name"),
+            "{stderr}"
+        );
+        assert!(!f.run.exists(), "{bad}");
+    }
+}
+
+/// KI-087: a run directory whose path holds `:` or `,` is refused at `prepare`, before anything
+/// exists, instead of passing every review round and having each gate refused later.
+#[test]
+fn a_run_path_with_a_colon_or_comma_is_refused_at_prepare() {
+    for name in ["run:x", "run,x"] {
+        let Some(f) = Fixture::started() else { return };
+        let run = f.root.join(name);
+        let result = f.call(
+            &[
+                "prepare",
+                f.request.to_str().unwrap(),
+                run.to_str().unwrap(),
+            ],
+            "normal",
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{name}: {stderr}");
+        assert!(
+            stderr.contains("run directory path is not UTF-8 or holds ':' or ','"),
+            "{stderr}"
+        );
+        assert!(!run.exists(), "{name}");
+    }
+}
+
+/// KI-088: every gate of one run uses one image. A gate command whose tag now resolves to another
+/// image is refused under the lock, before its slot; a run whose receipts name two images (as an
+/// earlier controller could write) is held by `status`.
+/// Lane CN round 2, row 12: a receipt the image check cannot read is named in the refusal.
+#[test]
+fn an_unreadable_receipt_is_named_by_the_image_check() {
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    f.install_gate("valid");
+    let result = ran!(&f, f.gate("tests"), "tests", return);
+    assert_eq!(result.status.code(), Some(0));
+    let receipt = f.run.join("jobs/gate-tests/execution.json");
+    fs::write(&receipt, "{").unwrap();
+    let refused = f.gate("format");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("gate image check refused: a receipt of this run could not be read")
+            && stderr.contains("jobs/gate-tests/execution.json: "),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn every_gate_of_one_run_uses_one_image() {
+    let Some(f) = Fixture::started() else { return };
+    f.prepare();
+    f.install_gate("valid");
+    let result = ran!(&f, f.gate("format"), "format", return);
+    assert_eq!(result.status.code(), Some(0));
+    let result = f.gate_with("check", "other_image");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("gate image changed within this run"),
+        "{stderr}"
+    );
+    assert!(!f.run.join("jobs/gate-check").exists());
+    // The control: the same image passes.
+    assert_eq!(f.gate("check").status.code(), Some(0));
+    let receipt = f.run.join("jobs/gate-check/execution.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    value["image_id"] = "f".repeat(64).into();
+    fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+    let status = String::from_utf8_lossy(&f.status().stdout).into_owned();
+    assert!(
+        status.contains("gate receipts name more than one image ID"),
+        "{status}"
+    );
+}
+
+/// KI-086: when the exemption oracle's container is not proved gone, its witness is never read,
+/// and the refusal says so (before, a second write of the refusal marker failed with "File exists"
+/// and left the slot without a qualification).
+#[test]
+fn an_oracle_container_that_is_not_proved_gone_is_not_read() {
+    let Some(f) = oracle_fixture("hidden_test") else {
+        return;
+    };
+    for attempt in 0..2 {
+        let result = ran!(
+            &f,
+            f.gate_with("mutation", "linger:sandbox-exemption-oracle"),
+            &format!("attempt {attempt}"),
+            continue
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{attempt}: {stderr}");
+        assert!(
+            stderr.contains("the exemption oracle's container was not provably removed, so its witness was not read"),
+            "{attempt}: {stderr}"
+        );
+        assert!(!stderr.contains("already exists"), "{attempt}: {stderr}");
+    }
+    if !cfg!(target_os = "linux") {
+        // Both attempts ended in the refusal of every gate (KI-342): no oracle job was made.
+        return;
+    }
+    let qualification: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            f.run
+                .join("jobs/sandbox-exemption-oracle/qualification.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(qualification["outcome"], "failed");
+    assert!(!f.run.join("jobs/gate-mutation").exists());
+}
+
+// ---- KI-454 (lane MACX): the seven command families start no program off Linux ----
+
+/// The stand-ins of the five door families (Vesper's answer 0, Q10, members 2 to 4 and 7), by
+/// the log each writes: Git; provider execution; provider `--version`; the runtime; tuicr.
+const RECORDED_LOGS: [(&str, &str); 7] = [
+    ("Git", "git"),
+    ("provider execution", "codex"),
+    ("provider execution", "claude"),
+    ("provider --version", "codex-version"),
+    ("provider --version", "claude-version"),
+    ("the runtime (Podman)", "podman"),
+    ("tuicr", "tuicr"),
+];
+
+/// A recording stand-in: it appends its arguments to `calls-NAME.log` (`--version` to
+/// `calls-NAME-version.log`), and, if descriptor 9 is open in it, writes its process id and name
+/// there (the inherited pipe's recorder: it writes only if the child received the descriptor);
+/// then it runs the program it stands in for.
+const RECORDER: &str = "#!/bin/sh
+log='@DIR@/calls-@NAME@.log'
+case \"$1\" in --version) log='@DIR@/calls-@NAME@-version.log' ;; esac
+printf '%s\\n' \"$*\" >> \"$log\"
+if (true >&9) 2>/dev/null; then printf '%s @NAME@\\n' \"$$\" >&9; fi
+exec '@REAL@' \"$@\"
+";
+
+/// Runs the controller with descriptor 9 the write end of a pipe (inheritable: a shell
+/// redirection), whose reader copies what any holder writes into `$1`; the controller's exit
+/// status goes to `$2`.
+const WITH_PIPE_ON_9: &str = "mark=$1; st=$2; shift 2
+exec 3>&1
+{ \"$@\" 9>&1 1>&3 3>&-; echo $? > \"$st\"; } | cat > \"$mark\"";
+
+/// A tuicr that answers nothing: enough for its call to be recorded.
+const QUIET_TUICR: &str = "#!/bin/sh\nexit 0\n";
+
+/// The first `git` on `PATH` outside `bin`: the program the Git recorder runs.
+fn real_git(bin: &std::path::Path) -> PathBuf {
+    std::env::var("PATH")
+        .unwrap()
+        .split(':')
+        .map(|entry| std::path::Path::new(entry).join("git"))
+        .find(|git| git.is_absolute() && !git.starts_with(bin) && git.is_file())
+        .expect("a git on PATH")
+}
+
+impl Fixture {
+    /// Put a recorder in front of `git`, `codex`, `claude`, the runtime and `tuicr`.
+    fn record(&self) {
+        let real = |name: &str| self.bin.join(format!("{name}.real"));
+        for name in ["codex", "claude", "podman"] {
+            fs::rename(self.bin.join(name), real(name)).unwrap();
+        }
+        fs::write(real("tuicr"), QUIET_TUICR).unwrap();
+        fs::set_permissions(real("tuicr"), fs::Permissions::from_mode(0o700)).unwrap();
+        let git = real_git(&self.bin);
+        for name in ["git", "codex", "claude", "podman", "tuicr"] {
+            let target = if name == "git" {
+                git.clone()
+            } else {
+                real(name)
+            };
+            let text = RECORDER
+                .replace("@DIR@", self.bin.to_str().unwrap())
+                .replace("@NAME@", name)
+                .replace("@REAL@", target.to_str().unwrap());
+            fs::write(self.bin.join(name), text).unwrap();
+            fs::set_permissions(self.bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    /// Empty every recorder's log.
+    fn clear_records(&self) {
+        for (_, log) in RECORDED_LOGS {
+            let _ = fs::remove_file(self.bin.join(format!("calls-{log}.log")));
+        }
+    }
+    /// Each recorder's calls since [`Fixture::clear_records`].
+    fn records(&self) -> Vec<(&'static str, &'static str, Vec<String>)> {
+        RECORDED_LOGS
+            .iter()
+            .map(|(family, log)| {
+                let calls = match fs::read_to_string(self.bin.join(format!("calls-{log}.log"))) {
+                    Ok(text) => text.lines().map(str::to_owned).collect(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => panic!("calls-{log}.log could not be read: {:?}", error.kind()),
+                };
+                (*family, *log, calls)
+            })
+            .collect()
+    }
+    /// `council ARGS` with the inherited pipe on descriptor 9: its output (exit status from the
+    /// status file) and what reached the pipe (one `PID NAME` line per child that held it).
+    fn marked(&self, args: &[&str]) -> (Option<i32>, Output, Vec<String>) {
+        self.marked_with(args, &[])
+    }
+    /// [`Fixture::marked`] with `env` set in the command's environment as well.
+    fn marked_with(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Option<i32>, Output, Vec<String>) {
+        let mark = self.root.join("pipe-9.txt");
+        let status = self.root.join("pipe-9.status");
+        let _ = fs::remove_file(&status);
+        let inner = self.command(args, "normal");
+        let mut sh = Command::new("/bin/sh");
+        sh.arg("-c")
+            .arg(WITH_PIPE_ON_9)
+            .arg("sh")
+            .arg(&mark)
+            .arg(&status)
+            .arg(inner.get_program())
+            .args(inner.get_args())
+            .stdin(Stdio::null());
+        for (name, value) in inner.get_envs() {
+            match value {
+                Some(value) => sh.env(name, value),
+                None => sh.env_remove(name),
+            };
+        }
+        sh.envs(env.iter().copied());
+        let out = sh.output().unwrap();
+        let code = fs::read_to_string(&status)
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
+        let marks = fs::read_to_string(&mark)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        (code, out, marks)
+    }
+}
+
+/// The calls of one command family that Vesper's member 2 names, with `f.run` (prepared on Linux,
+/// absent off Linux): each refused form, the dry and executing ones included.
+fn family_forms(f: &Fixture, family: &str) -> Vec<Vec<String>> {
+    let run = f.run.to_str().unwrap().to_owned();
+    let session = f.root.join("session.json").to_str().unwrap().to_owned();
+    let report = f.root.join("manual.json").to_str().unwrap().to_owned();
+    let words = |list: &[&str]| {
+        list.iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    match family {
+        "prepare" => vec![words(&["prepare", f.request.to_str().unwrap(), &run])],
+        "status" => vec![words(&["status", &run])],
+        "review" => vec![
+            words(&["review", &run, "correctness-codex", "independent"]),
+            words(&[
+                "review",
+                &run,
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ]),
+        ],
+        "gate" => vec![
+            words(&["gate", &run, "tests"]),
+            words(&["gate", &run, "tests", "--execute"]),
+        ],
+        "import" => vec![words(&["import", &run, &report])],
+        "export-tuicr" => vec![
+            words(&["export-tuicr", &run, "--session", &session]),
+            words(&["export-tuicr", &run, "--session", &session, "--execute"]),
+        ],
+        "import-tuicr" => vec![
+            words(&["import-tuicr", &run, "--session", &session]),
+            words(&["import-tuicr", &run, "--session", &session, "--execute"]),
+        ],
+        other => panic!("no family {other}"),
+    }
+}
+
+/// On Linux, the inputs a family's calls read: the prepared run (all but `prepare`), a manual
+/// report for `import`, a tuicr session for the tuicr families.
+fn family_inputs(f: &Fixture, family: &str) {
+    if family == "prepare" {
+        return;
+    }
+    f.prepare();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.run.join("manifest.json")).unwrap()).unwrap();
+    let report = serde_json::json!({
+        "run_id": manifest["run_id"],
+        "reviewer_id": manifest["request"]["reviewers"][0]["id"],
+        "round": "independent",
+        "verdict": "no_blockers",
+        "summary": "Manual review of the captured scope",
+        "findings": [],
+        "responses": [],
+    });
+    fs::write(
+        f.root.join("manual.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&f.repository)
+        .output()
+        .unwrap();
+    let session = serde_json::json!({
+        "id": "00000000-0000-4000-8000-000000000001", "version": "1.3",
+        "repo_path": f.repository, "branch_name": null,
+        "base_commit": String::from_utf8(head.stdout).unwrap().trim(),
+        "diff_source": "working_tree", "commit_range": null, "pr_session_key": null,
+        "created_at": "2026-10-25T00:00:00Z", "updated_at": "2026-10-25T00:00:00Z",
+        "review_comments": [],
+        "files": {"x.rs": {"path": "x.rs", "reviewed": false, "status": "modified",
+            "file_comments": [], "line_comments": {}, "reviewed_hunks": [], "content_hash": 0}},
+        "session_notes": null
+    });
+    fs::write(
+        f.root.join("session.json"),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Vesper's answer 0, Q10, members 2, 3, 4 and 7, for one command family. Off Linux each form
+/// exits 4 with exactly the one line on standard error, prints nothing, makes no run directory,
+/// leaves each of the five door families' logs empty (each its own assertion) and nothing reaches
+/// the inherited pipe. On Linux (the green control) each form runs as before: `LINUX` names, per
+/// form, its exit code, the logs that are not empty and the names on the pipe.
+fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) {
+    let f = Fixture::new();
+    f.record();
+    if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        family_inputs(&f, family);
+    }
+    let forms = family_forms(&f, family);
+    assert_eq!(
+        forms.len(),
+        linux.len(),
+        "{family}: one expectation per form"
+    );
+    for (form, (code, logs, pipe)) in forms.iter().zip(linux) {
+        let args: Vec<&str> = form.iter().map(String::as_str).collect();
+        f.clear_records();
+        let (exit, out, marks) = f.marked(&args);
+        let records = f.records();
+        let place = format!("council {}", args.join(" "));
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            let used: Vec<&str> = records
+                .iter()
+                .filter(|(_, _, calls)| !calls.is_empty())
+                .map(|(_, log, _)| *log)
+                .collect();
+            let names: Vec<&str> = marks
+                .iter()
+                .map(|line| line.split_once(' ').map_or("?", |(_, name)| name))
+                .collect();
+            let mut names_once = names.clone();
+            names_once.dedup();
+            assert_eq!(
+                (exit, used.as_slice(), names_once.as_slice()),
+                (Some(*code), *logs, *pipe),
+                "(Linux control) {place}: exit, logs that are not empty, names on the pipe; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            continue;
+        }
+        // Each door family's own assertion and the pipe's, reported together, first.
+        let mut started: Vec<String> = records
+            .iter()
+            .filter(|(_, _, calls)| !calls.is_empty())
+            .map(|(door, log, calls)| format!("{door} was started off Linux ({log}: {calls:?})"))
+            .collect();
+        if !marks.is_empty() {
+            started.push(format!(
+                "a child received the inherited pipe off Linux (PID NAME: {marks:?})"
+            ));
+        }
+        assert!(started.is_empty(), "{place}: {}", started.join("; "));
+        assert_eq!(exit, Some(4), "{place}: exit off Linux");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE),
+            "{place}: standard error off Linux"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{place}: a result document off Linux: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(!f.run.exists(), "{place}: a run directory off Linux");
+    }
+    if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS
+        && matches!(family, "review" | "gate" | "export-tuicr" | "import-tuicr")
+    {
+        marker_off_linux(&f, &forms);
+    }
+}
+
+/// Lane MACX ruling 2, row C2 (Vesper's exact closure): off Linux each form of the four
+/// restart-eligible families, run again with `DDF_COUNCIL_RESTARTED_BY=not-a-controller`, exits 4
+/// with empty standard output, exactly the one line on standard error and every stand-in log
+/// unchanged, asserted together: a descriptor door that ran before the platform refusal would
+/// answer the marker in its own words. Only on the off-Linux branch: a Linux run never sets the
+/// stray marker.
+fn marker_off_linux(f: &Fixture, forms: &[Vec<String>]) {
+    for form in forms {
+        let args: Vec<&str> = form.iter().map(String::as_str).collect();
+        f.clear_records();
+        let (exit, out, marks) =
+            f.marked_with(&args, &[("DDF_COUNCIL_RESTARTED_BY", "not-a-controller")]);
+        let started: Vec<String> = f
+            .records()
+            .iter()
+            .filter(|(_, _, calls)| !calls.is_empty())
+            .map(|(door, log, calls)| format!("{door} ({log}: {calls:?})"))
+            .chain(marks.iter().map(|mark| format!("pipe: {mark}")))
+            .collect();
+        assert_eq!(
+            (
+                exit,
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+                started,
+            ),
+            (
+                Some(4),
+                String::new(),
+                format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE),
+                Vec::<String>::new(),
+            ),
+            "council {} with DDF_COUNCIL_RESTARTED_BY=not-a-controller off Linux: exit, stdout, \
+             stderr, the stand-ins started",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn council_prepare_starts_no_program_off_linux() {
+    starts_no_program_off_linux("prepare", &[(0, &["git"], &["git"])]);
+}
+#[test]
+fn council_status_starts_no_program_off_linux() {
+    starts_no_program_off_linux("status", &[(7, &["git"], &["git"])]);
+}
+#[test]
+fn council_review_starts_no_program_off_linux() {
+    starts_no_program_off_linux(
+        "review",
+        &[(4, &[], &[]), (7, &["git", "codex", "codex-version"], &[])],
+    );
+}
+#[test]
+fn council_gate_starts_no_program_off_linux() {
+    starts_no_program_off_linux("gate", &[(4, &[], &[]), (4, &["git", "podman"], &[])]);
+}
+#[test]
+fn council_import_starts_no_program_off_linux() {
+    starts_no_program_off_linux("import", &[(0, &["git"], &["git"])]);
+}
+#[test]
+fn council_export_tuicr_starts_no_program_off_linux() {
+    starts_no_program_off_linux("export-tuicr", &[(0, &[], &[]), (4, &["tuicr"], &[])]);
+}
+#[test]
+fn council_import_tuicr_starts_no_program_off_linux() {
+    starts_no_program_off_linux("import-tuicr", &[(0, &[], &[]), (0, &[], &[])]);
+}
+
+/// Vesper's answer 0, Q10, member 6: `help`, `--help`, `-h`, every command's `--help` and
+/// `example` answer on every system (exit 0, a document on standard output, nothing on standard
+/// error) and start no program: each recorder's log is empty and nothing reaches the inherited
+/// pipe.
+#[test]
+fn council_help_and_example_answer_everywhere_and_start_no_program() {
+    let f = Fixture::new();
+    f.record();
+    let run = "/nonexistent/ddf-macx/run";
+    let session = "/nonexistent/ddf-macx/session.json";
+    let forms: &[&[&str]] = &[
+        &["help"],
+        &["--help"],
+        &["-h"],
+        &["prepare", "--help"],
+        &["status", run, "-h"],
+        &[
+            "review",
+            run,
+            "correctness-codex",
+            "independent",
+            "--execute",
+            "--help",
+        ],
+        &["gate", "-h"],
+        &["import", "--help"],
+        &["export-tuicr", run, "--session", session, "-h"],
+        &["import-tuicr", "--help"],
+        &["example"],
+    ];
+    for args in forms {
+        f.clear_records();
+        let (exit, out, marks) = f.marked(args);
+        let place = format!("council {}", args.join(" "));
+        assert_eq!(
+            exit,
+            Some(0),
+            "{place}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "{place}: standard error not empty");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let expected = if args == &["example"] {
+            "\"reviewers\""
+        } else {
+            "council [--allow-unaudited-git-minor"
+        };
+        assert!(text.contains(expected), "{place}: {text}");
+        for (door, log, calls) in f.records() {
+            assert_eq!(
+                calls,
+                Vec::<String>::new(),
+                "{place}: {door} was started ({log})"
+            );
+        }
+        assert_eq!(
+            marks,
+            Vec::<String>::new(),
+            "{place}: the inherited pipe was written"
+        );
+    }
 }

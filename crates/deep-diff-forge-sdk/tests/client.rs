@@ -333,6 +333,62 @@ fn a_member_this_sdk_does_not_know_is_named_not_taken_for_corruption() {
     }
 }
 
+/// Register KI-284: `Error::UnknownMembers` names at most `MAX_NAMED_MEMBERS` (8) members, in name
+/// order, each cut to 64 bytes as `display_safe_bounded` cuts: nine unknown members of 70 bytes at
+/// the top of the first page give the first eight, each its first 64 bytes and the count of the
+/// bytes left out.
+#[test]
+fn unknown_members_are_named_at_most_eight_each_cut_to_64_bytes() {
+    let patch = paging_patch();
+    let mut pages = real_pages(&patch);
+    let names: Vec<String> = (0..9).map(|i| format!("m{i}{}", "a".repeat(68))).collect();
+    for name in &names {
+        pages[0][name] = json!(true);
+    }
+    let count = pages.len();
+    let (_dir, client) = stub("sdk-bounds", serving(pages, |_, _| {}));
+    let error = client
+        .diagnostics(&patch, Guards::none(), None)
+        .unwrap_err();
+    assert_eq!(deep_diff_forge_sdk::MAX_NAMED_MEMBERS, 8);
+    assert_eq!(
+        error,
+        Error::UnknownMembers {
+            pages: count,
+            members: names[..8]
+                .iter()
+                .map(|n| format!("{}... [6 bytes omitted]", &n[..64]))
+                .collect()
+        }
+    );
+}
+
+/// Register KI-285: a daemon's refusal is returned with its message as it came; the SDK cuts
+/// nothing from it, even a message that quotes the patch (this release's `diff.diagnostics` does
+/// not quote; a daemon that did would be shown whole).
+#[test]
+fn a_daemons_message_is_returned_as_it_came() {
+    const QUOTING: &str = "malformed hunk header at line 3: \"@@ -1,zq7MARKER\u{202e} +1 @@\"";
+    let (_dir, client) = stub("sdk-quotes", |request| {
+        if request["method"] == "engine.initialize" {
+            json!({"jsonrpc": "2.0", "result": {"protocol": 3}})
+        } else {
+            json!({"jsonrpc": "2.0", "error": {"code": 4, "message": QUOTING}})
+        }
+    });
+    assert_eq!(
+        client.diagnostics(
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+            Guards::none(),
+            None
+        ),
+        Err(Error::Rpc {
+            code: 4,
+            message: QUOTING.to_owned()
+        })
+    );
+}
+
 /// The pages this tree's pager gives `patch` at 4096 bytes, each a `diff.diagnostics` result.
 fn real_pages(patch: &str) -> Vec<Value> {
     let review = deep_diff_forge_patch::SealedReview::new(
@@ -484,6 +540,67 @@ fn a_daemon_that_breaks_paging_ends_the_call_with_a_named_error() {
     }
 }
 
+/// Register KI-284: the refusals of the paging check no test held (a plant that removed each left
+/// every test green): `total` over the patch's length in bytes, a page's `count` that is not its
+/// diagnostics, a `next_cursor` neither a string nor null, a page without its `page` member, and a
+/// page whose diagnostic has a member of another type.
+#[test]
+fn the_refusals_no_test_held_end_the_call_with_a_named_error() {
+    let patch = paging_patch();
+    let pages = real_pages(&patch);
+    let cases: [Case; 5] = [
+        (
+            |_, p| p["page"]["total"] = json!(1_000_000_000),
+            1,
+            "total is more diagnostics than the patch has bytes",
+        ),
+        (
+            |i, p| {
+                if i == 1 {
+                    p["page"]["count"] = json!(p["page"]["count"].as_u64().unwrap() + 1);
+                }
+            },
+            2,
+            "a page's count is not the diagnostics it holds",
+        ),
+        (
+            |i, p| {
+                if i == 1 {
+                    p["page"]["next_cursor"] = json!(5);
+                }
+            },
+            2,
+            "next_cursor is neither a string nor null",
+        ),
+        (
+            |i, p| {
+                if i == 1 {
+                    p.as_object_mut().unwrap().remove("page");
+                }
+            },
+            2,
+            "a page has no page member of the contract",
+        ),
+        (
+            |i, p| {
+                if i == 1 {
+                    p["diagnostics"][0]["path"] = json!(5);
+                }
+            },
+            usize::MAX,
+            "a member that is a string is missing or of another type",
+        ),
+    ];
+    for (k, (tamper, at, problem)) in cases.into_iter().enumerate() {
+        let (_dir, client) = stub(&format!("sdk-refusals-{k}"), serving(pages.clone(), tamper));
+        let error = client
+            .diagnostics(&patch, Guards::none(), None)
+            .unwrap_err();
+        let at = if at == usize::MAX { pages.len() } else { at };
+        assert_eq!(error, Error::Document { pages: at, problem }, "case {k}");
+    }
+}
+
 /// F5b, ruling R4: a cursor that comes back, and cursors that do not end with the document, end
 /// the call with a named error at the page that broke the rule.
 #[test]
@@ -535,13 +652,14 @@ fn cursors_that_repeat_or_never_end_end_the_call() {
 /// Measurement, run by hand (lane w11S): `DDF_SDK_SAMPLE` names a file of patch paths, one a
 /// line; `DDF_SDK_SOCKET` a running daemon (else one in this process). Each patch the daemon
 /// answers is fetched with `Client::diagnostics` at the smallest budget, 4096, and must be the
-/// builder's bytes; a patch the facade refuses must be refused by the daemon too.
+/// builder's bytes; a patch the facade refuses must be refused by the daemon too. Without
+/// `DDF_SDK_SAMPLE` it fails: a run by hand that measured nothing does not pass (register KI-272).
 #[test]
 #[ignore = "a measurement over a corpus sample; run by hand"]
 fn sample_pages_at_the_floor_rebuild_the_builders_document() {
-    let Some(list) = std::env::var_os("DDF_SDK_SAMPLE") else {
-        return;
-    };
+    let list = std::env::var_os("DDF_SDK_SAMPLE").expect(
+        "DDF_SDK_SAMPLE names a file of patch paths, one a line: this measurement has no sample",
+    );
     let own = std::env::var_os("DDF_SDK_SOCKET")
         .is_none()
         .then(|| live_daemon("sdk-sample"));
@@ -571,16 +689,18 @@ fn sample_pages_at_the_floor_rebuild_the_builders_document() {
         differ.len()
     );
     assert!(differ.is_empty(), "{differ:?}");
+    assert!(same + refused > 0, "the sample measured nothing");
 }
 
 /// By hand (lane w11S): `DDF_OLD_DAEMON_SOCKET` names the socket of a daemon of release 0.10.0;
-/// prints what `Client::diagnostics` returns.
+/// prints what `Client::diagnostics` returns. Without `DDF_OLD_DAEMON_SOCKET` it fails: a run by
+/// hand that reached no daemon does not pass (register KI-272).
 #[test]
 #[ignore = "needs a published 0.10.0 daemon; run by hand"]
 fn an_old_daemon_by_hand() {
-    let Some(socket) = std::env::var_os("DDF_OLD_DAEMON_SOCKET") else {
-        return;
-    };
+    let socket = std::env::var_os("DDF_OLD_DAEMON_SOCKET").expect(
+        "DDF_OLD_DAEMON_SOCKET names the socket of a daemon of release 0.10.0: no daemon to ask",
+    );
     let client = Client::at(std::path::Path::new(&socket));
     let outcome = client.diagnostics(
         "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",

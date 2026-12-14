@@ -6,9 +6,12 @@
 //! Scores how much to trust an agent's annotations based on their track record:
 //! how often they carried evidence, were accepted, were contradicted by tests
 //! or source, or were overridden by a reviewer. The cardinal rule from the
-//! spec — *agent annotations are untrusted until grounded* — is enforced
-//! structurally: a source with no grounded, accepted evidence can never rise
-//! above [`TrustTier::Untrusted`], no matter how many annotations it emits.
+//! spec — *agent annotations are untrusted until they cite evidence that is
+//! accepted* — is enforced structurally: a source with no accepted annotation
+//! citing evidence can never rise above [`TrustTier::Untrusted`], no matter how
+//! many annotations it emits. "Grounded" here counts self-cited evidence spans;
+//! it is not the cockpit's `grounded` (`deep_diff_forge_agent::grounding_of`),
+//! which only the engine's own notes are.
 
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +54,8 @@ impl AnnotationObservation {
         }
     }
 
-    /// Whether the annotation was grounded in at least one evidence span.
+    /// Whether the annotation cites at least one evidence span (self-cited; not the cockpit's
+    /// `grounded`, which only the engine's own notes are).
     #[must_use]
     pub fn is_grounded(&self) -> bool {
         self.evidence_spans > 0

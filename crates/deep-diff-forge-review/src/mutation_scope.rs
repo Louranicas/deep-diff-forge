@@ -32,12 +32,17 @@ const FILE_CAP: u64 = 64 << 20;
 
 /// Refuse a `base` that is not a commit and an ancestor of `HEAD`, before a run directory exists.
 /// The base's objects are not trusted here; [`capture`] verifies each one as it reads it.
+///
+/// A Git hold (the Git is not admitted, or a configuration listing defines a hook or cannot be
+/// read) is returned as it is; only the command's own failure says the base is not an ancestor
+/// (ruling 6 of lane CFGHOOK of 0.11.2, its audit of Vesper's answer 9, section 1: a mandatory
+/// refusal is never turned into another sentence).
 pub(crate) fn require_base(repository: &Path, base: &str) -> Result<()> {
-    storage::git_bytes(
+    storage::git_bytes_or_hold(
         repository,
         &["merge-base", "--is-ancestor", base, "HEAD"],
         0,
-    )
+    )?
     .map(drop)
     .map_err(|_| ReviewFailure("mutation base must be a commit that is an ancestor of HEAD".into()))
 }
@@ -501,6 +506,70 @@ fn hunk(old: (usize, &[&[u8]]), new: (usize, &[&[u8]]), out: &mut Vec<u8>) {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// Ruling 6 of lane CFGHOOK (its audit of the sites where a Git error becomes another
+    /// answer): a hook the configuration defines is refused at `council prepare`'s base check
+    /// with the hold's own words, never as "not an ancestor of HEAD". The control: with no hook
+    /// definition, a base that is not an ancestor keeps its own words. Plant C1-MB (the hold
+    /// folded into the command's failure) turns the second assertion red.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: makes a scratch repository with the real Git"
+    )]
+    fn a_hold_at_the_base_check_keeps_its_own_words() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("c1-base");
+        let repository = scratch.join("repo");
+        std::fs::create_dir_all(&repository).unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .current_dir(&repository)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+            String::from_utf8(done.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repository.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "first"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "--orphan", "other"]);
+        git(&["commit", "-q", "-m", "unrelated"]);
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            // Off Linux the council's Git door refuses before a program starts (KI-454, lane MACX).
+            let refused = require_base(&repository, &first);
+            assert!(
+                matches!(&refused, Err(ReviewFailure(words)) if words == crate::CHILD_PROGRAMS_REFUSAL),
+                "the base check off Linux: {refused:?}"
+            );
+            return;
+        }
+        // (control) a base that is not an ancestor keeps its own words, and an ancestor passes
+        let unrelated = require_base(&repository, &first);
+        assert!(
+            matches!(&unrelated, Err(ReviewFailure(words)) if words == "mutation base must be a commit that is an ancestor of HEAD"),
+            "(control) an unrelated base: {unrelated:?}"
+        );
+        assert!(require_base(&repository, "HEAD").is_ok(), "(control) HEAD");
+        git(&["config", "hook.c1base.command", "true"]);
+        let held = require_base(&repository, &first);
+        assert!(
+            matches!(&held, Err(ReviewFailure(words)) if words == deep_diff_forge_core::git::CONFIGURATION_HOOK_BEFORE),
+            "C1 BASE: a configuration hook at the base check did not keep the hold's words: {held:?}"
+        );
+    }
 
     /// Apply a diff produced by [`unified`] to `old`, checking every hunk's old- and new-side
     /// coordinates as well as its context.

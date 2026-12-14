@@ -225,6 +225,7 @@ mod tests {
             "const LEGACY_RUST_RULES: &[Rule]",
             "const RELEASED_RULES: &[Rule]",
             "const SECRET_PREFIXES: [SecretPrefix;",
+            "const SECRET_FORMS_0_11_2: [SecretForm;",
             // The byte classes of the secret prefixes.
             "const fn upper_digit(b: u8) -> bool",
             "const fn alnum(b: u8) -> bool",

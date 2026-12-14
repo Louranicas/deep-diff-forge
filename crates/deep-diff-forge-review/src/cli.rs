@@ -11,9 +11,23 @@ use deep_diff_forge_core::exit;
 use std::path::Path;
 
 /// Execute council CLI arguments, returning a machine-readable result and appropriate exit code.
+/// A refusal whose message has lines after its first (the mount points of a mount refusal, the path
+/// of an unreadable receipt) prints those lines on stderr, each shown safely, and refuses with its
+/// first line: the CLI shows only both ends of a long refusal (lane CN closing, row 4).
 /// # Errors
 /// Refuses unknown flags, invalid JSON, stale artifacts and execution without --execute.
 pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
+    dispatch_command(args).map_err(|ReviewFailure(message)| match message.split_once('\n') {
+        Some((first, details)) => {
+            for line in details.lines() {
+                eprintln!("  {}", deep_diff_forge_core::display_safe(line));
+            }
+            ReviewFailure(first.to_owned())
+        }
+        None => ReviewFailure(message),
+    })
+}
+fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -21,6 +35,17 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
         return Ok((HELP.into(), exit::COUNCIL_COMPLETED));
     }
     let command = args.first().map_or("help", String::as_str);
+    // Off Linux every command that may start a program refuses here, whole, before any argument
+    // is read and before any program starts (KI-454, lane MACX); help and `example` start none.
+    if CHILD_PROGRAM_COMMANDS.contains(&command) {
+        crate::child_programs_admitted()?;
+    }
+    if matches!(command, "review" | "gate" | "export-tuicr" | "import-tuicr")
+        && let Some(code) = start_without_inherited_descriptors()?
+    {
+        // The re-started controller has printed its result; this one exits as it exited.
+        return Ok((String::new(), code));
+    }
     match command {
         // A template for `prepare` to read, not a result: `Request` refuses unknown fields.
         "example" if args.len() == 1 => output(&example(), true),
@@ -41,6 +66,17 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
                 }
             };
             let result = run_reviewer(Path::new(&args[1]), &args[2], round)?;
+            // Only a provider that ran and failed or timed out, with no protocol error, is told
+            // which names it had: one that never started (`Unavailable`) had none, and a stale,
+            // over-long or malformed answer is not the environment's doing.
+            if matches!(result.outcome, Outcome::Failed | Outcome::TimedOut)
+                && let Some(remedy) = crate::execution::provider_remedy(
+                    &std::fs::canonicalize(&args[1])?,
+                    &result.job,
+                )
+            {
+                eprintln!("council review {}: {remedy}", result.job);
+            }
             stamped("review", &result, result.outcome == Outcome::Passed)
         }
         "gate" if args.len() == 4 && args[3] == "--execute" => {
@@ -61,7 +97,131 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
         )),
     }
 }
-const HELP: &str = "council example | prepare <request.json> <new-run-dir> | status <run-dir> | review <run-dir> <reviewer-id> <independent|challenge> --execute | gate <run-dir> <format|check|clippy|pedantic|tests|antipatterns|fuzz|mutation> --execute | import <run-dir> <report.json> | export-tuicr <run-dir> --session <tuicr-session.json> [--allow-review-level] [--execute] | import-tuicr <run-dir> --session <tuicr-session.json> [--execute]\n";
+/// The variable a re-started controller carries: the process id of the controller that started it.
+/// No program the council starts is given it (lane CN closing, row 6).
+pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
+/// The descriptor door of `review`, `gate`, `export-tuicr` and `import-tuicr`, reached on Linux
+/// only: on another system the dispatch has refused them (KI-454, lane MACX). On Linux the
+/// controller lists `/dev/fd` and checks the metadata of entries numbered above 2. It skips an
+/// entry on a directory-entry or metadata error; such an error could omit a live descriptor.
+/// `prepare`, `status`, and `import` start hardened Git outside this door; when their controller
+/// holds a non-close-on-exec descriptor, those commands pass that descriptor to Git.
+///
+/// The descriptors a controller opens itself are close-on-exec (Rust's standard library opens
+/// each so). Descriptors inherited at startup may lack that flag.
+/// On the first invocation, an empty inspection result lets the controller
+/// continue with `None`. Otherwise it uses `posix_spawn` with a close action
+/// for each descriptor found. These actions run in the child before exec.
+/// The original controller waits and returns the child's exit code in
+/// `Some`, or 128 plus the signal number if the child died from a signal.
+/// A controller with the restart marker checks that it names its parent
+/// and that the inspection returned no descriptors. It then continues
+/// with `None`. If either check fails, it refuses without another restart.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the descriptor door: reads the re-start marker, re-starts the controller and waits for it"
+)]
+fn start_without_inherited_descriptors() -> Result<Option<i32>> {
+    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
+    use nix::sys::wait::{WaitStatus, waitpid};
+    use std::os::unix::ffi::OsStringExt as _;
+    let inherited = inherited_descriptors()?;
+    if let Some(starter) = std::env::var_os(RESTARTED_BY) {
+        // Stop when the controller that waits for this one stops.
+        #[cfg(target_os = "linux")]
+        nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM).map_err(spawn_failure)?;
+        require(
+            starter.to_str() == Some(nix::unistd::getppid().to_string().as_str()),
+            "council: DDF_COUNCIL_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller the council re-started itself): unset it",
+        )?;
+        require(
+            inherited.is_empty(),
+            format!(
+                "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them"
+            ),
+        )?;
+        return Ok(None);
+    }
+    if inherited.is_empty() {
+        return Ok(None);
+    }
+    let c_string = |bytes: Vec<u8>| {
+        std::ffi::CString::new(bytes)
+            .map_err(|_| ReviewFailure("council: an argument or variable holds a NUL byte".into()))
+    };
+    let args = std::env::args_os()
+        .map(|arg| c_string(arg.into_vec()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut env = std::env::vars_os()
+        .filter(|(key, _)| key != RESTARTED_BY)
+        .map(|(key, value)| {
+            let mut pair = key.into_vec();
+            pair.push(b'=');
+            pair.extend(value.into_vec());
+            c_string(pair)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    env.push(c_string(
+        format!("{RESTARTED_BY}={}", nix::unistd::getpid()).into_bytes(),
+    )?);
+    let mut actions = PosixSpawnFileActions::init().map_err(spawn_failure)?;
+    for descriptor in &inherited {
+        actions.add_close(*descriptor).map_err(spawn_failure)?;
+    }
+    let attributes = PosixSpawnAttr::init().map_err(spawn_failure)?;
+    // Linux names this very executable even if its file was replaced since it started.
+    let program = if cfg!(target_os = "linux") {
+        std::path::PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe()?
+    };
+    let child = posix_spawn(program.as_path(), &actions, &attributes, &args, &env)
+        .map_err(spawn_failure)?;
+    loop {
+        match waitpid(child, None) {
+            Ok(WaitStatus::Exited(_, code)) => return Ok(Some(code)),
+            Ok(WaitStatus::Signaled(_, signal, _)) => {
+                return Ok(Some(128_i32.saturating_add(signal as i32)));
+            }
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(error) => return Err(spawn_failure(error)),
+        }
+    }
+}
+/// The descriptors above 2 this process holds, from `/dev/fd` (Linux and macOS list a process's
+/// own there); the listing's own descriptor is closed again by the time they are returned.
+fn inherited_descriptors() -> Result<Vec<std::os::fd::RawFd>> {
+    let listed: Vec<std::os::fd::RawFd> = std::fs::read_dir("/dev/fd")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    Ok(listed
+        .into_iter()
+        .filter(|fd| {
+            *fd > 2
+                && Path::new(&format!("/dev/fd/{fd}"))
+                    .symlink_metadata()
+                    .is_ok()
+        })
+        .collect())
+}
+fn spawn_failure(error: nix::errno::Errno) -> ReviewFailure {
+    ReviewFailure(format!(
+        "council: could not re-start the controller without its inherited descriptors: {error}"
+    ))
+}
+/// The council's subcommands that may start a program (Git, a reviewer, a provider probe, Podman
+/// or tuicr), refused whole off Linux, dry runs and malformed invocations included (KI-454, lane
+/// MACX: Vesper's answer 0, Q3). `help` and `example` start none.
+const CHILD_PROGRAM_COMMANDS: [&str; 7] = [
+    "prepare",
+    "status",
+    "review",
+    "gate",
+    "import",
+    "export-tuicr",
+    "import-tuicr",
+];
+const HELP: &str = "council [--allow-unaudited-git-minor MAJOR.MINOR] example | prepare <request.json> <new-run-dir> | status <run-dir> | review <run-dir> <reviewer-id> <independent|challenge> --execute | gate <run-dir> <format|check|clippy|pedantic|tests|antipatterns|fuzz|mutation> --execute | import <run-dir> <report.json> | export-tuicr <run-dir> --session <tuicr-session.json> [--allow-review-level] [--execute] | import-tuicr <run-dir> --session <tuicr-session.json> [--execute]\n";
 /// The schema of a council result that had none: `deep-diff-forge.council-<command>.v1`, for
 /// `review`, `gate`, `status` and `import`. Before, those results did not say which shape they
 /// were (low-severity finding of the 2026-11-04 assessment), so a consumer could not tell a
@@ -296,5 +456,122 @@ pub fn example() -> Request {
         fuzz_targets: vec!["council_report".into()],
         timeout_seconds: 600,
         fuzz_seconds: 30,
+    }
+}
+
+#[cfg(test)]
+mod child_programs_tests {
+    use super::{HELP, dispatch};
+    use crate::child_programs_testing::{
+        STAND_INS, calls, is_rerun_of, make_stand_ins, off_linux, rerun_alone,
+    };
+    use crate::{CHILD_PROGRAMS_REFUSAL, ReviewFailure};
+    const MEMBER: &str =
+        "cli::child_programs_tests::each_child_program_command_is_refused_whole_off_linux";
+
+    /// Lane MACX (KI-454; Vesper's answer 0, members 2 and 6 at the dispatch): off Linux the
+    /// dispatch refuses each of the seven commands that may start a program (`prepare`, `status`,
+    /// `review`, `gate`, `import`, `export-tuicr`, `import-tuicr`) with the one exact line before
+    /// it reads an argument: a well-formed call, a dry run and a malformed call alike. `help`,
+    /// `--help`, `-h` and `example` still answer. The calls run in a child process of their own,
+    /// alone, with the five stand-ins first on PATH and as `DDF_COUNCIL_PODMAN`: none of them
+    /// logs a call. On Linux through the test seam (as if on macOS); on macOS as it is.
+    #[test]
+    fn each_child_program_command_is_refused_whole_off_linux() {
+        if is_rerun_of(MEMBER) {
+            dispatch_calls();
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let scratch = deep_diff_forge_testkit::Scratch::new("macx-dispatch");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        // A caller's re-start marker that cannot name a decimal parent: if the descriptor door runs
+        // before the platform refusal, it answers in its own words and this member falls.
+        rerun_alone(
+            MEMBER,
+            &bin,
+            &[("DDF_COUNCIL_RESTARTED_BY", "not-a-controller".into())],
+        );
+        for name in STAND_INS {
+            assert_eq!(
+                calls(&bin, name),
+                Vec::<String>::new(),
+                "the stand-in {name} was called"
+            );
+        }
+    }
+
+    /// In the re-run: every form of the seven commands is refused; help and `example` answer.
+    fn dispatch_calls() {
+        let run = "/nonexistent/ddf-macx/run";
+        let session = "/nonexistent/ddf-macx/session.json";
+        let refused: &[&[&str]] = &[
+            &["prepare", "/nonexistent/ddf-macx/request.json", run],
+            &["prepare"],
+            &["status", run],
+            &["status"],
+            &[
+                "review",
+                run,
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            &["review", run, "correctness-codex", "independent"],
+            &["review"],
+            &["gate", run, "tests", "--execute"],
+            &["gate", run, "tests"],
+            &["gate"],
+            &["import", run, "/nonexistent/ddf-macx/report.json"],
+            &["import"],
+            &["export-tuicr", run, "--session", session, "--execute"],
+            &["export-tuicr", run, "--session", session],
+            &["export-tuicr"],
+            &["import-tuicr", run, "--session", session, "--execute"],
+            &["import-tuicr", run, "--session", session],
+            &["import-tuicr", "--session"],
+        ];
+        for args in refused {
+            let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+            match off_linux(|| dispatch(&args)) {
+                Err(ReviewFailure(words)) => {
+                    assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "{args:?}");
+                }
+                Ok(answer) => panic!("{args:?} answered off Linux: {answer:?}"),
+            }
+        }
+        let help: &[&[&str]] = &[
+            &[],
+            &["help"],
+            &["--help"],
+            &["-h"],
+            &["prepare", "--help"],
+            &["status", run, "-h"],
+            &[
+                "review",
+                run,
+                "correctness-codex",
+                "independent",
+                "--execute",
+                "--help",
+            ],
+            &["gate", "-h"],
+            &["import", "--help"],
+            &["export-tuicr", run, "--session", session, "-h"],
+            &["import-tuicr", "--help"],
+        ];
+        for args in help {
+            let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+            match off_linux(|| dispatch(&args)) {
+                Ok((answer, 0)) => assert_eq!(answer, HELP, "{args:?}"),
+                other => panic!("{args:?} off Linux: {other:?}"),
+            }
+        }
+        match off_linux(|| dispatch(&["example".to_owned()])) {
+            Ok((answer, 0)) => assert!(answer.contains("\"reviewers\""), "{answer}"),
+            other => panic!("example off Linux: {other:?}"),
+        }
     }
 }

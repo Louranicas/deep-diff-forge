@@ -76,15 +76,22 @@ pub(crate) fn run(args: &[String]) {
             true,
         )
     });
+    // Lane CFGHOOK of 0.11.2 (Vesper's answers 4 and 5): one discovery, and the door-wide
+    // configuration listing of the repository it found, before the policy record, the commit or
+    // the ledger is read; the plan reads the repository that discovery found and no other.
+    let door = crate::hook_run::door(&dir).unwrap_or_else(|refused| {
+        eprintln!("error: policy-accept accepted nothing: {}", refused.words());
+        std::process::exit(exit::IO);
+    });
     let name = crate::flag_value(args, "--policy");
-    let plan = crate::hook_run::policy_accept_plan(&dir, &commit, name.as_deref(), args)
+    let plan = crate::hook_run::policy_accept_plan(&door, &commit, name.as_deref(), args)
         .unwrap_or_else(|(code, why)| refused_as(code, &why, true));
     let safe = |text: &str| deep_diff_forge_core::display_safe(text).into_owned();
     if plan.same {
         emitln!(
             "The policy {} at commit {} (sha256 {}) is already this project's accepted policy: nothing to accept, and nothing was written.",
             safe(&plan.name),
-            &plan.commit[..12],
+            crate::hook::short_id(&plan.commit, 12),
             plan.to
         );
         return;
@@ -96,7 +103,7 @@ pub(crate) fn run(args: &[String]) {
         for (commit, digest, name, _) in &plan.disagreements {
             emitln!(
                 "  disagreeing acceptance: sha256 {digest} (at commit {}), policy name {}",
-                &commit[..12],
+                crate::hook::short_id(commit, 12),
                 safe(name)
             );
         }
@@ -109,14 +116,14 @@ pub(crate) fn run(args: &[String]) {
     match &plan.from {
         Some((digest, at)) if !plan.disagreements.is_empty() => emitln!(
             "Policy reached before them: sha256 {digest} (the file at commit {})",
-            &at[..12]
+            crate::hook::short_id(at, 12)
         ),
         None if !plan.disagreements.is_empty() => {
             emitln!("Policy reached before them: none");
         }
         Some((digest, at)) => emitln!(
             "Accepted policy now: sha256 {digest} (the file at commit {})",
-            &at[..12]
+            crate::hook::short_id(at, 12)
         ),
         None => emitln!(
             "Accepted policy now: none (this project has no accepted policy yet: accepting this one supplies the first, and the diff below is the whole file)"
@@ -126,7 +133,7 @@ pub(crate) fn run(args: &[String]) {
         "Policy to accept:    sha256 {} ({} at commit {})",
         plan.to,
         safe(&plan.name),
-        &plan.commit[..12]
+        crate::hook::short_id(&plan.commit, 12)
     );
     emitln!("Producer pins: {}", plan.pins);
     if plan.disagreements.is_empty() {
@@ -138,7 +145,7 @@ pub(crate) fn run(args: &[String]) {
         for (commit, _, _, diff) in &plan.disagreements {
             emitln!(
                 "The whole diff of the policy file, the disagreeing acceptance at commit {} to policy to accept:",
-                &commit[..12]
+                crate::hook::short_id(commit, 12)
             );
             crate::emit(diff);
         }

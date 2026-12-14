@@ -268,21 +268,25 @@ pub(crate) fn git_bytes(repository: &Path, args: &[&str], cap: u64) -> Result<Ve
     git_input(repository, args, &[], cap)
 }
 /// The hardened Git command for `repository` (anchor A-02): the shared set from
-/// `deep_diff_forge_core::git`, applied identically by Git acquisition.
+/// `deep_diff_forge_core::git`, applied identically by Git acquisition. Off Linux refused, so no
+/// caller receives a Git command there (KI-454, lane MACX); every council Git child, the
+/// admission's `git version` and the configuration listings included, is made after this.
 #[expect(
     clippy::disallowed_methods,
     reason = "the council-storage git door, hardened by core::git"
 )]
-fn git_command(repository: &Path) -> Command {
+fn git_command(repository: &Path) -> Result<Command> {
+    crate::child_programs_admitted()?;
     let mut command = Command::new("git");
     command
+        .env_remove(crate::cli::RESTARTED_BY)
         .args(deep_diff_forge_core::git::ARGS)
         .envs(deep_diff_forge_core::git::ENV_SET.iter().copied())
         .current_dir(repository);
     for name in deep_diff_forge_core::git::ENV_REMOVED {
         command.env_remove(name);
     }
-    command
+    Ok(command)
 }
 /// How long one council Git command may run: Git acquisition's limit
 /// (`deep_diff_forge_patch::GitAcquireOptions`). Before, `council status`, `prepare` and `import`
@@ -290,30 +294,109 @@ fn git_command(repository: &Path) -> Command {
 const GIT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// [`git_bytes`] with `input` on Git's standard input, under [`GIT_TIME_LIMIT`] and with at most
 /// `cap` bytes of output.
+///
+/// Every council Git command has the configuration listing before it, and a command that can run
+/// a hook has it after it too (lane CFGHOOK of 0.11.2, register KI-429): a hook the
+/// configuration defines in any scope refuses the command unstarted, or discards its answer with
+/// words that say a hook may already have run (`deep_diff_forge_core::git::hook_scan`).
 pub(crate) fn git_input(
     repository: &Path,
     args: &[&str],
     input: &[u8],
     cap: u64,
 ) -> Result<Vec<u8>> {
+    git_input_or_hold(repository, args, input, cap)?
+}
+/// [`git_bytes`] with a hold apart from the command's own failure: the outer error is the hold
+/// (the Git is not admitted, or a configuration listing defines a hook, cannot be read or does not
+/// run), the inner one the command's own failure. A caller may read the inner error as "no bytes";
+/// it never reads the outer one so (ruling 6 of lane CFGHOOK of 0.11.2, row C1: the Claude
+/// reviewer's M1; Vesper's answer 9, section 1: a mandatory refusal is never degraded).
+pub(crate) fn git_bytes_or_hold(
+    repository: &Path,
+    args: &[&str],
+    cap: u64,
+) -> Result<Result<Vec<u8>>> {
+    git_input_or_hold(repository, args, &[], cap)
+}
+/// [`git_input`] with the hold apart, as [`git_bytes_or_hold`] says.
+fn git_input_or_hold(
+    repository: &Path,
+    args: &[&str],
+    input: &[u8],
+    cap: u64,
+) -> Result<Result<Vec<u8>>> {
+    refuse_configuration_hooks(repository, false)?;
+    let done = git_input_unlisted(repository, args, input, cap);
+    if deep_diff_forge_core::git::able_to_run_a_hook(args) {
+        refuse_configuration_hooks(repository, true)?;
+    }
+    Ok(done)
+}
+/// The admission of the Git [`git_command`] runs, for this process's request (lane CFGHOOK of
+/// 0.11.2: `deep_diff_forge_core::git_admission`): a council command is one request.
+fn admitted() -> Result<()> {
+    use deep_diff_forge_core::git_admission::{NotAdmitted, require};
+    match require(std::ffi::OsStr::new("git"), &[]) {
+        Ok(_) => Ok(()),
+        Err(NotAdmitted::Refused(refusal)) => Err(ReviewFailure(refusal.to_string())),
+        Err(NotAdmitted::Launch { detail, .. }) => Err(ReviewFailure(format!(
+            "Git acquisition command failed: {detail}"
+        ))),
+    }
+}
+/// The configuration listing for `repository`, run as [`git_input`] runs Git, refused where it
+/// defines a hook or is not in Git's form (`after`: it follows a command that can run one). A
+/// listing after such a command that does not complete (it cannot be started, runs out of its
+/// time, goes over its budget or fails) is refused with the words of the patch crate's
+/// `ConfigurationUnchecked` (ruling 8 of lane CFGHOOK of 0.11.2: Vesper's answer 18); one before
+/// a command keeps its own failure.
+fn refuse_configuration_hooks(repository: &Path, after: bool) -> Result<()> {
+    use deep_diff_forge_core::git::{
+        CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNCHECKED,
+        CONFIGURATION_UNREADABLE, HookScan, LISTING_CONFIG, LISTING_CONFIG_BUDGET, hook_scan,
+    };
+    let listing = git_input_unlisted(
+        repository,
+        &LISTING_CONFIG,
+        &[],
+        LISTING_CONFIG_BUDGET as u64,
+    )
+    .map_err(|failed| {
+        if after {
+            ReviewFailure(CONFIGURATION_UNCHECKED.into())
+        } else {
+            failed
+        }
+    })?;
+    match hook_scan(&listing) {
+        HookScan::Clear => Ok(()),
+        HookScan::Hook if after => Err(ReviewFailure(CONFIGURATION_HOOK_AFTER.into())),
+        HookScan::Hook => Err(ReviewFailure(CONFIGURATION_HOOK_BEFORE.into())),
+        HookScan::Unreadable => Err(ReviewFailure(CONFIGURATION_UNREADABLE.into())),
+    }
+}
+/// [`git_input`] without the configuration listings.
+fn git_input_unlisted(repository: &Path, args: &[&str], input: &[u8], cap: u64) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
     let limits = Limits {
         time: GIT_TIME_LIMIT,
         stdout_bytes: cap,
         stderr_bytes: 0,
     };
-    let done =
-        run_bounded(git_command(repository).args(args), input, limits).map_err(
-            |stop| match stop {
-                Stopped::OutputLimit { .. } => {
-                    ReviewFailure("Git output acquisition budget exceeded".into())
-                }
-                Stopped::Spawn(e) | Stopped::Io(e) => ReviewFailure::from(e),
-                timed_out @ Stopped::TimedOut { .. } => {
-                    ReviewFailure(format!("Git acquisition command stopped: {timed_out}"))
-                }
-            },
-        )?;
+    let mut command = git_command(repository)?;
+    // The admission of the Git this command runs (lane CFGHOOK), after the door's own check and
+    // before the first council Git child, the configuration listing.
+    admitted()?;
+    let done = run_bounded(command.args(args), input, limits).map_err(|stop| match stop {
+        Stopped::OutputLimit { .. } => {
+            ReviewFailure("Git output acquisition budget exceeded".into())
+        }
+        Stopped::Spawn(e) | Stopped::Io(e) => ReviewFailure::from(e),
+        timed_out @ Stopped::TimedOut { .. } => {
+            ReviewFailure(format!("Git acquisition command stopped: {timed_out}"))
+        }
+    })?;
     require(done.status.success(), "Git acquisition command failed")?;
     Ok(done.stdout)
 }
@@ -344,7 +427,8 @@ pub(crate) const MUTATION_WITNESS: &str = "work/mutation-results/mutants.out/out
 /// Fingerprint tracked and non-ignored untracked workspace files, including mode and HEAD.
 /// Scope excludes ignored build output and external dependencies; it is not a hermetic build identity.
 /// # Errors
-/// Rejects non-Git workspaces, symlinks, non-UTF-8 names and sources above 64 MiB.
+/// Rejects non-Git workspaces, symlinks, non-UTF-8 names and sources above 64 MiB; off Linux,
+/// every call, at its first Git (KI-454).
 pub fn source_fingerprint(repository: &Path) -> Result<String> {
     fingerprint_tree(repository, &inventory(repository)?)
 }
@@ -649,11 +733,22 @@ fn verify_analysis(analysis: &serde_json::Value, request: &Request) -> Result<St
     )?;
     Ok(review_id)
 }
+/// Every gate mounts paths under the run directory, and Podman's `--volume` splits its value at
+/// `:` and its options at `,`: such a run would pass every review round and then have each gate
+/// refused after the vendoring slot is spent (KI-087). `prepare` refuses it before anything exists.
+fn mountable_run_path(directory: &Path) -> Result<()> {
+    require(
+        directory.to_str().is_some_and(|p| !p.contains([':', ','])),
+        "run directory path is not UTF-8 or holds ':' or ','; council gates mount paths under it and Podman's --volume splits at ':' and ','; choose another run directory",
+    )
+}
 /// Capture a validated analysis, decision and caller-selected context into a new private run.
 /// # Errors
-/// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs.
+/// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs;
+/// off Linux, every call with a usable request, at its first Git (KI-454).
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
     validate_request(&request)?;
+    crate::execution::operator_names()?; // the operator's names (KI-022), before any run
     let repository = fs::canonicalize(&request.repository)?;
     require(repository.is_dir(), "repository must be a directory")?;
     request.repository = repository.display().to_string();
@@ -681,6 +776,7 @@ pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
             .file_name()
             .ok_or_else(|| ReviewFailure("run directory must end in a new name".into()))?,
     );
+    mountable_run_path(directory)?;
     let inventory = inventory(&repository)?;
     let tree_before = fingerprint_tree(&repository, &inventory)?;
     let policy_bytes = POLICY.iter().map(|(_, text)| text.len()).sum::<usize>();
@@ -1038,6 +1134,56 @@ mod tests {
         }
     }
 
+    /// Ruling 6 of lane CFGHOOK, row C1 (the council's site in the audit): a hook the
+    /// configuration defines is a hold, the outer error, which the council's import never reads
+    /// as a file the session lacks (`tuicr::Binding::session_bytes`, `journal::check_file`); a
+    /// blob that is not there is the inner error, as before. Plant C1-CN (the hold folded into the
+    /// inner error) turns the first assertion red.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: makes a scratch repository with the real Git"
+    )]
+    fn a_configuration_hook_is_a_hold_and_a_missing_blob_is_not() {
+        let scratch = Scratch::new("c1-hold");
+        let repository = scratch.join("repo");
+        fs::create_dir_all(&repository).unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .current_dir(&repository)
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        git(&["init", "-q"]);
+        fs::write(repository.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        let blob = |path: &str| git_bytes_or_hold(&repository, &["cat-file", "blob", path], 1024);
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            // Off Linux the council's Git door refuses before a program starts (KI-454, lane MACX).
+            let refused = blob(":a.txt");
+            assert!(
+                matches!(&refused, Err(ReviewFailure(words)) if words == crate::CHILD_PROGRAMS_REFUSAL),
+                "a council Git read off Linux: {refused:?}"
+            );
+            return;
+        }
+        // (controls) the blob is read; a blob that is not there is the inner error
+        assert_eq!(blob(":a.txt").unwrap().unwrap(), b"a\n");
+        assert!(
+            blob(":missing.txt").unwrap().is_err(),
+            "(control) a missing blob"
+        );
+        git(&["config", "hook.c1probe.command", "true"]);
+        let held = blob(":a.txt");
+        assert!(
+            matches!(&held, Err(ReviewFailure(words)) if words == deep_diff_forge_core::git::CONFIGURATION_HOOK_BEFORE),
+            "C1 COUNCIL: a configuration hook was not the outer error (a hold): {held:?}"
+        );
+    }
+
     #[test]
     fn a_resealed_manifest_with_half_a_mutation_scope_is_refused() {
         let scratch = Scratch::new("c03");
@@ -1080,12 +1226,78 @@ mod tests {
         }
     }
 
+    /// Lane MACX (KI-454; Vesper's answer 0, Q1 and Q4, door 5): off Linux no caller receives a
+    /// council Git command, and a council Git read is refused with the one exact line before any
+    /// Git starts (the admission's `git version` and the configuration listing included): run
+    /// alone with a recording stand-in Git first on PATH, whose log stays empty. On Linux, without
+    /// the test seam, the same read starts the stand-in (the control).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables"
+    )]
+    fn the_git_door_refuses_off_linux() {
+        use crate::child_programs_testing::{
+            calls, is_rerun_of, make_stand_ins, off_linux, rerun_alone,
+        };
+        const MEMBER: &str = "storage::tests::the_git_door_refuses_off_linux";
+        if is_rerun_of(MEMBER) {
+            let repository = PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            if std::env::var_os("DDF_MACX_CONTROL").is_some() {
+                // (the control: Git starts; its answer outside a repository does not matter)
+                let _ = git_bytes(&repository, &["rev-parse", "HEAD"], 1024);
+            } else {
+                match off_linux(|| git_bytes(&repository, &["rev-parse", "HEAD"], 1024)) {
+                    Err(ReviewFailure(words)) => {
+                        assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "a Git read");
+                    }
+                    Ok(bytes) => panic!("Git answered off Linux: {bytes:?}"),
+                }
+                match off_linux(|| git_command(&repository)) {
+                    Err(ReviewFailure(words)) => {
+                        assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "the Git command");
+                    }
+                    Ok(made) => panic!("a Git command was made off Linux: {made:?}"),
+                }
+            }
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let scratch = Scratch::new("macx-git-door");
+        let bin = scratch.join("bin");
+        fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let repository = scratch.join("repo");
+        fs::create_dir(&repository).unwrap();
+        let dir = ("DDF_MACX_DIR", repository.clone().into_os_string());
+        let rerun =
+            crate::child_programs_testing::rerun_outcome(MEMBER, &bin, std::slice::from_ref(&dir));
+        assert_eq!(
+            calls(&bin, "git"),
+            Vec::<String>::new(),
+            "the stand-in Git was started off Linux"
+        );
+        assert!(rerun.0, "{}", rerun.1);
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            assert!(
+                git_command(&repository).is_ok(),
+                "(control) the Git command"
+            );
+            rerun_alone(MEMBER, &bin, &[dir, ("DDF_MACX_CONTROL", "1".into())]);
+            assert!(
+                !calls(&bin, "git").is_empty(),
+                "(control) the stand-in Git logged no call"
+            );
+        }
+    }
+
     /// Anchor A-02: council storage strips every inherited variable that would point Git at
     /// another repository. Before, an inherited `GIT_DIR` made `rev-parse HEAD` name another
     /// repository while `--show-toplevel` still passed the top-level check.
     #[test]
     fn git_runs_with_the_shared_hardening_and_no_inherited_locations() {
-        let command = git_command(Path::new("/"));
+        // The command as built on Linux; off Linux the door refuses (KI-454, `child_programs`).
+        let command = crate::as_if_on("linux", || git_command(Path::new("/"))).unwrap();
         let removed: Vec<_> = command
             .get_envs()
             .filter(|(_, value)| value.is_none())
@@ -1100,6 +1312,14 @@ mod tests {
             command
                 .get_envs()
                 .any(|(name, value)| name == "GIT_NO_LAZY_FETCH" && value == Some("1".as_ref()))
+        );
+        // KI-322: the system attributes file is not read, and the value is set on the command,
+        // so an inherited `GIT_ATTR_NOSYSTEM=0` is replaced.
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "GIT_ATTR_NOSYSTEM" && value == Some("1".as_ref())),
+            "council storage's Git reads the system attributes file"
         );
     }
 }
