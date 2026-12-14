@@ -256,6 +256,13 @@ pub fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
     found
 }
 
+/// The variable by which the product's one descriptor door (lane PDOOR of 0.11.2, register
+/// KI-460; Vesper's answer 0 on its plan, section 1) tells the controller it restarted that it was
+/// restarted: the decimal process id of the controller that waits for it. It is private to that
+/// door: every program the product starts is started without it, and a controller accepts it only
+/// when it names its own waiting parent.
+pub const RESTARTED_BY: &str = "DDF_RESTARTED_BY";
+
 /// The variables a caller of [`restart`] reserves as its marker (the name is the caller's): no
 /// program a launcher of this crate starts is given one ([`reserved`]).
 static RESERVED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
@@ -281,21 +288,71 @@ pub fn reserved() -> Vec<&'static str> {
         .clone()
 }
 
+/// How a program [`restart_ended`] started ended: its exit code, or the signal that ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// It exited with this code.
+    Exited(i32),
+    /// This signal ended it.
+    Signaled(nix::sys::signal::Signal),
+}
+
+impl Ended {
+    /// The status a shell reports for it: the exit code, or 128 plus the signal's number.
+    #[must_use]
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Exited(code) => code,
+            Self::Signaled(signal) => 128_i32.saturating_add(signal as i32),
+        }
+    }
+}
+
+/// End this process as the program it restarted ended (lane PDOOR of 0.11.2, register KI-460;
+/// Vesper's answer 0 on its plan, section 3, option (ii)): exit with its code; or, where a signal
+/// ended it, unblock that signal and raise it here, so the caller that waits for this process
+/// sees the same signal. Where the raised signal does not end this process (its disposition here
+/// ignores it), exit with [`Ended::code`]. Call it only where this process has no other thread
+/// whose state matters: nothing is flushed or dropped.
+pub fn end_as(ended: Ended) -> ! {
+    if let Ended::Signaled(signal) = ended {
+        let mut set = nix::sys::signal::SigSet::empty();
+        set.add(signal);
+        let _ = set.thread_unblock();
+        let _ = nix::sys::signal::raise(signal);
+    }
+    std::process::exit(ended.code())
+}
+
 /// Start `program` with `args` and `env` through `posix_spawn`, with a close action for each of
 /// `inherited` (a reading's list: [`inheritable`]), wait for it and return its exit status (128
-/// plus the number of the signal that ended it). The caller decides what the started program is
-/// told and how it checks its own table; between the reading and this call the caller creates and
-/// closes no descriptor that is open across `exec`.
+/// plus the number of the signal that ended it): [`restart_ended`]'s [`Ended::code`].
 ///
 /// # Errors
-/// A close action that cannot be added (a number out of range), a spawn that fails (the program
-/// cannot be executed among them) or a wait that fails.
+/// As [`restart_ended`].
 pub fn restart(
     inherited: &[RawFd],
     program: &Path,
     args: &[CString],
     env: &[CString],
 ) -> std::io::Result<i32> {
+    restart_ended(inherited, program, args, env).map(Ended::code)
+}
+
+/// Start `program` with `args` and `env` through `posix_spawn`, with a close action for each of
+/// `inherited` (a reading's list: [`inheritable`]), wait for it and return how it ended. The
+/// caller decides what the started program is told and how it checks its own table; between the
+/// reading and this call the caller creates and closes no descriptor that is open across `exec`.
+///
+/// # Errors
+/// A close action that cannot be added (a number out of range), a spawn that fails (the program
+/// cannot be executed among them) or a wait that fails.
+pub fn restart_ended(
+    inherited: &[RawFd],
+    program: &Path,
+    args: &[CString],
+    env: &[CString],
+) -> std::io::Result<Ended> {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
     use nix::sys::wait::{WaitStatus, waitpid};
     let mut actions = PosixSpawnFileActions::init()?;
@@ -308,10 +365,8 @@ pub fn restart(
     let child = posix_spawn(program, &actions, &attributes, args, env)?;
     loop {
         match waitpid(child, None) {
-            Ok(WaitStatus::Exited(_, code)) => return Ok(code),
-            Ok(WaitStatus::Signaled(_, signal, _)) => {
-                return Ok(128_i32.saturating_add(signal as i32));
-            }
+            Ok(WaitStatus::Exited(_, code)) => return Ok(Ended::Exited(code)),
+            Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(Ended::Signaled(signal)),
             Ok(_) | Err(nix::errno::Errno::EINTR) => {}
             Err(error) => return Err(error.into()),
         }

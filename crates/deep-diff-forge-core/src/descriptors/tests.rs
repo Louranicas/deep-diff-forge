@@ -1,6 +1,6 @@
 use super::{
-    BOUNDS, Bounds, EVERY, Uncertain, inheritable, inheritable_from, reserve, reserved, restart,
-    testing,
+    BOUNDS, Bounds, EVERY, Ended, Uncertain, inheritable, inheritable_from, reserve, reserved,
+    restart, restart_ended, testing,
 };
 use nix::fcntl::OFlag;
 use std::ffi::{CString, OsString};
@@ -569,4 +569,93 @@ fn the_reading_names_the_typed_constant_and_no_number_for_it() {
     for number in ["0o2000000", "02000000", "524288", "0x80000"] {
         assert!(!spelled.contains(number), "the bit is spelled as {number}");
     }
+}
+
+/// The variable that tells [`the_ending_half`] how to end: `exit-N`, `signal-NAME` or
+/// `blocked-NAME` (the signal blocked first).
+const ENDS: &str = "DDF_PDOOR_CORE_ENDS";
+
+/// The half of [`a_restarted_program_s_end_is_reported_and_repeated`] that ends through
+/// [`super::end_as`]: run by a restart with [`ENDS`] set; run by the harness alone it does
+/// nothing.
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test: reads how it must end")]
+fn the_ending_half() {
+    let Some(ends) = std::env::var_os(ENDS) else {
+        return;
+    };
+    let ends = ends.into_string().unwrap();
+    let signal = |name: &str| name.parse::<nix::sys::signal::Signal>().unwrap();
+    let ended = if let Some(code) = ends.strip_prefix("exit-") {
+        Ended::Exited(code.parse().unwrap())
+    } else if let Some(name) = ends.strip_prefix("blocked-") {
+        let mut set = nix::sys::signal::SigSet::empty();
+        set.add(signal(name));
+        set.thread_block().unwrap();
+        Ended::Signaled(signal(name))
+    } else {
+        Ended::Signaled(signal(ends.strip_prefix("signal-").unwrap()))
+    };
+    super::end_as(ended);
+}
+
+/// Lane PDOOR (KI-460; Vesper's answer 0 on its plan, section 3, option (ii)): a restarted
+/// program's end is reported as it was (an exit code, or the signal that ended it), and
+/// [`super::end_as`] repeats it in the process that calls it: the same code, or the same signal,
+/// also where that signal was blocked there. [`restart`] keeps its code: 128 plus the signal.
+#[test]
+fn a_restarted_program_s_end_is_reported_and_repeated() {
+    use nix::sys::signal::Signal;
+    let exe = std::env::current_exe().unwrap();
+    let end = |how: &str| {
+        restart_ended(
+            &[],
+            &exe,
+            &alone("descriptors::tests::the_ending_half"),
+            &environment(&[(ENDS, how.into())]),
+        )
+        .unwrap()
+    };
+    assert_eq!(end("exit-0"), Ended::Exited(0));
+    assert_eq!(end("exit-7"), Ended::Exited(7));
+    for signal in [
+        Signal::SIGTERM,
+        Signal::SIGINT,
+        Signal::SIGHUP,
+        Signal::SIGUSR1,
+    ] {
+        assert_eq!(
+            end(&format!("signal-{}", signal.as_str())),
+            Ended::Signaled(signal),
+            "{signal:?}"
+        );
+        assert_eq!(
+            end(&format!("blocked-{}", signal.as_str())),
+            Ended::Signaled(signal),
+            "{signal:?} blocked before it was raised"
+        );
+    }
+    let sh = |script: &str| {
+        restart_ended(
+            &[],
+            Path::new("/bin/sh"),
+            &[c("sh"), c("-c"), c(script)],
+            &[],
+        )
+        .unwrap()
+    };
+    assert_eq!(sh("exit 3"), Ended::Exited(3));
+    assert_eq!(sh("kill -TERM $$"), Ended::Signaled(Signal::SIGTERM));
+    assert_eq!(Ended::Signaled(Signal::SIGTERM).code(), 143);
+    assert_eq!(Ended::Exited(3).code(), 3);
+    assert_eq!(
+        restart(
+            &[],
+            Path::new("/bin/sh"),
+            &[c("sh"), c("-c"), c("kill -TERM $$")],
+            &[]
+        )
+        .ok(),
+        Some(143)
+    );
 }
