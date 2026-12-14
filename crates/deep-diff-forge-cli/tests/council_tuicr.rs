@@ -66,7 +66,7 @@ fn executable(path: &Path, text: &str) {
         .unwrap();
     assert!(
         writer.wait().unwrap().success(),
-        "{} was not made",
+        "child failed to write or chmod {}",
         path.display()
     );
 }

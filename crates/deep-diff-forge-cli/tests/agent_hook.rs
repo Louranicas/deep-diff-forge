@@ -2096,7 +2096,7 @@ fn a_judge_inside_the_repository_it_would_judge_is_not_run() {
     let (script, _, _) = judge(&scratch, &verdict("pass", "size", "", ""));
     let inside = root.join("tools");
     std::fs::create_dir(&inside).unwrap();
-    // (written by a child process, like every program a test starts: ETXTBSY)
+    // Have a child write this judge even though the test expects DDF to refuse it (KI-443).
     write_program(
         &inside.join("forge-warden"),
         &std::fs::read_to_string(&script).unwrap(),
@@ -21082,7 +21082,7 @@ fn a_stop_whose_judge_cannot_be_had_says_why_it_asked_nothing_of_the_commits_it_
                 gone.to_owned(),
             ),
             "judge-inside" => {
-                // (written by a child process, like every program a test starts: ETXTBSY)
+                // Have a child write this judge even though the test expects DDF to refuse it (KI-443).
                 write_program(&inside, &std::fs::read_to_string(&script).unwrap());
                 // (its words go on "is inside the repository it would judge" after the path,
                 // which a message's cut can take)

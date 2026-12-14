@@ -1262,7 +1262,10 @@ fn init_path_probe(home: &str, uid: u32) {
         .arg(&init)
         .status()
         .unwrap();
-    assert!(made.success(), "the init program was not made");
+    assert!(
+        made.success(),
+        "child failed to write or chmod the init program"
+    );
     let relabel = Command::new("chcon")
         .args(["-t", "container_file_t"])
         .arg(&init)

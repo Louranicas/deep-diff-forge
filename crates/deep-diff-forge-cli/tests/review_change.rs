@@ -33,7 +33,11 @@ fn program(path: &Path, body: &str) {
         .arg(path)
         .status()
         .unwrap();
-    assert!(status.success(), "{} was not made", path.display());
+    assert!(
+        status.success(),
+        "child failed to write or chmod {}",
+        path.display()
+    );
 }
 
 fn git(dir: &Path, args: &[&str]) {

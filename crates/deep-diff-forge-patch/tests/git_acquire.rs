@@ -100,7 +100,10 @@ fn made_program(path: &Path, body: &str) {
         .arg(path)
         .status()
         .unwrap();
-    assert!(status.success(), "the program was not made");
+    assert!(
+        status.success(),
+        "child failed to write or chmod the program"
+    );
 }
 
 /// Base commit plus a dirty working tree covering every required case.

@@ -4245,9 +4245,7 @@ mod runner_tests {
         stub(name, &format!("head -c {bytes} /dev/zero | tr '\\0' x\n"))
     }
 
-    /// A stand-in Git that runs the shell `script` and ignores its arguments, written and made
-    /// executable by a child process: a file this process had open for writing can still be busy
-    /// when another test thread forks (ETXTBSY).
+    /// Have a child write a stand-in Git that runs the supplied shell script. This keeps the executable's writable descriptor out of the test process (KI-443).
     #[expect(
         clippy::disallowed_methods,
         reason = "test: writes a stand-in Git through a child process"
@@ -4265,7 +4263,10 @@ mod runner_tests {
             .arg(&stub)
             .status()
             .unwrap();
-        assert!(made.success(), "the stand-in Git was not made");
+        assert!(
+            made.success(),
+            "child failed to write or chmod the stand-in Git"
+        );
         let options = GitAcquireOptions {
             git_program: stub.into_os_string(),
             time_limit: std::time::Duration::from_secs(30),
@@ -6278,9 +6279,7 @@ mod index_listing_tests {
         assert_eq!(entry_types(&top, counted - 1, None), None, "past the bound");
     }
 
-    /// A stand-in Git running `script` (its arguments ignored), written and made executable by a
-    /// child process: a file this process had open for writing can still be busy when another
-    /// test thread forks (ETXTBSY).
+    /// Have a child write a stand-in Git that runs the supplied shell script. This keeps the executable's writable descriptor out of the test process (KI-443).
     #[expect(
         clippy::disallowed_methods,
         reason = "test: writes a stand-in Git through a child process"
@@ -6298,7 +6297,10 @@ mod index_listing_tests {
             .arg(&stub)
             .status()
             .unwrap();
-        assert!(made.success(), "the stand-in Git was not made");
+        assert!(
+            made.success(),
+            "child failed to write or chmod the stand-in Git"
+        );
         let options = GitAcquireOptions {
             git_program: stub.into_os_string(),
             time_limit: std::time::Duration::from_secs(30),

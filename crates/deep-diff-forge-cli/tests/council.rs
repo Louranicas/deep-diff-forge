@@ -28,7 +28,7 @@ fn program(path: &std::path::Path, text: &str) {
     std::io::Write::write_all(&mut writer.stdin.take().unwrap(), text.as_bytes()).unwrap();
     assert!(
         writer.wait().unwrap().success(),
-        "{} was not made",
+        "child failed to write or chmod {}",
         path.display()
     );
 }
