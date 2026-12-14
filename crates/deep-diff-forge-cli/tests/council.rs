@@ -16,6 +16,22 @@ use std::{
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
+/// Write the program `text` at `path` with mode 0700 through a child process: a file this process
+/// had open for writing can still be busy when another test thread forks (ETXTBSY).
+fn program(path: &std::path::Path, text: &str) {
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut writer.stdin.take().unwrap(), text.as_bytes()).unwrap();
+    assert!(
+        writer.wait().unwrap().success(),
+        "{} was not made",
+        path.display()
+    );
+}
 struct Fixture {
     root: PathBuf,
     repository: PathBuf,
@@ -78,9 +94,7 @@ impl Fixture {
         let bin = root.join("fake-bin");
         fs::create_dir(&bin).unwrap();
         for (name, script) in [("codex", FAKE), ("claude", FAKE), ("podman", FAKE_RUNTIME)] {
-            let p = bin.join(name);
-            fs::write(&p, script).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            program(&bin.join(name), script);
         }
         let run = root.join("run");
         Self {
@@ -132,9 +146,7 @@ impl Fixture {
             "ddf-cargo-mutants-noexclude",
             "ddf-cargo-mutants-strict",
         ] {
-            let tool = self.bin.join(name);
-            fs::write(&tool, FAKE_GATE.replace("@MODE@", mode)).unwrap();
-            fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+            program(&self.bin.join(name), &FAKE_GATE.replace("@MODE@", mode));
         }
         if mode == "vendor_dirs" {
             // Built here, untimed; the gate renames it into its output (same filesystem).
@@ -1564,14 +1576,12 @@ fn a_complete_witness_with_a_zero_exit_passes() {
     f.prepare();
     f.install_gate("valid");
     let oracle = f.bin.join("python3");
-    fs::write(
+    program(
         &oracle,
-        FAKE_ORACLE
+        &FAKE_ORACLE
             .replace("@WITNESS@", witness)
             .replace("@CODE@", "0"),
-    )
-    .unwrap();
-    fs::set_permissions(&oracle, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let result = ran!(&f, f.gate("mutation"), "complete witness", return);
     assert_eq!(
         result.status.code(),
@@ -1723,14 +1733,12 @@ fn the_controller_checks_the_oracle_witness_as_well_as_its_exit() {
         f.prepare();
         f.install_gate("valid");
         let oracle = f.bin.join("python3");
-        fs::write(
+        program(
             &oracle,
-            FAKE_ORACLE
+            &FAKE_ORACLE
                 .replace("@WITNESS@", witness)
                 .replace("@CODE@", &code.to_string()),
-        )
-        .unwrap();
-        fs::set_permissions(&oracle, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let result = ran!(&f, f.gate("mutation"), witness, continue);
         assert_eq!(
             result.status.code(),
@@ -2356,14 +2364,13 @@ fn an_empty_runtime_or_image_is_refused_as_configuration() {
         // A runtime that records being asked anything (`image inspect` included, which the
         // shared fake answers silently), so the refusal is shown to come first.
         let asked = f.root.join("runtime-asked");
-        fs::write(
-            f.bin.join("podman"),
-            format!(
+        program(
+            &f.bin.join("podman"),
+            &format!(
                 "#!/bin/sh\necho \"$@\" >> '{}'\nexit 125\n",
                 asked.display()
             ),
-        )
-        .unwrap();
+        );
         let mut command = f.command(
             &["gate", f.run.to_str().unwrap(), "tests", "--execute"],
             "normal",
@@ -3578,13 +3585,10 @@ fn a_relative_path_entry_is_never_searched() {
     fs::create_dir(&planted).unwrap();
     let marker = f.root.join("planted-ran");
     for name in ["podman", "codex"] {
-        let p = planted.join(name);
-        fs::write(
-            &p,
-            format!("#!/bin/sh\necho {name} >> '{}'\nexit 0\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        program(
+            &planted.join(name),
+            &format!("#!/bin/sh\necho {name} >> '{}'\nexit 0\n", marker.display()),
+        );
     }
     let path = ".:/usr/bin:/bin";
     let gate = f
@@ -3861,12 +3865,10 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         let py = f.bin.join("py");
         fs::create_dir(&py).unwrap();
         fs::rename(f.bin.join("codex"), py.join("codex")).unwrap();
-        fs::write(
-            f.bin.join("codex"),
+        program(
+            &f.bin.join("codex"),
             "#!/bin/sh\nlast=\nfor last; do :; done\nprintf 'argc %s %s\\n' \"$#\" \"$last\" >> \"${0%/*}/env-start-codex.txt\"\n/bin/ps -E -ww -o command= -p $$ >> \"${0%/*}/env-start-codex.txt\"\n/usr/bin/env >> \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(f.bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
+        );
         py
     };
     let review = f

@@ -1247,15 +1247,22 @@ fn host_network_probe(home: &str, uid: u32, image_id: &str) {
 /// there once, and recorded with its identity as the controller sees it; the gate runs (its
 /// control). On `SELinux` the script is relabelled `container_file_t` (inside the scratch only).
 fn init_path_probe(home: &str, uid: u32) {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
     let (_scratch, root, request) = fixture(home, uid, "init", &[]);
     let init = root.join("ddf-cn-init.sh");
-    fs::write(
-        &init,
-        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n[ \"$1\" = \"--\" ] && shift\nexec \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&init, fs::Permissions::from_mode(0o755)).unwrap();
+    // Written and made executable by a child process: a file this process had open for writing
+    // can still be busy when another test thread forks (ETXTBSY).
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n[ \"$1\" = \"--\" ] && shift\nexec \"$@\"\n",
+        ])
+        .arg(&init)
+        .status()
+        .unwrap();
+    assert!(made.success(), "the init program was not made");
     let relabel = Command::new("chcon")
         .args(["-t", "container_file_t"])
         .arg(&init)

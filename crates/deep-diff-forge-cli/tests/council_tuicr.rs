@@ -49,9 +49,26 @@ fn git(repository: &Path, args: &[&str]) -> String {
     assert!(out.status.success(), "git {args:?}");
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
+/// Write the program `text` at `path` with mode 0700 through a child process: a file this process
+/// had open for writing can still be busy when another test thread forks (ETXTBSY).
 fn executable(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(
+        writer.wait().unwrap().success(),
+        "{} was not made",
+        path.display()
+    );
 }
 impl Fixture {
     /// Prepare a run and execute both blind reviews with fake providers that emit cited findings.
