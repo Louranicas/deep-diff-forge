@@ -243,8 +243,10 @@ fn make_owner_writable(path: &Path) {
 
 /// The canary (lane GDOOR ruling 1, Part L; for lanes GDOOR and PDOOR): a native executable built
 /// for the target from `canary/canary.rs`. Started under any name, it appends its arguments to the
-/// file beside it named as it is with `.started` added, and exits 97. [`place_canary`] puts it
-/// under a name; [`canaries_started`] reads what any placed canary recorded.
+/// file named as the file the kernel started with `.started` added and, where that is a loader, to
+/// the file named as the one `argv[0]` names from the working directory with `.started` added, and
+/// exits 97. [`place_canary`] puts it under a name; [`canaries_started`] reads what any placed
+/// canary recorded.
 pub const CANARY: &str = env!("DDF_TESTKIT_CANARY");
 
 /// [`CANARY`] as `dir/name`: a hard link where the two are on one file system, else a copy made
@@ -338,6 +340,34 @@ pub fn interpreter(program: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The canary started through its own program interpreter as an explicit loader, as `./NAME`
+    /// from the directory it is placed in, leaves exactly one record there (lane GDOOR ruling 2,
+    /// L2: the kernel started the loader, so the record is the one beside `argv[0]`'s file).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: starts the canary through its loader and waits"
+    )]
+    fn a_canary_started_through_a_loader_leaves_its_record_beside_argv0() {
+        let scratch = Scratch::new("testkit-canary-loader");
+        let dir = scratch.path();
+        let _ = place_canary(dir, "council");
+        let loader =
+            interpreter(Path::new(CANARY)).expect("the canary names a program interpreter");
+        let status = std::process::Command::new(&loader)
+            .args(["./council", "x", "y"])
+            .current_dir(dir)
+            .status()
+            .expect("start the canary through its loader");
+        assert_eq!(status.code(), Some(97), "the canary's own exit");
+        assert_eq!(
+            canaries_started(&[dir]),
+            vec!["council: ./council x y".to_owned()],
+            "exactly one record beside the file argv[0] names"
+        );
+    }
 
     #[test]
     fn a_scratch_is_an_empty_private_directory_that_is_gone_after_drop() {
