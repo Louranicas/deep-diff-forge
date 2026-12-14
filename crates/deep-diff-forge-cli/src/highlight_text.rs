@@ -1,5 +1,6 @@
-//! What `highlight` prints (KI-425): the text for stdout and, when colour was requested or
-//! selected and the parse was cut by its time budget, one note for stderr.
+//! What `highlight` prints (KI-425, KI-436): the text for stdout and, when colour was requested
+//! or selected and highlighting was unavailable for a cause that has a note, that cause's one note
+//! for stderr.
 
 use deep_diff_forge_syntax::{HighlightOutcome, Language, display_safe_lines, to_ansi};
 use std::io::Write;
@@ -8,6 +9,21 @@ use std::io::Write;
 /// was cut by its time budget (the security reader's wording,
 /// `tests2-review/vesper-answer-1-findings.md` section 3). It carries no source text and no path.
 pub(crate) const TIME_BUDGET_NOTE: &str = "note: syntax highlighting was unavailable (parse time budget exceeded); showing terminal-safe uncoloured text";
+
+// The notes for the other causes (KI-436), in the reader's words
+// (`hl2-review/astra-answer-0-note-texts.md` section 1). None carries a number, a path or source
+// text.
+
+/// The note for [`HighlightOutcome::ByteBudgetExceeded`].
+pub(crate) const BYTE_LIMIT_NOTE: &str = "note: syntax highlighting was unavailable (source byte limit exceeded); showing terminal-safe uncoloured text";
+/// The note for [`HighlightOutcome::NodeBudgetExceeded`].
+pub(crate) const NODE_LIMIT_NOTE: &str = "note: syntax highlighting was unavailable (syntax tree node limit exceeded); showing terminal-safe uncoloured text";
+/// The note for [`HighlightOutcome::DepthLimitExceeded`].
+pub(crate) const DEPTH_LIMIT_NOTE: &str = "note: syntax highlighting was unavailable (syntax tree depth limit exceeded); showing terminal-safe uncoloured text";
+/// The note for [`HighlightOutcome::QueryUnavailable`].
+pub(crate) const QUERY_NOTE: &str = "note: syntax highlighting was unavailable (highlight query could not be compiled); showing terminal-safe uncoloured text";
+/// The note for [`HighlightOutcome::GrammarUnavailable`].
+pub(crate) const GRAMMAR_NOTE: &str = "note: syntax highlighting was unavailable (language grammar could not be loaded); showing terminal-safe uncoloured text";
 
 /// Whether colour is on: `--no-color` wins, then `--color`, then whether stdout is a terminal.
 pub(crate) fn color_selected(opts: &[String], stdout_is_terminal: bool) -> bool {
@@ -35,23 +51,21 @@ pub(crate) fn render(
         // fix covered only the coloured path, so piped output was still one line).
         return (display_safe_lines(source), None);
     }
-    match check(language, source) {
+    let note = match check(language, source) {
         HighlightOutcome::Highlighted(spans) if !spans.is_empty() => {
-            (to_ansi(source, &spans), None)
+            return (to_ansi(source, &spans), None);
         }
-        HighlightOutcome::TimeBudgetExceeded => {
-            (display_safe_lines(source), Some(TIME_BUDGET_NOTE))
-        }
-        // Every other cause prints what it printed before the note existed: the plain text and
-        // no word. Whether one gets a note of its own is a later ruling.
-        HighlightOutcome::Highlighted(_)
-        | HighlightOutcome::UnsupportedLanguage
-        | HighlightOutcome::GrammarUnavailable
-        | HighlightOutcome::ByteBudgetExceeded
-        | HighlightOutcome::NodeBudgetExceeded
-        | HighlightOutcome::DepthLimitExceeded
-        | HighlightOutcome::QueryUnavailable => (display_safe_lines(source), None),
-    }
+        // An unrecognised extension and a successful query with no spans: the plain text and no
+        // note (KI-436).
+        HighlightOutcome::Highlighted(_) | HighlightOutcome::UnsupportedLanguage => None,
+        HighlightOutcome::TimeBudgetExceeded => Some(TIME_BUDGET_NOTE),
+        HighlightOutcome::ByteBudgetExceeded => Some(BYTE_LIMIT_NOTE),
+        HighlightOutcome::NodeBudgetExceeded => Some(NODE_LIMIT_NOTE),
+        HighlightOutcome::DepthLimitExceeded => Some(DEPTH_LIMIT_NOTE),
+        HighlightOutcome::QueryUnavailable => Some(QUERY_NOTE),
+        HighlightOutcome::GrammarUnavailable => Some(GRAMMAR_NOTE),
+    };
+    (display_safe_lines(source), note)
 }
 
 /// Write `text` to `out` and flush it, then `note`, if there is one, as one line to `err`. A
@@ -73,7 +87,10 @@ pub(crate) fn write(
 
 #[cfg(test)]
 mod tests {
-    use super::{TIME_BUDGET_NOTE, color_selected, render, write};
+    use super::{
+        BYTE_LIMIT_NOTE, DEPTH_LIMIT_NOTE, GRAMMAR_NOTE, NODE_LIMIT_NOTE, QUERY_NOTE,
+        TIME_BUDGET_NOTE, color_selected, render, write,
+    };
     use deep_diff_forge_syntax::{
         HighlightOutcome, Language, display_safe_lines, highlight_checked, highlight_to_ansi,
     };
@@ -147,53 +164,127 @@ mod tests {
         assert_eq!(text, highlight_to_ansi(Language::Rust, &source));
     }
 
+    /// Every outcome that has a note, with its note.
+    fn noted() -> [(HighlightOutcome, &'static str); 6] {
+        [
+            (HighlightOutcome::TimeBudgetExceeded, TIME_BUDGET_NOTE),
+            (HighlightOutcome::ByteBudgetExceeded, BYTE_LIMIT_NOTE),
+            (HighlightOutcome::NodeBudgetExceeded, NODE_LIMIT_NOTE),
+            (HighlightOutcome::DepthLimitExceeded, DEPTH_LIMIT_NOTE),
+            (HighlightOutcome::QueryUnavailable, QUERY_NOTE),
+            (HighlightOutcome::GrammarUnavailable, GRAMMAR_NOTE),
+        ]
+    }
+
     /// `--no-color`: no note, and the checker it is given is never called; the text is the same
-    /// safe plain text the cut parse prints.
+    /// safe plain text the cut parse prints. KI-436: the same for every cause that has a note,
+    /// with `--no-color` alone, with both flags in either order, and with neither flag when stdout
+    /// is not a terminal.
     #[test]
     fn no_color_neither_parses_nor_notes() {
         let source = source();
-        let called = Cell::new(false);
-        let color = color_selected(&opts(&["--no-color"]), true);
-        let (text, note) = render(Language::Rust, &source, color, |_, _| {
-            called.set(true);
-            HighlightOutcome::TimeBudgetExceeded
-        });
-        assert_eq!(note, None, "--no-color: no note");
-        assert!(!called.get(), "--no-color: no parse");
-        assert_eq!(text, display_safe_lines(&source));
+        for (outcome, _) in noted() {
+            for (words, terminal) in [
+                (&["--no-color"][..], true),
+                (&["--no-color", "--color"][..], true),
+                (&["--color", "--no-color"][..], true),
+                (&[][..], false),
+            ] {
+                let label = format!("{outcome:?} {words:?} terminal={terminal}");
+                let called = Cell::new(false);
+                let color = color_selected(&opts(words), terminal);
+                let (text, note) = render(Language::Rust, &source, color, |_, _| {
+                    called.set(true);
+                    outcome.clone()
+                });
+                assert_eq!(note, None, "--no-color: no note: {label}");
+                assert!(!called.get(), "--no-color: no parse: {label}");
+                assert_eq!(text, display_safe_lines(&source), "{label}");
+            }
+        }
     }
 
-    /// Every other cause prints with colour on exactly what it printed before the note existed
-    /// (`highlight_to_ansi`, the plain text) and notes nothing: unsupported language, the byte,
-    /// node and depth bounds, an unavailable query and a legitimately empty result.
+    /// KI-436: with colour on, each cause other than the timeout prints the plain text, the same
+    /// bytes `--no-color` prints, and only its own note, in the reader's words. The real checker
+    /// reaches the byte limit; the node, depth, query and grammar outcomes are injected here and
+    /// produced in the syntax crate's own tests.
     #[test]
-    fn every_other_cause_prints_what_it_printed_before_and_notes_nothing() {
+    fn each_other_cause_with_colour_prints_the_plain_text_and_its_own_note() {
+        let source = source();
+        for (outcome, expected) in [
+            (
+                HighlightOutcome::ByteBudgetExceeded,
+                "note: syntax highlighting was unavailable (source byte limit exceeded); showing terminal-safe uncoloured text",
+            ),
+            (
+                HighlightOutcome::NodeBudgetExceeded,
+                "note: syntax highlighting was unavailable (syntax tree node limit exceeded); showing terminal-safe uncoloured text",
+            ),
+            (
+                HighlightOutcome::DepthLimitExceeded,
+                "note: syntax highlighting was unavailable (syntax tree depth limit exceeded); showing terminal-safe uncoloured text",
+            ),
+            (
+                HighlightOutcome::QueryUnavailable,
+                "note: syntax highlighting was unavailable (highlight query could not be compiled); showing terminal-safe uncoloured text",
+            ),
+            (
+                HighlightOutcome::GrammarUnavailable,
+                "note: syntax highlighting was unavailable (language grammar could not be loaded); showing terminal-safe uncoloured text",
+            ),
+        ] {
+            let label = format!("{outcome:?}");
+            for color in [
+                color_selected(&opts(&["--color"]), false),
+                color_selected(&[], true),
+            ] {
+                let (text, note) = render(Language::Rust, &source, color, |_, _| outcome.clone());
+                assert_eq!(note, Some(expected), "{label}: its own note");
+                assert_eq!(
+                    text,
+                    render(Language::Rust, &source, false, |_, _| unreachable!()).0,
+                    "{label}: the --no-color text"
+                );
+                assert!(!text.contains('\u{1b}'), "{label}: {text:?}");
+            }
+            assert!(!expected.contains('\n'), "{label}");
+        }
+        let notes = noted().map(|(_, note)| note);
+        for (i, note) in notes.iter().enumerate() {
+            assert_eq!(notes.iter().filter(|n| *n == note).count(), 1, "{i}");
+        }
+
+        let over_budget = format!("//{}\n", "a".repeat(2 * 1024 * 1024));
+        assert_eq!(
+            render(Language::Rust, &over_budget, true, highlight_checked),
+            (display_safe_lines(&over_budget), Some(BYTE_LIMIT_NOTE)),
+            "the real checker over the byte limit"
+        );
+    }
+
+    /// KI-436: an unrecognised extension, a successful query with no spans (an empty file, a
+    /// file of blank lines) print with colour on what they print without it and note nothing.
+    #[test]
+    fn an_unrecognised_extension_and_a_spanless_success_note_nothing() {
         let source = source();
         for outcome in [
             HighlightOutcome::Highlighted(Vec::new()),
             HighlightOutcome::UnsupportedLanguage,
-            HighlightOutcome::GrammarUnavailable,
-            HighlightOutcome::ByteBudgetExceeded,
-            HighlightOutcome::NodeBudgetExceeded,
-            HighlightOutcome::DepthLimitExceeded,
-            HighlightOutcome::QueryUnavailable,
         ] {
             let label = format!("{outcome:?}");
             assert_eq!(
                 render(Language::Rust, &source, true, |_, _| outcome),
                 (display_safe_lines(&source), None),
-                "{label}"
+                "{label}: no note"
             );
         }
-        let over_budget = format!("//{}\n", "a".repeat(2 * 1024 * 1024));
         for (language, source) in [
             (Language::Unsupported, source.clone()),
-            (Language::Rust, over_budget),
             (Language::Rust, String::new()),
             (Language::Rust, "\n\n".to_owned()),
         ] {
             let (text, note) = render(language, &source, true, highlight_checked);
-            assert_eq!(note, None, "{} bytes", source.len());
+            assert_eq!(note, None, "{language:?} {} bytes: no note", source.len());
             assert_eq!(text, highlight_to_ansi(language, &source));
             assert_eq!(text, display_safe_lines(&source));
         }

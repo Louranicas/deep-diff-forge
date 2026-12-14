@@ -1491,8 +1491,10 @@ fn highlight_cmd(opts: &[String]) {
     let source = read_source_file_or_exit(path);
     let language = deep_diff_forge_syntax::detect_language(path);
     let color = highlight_text::color_selected(opts, std::io::stdout().is_terminal());
-    // With colour on, a parse cut by its time budget prints the plain text and one note on
-    // stderr (KI-425); without colour nothing is parsed and nothing is noted.
+    // With colour on, a fallback that has a note prints the plain text and that one note on
+    // stderr: a parse cut by its time budget (KI-425); the byte, node and depth limits, a grammar
+    // that fails to load and an unavailable query (KI-436). Without colour nothing is parsed and
+    // nothing is noted.
     let (text, note) = highlight_text::render(
         language,
         &source,

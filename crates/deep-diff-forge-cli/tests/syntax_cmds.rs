@@ -120,17 +120,16 @@ fn no_color_is_the_safe_plain_text_and_stderr_is_empty() {
     );
 }
 
-/// KI-425: for an unsupported extension, an input over the byte limit, an empty file
-/// and a blank file, both colour settings produce the same terminal-safe plain text,
-/// exit 0 and empty stderr. The in-process renderer tests inject the node-limit,
-/// depth-limit and unavailable-query outcomes. The CLI uses bundled query text
+/// KI-425: for an unsupported extension, an empty file and a blank file, both colour settings
+/// produce the same terminal-safe plain text, exit 0 and empty stderr. An input over the byte
+/// limit has its own member (KI-436). The in-process renderer tests inject the node-limit,
+/// depth-limit, grammar-load and unavailable-query outcomes. The CLI uses bundled query text
 /// and offers no option to supply a different query.
 #[test]
-fn every_other_cause_prints_the_plain_text_with_colour_and_says_nothing() {
+fn the_silent_causes_print_the_plain_text_with_colour_and_say_nothing() {
     let scratch = Scratch::new("hl-causes");
     for (name, source) in [
         ("unsupported.txt", "fn main() {}\n// \u{1b}[2J\n".to_owned()),
-        ("bytes.rs", format!("//{}\n", "a".repeat(2 * 1024 * 1024))),
         ("empty.rs", String::new()),
         ("blank.rs", "\n\n".to_owned()),
     ] {
@@ -146,6 +145,48 @@ fn every_other_cause_prints_the_plain_text_with_colour_and_says_nothing() {
             String::from_utf8(coloured).unwrap(),
             deep_diff_forge_syntax::display_safe_lines(&source),
             "{name}"
+        );
+    }
+}
+
+/// KI-436: an input one byte over the 2 MiB byte limit. With `--color`: exit 0, the same
+/// terminal-safe plain text as `--no-color`, and stderr exactly the byte-limit note and one
+/// line feed. With `--no-color`, with both flags in either order and with neither flag (stdout
+/// is a pipe here): exit 0, the same text, empty stderr.
+#[test]
+fn over_the_byte_limit_colour_prints_the_plain_text_and_one_note() {
+    let scratch = Scratch::new("hl-bytes");
+    let source = format!("//{}\n", "a".repeat(2 * 1024 * 1024 - 2));
+    assert_eq!(source.len(), 2 * 1024 * 1024 + 1);
+    let path = write_temp(&scratch, "bytes.rs", source.as_bytes());
+    let path = path.to_str().unwrap();
+    let plain = deep_diff_forge_syntax::display_safe_lines(&source);
+    let (code, out, err) = run_all(&["highlight", path, "--color"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&err),
+        "note: syntax highlighting was unavailable (source byte limit exceeded); showing terminal-safe uncoloured text\n",
+        "--color over the byte limit: exactly the one note"
+    );
+    assert!(!out.contains(&ESC));
+    assert!(
+        String::from_utf8(out).unwrap() == plain,
+        "--color: the plain text"
+    );
+    for args in [
+        &["--no-color"][..],
+        &["--no-color", "--color"][..],
+        &["--color", "--no-color"][..],
+        &[][..],
+    ] {
+        let mut all = vec!["highlight", path];
+        all.extend_from_slice(args);
+        let (code, out, err) = run_all(&all);
+        assert_eq!(code, 0, "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&err), "", "{args:?}: no note");
+        assert!(
+            String::from_utf8(out).unwrap() == plain,
+            "{args:?}: the plain text"
         );
     }
 }
