@@ -10718,7 +10718,7 @@ fn notes_of(state: &mut State, mut beside: Vec<Note>, room: usize) -> Vec<String
         beside.insert(
             0,
             Note {
-                name: "what was committed before this session's first hook".to_owned(),
+                name: "what was committed before the project/base was recorded".to_owned(),
                 text: hook::first_stop(),
                 standing: 0,
             },
@@ -11490,8 +11490,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
     // Where the session's lock cannot be taken in its state directory, this hook keeps no
     // state, and the cause is said first (review of P5c, L1). Where no state of the session
     // was ever kept, no hook of it kept one, its start included: the sentences a stop says of
-    // a session with no record of its start are then false ("when this session's hooks first
-    // ran", a commit of the session's "not this session's", "the session-start hook must be
+    // a session with no record of its start are then false ("when the project/base now kept for
+    // this session was recorded", a commit of the session's "not this session's", "the session-start hook must be
     // installed"), and the cause comes with how to read them.
     if let Some(cause) = turn.unlockable() {
         let never = session.kept.is_none();
@@ -11511,7 +11511,7 @@ fn unlockable_words(cause: &str, never: bool) -> String {
     let cause = deep_diff_forge_core::display_safe(cause);
     if never {
         format!(
-            "deep-diff-forge: this session's lock cannot be taken where its state is kept ({cause}), so no hook of this session has kept its state, its start included. Read what follows with that: \"when this session's hooks first ran\" means this stop; a commit marked \"not this session's\" may be this session's own work; the session-start hook may be installed and have run; and until the cause is repaired a failure that has blocked can block again (what follows says it does not: that needs the state this hook cannot keep), and a commit can be judged again."
+            "deep-diff-forge: this session's lock cannot be taken where its state is kept ({cause}), so no hook of this session has kept its state, its start included. Read what follows with that: \"when the project/base now kept for this session was recorded\" means this stop; a commit marked \"not this session's\" may be this session's own work; the session-start hook may be installed and have run; and until the cause is repaired a failure that has blocked can block again (what follows says it does not: that needs the state this hook cannot keep), and a commit can be judged again."
         )
     } else {
         format!(
@@ -15189,7 +15189,7 @@ mod tests {
             assert_eq!(
                 notes_of(&mut late, Vec::new(), ROOM),
                 [
-                    "1 thing in this project is not judged: what was committed before this session's first hook."
+                    "1 thing in this project is not judged: what was committed before the project/base was recorded."
                 ]
             );
         }

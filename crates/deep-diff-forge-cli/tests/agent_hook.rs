@@ -1928,7 +1928,7 @@ fn doctor_gate_reads_policy_self_protection_from_rule_outcomes() {
 
 /// Run a hook with `path` as the whole `PATH` (plus the system's, so `git` and `sh` are found).
 /// What every stop after the first says of a session that no session-start hook recorded.
-const START_NOT_RECORDED_AGAIN: &str = "deep-diff-forge: 1 thing in this project is not judged: what was committed before this session's first hook.";
+const START_NOT_RECORDED_AGAIN: &str = "deep-diff-forge: 1 thing in this project is not judged: what was committed before the project/base was recorded.";
 
 fn hook_on_path(event: &str, path: &[&Path], input: &Value) -> (i32, String, String) {
     let mut dirs: Vec<PathBuf> = path.iter().map(|dir| dir.to_path_buf()).collect();
@@ -2900,7 +2900,7 @@ fn work_and_policy_the_session_committed_are_judged_from_where_it_began() {
     let head = git(&root, &["rev-parse", "HEAD"]);
     assert!(
         reason.contains(&format!(
-            "changes since commit {}, which HEAD named when this session's hooks first ran",
+            "changes since commit {}, which HEAD named when the project/base now kept for this session was recorded",
             &head[..7]
         )),
         "{reason}"
@@ -4072,7 +4072,7 @@ fn the_state_of_a_session_is_in_the_users_state_directory_or_the_hook_says_it_ha
 /// all does it stay silent.
 #[test]
 fn a_stop_that_is_its_sessions_first_hook_is_never_silent() {
-    const NOT_RECORDED: &str = "This session's start was not recorded: its first hook here ran after the session had begun, so work committed before that hook is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict (a session that ended before its stop); otherwise it was not judged. For a session to be judged from its start, the session-start hook must be installed before the session begins";
+    const NOT_RECORDED: &str = "This session's start was not recorded: the project/base now kept for it was recorded when a later hook first completed the baseline record, so work committed before that record is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict; otherwise it was not judged. To have work judged from the session's start, resolve any Git hold and start a new session with the session-start hook installed before the session begins";
     let scratch = Scratch::new("hook-first-stop");
     let root = repository(&scratch);
     let (script, log, exit_file) = judge(
@@ -4499,7 +4499,7 @@ fn a_failure_with_thousands_of_violations_is_remembered() {
 /// session-start hook, the first stop says it, once.
 #[test]
 fn a_start_that_was_not_recorded_is_said_at_the_stop_whoever_recorded() {
-    const NOT_RECORDED: &str = "This session's start was not recorded: its first hook here ran after the session had begun, so work committed before that hook is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict (a session that ended before its stop); otherwise it was not judged.";
+    const NOT_RECORDED: &str = "This session's start was not recorded: the project/base now kept for it was recorded when a later hook first completed the baseline record, so work committed before that record is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict; otherwise it was not judged.";
     let scratch = Scratch::new("hook-late-start");
     let root = repository(&scratch);
     let (script, log, exit_file) = failing_judge(&scratch);
@@ -4547,8 +4547,9 @@ fn a_start_that_was_not_recorded_is_said_at_the_stop_whoever_recorded() {
     let decision = stop_from(&root, "2a", &script);
     let reason = blocked(&decision);
     assert!(
-        reason.contains("which HEAD named when this session's hooks first ran")
-            && !reason.contains("since this session began")
+        reason.contains(
+            "which HEAD named when the project/base now kept for this session was recorded"
+        ) && !reason.contains("since this session began")
             && !reason.contains(NOT_RECORDED),
         "{reason}"
     );
@@ -18640,7 +18641,7 @@ fn a_lock_that_cannot_be_taken_keeps_no_state_and_a_stop_says_its_cause_first() 
     let reason = blocked(&said);
     assert!(
         reason.starts_with("deep-diff-forge: this session's lock cannot be taken where its state is kept (the session's lock file ")
-            && reason.contains("Read what follows with that: \"when this session's hooks first ran\" means this stop; a commit marked \"not this session's\" may be this session's own work"),
+            && reason.contains("Read what follows with that: \"when the project/base now kept for this session was recorded\" means this stop; a commit marked \"not this session's\" may be this session's own work"),
         "{reason}"
     );
     assert!(

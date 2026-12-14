@@ -781,3 +781,183 @@ fn agent_check_and_doctor_gate_say_the_corrected_conclusion_after_a_late_refusal
         }
     }
 }
+
+/// Vesper's words for a range whose base a later hook recorded (answer 11), up to `{short}`.
+const RANGE_RECORDED: &str = "which HEAD named when the project/base now kept for this session was recorded; commits already present before that record are outside this session's judged range; this includes commits pulled or made by others since then";
+/// The start of her missing-start note (answer 11).
+const START_NOT_RECORDED: &str = "This session's start was not recorded: the project/base now kept for it was recorded when a later hook first completed the baseline record, so work committed before that record is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict; otherwise it was not judged. To have work judged from the session's start, resolve any Git hold and start a new session with the session-start hook installed before the session begins (";
+
+impl Agent {
+    /// The one session state the hooks keep under the home: its project's `base` and
+    /// `by_start`, or `None` when no state names a project.
+    fn kept_project(&self) -> Option<(String, bool)> {
+        let mut found = Vec::new();
+        for (path, bytes) in snapshot(&self.home) {
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            for line in text.lines() {
+                let Ok(value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if let Some(project) = value.get("project").filter(|p| p.is_object()) {
+                    found.push((
+                        path.clone(),
+                        project["base"].as_str().unwrap_or_default().to_owned(),
+                        project["by_start"].as_bool().unwrap_or(true),
+                    ));
+                }
+            }
+        }
+        assert!(found.len() <= 1, "more than one session state: {found:?}");
+        found.pop().map(|(_, base, by_start)| (base, by_start))
+    }
+
+    /// A commit of everything in the working tree with plain Git (not the stand-in), named
+    /// `message`: its id.
+    fn commit_all(&self, message: &str) -> String {
+        git(&self.root, &["add", "-A"]);
+        git(&self.root, &["commit", "-q", "-m", message]);
+        git(&self.root, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    /// What a stop says, whichever field it is in.
+    fn stop_words(&self, session: &str) -> String {
+        let said = self.hook_in("stop", session, false);
+        format!(
+            "{} {}",
+            said["reason"].as_str().unwrap_or_default(),
+            said["systemMessage"].as_str().unwrap_or_default()
+        )
+    }
+}
+
+/// Ruling 6 of lane CFGHOOK, row C7 (Vesper's answer 11, section 3): a held session start, a
+/// commit made while it is held, the hold removed. Step 1: the start says HOLD and writes nothing.
+/// Steps 2 and 3: the first unheld hook (a tool's end) records the commit `C` made during the
+/// hold as the base, with `by_start` false. Step 4: a stop after a further change names the range
+/// from `C` in her words, says her missing-start note, and says neither "when this session's hooks
+/// first ran" nor "changes since this session began"; `C` and what came before it are not named as
+/// judged. Plants C7-P1 (the old range words), C7-P2 (`by_start` true in the later-hook record)
+/// and C7-P4 (a base before `C`) each turn this member red on its own assertion.
+#[test]
+fn a_held_start_then_a_later_hook_records_the_base_where_head_then_was() {
+    let a = Agent::new("held-start");
+    a.judge();
+    a.commit_all("work before the session");
+    // 1: the held start writes nothing
+    a.initial("hookdef");
+    let before = a.written();
+    let said = a.hook_in("session-start", "held", false);
+    assert!(
+        said["systemMessage"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("deep-diff-forge: HOLD. ")),
+        "C7 STEP 1: the held start did not say HOLD: {said}"
+    );
+    assert_eq!(a.written(), before, "C7 STEP 1: the held start wrote state");
+    assert_eq!(a.kept_project(), None, "C7 STEP 1: a project was kept");
+    // 2: a commit while the hold stands, then the cause removed
+    std::fs::write(a.root.join("c.rs"), "fn c() {}\n").unwrap();
+    let c = a.commit_all("made while the start was held");
+    a.plain();
+    // 3: the first unheld hook records C, not by the start
+    let _ = a.hook_in("post-tool", "held", false);
+    assert_eq!(
+        a.kept_project(),
+        Some((c.clone(), false)),
+        "C7 STEP 3: the first unheld hook did not record C with by_start false"
+    );
+    // 4: a stop after a distinct change: the range from C in her words, her note
+    std::fs::write(a.root.join("d.rs"), "fn d() {}\n").unwrap();
+    let said = a.stop_words("held");
+    assert!(
+        said.contains(&format!(
+            "changes since commit {}, {RANGE_RECORDED}",
+            &c[..7]
+        )),
+        "C7 STEP 4 RANGE: not the range from C in her words: {said}"
+    );
+    assert!(
+        said.contains(START_NOT_RECORDED),
+        "C7 STEP 4 NOTE: not her missing-start note: {said}"
+    );
+    for old in [
+        "when this session's hooks first ran",
+        "changes since this session began",
+    ] {
+        assert!(!said.contains(old), "C7 STEP 4 OLD WORDS: {old}: {said}");
+    }
+}
+
+/// Ruling 6 of lane CFGHOOK, row C7, step 5: a stop that is the first unheld hook after a held
+/// start, on a clean tree, still says her missing-start note (the recovery never passes in
+/// silence), and records the base with `by_start` false. Plant C7-P3 (no note on a clean first
+/// stop) turns this member red.
+#[test]
+fn a_stop_that_is_the_first_unheld_hook_on_a_clean_tree_says_the_start_was_not_recorded() {
+    let a = Agent::new("held-start-stop");
+    a.judge();
+    a.commit_all("work before the session");
+    a.initial("hookdef");
+    let _ = a.hook_in("session-start", "held", false);
+    std::fs::write(a.root.join("c.rs"), "fn c() {}\n").unwrap();
+    let c = a.commit_all("made while the start was held");
+    a.plain();
+    let said = a.stop_words("held");
+    assert!(
+        said.contains(START_NOT_RECORDED),
+        "C7 STEP 5 NOTE: a clean first stop did not say the start was not recorded: {said}"
+    );
+    assert_eq!(
+        a.kept_project(),
+        Some((c, false)),
+        "C7 STEP 5: the stop did not record C with by_start false"
+    );
+}
+
+/// Ruling 6 of lane CFGHOOK, row C7, her two controls: with no session-start hook at all, the
+/// first tool's end records the base with `by_start` false and a stop says the corrected words;
+/// a fresh session whose unheld start ran records `by_start` true and says "changes since this
+/// session began".
+#[test]
+fn the_missing_start_recovery_and_a_recorded_start_keep_their_records() {
+    let a = Agent::new("no-start");
+    a.judge();
+    let head = a.commit_all("work before the session");
+    a.plain();
+    let _ = a.hook_in("post-tool", "none", false);
+    assert_eq!(
+        a.kept_project(),
+        Some((head.clone(), false)),
+        "C7 CONTROL 1: no start hook, by_start false"
+    );
+    std::fs::write(a.root.join("d.rs"), "fn d() {}\n").unwrap();
+    let said = a.stop_words("none");
+    assert!(
+        said.contains(&format!(
+            "changes since commit {}, {RANGE_RECORDED}",
+            &head[..7]
+        )) && said.contains(START_NOT_RECORDED),
+        "C7 CONTROL 1: the corrected words: {said}"
+    );
+    let b = Agent::new("recorded-start");
+    b.judge();
+    let head = b.commit_all("work before the session");
+    b.plain();
+    let _ = b.hook_in("session-start", "started", false);
+    assert_eq!(
+        b.kept_project(),
+        Some((head.clone(), true)),
+        "C7 CONTROL 2: an unheld start records by_start true"
+    );
+    std::fs::write(b.root.join("d.rs"), "fn d() {}\n").unwrap();
+    let said = b.stop_words("started");
+    assert!(
+        said.contains(&format!(
+            "changes since this session began (commit {}",
+            &head[..7]
+        )) && !said.contains(START_NOT_RECORDED),
+        "C7 CONTROL 2: the ordinary range: {said}"
+    );
+}
