@@ -6,6 +6,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed behaviour (KI-432, advice from another admitted ranker)
+
+- When policy admits a ranker other than this binary, `agent check` compares its labels with this binary's labels after judging the unit. The new checks affect advice only. The unit keeps its judged outcome. If the comparison cannot be made, `advice_only` is `null` and `advice_unread` gives the reason. An empty list means the comparison found no additional labels.
+- Previously the comparison could use a ranking even if the patch write was incomplete or the document lacked a matching digest. A failed exit still takes precedence. After exit 0, if the pipe closed before the write completed, the reason begins “the admitted ranker closed its input before deep-diff-forge could write the whole patch”.
+- After a complete write and exit 0, a parsed `deep-diff-forge.rank.v0` document must carry `input_sha256` as the lowercase hexadecimal SHA-256 of the exact unit patch bytes. A missing or unequal value gives “the admitted ranker's rank document is not for this patch”. Older or custom rankers that omit this field can no longer supply the comparison. A matching digest and a complete write do not prove the ranker read or used the patch. A small patch can fit in the pipe even if the ranker reads nothing.
+- Only the unsuccessful-exit and incomplete-write reasons gain the suffix “; the admitted ranker also wrote standard error, which is not repeated because it may quote the patch”, and only when the finished run returned nonempty standard error. The check never repeats that stream.
+- The API documentation for `deep_diff_forge_core::process::Finished::input_written` now explains the limits of a completed pipe write.
+
 ### Fixed (KI-434, the ledger's verdict digest)
 
 - A commit’s ledger record now carries a verdict digest only for an accepted verdict. In 0.11.1 and the 0.11.2 candidate (`4c044fa1`), the stop could record the SHA-256 of the selected run’s collected stdout whenever it decoded as UTF-8, passed the duplicate-key check and parsed as JSON. This included `{}`, `[]`, an unknown schema, a missing summary, a wrong policy, patch or ranker seal, a verdict inconsistent with the exit, a malformed rule, complete output from a judge that then died by signal and, in bound mode, either a verdict naming another commit pair or a v2 verdict with no `seals.claims` member. The digest covers the exact collected output DDF accepted as the verdict for the run's exit and inputs and, in bound mode, whose claims name the commit and its parent. A new member `seals.verdict_sha256_status` says `accepted` (with the digest), `no_accepted_verdict` (with null) or `omitted_for_tree`. Records stay `v` 1. The stop's decisions are unchanged.
@@ -13,6 +21,27 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Changed behaviour (lane LEDGER-V, KI-434)
 
 - **Wholeness readers refuse inconsistent newly qualified pairs.** `agent verify-branch` refuses a ledger with a record whose `verdict_sha256_status` disagrees with its digest or its unit, or is not one this build writes, as it refuses any record that is not whole, and names the line. A record with no status, as every earlier build wrote, is read as before. Older binaries ignore the member and cannot detect that damage. The stop's frontier reads the recorded outcome as before.
+### Changed (lane TUI-W4: kept answers for revisited views, KI-422)
+
+- The cockpit retains stable completed look-alike decisions for a bounded number of views of the
+  current immutable review. Returning to an exact width, layout, wrap and palette can therefore
+  reuse prior decisions. Cache hits consume no frame comparison budget, so the current frame's
+  “pairs given only the released reading” warning can be smaller or absent. A first visit, an
+  evicted view, or a different review gets no decisions from these retained tables.
+- The cockpit keeps at most four views of one review, with up to 524,288 results per view and
+  1,048,576 in total. A fifth view displaces the least recently used view. Shared entry or
+  allocation limits can displace views earlier. Switching reviews clears those tables. A visit with
+  no retained table can still use the separate text cache. Because that separate cache has its own
+  history and can share a key between distinct views, a first visit after returns need not complete
+  the same pairs as the one-view build within the frame budget; every pair it does not complete is
+  included in the warning. On a return, a previously skipped comparison can add a look-alike or
+  uncertain-width note. The new note or a shorter warning can move rows on screen without changing
+  the source or earlier completed notes.
+- The retained tables cap their requested backing allocation at 63 MiB and keep the counted store
+  objects below 1 MiB. This is an allocation-request bound, not a process-RSS bound: allocator
+  metadata, page rounding, unrelated process pages and memory retained by the allocator can make the
+  resident high-water rise larger. The release receipt records the isolated requested-byte peak and
+  the allocator-specific RSS corroboration separately.
 
 ### Fixed (KI-424, collecting a judge's output after exit)
 
@@ -69,12 +98,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the released reading. On each of the next three scrolls, `079836dd` repeated the warning. This
   build reused results for changed pairs and showed three more rows of the patch in place of the
   warning.
-- In two tmux runs at 80×20 with 300,000 keycap pairs inline, each of the next five presses after
-  the first in a `j` or Ctrl-d sequence used 6–8 CPU ticks, compared with 31–60 on `079836dd` and
-  1–2 on `d8acb3f7`. Side by side at 100×20 on a 986,435-line patch, context lines filled the
-  cache on `079836dd` before the last 100,000 keycap pairs. A press used 10–12 ticks on this
-  build, 154–261 on `079836dd` and 2–4 on `d8acb3f7`. Changing wrap, layout or theme can still
-  cause expensive comparisons to run again (KI-422).
+- In two tmux runs of TUI-W3 at 80×20 with 300,000 keycap pairs inline, each of the next five
+  presses after the first in a `j` or Ctrl-d sequence used 6–8 CPU ticks, compared with 31–60 on
+  `079836dd` and 1–2 on `d8acb3f7`. Side by side at 100×20 on a 986,435-line patch, context lines
+  filled the cache on `079836dd` before the last 100,000 keycap pairs. A press used 10–12 ticks on
+  TUI-W3, 154–261 on `079836dd` and 2–4 on `d8acb3f7`. TUI-W3 kept only one view. TUI-W4 can reuse
+  completed comparisons when you return to a retained view. First visits, unfinished comparisons and
+  returns after eviction can still be expensive (KI-422).
 
 ### Changed (lane TUI-W: the cockpit's one width and its look-alike judgement)
 

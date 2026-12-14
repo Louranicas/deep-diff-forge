@@ -882,6 +882,8 @@ These flags reduce ambient capabilities; they are not a claim of a fully hermeti
 
 Primary protocol references: [OpenAI non-interactive Codex](https://learn.chatgpt.com/docs/non-interactive-mode) and [Anthropic programmatic Claude Code](https://code.claude.com/docs/en/headless). Local installed `--help`/feature output was cross-checked. The response contract is validated again by typed Rust; a subprocess exit 0, a no-blockers caption, missing structured_output, stale run ID, unknown reviewer, duplicate finding, fabricated citation or invalid range cannot mint accepted evidence.
 
+A passed provider receipt and an admitted report prove which program returned a structurally valid, artifact-cited report for the captured run; they do not prove that the provider read or followed the natural-language prompt. Live provider identity and review quality remain separately qualified.
+
 ## Verification and remaining work
 
 The verification receipt of 2026-10-25 and its exact scope are in the maintainer's private vault (**Implementation/Review Council Verification 2026-10-25**), which is not published. Historical first-increment evidence remains separate. Tests include policy refusals, actual CLI processes with two deterministic provider substitutes, phase ordering, missing gates, stale workspace/report rejection, protocol failure, timeouts, owned child cleanup, explicit transcript limits and zero-work tool refusals. The short local report fuzz campaign and scoped mutation campaign are bounded measurements, not full-codebase qualification. The gate sandbox change is covered by its own evidence status in [Gate sandbox](#gate-sandbox); this document does not assert that its tests pass.

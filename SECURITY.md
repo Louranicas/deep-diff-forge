@@ -1811,7 +1811,10 @@ says when it closed:
   nothing; `GIT_CONFIG_PARAMETERS` does not reach the hooks' Git; and a filter there such as Git LFS
   defines what the repository stores:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
-  `git add` would never record. A hostile repository can still choose, through
+  `git add` would never record. Deep-Diff-Forge treats the Git executable selected by `PATH` as
+  trusted. Checks on Git's output can bind an answer to bytes or an item count, but they do not
+  prove that this executable read a supplied standard-input pipe or file. A hostile repository can
+  still choose, through
   `.gitattributes`, which of the user's filters reads which file, as any `git status` in it
   would. Nothing else in any scope runs: fsmonitor, the hooks path, an external diff, a diff
   driver's `textconv` or `command`, and transports are overridden on the command line or by flag,
@@ -2023,7 +2026,10 @@ says when it closed:
   Since 0.10.0 a body Git calls corrupt for its hunk structure or its base85 is refused (exit
   4, S3.6); one whose data does not inflate is still read, the stated deflate limit.
 - **The review council trial is undesigned.** The council is used on this
-  repository; no controlled trial of its review quality exists.
+  repository; no controlled trial of its review quality exists. A passed provider receipt and an
+  admitted report prove which program returned a structurally valid, artifact-cited report for
+  the captured run; they do not prove that the provider read or followed the natural-language
+  prompt. Live provider identity and review quality remain separately qualified.
 
 - Resource caps limit individual operations and retained state; they are not a
   CPU or process sandbox. The hooks' files of ended sessions are not removed: the state
