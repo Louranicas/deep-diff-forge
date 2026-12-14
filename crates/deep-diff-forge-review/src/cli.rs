@@ -39,12 +39,12 @@ fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
     // is read and before any program starts (KI-454, lane MACX); help and `example` start none.
     if CHILD_PROGRAM_COMMANDS.contains(&command) {
         crate::child_programs_admitted()?;
-    }
-    if matches!(command, "review" | "gate" | "export-tuicr" | "import-tuicr")
-        && let Some(code) = start_without_inherited_descriptors()?
-    {
-        // The re-started controller has printed its result; this one exits as it exited.
-        return Ok((String::new(), code));
+        // On Linux all seven pass the descriptor door before any argument is read and before any
+        // program starts (lane GDOOR, KI-457).
+        if let Some(code) = start_without_inherited_descriptors()? {
+            // The re-started controller has printed its result; this one exits as it exited.
+            return Ok((String::new(), code));
+        }
     }
     match command {
         // A template for `prepare` to read, not a result: `Request` refuses unknown fields.
@@ -100,48 +100,32 @@ fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
 /// The variable a re-started controller carries: the process id of the controller that started it.
 /// No program the council starts is given it (lane CN closing, row 6).
 pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
-/// The descriptor door of `review`, `gate`, `export-tuicr` and `import-tuicr`, reached on Linux
-/// only: on another system the dispatch has refused them (KI-454, lane MACX). Its limit, in
-/// Vesper's words (lane MACX, answer 0, Q5): On Linux, `council review`, `gate`, `export-tuicr`,
-/// and `import-tuicr` enumerate `/proc/self/fd` and restart the controller with close actions for
-/// descriptors whose directory entry and metadata lookup both succeed. A directory-entry or
-/// metadata error is treated as absence; this release has not proved that such an error cannot
-/// omit a live descriptor on Linux. `prepare`, `status`, and `import` start hardened Git outside
-/// that descriptor door, so Git may inherit a non-close-on-exec controller descriptor. The descriptors a controller opens itself are close-on-exec (Rust's
-/// standard library opens each so); the ones it was started with may not be, and would reach every
-/// program it starts. Closing or marking one in place needs a descriptor made from a number, which
-/// is `unsafe`, forbidden in this workspace. So a controller that holds any re-starts itself
-/// through `posix_spawn` with a close action for each, waits, and exits as the re-started one
-/// exited. The closing runs in the child between fork and exec, before the child has a thread or
-/// opens a file: race-free whatever this controller's threads do. Returns the re-started
+/// The descriptor door of the seven child-producing commands, reached on Linux only: on another
+/// system the dispatch has refused them (KI-454, lane MACX). In Vesper's words (lane GDOOR,
+/// answer 0, D(d)): On Linux, before argument parsing or any program start, the child-producing
+/// council commands completely read the process's descriptor table. A first controller with an
+/// inheritable descriptor above 2 restarts once with close actions for every such descriptor and
+/// waits; the restarted controller never restarts and refuses unless its own complete reading
+/// finds none. Every reading error or bound is a refusal. This CLI proof relies on the
+/// pre-dispatch process being single-threaded and creating or closing no inheritable descriptor
+/// between the reading and `posix_spawn`; members pin that interval and the restarted check. It
+/// does not claim an atomic boundary for direct calls to the review library.
+///
+/// The reading and the restart are the shared crate's (`deep_diff_forge_core::descriptors`);
+/// the marker [`RESTARTED_BY`], its check and the refusal words are the council's. Returns the re-started
 /// controller's exit status (128 plus the signal that ended it), or `None` where this controller
-/// holds no inherited descriptor and goes on. The re-started controller finds none and goes on;
-/// one that still finds one refuses rather than re-starting again.
+/// holds no inheritable descriptor and goes on.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the descriptor door: reads the re-start marker, re-starts the controller and waits for it"
+    reason = "the descriptor door: reads the re-start marker and re-starts the controller"
 )]
 fn start_without_inherited_descriptors() -> Result<Option<i32>> {
-    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
-    use nix::sys::wait::{WaitStatus, waitpid};
     use std::os::unix::ffi::OsStringExt as _;
-    let inherited = inherited_descriptors()?;
     if let Some(starter) = std::env::var_os(RESTARTED_BY) {
-        // Stop when the controller that waits for this one stops.
-        #[cfg(target_os = "linux")]
-        nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM).map_err(spawn_failure)?;
-        require(
-            starter.to_str() == Some(nix::unistd::getppid().to_string().as_str()),
-            "council: DDF_COUNCIL_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller the council re-started itself): unset it",
-        )?;
-        require(
-            inherited.is_empty(),
-            format!(
-                "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them"
-            ),
-        )?;
+        restarted(&starter)?;
         return Ok(None);
     }
+    let inherited = door_reading()?;
     if inherited.is_empty() {
         return Ok(None);
     }
@@ -164,47 +148,41 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
     env.push(c_string(
         format!("{RESTARTED_BY}={}", nix::unistd::getpid()).into_bytes(),
     )?);
-    let mut actions = PosixSpawnFileActions::init().map_err(spawn_failure)?;
-    for descriptor in &inherited {
-        actions.add_close(*descriptor).map_err(spawn_failure)?;
-    }
-    let attributes = PosixSpawnAttr::init().map_err(spawn_failure)?;
     // Linux names this very executable even if its file was replaced since it started.
     let program = if cfg!(target_os = "linux") {
         std::path::PathBuf::from("/proc/self/exe")
     } else {
         std::env::current_exe()?
     };
-    let child = posix_spawn(program.as_path(), &actions, &attributes, &args, &env)
-        .map_err(spawn_failure)?;
-    loop {
-        match waitpid(child, None) {
-            Ok(WaitStatus::Exited(_, code)) => return Ok(Some(code)),
-            Ok(WaitStatus::Signaled(_, signal, _)) => {
-                return Ok(Some(128_i32.saturating_add(signal as i32)));
-            }
-            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
-            Err(error) => return Err(spawn_failure(error)),
-        }
-    }
+    deep_diff_forge_core::descriptors::restart(&inherited, &program, &args, &env)
+        .map(Some)
+        .map_err(spawn_failure)
 }
-/// The descriptors above 2 this process holds, from `/dev/fd` (Linux and macOS list a process's
-/// own there); the listing's own descriptor is closed again by the time they are returned.
-fn inherited_descriptors() -> Result<Vec<std::os::fd::RawFd>> {
-    let listed: Vec<std::os::fd::RawFd> = std::fs::read_dir("/dev/fd")?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .collect();
-    Ok(listed
-        .into_iter()
-        .filter(|fd| {
-            *fd > 2
-                && Path::new(&format!("/dev/fd/{fd}"))
-                    .symlink_metadata()
-                    .is_ok()
-        })
-        .collect())
+/// The door's reading: the inheritable descriptors above 2, or the one uncertainty refusal.
+fn door_reading() -> Result<Vec<std::os::fd::RawFd>> {
+    crate::descriptors::inheritable()
+        .map_err(|_| ReviewFailure(crate::descriptors::UNCERTAIN.into()))
 }
-fn spawn_failure(error: nix::errno::Errno) -> ReviewFailure {
+/// The re-started controller's check: `starter`, the marker's value, names the live parent that
+/// waits for it (the decimal of its parent's process id, exactly), and its own complete reading
+/// finds no inheritable descriptor above 2. It never re-starts.
+fn restarted(starter: &std::ffi::OsStr) -> Result<()> {
+    // Stop when the controller that waits for this one stops.
+    #[cfg(target_os = "linux")]
+    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM).map_err(spawn_failure)?;
+    require(
+        starter.to_str() == Some(nix::unistd::getppid().to_string().as_str()),
+        "council: DDF_COUNCIL_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller the council re-started itself): unset it",
+    )?;
+    let inherited = door_reading()?;
+    require(
+        inherited.is_empty(),
+        format!(
+            "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them"
+        ),
+    )
+}
+fn spawn_failure(error: impl std::fmt::Display) -> ReviewFailure {
     ReviewFailure(format!(
         "council: could not re-start the controller without its inherited descriptors: {error}"
     ))
@@ -567,5 +545,92 @@ mod child_programs_tests {
             Ok((answer, 0)) => assert!(answer.contains("\"reviewers\""), "{answer}"),
             other => panic!("example off Linux: {other:?}"),
         }
+    }
+}
+
+/// Lane GDOOR (KI-457; Vesper's answer 0, section 3 and section 4, item 5): the council's
+/// restarted check and the door's decision, in a clean re-run of each member.
+#[cfg(test)]
+mod door_tests {
+    use super::{restarted, start_without_inherited_descriptors};
+    use crate::ReviewFailure;
+    use crate::descriptors::{UNCERTAIN, testing};
+    use std::ffi::OsStr;
+
+    const STRAY: &str = "council: DDF_COUNCIL_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller the council re-started itself): unset it";
+
+    /// The marker is trusted only when it is exactly the decimal process id of the live parent
+    /// that waits; another value, however it parses, is the stray-marker refusal, before any
+    /// reading. With the right value: admitted on a clean table; refused with the numbers that
+    /// stayed open on a table that holds an inheritable pipe (a non-empty restarted reading); the
+    /// one uncertainty line on every fault of the reading.
+    #[test]
+    fn the_restarted_check_trusts_only_the_waiting_parent_and_a_clean_table() {
+        crate::clean_rerun!(the_restarted_check_trusts_only_the_waiting_parent_and_a_clean_table);
+        let parent = nix::unistd::getppid().to_string();
+        let own = nix::unistd::getpid().to_string();
+        for wrong in [
+            String::new(),
+            "1".into(),
+            "abc".into(),
+            own,
+            format!("{parent}0"),
+            format!(" {parent}"),
+            format!("{parent} "),
+            format!("+{parent}"),
+            format!("0{parent}"),
+            format!("{parent}\n"),
+        ] {
+            match restarted(OsStr::new(&wrong)) {
+                Err(ReviewFailure(words)) => assert_eq!(words, STRAY, "the marker {wrong:?}"),
+                Ok(()) => panic!("the marker {wrong:?} was trusted"),
+            }
+        }
+        assert!(restarted(OsStr::new(&parent)).is_ok(), "the waiting parent");
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let numbers = {
+            use std::os::fd::AsRawFd as _;
+            let mut numbers = [read.as_raw_fd(), write.as_raw_fd()];
+            numbers.sort_unstable();
+            numbers
+        };
+        match restarted(OsStr::new(&parent)) {
+            Err(ReviewFailure(words)) => assert_eq!(
+                words,
+                format!(
+                    "council: descriptors {numbers:?} stayed open after the controller re-started itself without them; no program is started with them"
+                ),
+                "a non-empty restarted reading"
+            ),
+            Ok(()) => panic!("a non-empty restarted reading was admitted"),
+        }
+        drop((read, write));
+        for kind in testing::EVERY {
+            match testing::with_fault(kind, || restarted(OsStr::new(&parent))) {
+                Err(ReviewFailure(words)) => assert_eq!(words, UNCERTAIN, "{kind:?}"),
+                Ok(()) => panic!("an erroneous restarted reading ({kind:?}) was admitted"),
+            }
+        }
+    }
+
+    /// A first controller that holds only close-on-exec descriptors goes on without a restart
+    /// (D5: "A close-on-exec-only process does not restart"); one whose reading is uncertain
+    /// refuses with the one line before any restart.
+    #[test]
+    fn a_close_on_exec_only_controller_does_not_restart() {
+        crate::clean_rerun!(a_close_on_exec_only_controller_does_not_restart);
+        let pipe = std::io::pipe().unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        match start_without_inherited_descriptors() {
+            Ok(None) => {}
+            other => panic!("a close-on-exec-only controller: {other:?}"),
+        }
+        for kind in testing::EVERY {
+            match testing::with_fault(kind, start_without_inherited_descriptors) {
+                Err(ReviewFailure(words)) => assert_eq!(words, UNCERTAIN, "{kind:?}"),
+                other => panic!("{kind:?}: {other:?}"),
+            }
+        }
+        drop((pipe, file));
     }
 }

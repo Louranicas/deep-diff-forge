@@ -182,6 +182,8 @@ fn job_command(
     stderr: &Path,
 ) -> Result<Option<Command>> {
     crate::child_programs_admitted()?;
+    // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before the job's command is made.
+    crate::descriptors::refuse_inheritable()?;
     if gate {
         let mut command = Command::new(program);
         command.env_remove(crate::cli::RESTARTED_BY);
@@ -594,6 +596,8 @@ fn record_provider(
 ) -> Result<()> {
     use deep_diff_forge_core::process::{Limits, run_bounded};
     crate::child_programs_admitted()?;
+    // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before the probe's command is made.
+    crate::descriptors::refuse_inheritable()?;
     let mut names = environment
         .iter()
         .map(|(key, _)| key.to_string_lossy().into_owned())
@@ -1509,6 +1513,7 @@ mod child_programs_tests {
     /// is made, and the `--version` run starts the stand-in, which logs it.
     #[test]
     fn the_job_and_version_doors_refuse_off_linux() {
+        crate::clean_rerun!(the_job_and_version_doors_refuse_off_linux);
         let scratch = deep_diff_forge_testkit::Scratch::new("macx-exec-doors");
         let bin = scratch.path().join("bin");
         fs::create_dir(&bin).unwrap();

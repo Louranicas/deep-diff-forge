@@ -518,6 +518,7 @@ mod tests {
         reason = "test: makes a scratch repository with the real Git"
     )]
     fn a_hold_at_the_base_check_keeps_its_own_words() {
+        crate::clean_rerun!(a_hold_at_the_base_check_keeps_its_own_words);
         let scratch = deep_diff_forge_testkit::Scratch::new("c1-base");
         let repository = scratch.join("repo");
         std::fs::create_dir_all(&repository).unwrap();

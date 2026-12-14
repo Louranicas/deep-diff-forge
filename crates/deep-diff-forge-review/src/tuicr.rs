@@ -809,6 +809,8 @@ fn tuicr_binary() -> Result<PathBuf> {
 fn tuicr(binary: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Stopped, run_bounded};
     crate::child_programs_admitted()?;
+    // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before tuicr's command is made.
+    crate::descriptors::refuse_inheritable()?;
     let mut command = Command::new(binary);
     command
         .args(args)
@@ -1254,6 +1256,7 @@ mod child_programs_tests {
     /// without the test seam: the same call starts the stand-in, which logs it.
     #[test]
     fn the_tuicr_door_refuses_off_linux() {
+        crate::clean_rerun!(the_tuicr_door_refuses_off_linux);
         let scratch = deep_diff_forge_testkit::Scratch::new("macx-tuicr-door");
         let bin = scratch.path().join("bin");
         std::fs::create_dir(&bin).unwrap();

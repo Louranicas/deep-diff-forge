@@ -124,6 +124,9 @@ impl Sandbox {
     )]
     fn command(&self) -> Result<Command> {
         crate::child_programs_admitted()?;
+        // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before the runtime's command
+        // is made.
+        crate::descriptors::refuse_inheritable()?;
         let mut command = Command::new(&self.runtime[0]);
         command
             .args(&self.runtime[1..])
@@ -1143,6 +1146,7 @@ mod tests {
     /// bound, and output inside the bound reaches the caller whole.
     #[test]
     fn control_output_is_kept_whole_up_to_64_kib_and_no_further() {
+        crate::clean_rerun!(control_output_is_kept_whole_up_to_64_kib_and_no_further);
         if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
             // Off Linux the runtime door refuses before a program starts (KI-454, lane MACX).
             assert!(
@@ -1676,6 +1680,7 @@ mod tests {
     #[test]
     fn image_environment_entries_are_name_equals_value() {
         use super::variable_name;
+        crate::clean_rerun!(image_environment_entries_are_name_equals_value);
         for good in ["PATH", "container", "_X1", "LC_ALL"] {
             assert!(variable_name(good), "{good}");
         }
@@ -1733,6 +1738,7 @@ mod child_programs_tests {
     /// test seam: the same control command starts the stand-in, which logs it.
     #[test]
     fn the_runtime_door_refuses_off_linux() {
+        crate::clean_rerun!(the_runtime_door_refuses_off_linux);
         let scratch = deep_diff_forge_testkit::Scratch::new("macx-runtime-door");
         let bin = scratch.path().join("bin");
         std::fs::create_dir(&bin).unwrap();

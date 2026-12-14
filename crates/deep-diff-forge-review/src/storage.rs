@@ -384,6 +384,11 @@ fn git_input_unlisted(repository: &Path, args: &[&str], input: &[u8], cap: u64) 
         stdout_bytes: cap,
         stderr_bytes: 0,
     };
+    // Lane GDOOR (KI-457): no Git, the admission's `git version` included, starts while this
+    // process holds a descriptor above 2 that is open across `exec`, or while the reading of its
+    // descriptors is uncertain (`descriptors`). Off Linux the platform check refuses first.
+    crate::child_programs_admitted()?;
+    crate::descriptors::refuse_inheritable()?;
     let mut command = git_command(repository)?;
     // The admission of the Git this command runs (lane CFGHOOK), after the door's own check and
     // before the first council Git child, the configuration listing.
@@ -1145,6 +1150,7 @@ mod tests {
         reason = "test: makes a scratch repository with the real Git"
     )]
     fn a_configuration_hook_is_a_hold_and_a_missing_blob_is_not() {
+        crate::clean_rerun!(a_configuration_hook_is_a_hold_and_a_missing_blob_is_not);
         let scratch = Scratch::new("c1-hold");
         let repository = scratch.join("repo");
         fs::create_dir_all(&repository).unwrap();

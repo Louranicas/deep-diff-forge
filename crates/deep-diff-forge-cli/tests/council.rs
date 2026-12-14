@@ -4400,11 +4400,11 @@ fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) 
 
 #[test]
 fn council_prepare_starts_no_program_off_linux() {
-    starts_no_program_off_linux("prepare", &[(0, &["git"], &["git"])]);
+    starts_no_program_off_linux("prepare", &[(0, &["git"], &[])]);
 }
 #[test]
 fn council_status_starts_no_program_off_linux() {
-    starts_no_program_off_linux("status", &[(7, &["git"], &["git"])]);
+    starts_no_program_off_linux("status", &[(7, &["git"], &[])]);
 }
 #[test]
 fn council_review_starts_no_program_off_linux() {
@@ -4419,7 +4419,7 @@ fn council_gate_starts_no_program_off_linux() {
 }
 #[test]
 fn council_import_starts_no_program_off_linux() {
-    starts_no_program_off_linux("import", &[(0, &["git"], &["git"])]);
+    starts_no_program_off_linux("import", &[(0, &["git"], &[])]);
 }
 #[test]
 fn council_export_tuicr_starts_no_program_off_linux() {

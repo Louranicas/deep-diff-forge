@@ -4,6 +4,7 @@
 //! Review roster and adversarial council, with controller-owned verification.
 //! Design: `docs/REVIEW_COUNCIL.md`.
 pub mod cli;
+mod descriptors;
 mod execution;
 mod journal;
 mod model;
@@ -209,6 +210,32 @@ pub(crate) mod child_programs_testing {
     pub(crate) fn is_rerun_of(name: &str) -> bool {
         std::env::var_os(RERUN).is_some_and(|value| value == name)
     }
+    /// Whether this process is a test's re-run, alone, with no inheritable descriptor of the
+    /// process that started it.
+    pub(crate) fn in_rerun() -> bool {
+        std::env::var_os(RERUN).is_some()
+    }
+    /// The start of a test that reaches a child-program door (lane GDOOR; Vesper's answer 0, D8):
+    /// `true` in the test's own clean re-run, where its body runs; otherwise run the test `path`
+    /// (`module_path!()::name`) again, alone, with no inheritable descriptor of this process
+    /// ([`rerun_alone`]), panic unless it passed, and `false`: the caller returns. Use
+    /// [`crate::clean_rerun!`].
+    pub(crate) fn clean_here(path: &str) -> bool {
+        let name = path
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .unwrap_or(path);
+        if let Some(running) = std::env::var_os(RERUN) {
+            // The loop-proof marker: a re-run runs only the test it names and never re-runs.
+            assert_eq!(running, name, "the re-run of another test reached this one");
+            return true;
+        }
+        let (status, stdout, stderr) = rerun_in(name, None, &[]);
+        assert!(
+            status == Some(0) && stdout.contains("test result: ok. 1 passed;"),
+            "the clean re-run of {name} failed or did not run ({status:?}):\n{stdout}\n{stderr}"
+        );
+        false
+    }
     /// Run the test `name` (its full path in this binary) again, alone and on one thread, in a
     /// child process with `stand_ins` first on PATH and as `DDF_COUNCIL_PODMAN`, and with `env`;
     /// panic unless it passed and printed `MACX-RERUN-DONE` (at the end of a line: the harness
@@ -225,34 +252,138 @@ pub(crate) mod child_programs_testing {
         stand_ins: &Path,
         env: &[(&str, OsString)],
     ) -> (bool, String) {
-        use deep_diff_forge_core::process::{Limits, run_bounded};
-        let mut path = OsString::from(stand_ins);
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([name, "--exact", "--nocapture", "--test-threads=1"])
-            .env(RERUN, name)
-            .env("PATH", path)
-            .env("DDF_COUNCIL_PODMAN", stand_ins.join("podman"))
-            .envs(env.iter().map(|(key, value)| (key, value)));
-        let limits = Limits {
-            time: std::time::Duration::from_secs(120),
-            stdout_bytes: 1 << 20,
-            stderr_bytes: 1 << 20,
-        };
-        let done = run_bounded(&mut command, b"", limits).unwrap();
-        let stdout = String::from_utf8_lossy(&done.stdout);
+        let (status, stdout, stderr) = rerun_in(name, Some(stand_ins), env);
         (
-            done.status.success() && stdout.lines().any(|line| line.ends_with("MACX-RERUN-DONE")),
-            format!(
-                "the re-run of {name} failed or did not run: {}\n{stdout}\n{}",
-                done.status,
-                String::from_utf8_lossy(&done.stderr)
-            ),
+            status == Some(0) && stdout.lines().any(|line| line.ends_with("MACX-RERUN-DONE")),
+            format!("the re-run of {name} failed or did not run: {status:?}\n{stdout}\n{stderr}"),
         )
     }
+    /// The re-run itself (lane GDOOR; Vesper's answer 0, D8): this test binary, started through
+    /// `posix_spawn` with a close action for each descriptor above 2 it lists, standard input from `/dev/null`, standard output and error into files,
+    /// the marker [`RERUN`] naming the one test it runs, under a deadline of 120 s. Returns its
+    /// exit code (`None` when a signal ended it or the deadline passed) and what it printed. A
+    /// re-run never starts another (the marker is loop-proof).
+    fn rerun_in(
+        name: &str,
+        stand_ins: Option<&Path>,
+        env: &[(&str, OsString)],
+    ) -> (Option<i32>, String, String) {
+        use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
+        use nix::sys::signal::{Signal, kill};
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStringExt as _;
+        assert!(!in_rerun(), "a test's re-run started another re-run");
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-rerun");
+        let stdout = scratch.path().join("stdout");
+        let stderr = scratch.path().join("stderr");
+        let mut actions = PosixSpawnFileActions::init().unwrap();
+        // Opened here, close-on-exec (the standard library's way), and put on 0, 1 and 2 in the
+        // child, where a duplicate is open across `exec` and the original is not.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let out = std::fs::File::create(&stdout).unwrap();
+        let err = std::fs::File::create(&stderr).unwrap();
+        for (file, target) in [(&null, 0), (&out, 1), (&err, 2)] {
+            actions.add_dup2(file.as_raw_fd(), target).unwrap();
+        }
+        // Then a close action for every descriptor above 2 this process lists, whatever its
+        // flags: a superset of the inheritable ones. Another test's thread may close one of them
+        // before the spawn (a close action on a closed number is no error) or open one after the
+        // listing (close-on-exec: the standard library's way); the re-run's own readings then
+        // decide, as the product's do.
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            let name = entry.unwrap().file_name();
+            let descriptor: std::os::fd::RawFd = name.to_str().unwrap().parse().unwrap();
+            if descriptor > 2 {
+                actions.add_close(descriptor).unwrap();
+            }
+        }
+        let program = std::env::current_exe().unwrap();
+        let c_string = |bytes: Vec<u8>| CString::new(bytes).unwrap();
+        let args: Vec<CString> = [
+            program.clone().into_os_string(),
+            name.into(),
+            "--exact".into(),
+            "--nocapture".into(),
+            "--test-threads=1".into(),
+        ]
+        .into_iter()
+        .map(|arg| c_string(arg.into_vec()))
+        .collect();
+        let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(key, _)| key != RERUN)
+            .collect();
+        let mut set = |key: &str, value: OsString| {
+            vars.retain(|(name, _)| name != key);
+            vars.push((key.into(), value));
+        };
+        if let Some(stand_ins) = stand_ins {
+            let mut path = OsString::from(stand_ins);
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            set("PATH", path);
+            set("DDF_COUNCIL_PODMAN", stand_ins.join("podman").into());
+        }
+        for (key, value) in env {
+            set(key, value.clone());
+        }
+        set(RERUN, name.into());
+        let environment: Vec<CString> = vars
+            .into_iter()
+            .map(|(key, value)| {
+                let mut pair = key.into_vec();
+                pair.push(b'=');
+                pair.extend(value.into_vec());
+                c_string(pair)
+            })
+            .collect();
+        let child = posix_spawn(
+            program.as_path(),
+            &actions,
+            &PosixSpawnAttr::init().unwrap(),
+            &args,
+            &environment,
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let code = loop {
+            match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::Exited(_, code)) => break Some(code),
+                Ok(WaitStatus::Signaled(..)) => break None,
+                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                Err(error) => panic!("the re-run of {name} could not be waited for: {error}"),
+            }
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                let _ = kill(child, Signal::SIGKILL);
+                let _ = waitpid(child, None);
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        drop((null, out, err));
+        let read =
+            |path: &Path| String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+        (code, read(&stdout), read(&stderr))
+    }
 }
+
+/// The start of a test that reaches a child-program door (lane GDOOR; Vesper's answer 0, D8): the
+/// test's body runs only in its own clean re-run ([`child_programs_testing::clean_here`]).
+#[cfg(test)]
+macro_rules! clean_rerun {
+    ($test:ident) => {
+        if !$crate::child_programs_testing::clean_here(concat!(
+            module_path!(),
+            "::",
+            stringify!($test)
+        )) {
+            return;
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use clean_rerun;
 
 /// Lane MACX (KI-454; Vesper's answer 0, member 1): the platform check, pure, with the system
 /// passed in.

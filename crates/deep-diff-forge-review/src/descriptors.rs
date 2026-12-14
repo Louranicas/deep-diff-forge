@@ -1,0 +1,152 @@
+// Review council: the inherited-descriptor check every child-program door of the council makes on Linux (lane GDOOR, KI-457).
+// Design/status: SECURITY.md ("Council child programs.")
+//! The council's use of the shared descriptor reading (`deep_diff_forge_core::descriptors`; lane
+//! GDOOR of 0.11.2, register KI-457): its two refusal lines (Vesper's answer 1, section 3) and
+//! the check a child-program door makes immediately before it makes its child's command.
+use deep_diff_forge_core::descriptors::Uncertain;
+use std::os::fd::RawFd;
+
+/// The one line a child-program door gets when this process holds a descriptor above 2 that is
+/// open across `exec` (Vesper's answer 1, section 3).
+pub(crate) const FOUND: &str = "council: a direct library call holds an inherited descriptor outside standard input, output and error; no program was started";
+/// The one line a child-program door gets when the reading is uncertain (Vesper's answer 1,
+/// section 3).
+pub(crate) const UNCERTAIN: &str =
+    "council: inherited descriptors could not be checked; no program was started";
+
+/// The inheritable descriptors above 2 this process holds now: one complete reading
+/// (`deep_diff_forge_core::descriptors::inheritable`).
+///
+/// # Errors
+/// [`Uncertain`] for every error of the reading.
+pub(crate) fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
+    #[cfg(test)]
+    {
+        testing::reached();
+        if let Some(fault) = testing::fault() {
+            return Err(fault);
+        }
+    }
+    deep_diff_forge_core::descriptors::inheritable()
+}
+
+/// The check of a child-program door: none when this process holds no inheritable descriptor
+/// above 2; [`FOUND`] when it holds one; [`UNCERTAIN`] when the reading did not complete.
+///
+/// # Errors
+/// The refusal, as [`crate::ReviewFailure`].
+pub(crate) fn refuse_inheritable() -> crate::Result<()> {
+    match inheritable() {
+        Ok(found) if found.is_empty() => Ok(()),
+        Ok(_) => Err(crate::ReviewFailure(FOUND.into())),
+        Err(_) => Err(crate::ReviewFailure(UNCERTAIN.into())),
+    }
+}
+
+/// What the council's tests of a door share: a real reading in a test binary runs only in a test
+/// re-run alone in its own child process (Vesper's answer 0, D8), where no other test opens or
+/// closes a descriptor while it reads; and a fault this thread's next reading answers with (the
+/// reading's own faults, at their places, are the shared crate's members).
+#[cfg(test)]
+pub(crate) mod testing {
+    use deep_diff_forge_core::descriptors::Uncertain;
+    use std::cell::Cell;
+    thread_local! {
+        static FAULT: Cell<Option<Uncertain>> = const { Cell::new(None) };
+    }
+    /// Panic unless this process is a test's clean re-run: a test that reaches a child-program
+    /// door starts with [`crate::clean_rerun!`] or runs in a re-run of its own.
+    pub(crate) fn reached() {
+        assert!(
+            crate::child_programs_testing::in_rerun(),
+            "a test reached a child-program door outside its clean re-run: start it with `clean_rerun!`"
+        );
+    }
+    /// The fault this thread's next reading answers with, taken: one reading only.
+    pub(super) fn fault() -> Option<Uncertain> {
+        FAULT.take()
+    }
+    /// Run `f` with the next reading on this thread answering `fault`.
+    pub(crate) fn with_fault<T>(fault: Uncertain, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Uncertain>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAULT.set(self.0);
+            }
+        }
+        let _restore = Restore(FAULT.replace(Some(fault)));
+        f()
+    }
+    /// Every kind of [`Uncertain`].
+    pub(crate) const EVERY: [Uncertain; 6] = [
+        Uncertain::Directory,
+        Uncertain::Entry,
+        Uncertain::Name,
+        Uncertain::Record,
+        Uncertain::Flags,
+        Uncertain::Bound,
+    ];
+}
+
+/// Lane GDOOR (KI-457; Vesper's answer 1, section 3, and answer 0, section 4, item 1): the
+/// council's two lines, exact and naming no descriptor.
+#[cfg(test)]
+mod tests {
+    use super::{FOUND, UNCERTAIN, testing};
+    use nix::fcntl::OFlag;
+    use std::os::fd::AsRawFd as _;
+
+    /// The two lines, exact; neither names a descriptor number, target, identity or kind.
+    #[test]
+    fn the_refusal_lines_are_exact_and_name_no_descriptor() {
+        assert_eq!(
+            FOUND,
+            "council: a direct library call holds an inherited descriptor outside standard input, output and error; no program was started"
+        );
+        assert_eq!(
+            UNCERTAIN,
+            "council: inherited descriptors could not be checked; no program was started"
+        );
+        for words in [FOUND, UNCERTAIN] {
+            assert!(!words.bytes().any(|b| b.is_ascii_digit()), "{words}");
+            for kind in ["pipe", "socket", "anon_inode", "/", "inode"] {
+                assert!(!words.contains(kind), "{words}: {kind}");
+            }
+        }
+    }
+
+    /// In a clean re-run: nothing is refused in a clean process or beside a close-on-exec pipe
+    /// (D5); an inheritable pipe and an inheritable file are refused with [`FOUND`], which names
+    /// neither their numbers nor the file's path; each fault is [`UNCERTAIN`].
+    #[test]
+    fn a_door_refuses_an_inheritable_descriptor_with_the_one_line() {
+        crate::clean_rerun!(a_door_refuses_an_inheritable_descriptor_with_the_one_line);
+        assert!(super::refuse_inheritable().is_ok(), "a clean re-run");
+        let cloexec = std::io::pipe().unwrap();
+        assert!(super::refuse_inheritable().is_ok(), "a close-on-exec pipe");
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-door-line");
+        let path = scratch.path().join("gdoor-canary-file");
+        std::fs::write(&path, "canary").unwrap();
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let file = nix::fcntl::open(&path, OFlag::O_RDONLY, nix::sys::stat::Mode::empty()).unwrap();
+        match super::refuse_inheritable() {
+            Err(crate::ReviewFailure(words)) => {
+                assert_eq!(words, FOUND);
+                for number in [read.as_raw_fd(), write.as_raw_fd(), file.as_raw_fd()] {
+                    assert!(!words.contains(&number.to_string()), "{words}");
+                }
+                assert!(!words.contains("gdoor-canary"), "{words}");
+            }
+            Ok(()) => panic!("an inheritable pipe and file were admitted"),
+        }
+        drop((read, write, file));
+        for kind in testing::EVERY {
+            match testing::with_fault(kind, super::refuse_inheritable) {
+                Err(crate::ReviewFailure(words)) => assert_eq!(words, UNCERTAIN, "{kind:?}"),
+                Ok(()) => panic!("{kind:?} was admitted"),
+            }
+        }
+        assert!(super::refuse_inheritable().is_ok(), "after the close");
+        drop(cloexec);
+    }
+}
