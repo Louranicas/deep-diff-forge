@@ -448,14 +448,18 @@ impl Ended {
 /// End this process as the program it restarted ended (lane PDOOR of 0.11.2, register KI-460;
 /// Vesper's answer 0 on its plan, section 3, option (ii)): exit with its code; or, where a signal
 /// ended it, unblock that signal and raise it here, so the caller that waits for this process
-/// sees the same signal. Where the raised signal does not end this process (its disposition here
-/// ignores it), exit with [`Ended::code`]. Call it only where this process has no other thread
-/// whose state matters: nothing is flushed or dropped.
+/// sees the same signal. Where the first raise returns (a handler of this process took it: Rust's
+/// runtime handles SIGSEGV and SIGBUS once and restores their default), raise it a second time,
+/// changing no disposition (Vesper's answer 3 on lane PDOOR, reviewer L1). Where that one returns
+/// too (its disposition here ignores it or a handler takes it again), exit with [`Ended::code`].
+/// Call it only where this process has no other thread whose state matters: nothing is flushed or
+/// dropped.
 pub fn end_as(ended: Ended) -> ! {
     if let Ended::Signaled(signal) = ended {
         let mut set = nix::sys::signal::SigSet::empty();
         set.add(signal);
         let _ = set.thread_unblock();
+        let _ = nix::sys::signal::raise(signal);
         let _ = nix::sys::signal::raise(signal);
     }
     std::process::exit(ended.code())

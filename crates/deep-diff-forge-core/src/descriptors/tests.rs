@@ -832,6 +832,73 @@ fn a_restarted_program_s_end_is_reported_and_repeated() {
     );
 }
 
+/// The ending half run directly by this test binary (no restart), with [`ENDS`] set to `how`
+/// and, with `ignored`, `ignored` set to be ignored first by a shell that then becomes it (an
+/// ignored disposition survives `exec`): its exit status.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: runs the ending half directly, the comparison's clean run"
+)]
+fn ended_directly(how: &str, ignored: Option<&str>) -> std::process::ExitStatus {
+    let exe = std::env::current_exe().unwrap();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(format!(
+            "{}exec \"$0\" descriptors::tests::the_ending_half --exact --quiet --test-threads=1",
+            ignored.map(|name| format!("trap '' {name}; ")).unwrap_or_default()
+        ))
+        .arg(exe)
+        .env(ENDS, how)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.status().unwrap()
+}
+
+/// Reviewer L1 (Vesper's answer 3 on lane PDOOR, section 4): Rust's runtime takes the first
+/// SIGSEGV or SIGBUS a process gets and restores the default; [`super::end_as`] raises a second
+/// time, so a program that ends by one of them is seen to end by it, restarted or not: the
+/// restarted half ends by the signal, as the same half run directly does.
+#[test]
+fn a_signal_the_runtime_takes_once_still_ends_the_program_by_that_signal() {
+    use nix::sys::signal::Signal;
+    use std::os::unix::process::ExitStatusExt as _;
+    for signal in [Signal::SIGSEGV, Signal::SIGBUS] {
+        let how = format!("signal-{}", signal.as_str());
+        let restarted = restart_ended(
+            &[],
+            &alone("descriptors::tests::the_ending_half"),
+            &environment(&[(ENDS, how.clone().into())]),
+        )
+        .unwrap();
+        assert_eq!(restarted, Ended::Signaled(signal), "{signal:?}: restarted");
+        assert_eq!(
+            ended_directly(&how, None).signal(),
+            Some(signal as i32),
+            "{signal:?}: run directly"
+        );
+    }
+}
+
+/// Reviewer L1, the numeric fallback's control: where both raises return (the signal is ignored
+/// in the process that ends), [`super::end_as`] exits with 128 plus the signal's number.
+#[test]
+fn an_ignored_signal_ends_by_its_number() {
+    use nix::sys::signal::Signal;
+    let status = ended_directly("signal-SIGUSR1", Some("USR1"));
+    assert_eq!(
+        status.code(),
+        Some(128 + Signal::SIGUSR1 as i32),
+        "{status:?}"
+    );
+    // (control) the same half, the signal not ignored, ends by it.
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&ended_directly("signal-SIGUSR1", None)),
+        Some(Signal::SIGUSR1 as i32)
+    );
+}
+
 // ---- the two modes (Vesper's answer 1 on lane PDOOR's question, sections 1 and 3) ----
 
 /// An `io::Error` with the raw `errno`.

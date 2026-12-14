@@ -618,6 +618,46 @@ fn a_signal_the_restarted_controller_ends_by_compared_with_a_run_without_a_resta
     );
 }
 
+/// Reviewer L1 (Vesper's answer 3 on lane PDOOR, section 4): a SIGSEGV or SIGBUS the restarted
+/// controller ends by. Rust's runtime takes the first of either and restores the default, so each
+/// stop sends it twice, 50 ms apart; the first controller raises it a second time after its own
+/// runtime took the first raise: its caller sees the same signal as the caller of a run without a
+/// restart. Regression evidence as [`compared_with_a_run_without_a_restart`] says.
+fn a_runtime_signal_compared(name: &str, sent: nix::sys::signal::Signal) {
+    compared_with_a_run_without_a_restart(
+        name,
+        &["--git-working-tree"],
+        |_| String::new(),
+        false,
+        |pid, restarted| {
+            let to = restarted.unwrap_or(pid);
+            signal(to, sent, false);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Gone already (a zombie still takes it): no second one is owed.
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(to).unwrap()),
+                sent,
+            );
+        },
+    );
+}
+
+#[test]
+fn a_segv_the_restarted_controller_ends_by_compared_with_a_run_without_a_restart() {
+    deep_diff_forge_testkit::clean_rerun!(
+        a_segv_the_restarted_controller_ends_by_compared_with_a_run_without_a_restart
+    );
+    a_runtime_signal_compared("l1-segv", nix::sys::signal::Signal::SIGSEGV);
+}
+
+#[test]
+fn a_sigbus_the_restarted_controller_ends_by_compared_with_a_run_without_a_restart() {
+    deep_diff_forge_testkit::clean_rerun!(
+        a_sigbus_the_restarted_controller_ends_by_compared_with_a_run_without_a_restart
+    );
+    a_runtime_signal_compared("l1-bus", nix::sys::signal::Signal::SIGBUS);
+}
+
 /// The daemon's two controllers (her answer 0, section 10, note 3): the first one, `pid`, has one
 /// child, one thread, the caller's descriptor `held` and neither a listener nor the lock `lock`;
 /// its child, the restarted controller (returned), holds the lock and a listener and not `held`.
