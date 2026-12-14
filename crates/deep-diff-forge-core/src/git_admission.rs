@@ -720,8 +720,6 @@ fn apple_checked(
 pub const CANARY_COMMAND: &str = ": >ddf-probe-ran";
 /// The file [`CANARY_COMMAND`] makes.
 pub const CANARY_MARK: &str = "ddf-probe-ran";
-/// The most bytes the probe's scratch may hold when it is removed; more refuses.
-const PROBE_SCRATCH_MOST: u64 = 1 << 20;
 
 /// Apple's capability probe (Vesper's answer 3, section 1), for the absolute executable `exe`, in
 /// a new directory made in `parent`:
@@ -733,145 +731,31 @@ const PROBE_SCRATCH_MOST: u64 = 1 << 20;
 ///    tracked file's time changed (the measured path of KI-429).
 ///
 /// Every Git runs bounded ([`crate::process::run_bounded`]: time, output, its own process group)
-/// with a cleared environment (`PATH` alone kept, a private `HOME` in the scratch, system and
-/// global configuration off), fixed arguments, from the probe's own repositories. The scratch is
-/// removed before the answer; a failure to remove it refuses.
+/// with a cleared environment (`PATH` alone kept, `HOME` set to `/dev/null`, system and global
+/// configuration off), fixed arguments, from the probe's own repositories. Its scratch is made,
+/// written, read, timed and removed through held directories, and each Git is started by the
+/// platform's start policy ([`probe`]: lane CARRY of 0.11.3, Q-V2). The scratch is removed before
+/// the answer; a failure to remove it refuses. A build without the feature `workspace-internal`
+/// has no held directories and refuses.
 ///
 /// # Errors
 /// Why the probe refused.
 pub fn apple_probe(exe: &Path, parent: &Path) -> Result<(), String> {
-    let scratch = new_scratch(parent)?;
-    let answer = probe_in(exe, &scratch);
-    let size = tree_size(&scratch);
-    std::fs::remove_dir_all(&scratch)
-        .map_err(|e| format!("its scratch directory could not be removed: {e}"))?;
-    answer?;
-    if size > PROBE_SCRATCH_MOST {
-        return Err("its scratch directory grew past its bound".to_owned());
+    #[cfg(feature = "workspace-internal")]
+    {
+        probe::run(exe, parent, probe::this_system())
     }
-    Ok(())
+    #[cfg(not(feature = "workspace-internal"))]
+    {
+        let _ = (exe, parent);
+        Err("this build has no held directories for its scratch".to_owned())
+    }
 }
 
-/// A new directory of mode 0700 in `parent`, by a name no other call of this process uses.
-fn new_scratch(parent: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let at = parent.join(format!("git-probe-{}-{made}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&at)
-        .map_err(|e| format!("its scratch directory could not be made: {e}"))?;
-    Ok(at)
-}
-
-/// The bytes of the regular files under `dir` (links not followed); `u64::MAX` where it cannot
-/// be read.
-fn tree_size(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return u64::MAX;
-    };
-    let mut total = 0u64;
-    for entry in entries {
-        let Ok(entry) = entry else { return u64::MAX };
-        let Ok(found) = entry.metadata() else {
-            return u64::MAX;
-        };
-        let size = if found.is_dir() {
-            tree_size(&entry.path())
-        } else {
-            found.len()
-        };
-        total = total.saturating_add(size);
-    }
-    total
-}
-
-/// The two parts of [`apple_probe`] in `scratch`.
-fn probe_in(exe: &Path, scratch: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let home = scratch.join("home");
-    let (filesystem, configuration) = (scratch.join("a"), scratch.join("b"));
-    for dir in [&home, &filesystem, &configuration] {
-        std::fs::create_dir(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
-    }
-    let git = |cwd: &Path, args: &[&str]| -> Result<(), String> {
-        let mut command = launcher(exe);
-        command.env_clear().current_dir(cwd);
-        if let Some(path) = process_path() {
-            command.env("PATH", path);
-        }
-        command
-            .env("HOME", &home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("LC_ALL", "C")
-            .envs(crate::git::ENV_SET.iter().copied())
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "init.defaultBranch=main",
-            ])
-            .args(args);
-        bounded(
-            &mut command,
-            &format!("git {}", args.join(" ")),
-            COMMAND_TIME,
-        )
-        .map_err(|e| match e {
-            NotAdmitted::Launch { detail, .. } => detail,
-            NotAdmitted::Refused(refusal) => refusal.to_string(),
-        })?;
-        Ok(())
-    };
-    let write = |at: PathBuf, text: &str| {
-        std::fs::write(&at, text).map_err(|e| format!("could not write {}: {e}", at.display()))
-    };
-    // 1. The positive control: a filesystem hook runs.
-    git(&filesystem, &["init", "-q", "."])?;
-    let hook = filesystem.join(".git/hooks/post-index-change");
-    write(hook.clone(), &format!("#!/bin/sh\n{CANARY_COMMAND}\n"))?;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("could not make the hook executable: {e}"))?;
-    write(filesystem.join("f"), "f\n")?;
-    git(&filesystem, &["add", "f"])?;
-    if !filesystem.join(CANARY_MARK).exists() {
-        return Err(
-            "its filesystem post-index-change hook did not run, so it cannot see a hook run"
-                .to_owned(),
-        );
-    }
-    // 2. A configuration hook for the same event does not run.
-    git(&configuration, &["init", "-q", "."])?;
-    git(
-        &configuration,
-        &["config", "hook.ddfprobe.command", CANARY_COMMAND],
-    )?;
-    git(
-        &configuration,
-        &["config", "hook.ddfprobe.event", "post-index-change"],
-    )?;
-    let tracked = configuration.join("f");
-    write(tracked.clone(), "f\n")?;
-    git(&configuration, &["add", "f"])?;
-    let file = std::fs::File::options()
-        .write(true)
-        .open(&tracked)
-        .map_err(|e| format!("could not open {}: {e}", tracked.display()))?;
-    let then = file
-        .metadata()
-        .and_then(|found| found.modified())
-        .map_err(|e| format!("could not read a file's time: {e}"))?;
-    file.set_modified(then + Duration::from_secs(7))
-        .map_err(|e| format!("could not change a file's time: {e}"))?;
-    drop(file);
-    git(&configuration, &["diff", "--quiet"])?;
-    if configuration.join(CANARY_MARK).exists() {
-        return Err("a configuration hook for post-index-change ran".to_owned());
-    }
-    Ok(())
-}
+/// How Apple's capability probe makes its scratch and starts its Git (lane CARRY of 0.11.3).
+#[cfg(feature = "workspace-internal")]
+#[doc(hidden)]
+pub mod probe;
 
 #[cfg(test)]
 mod tests {

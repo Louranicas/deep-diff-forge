@@ -88,6 +88,14 @@ fn no_operation_on_a_name_takes_what_is_not_exactly_one_name() {
         invalid_input("link_within (to)", name, dir.link_within(here, name));
         invalid_input("remove_file", name, dir.remove_file(name));
         invalid_input("child_identity", name, dir.child_identity(name));
+        // (lane CARRY of 0.11.3, Q-V2: the capability probe's scratch operations)
+        invalid_input("remove_child_tree", name, dir.remove_child_tree(name));
+        invalid_input("child_tree_bytes", name, dir.child_tree_bytes(name));
+        invalid_input(
+            "move_child_modified_forward",
+            name,
+            dir.move_child_modified_forward(name, std::time::Duration::from_secs(7)),
+        );
         assert!(
             dir.has_child(name),
             "{:?}, not one name, counts as standing",
@@ -117,6 +125,23 @@ fn no_operation_on_a_name_takes_what_is_not_exactly_one_name() {
     dir.remove_file(Path::new("moved")).unwrap();
     assert!(dir.child_identity(Path::new("new")).is_ok());
     assert!(!dir.has_child(Path::new("moved")));
+    let then = std::fs::symlink_metadata(held.join("new"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    dir.move_child_modified_forward(Path::new("new"), std::time::Duration::from_secs(7))
+        .unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(held.join("new"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        then + std::time::Duration::from_secs(7)
+    );
+    std::fs::write(held.join("sub").join("five"), "12345").unwrap();
+    assert_eq!(dir.child_tree_bytes(Path::new("sub")).unwrap(), 5);
+    dir.remove_child_tree(Path::new("sub")).unwrap();
+    assert!(!dir.has_child(Path::new("sub")));
     drop(scratch);
 }
 

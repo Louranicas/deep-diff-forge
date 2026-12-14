@@ -3018,3 +3018,50 @@ fn the_reference_quotes_the_start_s_settings_line_as_the_code_writes_it() {
         "SETTINGS_CHECKED: agent-hooks.md"
     );
 }
+
+/// Vesper's residual for a start from a held directory (lane CARRY of 0.11.3, Q-V2; her answer 3,
+/// section 4), verbatim.
+const PROBE_RESIDUAL: &str = "Even where the Apple-Git capability probe starts Git from a held directory identity, Git can derive and later reopen an absolute work-tree path while invoking the probe hook. DDF cannot bind that Git-internal pathname use; a concurrent rename after Git derives the path can make the probe refuse or can direct that hook lookup through the replacement name.";
+/// Her sentence while the strict policy is the default (her answer 4, section 2), verbatim.
+const PROBE_STRICT: &str = "On macOS, when the selected Git is Apple-family Git, the strict policy refuses every DDF path that would start Git because the safe supported interfaces cannot run the general-admission capability probe from the held scratch-directory identity; Git-free commands remain available.";
+/// Her operator sentence (her answer 5), verbatim.
+const PROBE_OPERATOR: &str = "To use Git-backed DDF commands on macOS under this policy, install an audited non-Apple Git and put its directory first on the controlled `PATH` used to start `deep-diff-forge`; the selected program remains subject to DDF's normal identity, version, configuration and environment admission checks.";
+
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answers 3 to 5): each of her placed texts byte for byte in
+/// each of its places: the residual and the strict sentence in `SECURITY.md` beside the Apple-Git
+/// probe's limitation and in the probe's source; the operator sentence right after the strict one
+/// in `SECURITY.md` and as a bullet under "macOS minimums" in the platforms reference; the strict
+/// sentence on the strict policy's own variant, and the residual on the start policy, in the
+/// source.
+#[test]
+fn the_apple_probe_policy_texts_stand_in_their_places() {
+    let security = repo_text("SECURITY.md");
+    let probe = repo_text("crates/deep-diff-forge-core/src/git_admission/probe.rs");
+    let platforms = repo_text("docs/reference/supported-platforms.md");
+    let beside = format!(
+        "  executable and its truthful version are operator-trusted.\n  {PROBE_RESIDUAL}\n  {PROBE_STRICT}\n  {PROBE_OPERATOR}\n"
+    );
+    assert_eq!(security.matches(&beside).count(), 1, "SECURITY.md");
+    for text in [PROBE_RESIDUAL, PROBE_STRICT, PROBE_OPERATOR] {
+        assert_eq!(security.matches(text).count(), 1, "SECURITY.md: {text}");
+    }
+    assert!(
+        probe.contains(&format!("    ///\n    /// {PROBE_STRICT}\n    Refused,\n")),
+        "probe.rs: the strict sentence above the strict policy"
+    );
+    assert!(
+        probe.contains(&format!(
+            "/// {PROBE_RESIDUAL}\n///\n/// The platform's start policy:"
+        )),
+        "probe.rs: the residual above the start policy"
+    );
+    for text in [PROBE_RESIDUAL, PROBE_STRICT] {
+        assert_eq!(probe.matches(text).count(), 1, "probe.rs: {text}");
+    }
+    assert!(
+        platforms.contains(&format!(
+            "  runner's current macOS, not on those versions.\n  - {PROBE_OPERATOR}\n"
+        )),
+        "supported-platforms.md: the operator sentence under macOS minimums"
+    );
+}

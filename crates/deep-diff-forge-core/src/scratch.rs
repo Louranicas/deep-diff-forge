@@ -431,6 +431,112 @@ impl HeldDir {
     pub fn child_name_for_messages_only(&self, file: &Path) -> PathBuf {
         self.name.join(file)
     }
+
+    /// The name it was opened by, for a program to be started in it by name. It does not prove
+    /// that the name still denotes this held directory: a caller compares
+    /// [`HeldDir::still_named`] immediately before the start and after it, and a same-account
+    /// process that can rename in a directory above it can still swap the name between those
+    /// looks (lane CARRY of 0.11.3, Q-V2).
+    #[must_use]
+    pub fn path_for_exec(&self) -> &Path {
+        &self.name
+    }
+
+    /// `/proc/self/fd/N` for its own descriptor `N`, checked at this look to lead to this
+    /// directory (the device and inode it was opened with): a program started with it as its
+    /// working directory enters the held directory whatever its name names by then. The
+    /// descriptor stays closed at an exec: the child changes into it after the fork, before the
+    /// exec (lane CARRY of 0.11.3, Q-V2; Vesper's answer 2, section 2). Linux names a
+    /// descriptor's directory there; on a system without it the look fails.
+    ///
+    /// # Errors
+    /// What looking at that name answered, or `Other` where it leads to another directory.
+    pub fn descriptor_path_for_exec(&self) -> std::io::Result<PathBuf> {
+        use std::os::fd::AsRawFd as _;
+        let at = PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()));
+        let there = std::fs::metadata(&at)?;
+        if (there.dev(), there.ino()) == self.id {
+            Ok(at)
+        } else {
+            Err(std::io::Error::other(
+                "the held descriptor's name leads to another directory",
+            ))
+        }
+    }
+
+    /// Remove the directory `name` in it with all it holds, through it and the directories opened
+    /// under it, no link followed ([`remove_tree_at`]).
+    ///
+    /// # Errors
+    /// `InvalidInput` where `name` is not exactly one name; else what removing answered.
+    pub fn remove_child_tree(&self, name: &Path) -> std::io::Result<()> {
+        self.remove_tree(name)
+    }
+
+    /// The bytes of what the directory `name` in it holds: the size of every entry that is not a
+    /// directory (a link's own), walked through it and the directories opened under it, no link
+    /// followed.
+    ///
+    /// # Errors
+    /// `InvalidInput` where `name` is not exactly one name; else what a look answered.
+    pub fn child_tree_bytes(&self, name: &Path) -> std::io::Result<u64> {
+        tree_bytes_at(&self.dir, one_name(name)?)
+    }
+
+    /// Move the modification time of the file `file` in it forward by `by`, its access time
+    /// kept, no link followed: through it, never by its name.
+    ///
+    /// # Errors
+    /// `InvalidInput` where `file` is not exactly one name; else what looking at it or setting
+    /// its times answered.
+    pub fn move_child_modified_forward(
+        &self,
+        file: &Path,
+        by: std::time::Duration,
+    ) -> std::io::Result<()> {
+        use nix::sys::time::TimeSpec;
+        let file = one_name(file)?;
+        let found = nix::sys::stat::fstatat(&self.dir, file, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        let seconds = nix::libc::time_t::try_from(by.as_secs())
+            .ok()
+            .and_then(|by| found.st_mtime.checked_add(by))
+            .ok_or_else(|| std::io::Error::other("the time would overflow"))?;
+        let accessed = TimeSpec::new(found.st_atime, found.st_atime_nsec);
+        let modified = TimeSpec::new(seconds, found.st_mtime_nsec);
+        Ok(nix::sys::stat::utimensat(
+            &self.dir,
+            file,
+            &accessed,
+            &modified,
+            nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+        )?)
+    }
+}
+
+/// The bytes under the directory `name` in the open directory `parent` ([`HeldDir::child_tree_bytes`]).
+fn tree_bytes_at(parent: &File, name: &Path) -> std::io::Result<u64> {
+    let mut levels = vec![level_at(parent, name.as_os_str())?];
+    let mut total = 0_u64;
+    while let Some(top) = levels.last_mut() {
+        match top.left.pop() {
+            Some((entry, true)) => {
+                let below = level_at(&top.dir, &entry)?;
+                levels.push(below);
+            }
+            Some((entry, false)) => {
+                let found = nix::sys::stat::fstatat(
+                    &top.dir,
+                    Path::new(&entry),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )?;
+                total = total.saturating_add(u64::try_from(found.st_size).unwrap_or(u64::MAX));
+            }
+            None => {
+                levels.pop();
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// The names read by a listing, `.` and `..` left out: at most `most` read without error; an

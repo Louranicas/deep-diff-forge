@@ -1877,6 +1877,9 @@ says when it closed:
   the probe does not exercise; the refusal of every static `hook.*.command` or `.event`
   definition still applies to it. Every other vendor build is refused. The selected Git
   executable and its truthful version are operator-trusted.
+  Even where the Apple-Git capability probe starts Git from a held directory identity, Git can derive and later reopen an absolute work-tree path while invoking the probe hook. DDF cannot bind that Git-internal pathname use; a concurrent rename after Git derives the path can make the probe refuse or can direct that hook lookup through the replacement name.
+  On macOS, when the selected Git is Apple-family Git, the strict policy refuses every DDF path that would start Git because the safe supported interfaces cannot run the general-admission capability probe from the held scratch-directory identity; Git-free commands remain available.
+  To use Git-backed DDF commands on macOS under this policy, install an audited non-Apple Git and put its directory first on the controlled `PATH` used to start `deep-diff-forge`; the selected program remains subject to DDF's normal identity, version, configuration and environment admission checks.
   A direct file-pair comparison also requires an admitted Git because DDF starts `git diff --no-index`. On the audited Git rows that command is non-event-capable and takes no repository configuration listing. An operator may place `--allow-unaudited-git-minor MAJOR.MINOR` before `--` or the two paths to admit exactly one newer minor with the stated unaudited-minor residual; the admission does not disable any other control.
   `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` take that door listing
   after `git version` and the discovery (`git rev-parse`) and before the range, the ledger, the

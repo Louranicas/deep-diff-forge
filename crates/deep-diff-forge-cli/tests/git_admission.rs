@@ -6,8 +6,11 @@
 //!
 //! On Linux, Apple's build is a stand-in too: it prints Apple's line and behaves as the member
 //! tells it (runs a filesystem hook and no configuration hook; runs both; runs neither; names
-//! another version the second time it is asked). The real Apple Git is exercised only by the macOS
-//! member `apple_system_git_is_admitted_on_macos`, on `/usr/bin/git`.
+//! another version the second time it is asked). Off Linux the strict start policy refuses
+//! Apple's line before any Git starts (lane CARRY of 0.11.3, Q-V2; Vesper's answers 3 to 5): the
+//! stand-in shows it at every door there, and the real Apple Git is exercised only by the macOS
+//! member `apple_system_git_is_refused_on_macos_and_a_non_apple_git_is_admitted`, on
+//! `/usr/bin/git`, beside the runner's own non-Apple Git.
 #![cfg(unix)]
 #![expect(
     clippy::disallowed_methods,
@@ -120,8 +123,8 @@ impl Stand {
         // `config hook.ddfprobe.*` is not written (a Git with no configuration hooks); with
         // `nohooks`, the real Git runs with its filesystem hooks off as well. The
         // `GIT_CONFIG_COUNT` each `git version` saw is recorded in `version-env`, and each call
-        // of the capability probe's (in a `git-probe-*` directory) with what it saw in
-        // `probe-env` (lane CARRY of 0.11.3).
+        // of the capability probe's (in a `git-probe-*` directory) with the `HOME` and the
+        // `GIT_CONFIG_COUNT` it saw in `probe-env` (lane CARRY of 0.11.3).
         let script = format!(
             r#"#!/bin/sh
 here='{bin}'
@@ -138,7 +141,7 @@ if [ "$sub" = version ]; then
 fi
 printf '%s\n' "$sub" >> "$here/calls"
 # (lane CARRY: what the capability probe's own Git calls see of the caller's configuration)
-case "$PWD" in */git-probe-*) printf '%s count=%s\n' "$sub" "${{GIT_CONFIG_COUNT-}}" >> "$here/probe-env";; esac
+case "$PWD" in */git-probe-*) printf '%s home=%s count=%s\n' "$sub" "${{HOME-}}" "${{GIT_CONFIG_COUNT-}}" >> "$here/probe-env";; esac
 # (ruling 6 of the lane, C1a: the second reading, a writer at a chosen call, an unreadable listing)
 case " $* " in *" --text "*) printf 'second-reading\n' >> "$here/calls";; esac
 for at in check-attr text; do
@@ -632,7 +635,11 @@ fn a_server_admits_per_request() {
 /// the macOS member): admitted after its probe where it runs a filesystem hook and no
 /// configuration hook; refused with Vesper's vendor words where it runs the configuration hook,
 /// where it runs no hook at all (the positive control missing) and where it names another version
-/// the second time it is asked. Each probe's scratch is gone after it.
+/// the second time it is asked. Each probe's scratch is gone after it, and each of its Git
+/// commands saw `HOME=/dev/null` (lane CARRY of 0.11.3, Q-V2). Linux only: there the probe starts
+/// its Git from its held directories by their descriptors; elsewhere the strict policy refuses
+/// Apple's line ([`apples_line_is_refused_before_any_git_start_at_every_door`]).
+#[cfg(target_os = "linux")]
 #[test]
 fn apples_line_is_admitted_only_by_its_probe() {
     let s = Stand::new("apple");
@@ -674,6 +681,11 @@ fn apples_line_is_admitted_only_by_its_probe() {
     assert_eq!(state, "ok", "{detail}");
     assert!(detail.contains("capability probe"), "{detail}");
     assert_eq!(leftovers(), 0, "a probe's scratch was left");
+    let homes = std::fs::read_to_string(s.bin.join("probe-env")).unwrap_or_default();
+    assert!(
+        !homes.is_empty() && homes.lines().all(|line| line.contains(" home=/dev/null ")),
+        "a probe Git saw another HOME: {homes}"
+    );
     // The configuration hook runs: refused.
     s.says(apple);
     std::fs::remove_file(s.bin.join("swallow")).unwrap();
@@ -724,7 +736,9 @@ fn apples_line_is_admitted_only_by_its_probe() {
 /// neither one"). At a hook door (`agent doctor --gate`) whose named environment holds the
 /// caller's well-formed `GIT_CONFIG_*` set, with Apple's line: the set reaches `git version`
 /// (the control) and no call of the probe's own Git sees it. With a malformed set (a count and
-/// no key), the same door asks no version and starts no Git, the probe's included.
+/// no key), the same door asks no version and starts no Git, the probe's included. Linux only, as
+/// [`apples_line_is_admitted_only_by_its_probe`].
+#[cfg(target_os = "linux")]
 #[test]
 fn apples_probe_keeps_its_cleared_environment_and_a_malformed_set_starts_neither() {
     let s = Stand::new("apple-named");
@@ -776,12 +790,15 @@ fn apples_probe_keeps_its_cleared_environment_and_a_malformed_set_starts_neither
     assert_eq!(seen("probe-env"), "", "the probe ran on a malformed set");
 }
 
-/// Ruling 1 of the lane, row 8: on macOS, `/usr/bin/git` (Apple's build, from the Command Line
-/// Tools) is admitted after its capability probe, and a review reads through it. Where the Command
-/// Line Tools are absent, this member fails and says so; it is never skipped.
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 4, build consequence): on macOS `/usr/bin/git`
+/// (Apple's build, from the Command Line Tools) is refused by the strict start policy before any
+/// Git starts, and a review through the runner's own Git first on `PATH`, which is not Apple's, is
+/// answered (the admitted non-Apple control). Where the Command Line Tools are absent, or the
+/// runner's Git is Apple's, this member fails and says so; it is never skipped.
 #[cfg(target_os = "macos")]
 #[test]
-fn apple_system_git_is_admitted_on_macos() {
+fn apple_system_git_is_refused_on_macos_and_a_non_apple_git_is_admitted() {
+    use deep_diff_forge_core::git_admission::{VENDOR_NOT_ADMITTED, probe::STRICT_REFUSAL};
     let s = Stand::new("macos-apple");
     let line = Command::new("/usr/bin/git").arg("version").output();
     let line = match line {
@@ -799,12 +816,411 @@ fn apple_system_git_is_admitted_on_macos() {
         &[("PATH", "/usr/bin:/bin")],
         "",
     );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "Apple's Git ({line}): {said}");
+    assert!(said.contains(VENDOR_NOT_ADMITTED), "{said}");
+    assert!(said.contains(STRICT_REFUSAL), "{said}");
+    assert!(out.stdout.is_empty(), "an answer under Apple's Git: {said}");
+    // The admitted non-Apple control: the runner's Git first on its own PATH.
+    let control = Command::new("sh")
+        .args(["-c", "git version"])
+        .env("PATH", &s.real_path)
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&control.stdout).into_owned();
+    assert!(
+        !control.contains("(Apple Git-"),
+        "the runner's own Git is Apple's, so no non-Apple control ran: {control}"
+    );
+    let out = s.run(
+        &["--git-working-tree", "--acquisition-json"],
+        &[("PATH", s.real_path.as_str())],
+        "",
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
-        "Apple's Git ({line}) was not admitted: {}",
+        "the non-Apple Git ({control}) was not admitted: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 4: "on macOS, selecting an Apple-family Git makes
+/// every DDF path that would start Git refuse before Git starts"; her build consequence): off
+/// Linux, the stand-in saying Apple's line (with no configuration hook, so a probe would pass) is
+/// refused at every door with the vendor words and the strict policy's, before any Git starts:
+/// no Git call is recorded, the probe's own included; the server's answer is an error with no
+/// result; `deploy doctor` warns. An audited line is answered at every door (the admitted
+/// non-Apple control), and a Git-free command is answered under Apple's line.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn apples_line_is_refused_before_any_git_start_at_every_door() {
+    use deep_diff_forge_core::git_admission::{VENDOR_NOT_ADMITTED, probe::STRICT_REFUSAL};
+    let s = Stand::new("apple-strict");
+    std::fs::write(s.bin.join("swallow"), "").unwrap();
+    s.says("git version 2.56.1");
+    for (door, answer, calls) in s.doors(&[]) {
+        assert_eq!(answer, Ok(()), "(control) an audited Git at {door}");
+        assert!(
+            !calls.is_empty(),
+            "(control) an audited Git at {door}: no Git ran"
+        );
+    }
+    s.says("git version 2.39.5 (Apple Git-154)");
+    for (door, answer, calls) in s.doors(&[]) {
+        let said = answer.expect_err(&format!("Apple's line was admitted at {door}"));
+        if door == "the council" {
+            // (the council bounds an error's middle: its head is the fixed words')
+            assert!(
+                said.contains("admitted for hook-free repository reads"),
+                "{door}: {said}"
+            );
+        } else {
+            assert!(said.contains(VENDOR_NOT_ADMITTED), "{door}: {said}");
+            assert!(said.contains(STRICT_REFUSAL), "{door}: {said}");
+        }
+        assert_eq!(calls, Vec::<String>::new(), "{door}: Git ran");
+    }
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": {"repo": s.root, "selection": "working_tree"}});
+    let out = s.run(
+        &["rpc", "--allow-repo", s.allowed.to_str().unwrap()],
+        &[],
+        &format!("{request}\n"),
+    );
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(answer.get("error").is_some(), "{answer}");
+    assert!(answer.get("result").is_none(), "a partial answer: {answer}");
+    assert_eq!(s.calls(), Vec::<String>::new(), "rpc: Git ran");
+    let (state, detail) = s.doctor();
+    assert_eq!(state, "warn", "deploy doctor: {detail}");
+    assert!(detail.contains(STRICT_REFUSAL), "deploy doctor: {detail}");
+    let out = s.run(&["--stdin-patch", "--json"], &[], GIT_FREE_PATCH);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a Git-free command under Apple's line: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A patch read from standard input: a command that starts no Git.
+const GIT_FREE_PATCH: &str =
+    "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n";
+
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 4: "Git-free commands remain available"): a
+/// command that reads a patch from its input asks no `git version` and starts no Git, under a
+/// line no row admits, Apple's among them, on every platform.
+#[test]
+fn a_git_free_command_asks_no_git_version() {
+    let s = Stand::new("git-free");
+    for line in ["git version 2.54.0", "git version 2.39.5 (Apple Git-154)"] {
+        s.says(line);
+        let _ = s.calls();
+        let out = s.run(&["--stdin-patch", "--json"], &[], GIT_FREE_PATCH);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{line}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty(), "{line}: no answer");
+        assert_eq!(s.versions_asked(), 0, "{line}: `git version` was asked");
+        assert_eq!(s.calls(), Vec::<String>::new(), "{line}: Git ran");
+    }
+}
+
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 3, section 3: "A member must pin (ii) as the
+/// default and prove that the default starts no Git and returns no probe answer"): this build's
+/// policy for a system with no descriptor name is the strict one; Linux starts from the
+/// descriptor's name, every other system by that policy; and the strict policy, driven on any
+/// platform, makes no scratch, starts no Git (the stand-in records no call, the probe's own
+/// included) and returns its refusal, not a probe answer.
+#[test]
+fn the_strict_policy_is_the_pinned_default_and_starts_no_git() {
+    use deep_diff_forge_core::git_admission::probe::{
+        ByNameStart, STRICT_REFUSAL, StartForm, by_name_start, run, start_in, this_system,
+    };
+    use deep_diff_forge_core::scratch::HeldDir;
+    assert_eq!(by_name_start(), ByNameStart::Refused);
+    if cfg!(target_os = "linux") {
+        assert_eq!(this_system(), StartForm::DescriptorPath);
+    } else {
+        assert_eq!(this_system(), StartForm::ByName(ByNameStart::Refused));
+    }
+    let s = Stand::new("strict-pin");
+    std::fs::write(s.bin.join("swallow"), "").unwrap();
+    let parent = s.home.join("probe-place");
+    std::fs::create_dir(&parent).unwrap();
+    let _ = s.calls();
+    assert_eq!(
+        run(
+            &s.bin.join("git"),
+            &parent,
+            StartForm::ByName(by_name_start())
+        ),
+        Err(STRICT_REFUSAL.to_owned())
+    );
+    assert_eq!(s.calls(), Vec::<String>::new(), "a probe Git ran");
+    assert_eq!(
+        std::fs::read_dir(&parent).unwrap().count(),
+        0,
+        "the strict policy made a scratch"
+    );
+    let held = HeldDir::open_refusing_final_link(&parent).unwrap();
+    let mut command = Command::new(s.bin.join("git"));
+    command.args(["init", "-q", "."]);
+    let mut started = false;
+    let answer = start_in(
+        &held,
+        StartForm::ByName(by_name_start()),
+        &mut command,
+        |_| {
+            started = true;
+            Ok(())
+        },
+    );
+    assert_eq!(answer, Err(STRICT_REFUSAL.to_owned()));
+    assert!(!started, "the strict policy started its command");
+    // (control) the same probe through the compatibility form answers with this stand-in
+    assert_eq!(
+        run(
+            &s.bin.join("git"),
+            &parent,
+            StartForm::ByName(ByNameStart::Compatibility)
+        ),
+        Ok(())
+    );
+    assert!(
+        s.calls().iter().any(|call| call == "add"),
+        "(control) the probe's Git did not run"
+    );
+}
+
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 3, section 3: "The constant must not be selectable
+/// through an environment variable, repository input, configuration file or request"): the
+/// policy is one constant of the probe's source, set to the strict policy; that source reads no
+/// environment; no other product source names the policy's variants.
+#[test]
+fn the_start_policy_is_a_constant_of_its_source() {
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deep-diff-forge-core/src");
+    let source = std::fs::read_to_string(sources.join("git_admission/probe.rs")).unwrap();
+    let code: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    assert_eq!(
+        code.iter()
+            .filter(|line| line.contains("const BY_NAME_START"))
+            .collect::<Vec<_>>(),
+        vec![&"const BY_NAME_START: ByNameStart = ByNameStart::Refused;"],
+        "the policy is not one constant set to the strict policy"
+    );
+    for word in [
+        "std::env",
+        "env::",
+        "var_os",
+        "vars_os",
+        "env!",
+        "option_env!",
+        "getenv",
+        "static ",
+        "OnceLock",
+        "Mutex",
+    ] {
+        let found: Vec<&&str> = code
+            .iter()
+            .filter(|line| {
+                line.contains(word) && !line.contains("static MADE: std::sync::atomic::AtomicU64")
+            })
+            .collect();
+        assert!(
+            found.is_empty(),
+            "the probe's source has `{word}`: {found:?}"
+        );
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut stack = vec![crates];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if !["tests", "target", "benches", "fuzz"].contains(&name.as_str()) {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path.components().any(|part| part.as_os_str() == "src")
+                && !path.ends_with("git_admission/probe.rs")
+            {
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    !text.contains("ByNameStart") && !text.contains("BY_NAME_START"),
+                    "{} names the start policy",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// A held directory `a` in a new directory of `s`, with the place for a replacement.
+struct Swap {
+    place: PathBuf,
+    held: deep_diff_forge_core::scratch::HeldDir,
+}
+
+impl Swap {
+    fn new(s: &Stand, label: &str) -> Self {
+        let place = s.home.join(label);
+        std::fs::create_dir(&place).unwrap();
+        std::fs::create_dir(place.join("a")).unwrap();
+        let parent =
+            deep_diff_forge_core::scratch::HeldDir::open_refusing_final_link(&place).unwrap();
+        let held = parent.open_child_dir(Path::new("a")).unwrap();
+        Self { place, held }
+    }
+
+    /// The held directory moves to `a-moved` and a new directory takes the name `a`.
+    fn swap(&self) {
+        std::fs::rename(self.place.join("a"), self.place.join("a-moved")).unwrap();
+        std::fs::create_dir(self.place.join("a")).unwrap();
+    }
+
+    /// The replacement moves to `a-replacement` and the held directory takes its name back.
+    fn restore(&self) {
+        std::fs::rename(self.place.join("a"), self.place.join("a-replacement")).unwrap();
+        std::fs::rename(self.place.join("a-moved"), self.place.join("a")).unwrap();
+    }
+
+    /// Whether Git made a repository in the directory now at `name`.
+    fn repository_in(&self, name: &str) -> bool {
+        self.place.join(name).join(".git").is_dir()
+    }
+}
+
+/// `git init -q .` started in the held directory by `form`, with `during` run just before the
+/// start and `after` just after it: the answer, and whether the command was started.
+fn init_in(
+    swap: &Swap,
+    form: deep_diff_forge_core::git_admission::probe::StartForm,
+    during: impl FnOnce(),
+    after: impl FnOnce(),
+) -> (Result<(), String>, bool) {
+    let mut command = Command::new("git");
+    command
+        .envs(ISOLATE)
+        .env("HOME", "/dev/null")
+        .args(["init", "-q", "."]);
+    let mut started = false;
+    let answer = deep_diff_forge_core::git_admission::probe::start_in(
+        &swap.held,
+        form,
+        &mut command,
+        |command| {
+            started = true;
+            during();
+            let status = command.status().map_err(|e| e.to_string())?;
+            after();
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("git init: {status}"))
+            }
+        },
+    );
+    (answer, started)
+}
+
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 2, section 2: "each Git start uses the held child
+/// directory through `/proc/self/fd/N`"; "pre-spawn plus post-use identity checks and the
+/// rename-swap plant remain"): on Linux, Git started from the held directory's descriptor name
+/// makes its repository in the held directory when its name was swapped for another directory
+/// between the comparison before the start and the start: the answer is then refused (the name
+/// still names the replacement after it), and with the name given back before the comparison
+/// after it, answered, the repository in the held directory and none in the replacement. A swap
+/// before the start refuses with no start.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_descriptor_path_start_stays_in_the_held_directory_through_a_swap() {
+    use deep_diff_forge_core::git_admission::probe::{MISMATCH_AFTER, MISMATCH_BEFORE, StartForm};
+    let s = Stand::new("descriptor-swap");
+    let form = StartForm::DescriptorPath;
+    // (control) no swap
+    let control = Swap::new(&s, "control");
+    assert_eq!(init_in(&control, form, || {}, || {}), (Ok(()), true));
+    assert!(control.repository_in("a"), "(control) no repository");
+    // the name swapped before the start: refused, nothing started
+    let before = Swap::new(&s, "before");
+    before.swap();
+    assert_eq!(
+        init_in(&before, form, || {}, || {}),
+        (Err(MISMATCH_BEFORE.to_owned()), false)
+    );
+    assert!(!before.repository_in("a") && !before.repository_in("a-moved"));
+    // swapped between the comparison and the start, and left so: Git in the held directory; the
+    // answer refused
+    let kept = Swap::new(&s, "kept");
+    let (answer, _) = init_in(&kept, form, || kept.swap(), || {});
+    assert_eq!(answer, Err(MISMATCH_AFTER.to_owned()));
+    assert!(
+        kept.repository_in("a-moved"),
+        "Git did not work in the held directory"
+    );
+    assert!(!kept.repository_in("a"), "Git worked in the replacement");
+    // swapped, and given back before the comparison after: answered, from the held directory
+    let restored = Swap::new(&s, "restored");
+    let (answer, _) = init_in(&restored, form, || restored.swap(), || restored.restore());
+    assert_eq!(answer, Ok(()));
+    assert!(
+        restored.repository_in("a"),
+        "Git did not work in the held directory"
+    );
+    assert!(
+        !restored.repository_in("a-replacement"),
+        "Git worked in the replacement"
+    );
+}
+
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 3, section 3: "The (i) branch may be retained as a
+/// fully tested compatibility implementation for an owner-directed source change"): the
+/// compatibility form starts Git by the held directory's name, refuses with no start where the
+/// name names another directory before it, refuses the answer where it does after it, and does
+/// NOT see a swap given back between the two: Git then works in the replacement and the answer
+/// is taken. That is the residual of this form, measured here. The text for an owner-directed
+/// change to this form (Vesper's answer 3, section 4; not in any shipped document while the strict
+/// policy is the default):
+///
+/// On macOS compatibility mode, DDF's own scratch operations are handle-bound, but each Git start uses the scratch pathname after a pre-start device-and-inode comparison. A same-UID process with rename authority over the scratch parent can replace and restore that name between the last pre-start comparison and the post-start comparison; DDF may not detect that transient swap, and the probe's answer about whether Apple Git runs a configuration hook can then come from the replacement tree.
+#[test]
+fn the_compatibility_form_compares_the_name_and_misses_a_restored_swap() {
+    use deep_diff_forge_core::git_admission::probe::{
+        ByNameStart, MISMATCH_AFTER, MISMATCH_BEFORE, StartForm,
+    };
+    let s = Stand::new("compatibility-swap");
+    let form = StartForm::ByName(ByNameStart::Compatibility);
+    let control = Swap::new(&s, "control");
+    assert_eq!(init_in(&control, form, || {}, || {}), (Ok(()), true));
+    assert!(control.repository_in("a"), "(control) no repository");
+    let before = Swap::new(&s, "before");
+    before.swap();
+    assert_eq!(
+        init_in(&before, form, || {}, || {}),
+        (Err(MISMATCH_BEFORE.to_owned()), false)
+    );
+    assert!(!before.repository_in("a") && !before.repository_in("a-moved"));
+    let kept = Swap::new(&s, "kept");
+    let (answer, _) = init_in(&kept, form, || kept.swap(), || {});
+    assert_eq!(answer, Err(MISMATCH_AFTER.to_owned()));
+    assert!(kept.repository_in("a"), "Git did not follow the name");
+    assert!(!kept.repository_in("a-moved"));
+    let restored = Swap::new(&s, "restored");
+    let (answer, _) = init_in(&restored, form, || restored.swap(), || restored.restore());
+    assert_eq!(answer, Ok(()), "the restored swap was seen");
+    assert!(
+        restored.repository_in("a-replacement"),
+        "Git did not work in the replacement"
+    );
+    assert!(!restored.repository_in("a"));
 }
 
 /// A binary file `b.bin` changed in the working tree of `s`, so a working-tree read reads it again

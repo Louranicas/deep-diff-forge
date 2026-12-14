@@ -379,6 +379,46 @@ fn an_unadmitted_git_holds_every_stop_with_no_repository_git() {
     );
 }
 
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 4, build consequence: "the hook surface retains its
+/// event contract"): off Linux, the stand-in saying Apple's line holds every stop with the vendor
+/// refusal and the strict start policy's words, starts no Git (the probe's own included), writes
+/// nothing, and `agent check` exits 3; an audited line lets the hooks read (the control).
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn apples_line_holds_every_stop_under_the_strict_policy() {
+    use deep_diff_forge_core::git_admission::{VENDOR_NOT_ADMITTED, probe::STRICT_REFUSAL};
+    let a = Agent::new("apple-strict");
+    let _ = a.hook("session-start", false, false);
+    std::fs::write(a.bin.join("line"), "git version 2.39.5 (Apple Git-154)\n").unwrap();
+    let _ = std::fs::remove_file(a.bin.join("calls"));
+    let before = a.written();
+    let words = format!(
+        "HOLD (this stop is blocked): {VENDOR_NOT_ADMITTED} (`git version` said: 2.39.5 (Apple Git-154); its capability probe: {STRICT_REFUSAL}). No repository-dependent Git command or judge ran."
+    );
+    for active in [false, true] {
+        let said: Value = serde_json::from_str(a.hook("stop", active, true).trim()).unwrap();
+        assert_eq!(said["decision"], "block", "{said}");
+        assert_eq!(said["reason"], words.as_str(), "{said}");
+    }
+    let (code, _, err) = a.run(&["agent", "check"], "", true);
+    assert_eq!(code, Some(3), "agent check: {err}");
+    assert_eq!(a.written(), before, "written");
+    assert_eq!(
+        std::fs::read_to_string(a.bin.join("calls")).unwrap_or_default(),
+        "",
+        "a Git ran under Apple's line"
+    );
+    // (control) an audited line lets the hooks read
+    std::fs::write(a.bin.join("line"), "git version 2.56.1\n").unwrap();
+    let _ = a.hook("stop", false, true);
+    assert!(
+        !std::fs::read_to_string(a.bin.join("calls"))
+            .unwrap_or_default()
+            .is_empty(),
+        "(control) the stand-in ran no Git"
+    );
+}
+
 /// Vesper's four texts by cause and phase (answer 8, section 3), verbatim.
 const HOLD_UNREADABLE: &str = "HOLD (this stop is blocked): DDF could not read Git's configuration listing in the expected form. It cannot tell whether the configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Check the Git installation and configuration, then retry.";
 const HOLD_LATE_DEFINITION: &str = "HOLD (this stop is blocked): DDF encountered a Git configuration hook during this operation. A hook may already have run. DDF discarded the answer. Earlier work and records may remain. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.";
