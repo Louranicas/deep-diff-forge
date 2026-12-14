@@ -4568,16 +4568,17 @@ mod tests {
         }
     }
 
-    /// A whole frame's rows by coordinate: its source rows (every row that is not a note row),
-    /// and after each the note rows drawn below it before the next source row.
+    /// A frame's rows from the document's first row by coordinate: its source rows (every row
+    /// that is not a note row), and after each the note rows drawn below it before the next
+    /// source row. Where the frame ends before its document does, the last source row and its
+    /// note rows are left out, as the frame may have cut them.
     fn by_coordinate(
         frame: &WindowFrame,
         palette: &Palette,
     ) -> (Vec<Line<'static>>, Vec<Vec<Line<'static>>>) {
-        assert_eq!(
-            (frame.2, frame.0.len()),
-            (0, frame.1),
-            "the frame is not its whole document"
+        assert!(
+            frame.2 == 0 && frame.0.len() <= frame.1,
+            "the frame does not start at the document's first row"
         );
         let (mut rows, mut notes) = (Vec::new(), Vec::<Vec<Line<'static>>>::new());
         for row in &frame.0 {
@@ -4591,6 +4592,10 @@ mod tests {
                 notes.push(Vec::new());
             }
         }
+        if frame.0.len() < frame.1 {
+            rows.pop();
+            notes.pop();
+        }
         (rows, notes)
     }
 
@@ -4598,8 +4603,11 @@ mod tests {
     /// the frame whose added readings all stop at once (frame budget 0), with the answers their
     /// view keeps. They have the same source rows; their note rows differ only after a pair whose
     /// note needs the added readings, which `owner` names at that coordinate (an index of
-    /// [`pairs_of`]).
+    /// [`pairs_of`]). Where a document is longer than the frames, the coordinates both frames
+    /// show whole are kept, and `cut` says so.
     struct Oracle {
+        cut: bool,
+        frame: WindowFrame,
         fresh: Answers,
         rows: Vec<Line<'static>>,
         fresh_notes: Vec<Vec<Line<'static>>>,
@@ -4625,12 +4633,17 @@ mod tests {
             fresh_frame.3.is_none(),
             "the oracle: the fresh frame did not complete every pair"
         );
-        let (rows, fresh_notes) = by_coordinate(&fresh_frame, palette);
-        let (floor_rows, floor_notes) = by_coordinate(&floor_frame, palette);
+        let cut = fresh_frame.0.len() < fresh_frame.1 || floor_frame.0.len() < floor_frame.1;
+        let (mut rows, mut fresh_notes) = by_coordinate(&fresh_frame, palette);
+        let (floor_rows, mut floor_notes) = by_coordinate(&floor_frame, palette);
+        let shown = rows.len().min(floor_rows.len());
         assert!(
-            rows == floor_rows,
+            (cut || rows.len() == floor_rows.len()) && rows[..shown] == floor_rows[..shown],
             "the oracle: the floor's source rows are not the fresh frame's"
         );
+        rows.truncate(shown);
+        fresh_notes.truncate(shown);
+        floor_notes.truncate(shown);
         let mut noted = Vec::new();
         for (k, (fresh, floor)) in fresh.iter().zip(&floor).enumerate() {
             assert!(
@@ -4654,12 +4667,13 @@ mod tests {
                     .expect("the oracle: note rows the fresh frame adds and no pair's note")
             }));
         }
-        assert_eq!(
-            noted.next(),
-            None,
+        assert!(
+            cut || noted.next().is_none(),
             "the oracle: a pair's note that the fresh frame does not add"
         );
         Oracle {
+            cut,
+            frame: fresh_frame,
             fresh,
             rows,
             fresh_notes,
@@ -4668,8 +4682,9 @@ mod tests {
         }
     }
 
-    /// Vesper's answer 5, section 1, for one whole frame of the oracle's view and the answers its
-    /// view keeps right after it. Every source row is the fresh frame's at its coordinate; every
+    /// Vesper's answer 5, section 1, for one frame of the oracle's view from the document's
+    /// first row and the answers its view keeps right after it, over the coordinates both show
+    /// whole. Every source row is the fresh frame's at its coordinate; every
     /// answer kept is the fresh judgement of its pair; after a pair the frame completed, the note
     /// rows are the fresh frame's; after a pair the frame did not complete, the floor's (either,
     /// for a pair whose fresh answer is not kept: a contextual result); every other note row is
@@ -4681,8 +4696,10 @@ mod tests {
         palette: &Palette,
     ) {
         let (rows, notes) = by_coordinate(frame, palette);
+        let shown = rows.len().min(oracle.rows.len());
         assert!(
-            rows == oracle.rows,
+            (oracle.cut || frame.0.len() < frame.1 || rows.len() == oracle.rows.len())
+                && rows[..shown] == oracle.rows[..shown],
             "{label}: a source row is not the fresh frame's row at its coordinate"
         );
         assert_eq!(answers.len(), oracle.fresh.len(), "{label}: the pairs");
@@ -4692,7 +4709,7 @@ mod tests {
                 "{label}, pair {k}: a completed pair's verdict is not the fresh judgement"
             );
         }
-        for (c, (now, owner)) in notes.iter().zip(&oracle.owner).enumerate() {
+        for (c, (now, owner)) in notes.iter().zip(&oracle.owner).take(shown).enumerate() {
             let (fresh, floor) = (&oracle.fresh_notes[c], &oracle.floor_notes[c]);
             let allowed = match *owner {
                 Some(k) if answers[k].is_none() && oracle.fresh[k].is_none() => {
@@ -4768,7 +4785,7 @@ mod tests {
                 );
                 let oracle = oracle(&app, &dark, last);
                 assert!(
-                    pairs == 45 && oracle.fresh.iter().all(Option::is_some),
+                    pairs == 45 && !oracle.cut && oracle.fresh.iter().all(Option::is_some),
                     "{label}: the fixture: a pair the fresh frame does not keep"
                 );
                 let run = |one_view: bool| {
@@ -4901,18 +4918,19 @@ mod tests {
         palette: &Palette,
         width: usize,
         (heights, deltas): (&[usize], &[usize]),
-    ) -> Visit {
+    ) -> (Visit, Answers) {
         let frame = |delta: usize, height: usize| {
             let w = diff_window(app, palette, width, delta, height);
             (w.lines, w.total, w.offset, w.footer)
         };
         let whole = frame(0, 100_000);
+        let kept = answers(app, palette, width);
         let windows = heights
             .iter()
             .flat_map(|&height| deltas.iter().map(move |&delta| (delta, height)))
             .map(|(delta, height)| frame(delta, height))
             .collect();
-        (whole, windows)
+        ((whole, windows), kept)
     }
 
     /// The visits A, B, C, A of one width and layout: B and C are other palettes, and each change
@@ -4921,7 +4939,7 @@ mod tests {
         app: &ReviewApp,
         width: usize,
         windows: (&[usize], &[usize]),
-    ) -> Vec<Visit> {
+    ) -> Vec<(Visit, Answers)> {
         [
             ThemeKind::Dark,
             ThemeKind::Midnight,
@@ -4940,25 +4958,47 @@ mod tests {
         part.iter().all(|row| rest.any(|other| other == row))
     }
 
-    /// Vesper's answer 3, C, on one return: where the cold visit completed every pair the return
-    /// is its frame; otherwise every row of the cold visit stays, in order, every row of the
-    /// return is a row of the fresh full-budget frame, in order, and the footer counts no more
-    /// pairs. A window of the same document (as many rows) shows its rows at its place; a later
-    /// frame can complete more pairs, so a window of a longer document shows rows of the fresh
-    /// frame, in order. Whether the return counted fewer.
+    /// Compare the sampled return with the initial and fresh-reference visits. Match source rows
+    /// and completed note rows by document/pair identity and coordinate; ordered-subsequence
+    /// checks additionally constrain screen order but do not establish identity. Without an
+    /// initial footer require equal visits. Otherwise require the initial frame's completed rows
+    /// at their original coordinates, permit only fresh-oracle notes for newly completed pairs,
+    /// require a nonincreasing exact displayed count, and check sampled window offsets against
+    /// the return. The separate three-pair test is the focused placement member; this member
+    /// also enforces coordinate identity over its corpus.
     fn assert_a_return_keeps_its_rules(
         label: &str,
-        (cold, back): (&Visit, &Visit),
-        fresh: &WindowFrame,
+        (cold, back): (&(Visit, Answers), &(Visit, Answers)),
+        oracle: &Oracle,
+        palette: &Palette,
     ) -> bool {
-        if cold.0.3.is_none() {
+        let (((cold_whole, _), cold_kept), ((whole, windows), back_kept)) = (cold, back);
+        if cold_whole.3.is_none() {
             assert_eq!(
                 back, cold,
                 "{label}: a return to a complete view is not its frame"
             );
             return false;
         }
-        let (whole, cold_whole) = (&back.0, &cold.0);
+        assert_by_pair_and_coordinate(
+            &format!("{label}, the first visit"),
+            (cold_whole, cold_kept),
+            oracle,
+            palette,
+        );
+        assert_by_pair_and_coordinate(
+            &format!("{label}, the return"),
+            (whole, back_kept),
+            oracle,
+            palette,
+        );
+        for (k, (then, now)) in cold_kept.iter().zip(back_kept).enumerate() {
+            assert!(
+                then.is_none() || now == then,
+                "{label}, pair {k}: a pair the first visit completed is not completed as it was on the return"
+            );
+        }
+        let fresh = &oracle.frame;
         assert!(
             holds_in_order(&whole.0, &cold_whole.0) && whole.1 >= cold_whole.1,
             "{label}: a row of the cold frame changed or disappeared on the return"
@@ -4971,7 +5011,7 @@ mod tests {
             base_only(whole.3.as_ref()) <= base_only(cold_whole.3.as_ref()),
             "{label}: the return counted more pairs than its cold frame"
         );
-        for (k, window) in back.1.iter().enumerate() {
+        for (k, window) in windows.iter().enumerate() {
             if window.1 == whole.1 {
                 assert_eq!(
                     whole.0.get(window.2..window.2 + window.0.len()),
@@ -5015,11 +5055,8 @@ mod tests {
                         app.layout(),
                         app.wrap_lines()
                     );
-                    judge::clear_stores();
-                    set_test_budgets(None);
-                    let fresh = visit(&app, &dark, width, (&[], &[])).0;
+                    let oracle = oracle(&app, &dark, width);
                     set_test_budgets(budgets);
-                    judge::clear_stores();
                     let landed = {
                         let _one_view = judge::KeptLimitsFor::one_view();
                         returns_within_four_views(&app, width, windows)
@@ -5036,7 +5073,7 @@ mod tests {
                         landed[3], landed[0],
                         "{label}: the landed store's return to A is not its first visit"
                     );
-                    if assert_a_return_keeps_its_rules(&label, (&now[0], &now[3]), &fresh) {
+                    if assert_a_return_keeps_its_rules(&label, (&now[0], &now[3]), &oracle, &dark) {
                         gained += 1;
                     }
                 }
@@ -5070,7 +5107,7 @@ mod tests {
             .to_path_buf();
         let windows: (&[usize], &[usize]) = (&[20], &[0, 40]);
         let (dark, width) = (ThemeKind::Dark.palette(), 100);
-        let (mut patches, mut gained) = (0_usize, 0_usize);
+        let (mut patches, mut gained, mut cut) = (0_usize, 0_usize, 0_usize);
         for rel in std::fs::read_to_string(&corpus_list).unwrap().lines() {
             let Ok(bytes) = std::fs::read(root.join(rel)) else {
                 continue;
@@ -5083,11 +5120,9 @@ mod tests {
                 continue;
             };
             let app = ReviewApp::from_review(&files);
-            judge::clear_stores();
-            set_test_budgets(None);
-            let fresh = visit(&app, &dark, width, (&[], &[])).0;
+            let oracle = oracle(&app, &dark, width);
+            cut += usize::from(oracle.cut);
             set_test_budgets(Some((usize::MAX, 3000)));
-            judge::clear_stores();
             let landed = {
                 let _one_view = judge::KeptLimitsFor::one_view();
                 returns_within_four_views(&app, width, windows)
@@ -5105,12 +5140,14 @@ mod tests {
                 landed[3], landed[0],
                 "{rel}: the landed store's return to A is not its first visit"
             );
-            if assert_a_return_keeps_its_rules(rel, (&now[0], &now[3]), &fresh) {
+            if assert_a_return_keeps_its_rules(rel, (&now[0], &now[3]), &oracle, &dark) {
                 gained += 1;
             }
             patches += 1;
         }
-        println!("patches {patches}; returns that reused retained work {gained}");
+        println!(
+            "patches {patches}; returns that reused retained work {gained}; documents longer than the whole frame, compared on the coordinates it shows {cut}"
+        );
         assert!(
             gained > 0,
             "no return within four views reused retained work"
