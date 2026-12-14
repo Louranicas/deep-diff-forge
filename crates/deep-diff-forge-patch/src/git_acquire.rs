@@ -1708,6 +1708,12 @@ pub fn repository_dirs(
         &[0],
         64 * 1024,
     )?;
+    dirs_named(repo, out)
+}
+
+/// The directories `git rev-parse --show-toplevel --absolute-git-dir --git-common-dir` named, run
+/// from `repo`, read from its standard output `out`.
+fn dirs_named(repo: &Path, out: Vec<u8>) -> Result<RepositoryDirs, GitAcquireError> {
     let text = String::from_utf8(out).map_err(|_| GitAcquireError::InvalidSelection {
         detail: "the repository's directories are not UTF-8".to_owned(),
     })?;
@@ -1730,6 +1736,125 @@ pub fn repository_dirs(
         top,
         git_dir: canonical(PathBuf::from(git_dir))?,
         common_dir,
+    })
+}
+
+/// What a door's one bounded repository discovery found ([`repository_discovery`]; lane CFGHOOK
+/// of 0.11.2, Vesper's answers 5 and 6). A refusal is the discovery's error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepositoryDiscovery {
+    /// Git named the repository's directories: the sole identity of the repository for the
+    /// door's configuration listing and every later repository operation there.
+    Repository(RepositoryDirs),
+    /// The admitted Git, with this exact discovery, accepted no repository: it exited 128, wrote
+    /// nothing on its standard output and, under `LC_ALL=C`, exactly one complete no-repository
+    /// message audited for its admitted row ([`no_repository_message`]). This does not say that
+    /// no `.git` entry exists: an empty or damaged `.git` gives the same answer.
+    NoRepositoryAccepted,
+}
+
+/// The arguments of the discovery: the working tree's top level, the Git directory and the
+/// common directory.
+const DISCOVERY_ARGS: [&str; 4] = [
+    "rev-parse",
+    "--show-toplevel",
+    "--absolute-git-dir",
+    "--git-common-dir",
+];
+
+/// The oldest Git whose two no-repository messages were read for this release: `setup.c` and
+/// `usage.c` at the release tag of every minor from v2.26.0 to v2.56.0, and at v2.53.1, v2.54.1,
+/// v2.55.1 and v2.56.1, of Git's public source carry the same two format strings and the same
+/// report routine. An older Git's answer is not classified.
+const NO_REPOSITORY_READ_FROM: (u32, u32) = (2, 26);
+
+/// Git's whole answer, under `LC_ALL=C`, where its discovery stopped at its ceiling: `die()` of
+/// `setup.c` with the `fatal: ` prefix and one newline (`usage.c`, `vfreportf`).
+const NO_REPOSITORY_PLAIN: &[u8] =
+    b"fatal: not a git repository (or any of the parent directories): .git\n";
+
+/// Git's whole answer, under `LC_ALL=C`, where its discovery stopped at a file-system boundary:
+/// these two fixed parts with the mount point between them.
+const NO_REPOSITORY_AT_MOUNT: (&[u8], &[u8]) = (
+    b"fatal: not a git repository (or any parent up to mount point ",
+    b")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+);
+
+/// Whether `stderr` is byte for byte one of Git's two audited no-repository messages (Vesper's
+/// answer 6, conditions 4 and 5): [`NO_REPOSITORY_PLAIN`], or [`NO_REPOSITORY_AT_MOUNT`] with
+/// every fixed byte present and between them a nonempty absolute path of display-safe text with no
+/// tab. The path is used only to recognize the message: it is never opened or trusted as identity.
+fn no_repository_message(stderr: &[u8]) -> bool {
+    if stderr == NO_REPOSITORY_PLAIN {
+        return true;
+    }
+    let (before, after) = NO_REPOSITORY_AT_MOUNT;
+    let Some(mount) = stderr
+        .strip_prefix(before)
+        .and_then(|rest| rest.strip_suffix(after))
+    else {
+        return false;
+    };
+    std::str::from_utf8(mount).is_ok_and(|mount| {
+        mount.starts_with('/')
+            && !mount.contains('\t')
+            && matches!(
+                deep_diff_forge_core::display_safe(mount),
+                std::borrow::Cow::Borrowed(_)
+            )
+    })
+}
+
+/// Whether the Git `options` run was admitted by an audited row whose no-repository messages were
+/// read ([`NO_REPOSITORY_READ_FROM`]): not a minor admitted only at start-up
+/// (`--allow-unaudited-git-minor`). The admission of this request was decided before the
+/// discovery ran: this reads that decision again and runs nothing.
+fn messages_audited(options: &GitAcquireOptions) -> bool {
+    use deep_diff_forge_core::git_admission::{How, require_within};
+    require_within(
+        &options.git_program,
+        &options.env,
+        std::time::Duration::ZERO,
+    )
+    .is_ok_and(|admitted| {
+        admitted.how != How::Unaudited
+            && (admitted.version.major, admitted.version.minor) >= NO_REPOSITORY_READ_FROM
+    })
+}
+
+/// A door's one bounded repository discovery (lane CFGHOOK of 0.11.2, Vesper's answers 5 and
+/// 6): `git rev-parse` as [`repository_dirs`] runs it, with `LC_ALL=C` set last, classified once.
+/// Exit 0 is [`RepositoryDiscovery::Repository`]; exit 128 with nothing on the standard output and
+/// exactly one audited no-repository message ([`no_repository_message`]) from an audited row
+/// ([`messages_audited`]) is [`RepositoryDiscovery::NoRepositoryAccepted`]; everything else is
+/// refused: another status, a signal, a byte on the standard output, any other or changed
+/// message, output over its budget, the time limit.
+///
+/// # Errors
+/// The refusal: the run's own error, or [`GitAcquireError::CommandFailed`] with Git's words.
+pub fn repository_discovery(
+    repo: &Path,
+    options: &GitAcquireOptions,
+) -> Result<RepositoryDiscovery, GitAcquireError> {
+    let runner = Runner {
+        options,
+        cwd: repo.to_path_buf(),
+        deadline: deadline_after(options.time_limit),
+        // the messages are read in the `C` locale: set after the options' own environment
+        config_env: vec![(OsString::from("LC_ALL"), OsString::from("C"))],
+    };
+    let args = DISCOVERY_ARGS.map(OsStr::new);
+    let done = runner.output("git rev-parse", &args, &[0, 128], 64 * 1024)?;
+    if done.code == 0 {
+        return dirs_named(repo, done.stdout).map(RepositoryDiscovery::Repository);
+    }
+    if done.stdout.is_empty() && no_repository_message(&done.stderr) && messages_audited(options) {
+        return Ok(RepositoryDiscovery::NoRepositoryAccepted);
+    }
+    Err(GitAcquireError::CommandFailed {
+        command: "git rev-parse",
+        code: Some(done.code),
+        stderr: String::from_utf8_lossy(&done.stderr).trim().to_owned(),
     })
 }
 
@@ -3971,6 +4096,179 @@ mod runner_tests {
     use super::*;
     use deep_diff_forge_testkit::Scratch;
     use std::os::unix::fs::PermissionsExt as _;
+
+    /// A stand-in Git for the discovery: `git version` answers `version`; every other call writes
+    /// `stdout` and `stderr` exactly and exits `status` (a number, or `kill` for a signal, or
+    /// `sleep` to outlast a one-second limit). The discovery is run from its scratch directory.
+    fn discovery_stub(
+        version: &str,
+        stdout: &[u8],
+        stderr: &[u8],
+        status: &str,
+    ) -> (Scratch, GitAcquireOptions) {
+        static CASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CASE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = Scratch::new(&format!("discovery-{n}"));
+        std::fs::write(dir.join("out"), stdout).unwrap();
+        std::fs::write(dir.join("err"), stderr).unwrap();
+        let end = match status {
+            "kill" => "kill -9 $$".to_owned(),
+            "sleep" => "exec sleep 5".to_owned(),
+            code => format!("exit {code}"),
+        };
+        let stub = dir.join("git");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do case $a in version) echo '{version}'; exit 0;; esac; done\ncat '{out}'; cat '{err}' >&2; {end}\n",
+                out = dir.join("out").display(),
+                err = dir.join("err").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = GitAcquireOptions {
+            git_program: stub.into_os_string(),
+            time_limit: std::time::Duration::from_secs(if status == "sleep" { 1 } else { 30 }),
+            ..GitAcquireOptions::default()
+        };
+        (dir, options)
+    }
+
+    /// [`repository_discovery`] with [`discovery_stub`]'s stand-in.
+    fn discovery(
+        version: &str,
+        stdout: &[u8],
+        stderr: &[u8],
+        status: &str,
+    ) -> Result<RepositoryDiscovery, GitAcquireError> {
+        let (dir, options) = discovery_stub(version, stdout, stderr, status);
+        repository_discovery(dir.path(), &options)
+    }
+
+    /// Lane CFGHOOK of 0.11.2, Vesper's answer 6, section 2: `NoRepositoryAccepted` is exit 128,
+    /// nothing on the standard output and byte for byte one of Git's two audited messages, from an
+    /// audited row; the boundary form's path only completes the message. Every prefix, suffix or
+    /// extra byte, an unsafe or relative boundary path, another fatal (dubious ownership, a
+    /// garbage gitfile, an arbitrary one), another status, a signal, a byte on the standard
+    /// output, the time limit and a Git older than the messages read are refused.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of the accepted and the refused answers, read together"
+    )]
+    fn only_an_audited_whole_no_repository_message_is_no_repository_accepted() {
+        const AUDITED: &str = "git version 2.56.1";
+        let plain: &[u8] =
+            b"fatal: not a git repository (or any of the parent directories): .git\n";
+        let mount = |path: &[u8]| {
+            let mut text =
+                b"fatal: not a git repository (or any parent up to mount point ".to_vec();
+            text.extend_from_slice(path);
+            text.extend_from_slice(
+                b")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+            );
+            text
+        };
+        let with = |text: &[u8], more: &[u8]| [text, more].concat();
+        // accepted: the plain form, and the boundary form with a path that is never opened
+        for (case, stderr) in [
+            ("the plain message", plain.to_vec()),
+            ("the boundary message", mount(b"/var/mnt")),
+            (
+                "the boundary message naming a path that does not exist",
+                mount(b"/ddf-never-opened/\xc3\xa9 x"),
+            ),
+        ] {
+            let found = discovery(AUDITED, b"", &stderr, "128");
+            assert!(
+                matches!(found, Ok(RepositoryDiscovery::NoRepositoryAccepted)),
+                "(control) {case} was not NoRepositoryAccepted: {found:?}"
+            );
+        }
+        // refused: every changed message
+        let refused_messages: [(&str, Vec<u8>); 17] = [
+            ("a prefix byte", with(b"x", plain)),
+            ("a suffix byte", with(plain, b"x")),
+            ("an extra line", with(plain, b"fatal: more\n")),
+            ("no final newline", plain[..plain.len() - 1].to_vec()),
+            (
+                "an extra byte inside",
+                b"fatal: not a git repository (or any of the parent directories): .gitx\n".to_vec(),
+            ),
+            (
+                "the older capitalised form",
+                b"fatal: Not a git repository (or any of the parent directories): .git\n".to_vec(),
+            ),
+            ("a relative boundary path", mount(b"var/mnt")),
+            ("an empty boundary path", mount(b"")),
+            ("a boundary path with CR", mount(b"/var/m\rnt")),
+            ("a boundary path with LF", mount(b"/var/m\nnt")),
+            ("a boundary path with NUL", mount(b"/var/m\0nt")),
+            ("a boundary path with ESC", mount(b"/var/m\x1b[2Jnt")),
+            ("a boundary path with a tab", mount(b"/var/m\tnt")),
+            ("a boundary path not UTF-8", mount(b"/var/m\xffnt")),
+            (
+                "dubious ownership",
+                b"fatal: detected dubious ownership in repository at '/r'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory /r\n".to_vec(),
+            ),
+            (
+                "a garbage gitfile",
+                b"fatal: invalid gitfile format: /r/.git\n".to_vec(),
+            ),
+            ("an arbitrary fatal", b"fatal: boom\n".to_vec()),
+        ];
+        for (case, stderr) in refused_messages {
+            let found = discovery(AUDITED, b"", &stderr, "128");
+            assert!(
+                matches!(
+                    found,
+                    Err(GitAcquireError::CommandFailed {
+                        code: Some(128),
+                        ..
+                    })
+                ),
+                "{case}: an exit-128 message that is not an audited whole message was accepted: {found:?}"
+            );
+        }
+        // refused: the whole message with another status, a signal or a byte on the standard output
+        for (case, stdout, status) in [
+            ("exit 1", &b""[..], "1"),
+            ("exit 129", &b""[..], "129"),
+            ("a signal", &b""[..], "kill"),
+            ("a byte on the standard output", &b"/r\n"[..], "128"),
+        ] {
+            let found = discovery(AUDITED, stdout, plain, status);
+            assert!(
+                matches!(found, Err(GitAcquireError::CommandFailed { .. })),
+                "{case}: the whole message with {case} was accepted: {found:?}"
+            );
+        }
+        // refused: the time limit, and a Git older than the messages read
+        let found = discovery(AUDITED, b"", plain, "sleep");
+        assert!(
+            matches!(found, Err(GitAcquireError::TimedOut { .. })),
+            "a discovery past its time limit was accepted: {found:?}"
+        );
+        let found = discovery("git version 2.25.0", b"", plain, "128");
+        assert!(
+            matches!(
+                found,
+                Err(GitAcquireError::CommandFailed {
+                    code: Some(128),
+                    ..
+                })
+            ),
+            "a Git older than the messages read was classified: {found:?}"
+        );
+        assert!(
+            matches!(
+                discovery("git version 2.26.0", b"", plain, "128"),
+                Ok(RepositoryDiscovery::NoRepositoryAccepted)
+            ),
+            "(control) the oldest Git read was not classified"
+        );
+    }
 
     /// Lane CFGHOOK of 0.11.2, Vesper's condition on the inherited `GIT_CONFIG_PARAMETERS`: an
     /// environment overlay applied after the removal (the caller's options, the runner's
