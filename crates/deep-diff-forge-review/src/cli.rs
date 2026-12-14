@@ -108,15 +108,15 @@ pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
 /// holds a non-close-on-exec descriptor, those commands pass that descriptor to Git.
 ///
 /// The descriptors a controller opens itself are close-on-exec (Rust's standard library opens
-/// each so); the ones it was started with may not be, and would reach every program it starts.
-/// Closing or marking one in place needs a descriptor made from a number, which is `unsafe`,
-/// forbidden in this workspace. So a controller that holds any re-starts itself through
-/// `posix_spawn` with a close action for each, waits, and exits as the re-started one exited. The
-/// closing runs in the child between fork and exec, before the child has a thread or opens a file:
-/// race-free whatever this controller's threads do. Returns the re-started controller's exit status
-/// (128 plus the signal that ended it), or `None` where this controller holds no inherited
-/// descriptor and goes on. The re-started controller finds none and goes on; one that still finds
-/// one refuses rather than re-starting again.
+/// each so). Descriptors inherited at startup may lack that flag.
+/// On the first invocation, an empty inspection result lets the controller
+/// continue with `None`. Otherwise it uses `posix_spawn` with a close action
+/// for each descriptor found. These actions run in the child before exec.
+/// The original controller waits and returns the child's exit code in
+/// `Some`, or 128 plus the signal number if the child died from a signal.
+/// A controller with the restart marker checks that it names its parent
+/// and that the inspection returned no descriptors. It then continues
+/// with `None`. If either check fails, it refuses without another restart.
 #[expect(
     clippy::disallowed_methods,
     reason = "the descriptor door: reads the re-start marker, re-starts the controller and waits for it"

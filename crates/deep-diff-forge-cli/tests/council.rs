@@ -4209,6 +4209,14 @@ impl Fixture {
     /// `council ARGS` with the inherited pipe on descriptor 9: its output (exit status from the
     /// status file) and what reached the pipe (one `PID NAME` line per child that held it).
     fn marked(&self, args: &[&str]) -> (Option<i32>, Output, Vec<String>) {
+        self.marked_with(args, &[])
+    }
+    /// [`Fixture::marked`] with `env` set in the command's environment as well.
+    fn marked_with(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Option<i32>, Output, Vec<String>) {
         let mark = self.root.join("pipe-9.txt");
         let status = self.root.join("pipe-9.status");
         let _ = fs::remove_file(&status);
@@ -4228,6 +4236,7 @@ impl Fixture {
                 None => sh.env_remove(name),
             };
         }
+        sh.envs(env.iter().copied());
         let out = sh.output().unwrap();
         let code = fs::read_to_string(&status)
             .ok()
@@ -4395,6 +4404,50 @@ fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) 
             String::from_utf8_lossy(&out.stdout)
         );
         assert!(!f.run.exists(), "{place}: a run directory off Linux");
+    }
+    if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS
+        && matches!(family, "review" | "gate" | "export-tuicr" | "import-tuicr")
+    {
+        marker_off_linux(&f, &forms);
+    }
+}
+
+/// Lane MACX ruling 2, row C2 (Vesper's exact closure): off Linux each form of the four
+/// restart-eligible families, run again with `DDF_COUNCIL_RESTARTED_BY=not-a-controller`, exits 4
+/// with empty standard output, exactly the one line on standard error and every stand-in log
+/// unchanged, asserted together: a descriptor door that ran before the platform refusal would
+/// answer the marker in its own words. Only on the off-Linux branch: a Linux run never sets the
+/// stray marker.
+fn marker_off_linux(f: &Fixture, forms: &[Vec<String>]) {
+    for form in forms {
+        let args: Vec<&str> = form.iter().map(String::as_str).collect();
+        f.clear_records();
+        let (exit, out, marks) =
+            f.marked_with(&args, &[("DDF_COUNCIL_RESTARTED_BY", "not-a-controller")]);
+        let started: Vec<String> = f
+            .records()
+            .iter()
+            .filter(|(_, _, calls)| !calls.is_empty())
+            .map(|(door, log, calls)| format!("{door} ({log}: {calls:?})"))
+            .chain(marks.iter().map(|mark| format!("pipe: {mark}")))
+            .collect();
+        assert_eq!(
+            (
+                exit,
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+                started,
+            ),
+            (
+                Some(4),
+                String::new(),
+                format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE),
+                Vec::<String>::new(),
+            ),
+            "council {} with DDF_COUNCIL_RESTARTED_BY=not-a-controller off Linux: exit, stdout, \
+             stderr, the stand-ins started",
+            args.join(" ")
+        );
     }
 }
 
