@@ -46,6 +46,7 @@ pub(crate) fn render(
         // no word. Whether one gets a note of its own is a later ruling.
         HighlightOutcome::Highlighted(_)
         | HighlightOutcome::UnsupportedLanguage
+        | HighlightOutcome::GrammarUnavailable
         | HighlightOutcome::ByteBudgetExceeded
         | HighlightOutcome::NodeBudgetExceeded
         | HighlightOutcome::DepthLimitExceeded
@@ -171,6 +172,7 @@ mod tests {
         for outcome in [
             HighlightOutcome::Highlighted(Vec::new()),
             HighlightOutcome::UnsupportedLanguage,
+            HighlightOutcome::GrammarUnavailable,
             HighlightOutcome::ByteBudgetExceeded,
             HighlightOutcome::NodeBudgetExceeded,
             HighlightOutcome::DepthLimitExceeded,

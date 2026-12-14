@@ -139,8 +139,10 @@ pub enum HighlightOutcome {
     /// The source was parsed and queried; the spans may be legitimately empty (an empty file,
     /// a file of blank lines).
     Highlighted(Vec<HighlightSpan>),
-    /// No grammar for the language, or the grammar could not be loaded.
+    /// The language has no grammar (an unrecognised extension).
     UnsupportedLanguage,
+    /// The language is supported, but its grammar could not be loaded into the parser.
+    GrammarUnavailable,
     /// The source is larger than the byte budget; it was not parsed.
     ByteBudgetExceeded,
     /// The parser stopped at a progress check because the reported elapsed time exceeded the
@@ -162,6 +164,7 @@ impl HighlightOutcome {
         match self {
             Self::Highlighted(spans) => spans,
             Self::UnsupportedLanguage
+            | Self::GrammarUnavailable
             | Self::ByteBudgetExceeded
             | Self::TimeBudgetExceeded
             | Self::NodeBudgetExceeded
@@ -183,7 +186,12 @@ pub fn highlight(language: Language, source: &str) -> Vec<HighlightSpan> {
 /// Return highlight spans, which may be empty, or the reason highlighting was unavailable.
 #[must_use]
 pub fn highlight_checked(language: Language, source: &str) -> HighlightOutcome {
-    checked(language, source, crate::parse_bounded)
+    checked(language, source, load_grammar, crate::parse_bounded)
+}
+
+/// Load `grammar` into `parser`; false when the parser refuses it.
+fn load_grammar(parser: &mut tree_sitter::Parser, grammar: &tree_sitter::Language) -> bool {
+    parser.set_language(grammar).is_ok()
 }
 
 /// Test-only clock seam for deterministic cooperative parse cancellation. It is crate-private
@@ -196,14 +204,18 @@ pub(crate) fn highlight_checked_with_clock(
     source: &str,
     elapsed: &mut dyn FnMut() -> std::time::Duration,
 ) -> HighlightOutcome {
-    checked(language, source, |parser, source| {
+    checked(language, source, load_grammar, |parser, source| {
         crate::parse_bounded_clock(parser, source, elapsed)
     })
 }
 
+/// The checks of [`highlight_checked`] in order. `load` and `parse` are parameters so the tests
+/// in this module can make the grammar load fail and the parse stop; every other caller passes
+/// [`load_grammar`].
 fn checked(
     language: Language,
     source: &str,
+    load: impl FnOnce(&mut tree_sitter::Parser, &tree_sitter::Language) -> bool,
     parse: impl FnOnce(&mut tree_sitter::Parser, &str) -> Option<tree_sitter::Tree>,
 ) -> HighlightOutcome {
     if language != Language::Rust {
@@ -215,8 +227,8 @@ fn checked(
     }
     let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
     let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return HighlightOutcome::UnsupportedLanguage;
+    if !load(&mut parser, &language) {
+        return HighlightOutcome::GrammarUnavailable;
     }
     let Some(tree) = parse(&mut parser, source) else {
         return HighlightOutcome::TimeBudgetExceeded;
@@ -789,6 +801,69 @@ mod tests {
         assert_eq!(highlight(Language::Rust, &ordinary_source()).len(), 0);
     }
 
+    /// KI-436: a supported language whose grammar the parser refuses is `GrammarUnavailable`,
+    /// not `UnsupportedLanguage`, and nothing is parsed. The language and byte checks still come
+    /// first and never try the load. The control in the same test: the production loader gives
+    /// spans.
+    #[test]
+    fn a_grammar_that_fails_to_load_is_its_own_outcome() {
+        let source = ordinary_source();
+        let loads = std::cell::Cell::new(0);
+        let parsed = std::cell::Cell::new(false);
+        let outcome = checked(
+            Language::Rust,
+            &source,
+            |_, _| {
+                loads.set(loads.get() + 1);
+                false
+            },
+            |_, _| {
+                parsed.set(true);
+                None
+            },
+        );
+        assert_eq!(
+            outcome,
+            HighlightOutcome::GrammarUnavailable,
+            "a grammar load failure is its own outcome"
+        );
+        assert_eq!(loads.get(), 1, "the grammar load was tried once");
+        assert!(!parsed.get(), "a grammar load failure: no parse");
+
+        let over_budget = format!("//{}\n", "a".repeat(crate::analyze::DEFAULT_BYTE_BUDGET));
+        for (language, source, expected) in [
+            (
+                Language::Unsupported,
+                ordinary_source(),
+                HighlightOutcome::UnsupportedLanguage,
+            ),
+            (
+                Language::Rust,
+                over_budget,
+                HighlightOutcome::ByteBudgetExceeded,
+            ),
+        ] {
+            let loads = std::cell::Cell::new(0);
+            let outcome = checked(
+                language,
+                &source,
+                |_, _| {
+                    loads.set(loads.get() + 1);
+                    false
+                },
+                crate::parse_bounded,
+            );
+            assert_eq!((outcome, loads.get()), (expected, 0));
+        }
+
+        let control = checked(Language::Rust, &source, load_grammar, crate::parse_bounded);
+        assert!(
+            matches!(&control, HighlightOutcome::Highlighted(spans) if !spans.is_empty()),
+            "{control:?}"
+        );
+        assert_eq!(control, highlight_checked(Language::Rust, &source));
+    }
+
     /// The best-effort reading: every outcome but `Highlighted` gives no spans.
     #[test]
     fn only_a_highlighted_outcome_gives_spans() {
@@ -803,6 +878,7 @@ mod tests {
         );
         for outcome in [
             HighlightOutcome::UnsupportedLanguage,
+            HighlightOutcome::GrammarUnavailable,
             HighlightOutcome::ByteBudgetExceeded,
             HighlightOutcome::TimeBudgetExceeded,
             HighlightOutcome::NodeBudgetExceeded,
