@@ -51,6 +51,8 @@ struct Fixture {
     held: PathBuf,
     hang: PathBuf,
     real_path: String,
+    /// How many bytes of the call log [`Fixture::calls`] has taken.
+    taken: std::cell::Cell<usize>,
     _scratch: Scratch,
 }
 
@@ -136,6 +138,7 @@ exec '{real}' "$@"
             held,
             hang,
             real_path,
+            taken: std::cell::Cell::new(0),
             _scratch: scratch,
         }
     }
@@ -213,11 +216,17 @@ exec '{real}' "$@"
         (child, pid)
     }
 
-    /// The recording `git`'s lines since the last call, taken.
+    /// The recording `git`'s whole lines since the last call, taken. The log is never removed
+    /// (ruling 5, A3.4: a read followed by a removal lost a line a Git appended between the two,
+    /// and a member then waited for a Git that had started): what was taken is remembered by
+    /// its length, and a line not yet ended is left for the next call.
     fn calls(&self) -> Vec<Vec<String>> {
         let text = std::fs::read_to_string(&self.log).unwrap_or_default();
-        let _ = std::fs::remove_file(&self.log);
-        text.lines()
+        let new = text.get(self.taken.get()..).unwrap_or_default();
+        let whole = new.rfind('\n').map_or(0, |end| end + 1);
+        self.taken.set(self.taken.get() + whole);
+        new[..whole]
+            .lines()
             .map(|line| line.split('\t').map(str::to_owned).collect())
             .collect()
     }
@@ -585,7 +594,9 @@ fn a_parent_only_term_compared_with_a_run_without_a_restart() {
 /// [`compared_with_a_run_without_a_restart`].
 #[test]
 fn a_client_s_hook_kill_compared_with_a_run_without_a_restart() {
-    deep_diff_forge_testkit::clean_rerun!(a_client_s_hook_kill_compared_with_a_run_without_a_restart);
+    deep_diff_forge_testkit::clean_rerun!(
+        a_client_s_hook_kill_compared_with_a_run_without_a_restart
+    );
     compared_with_a_run_without_a_restart(
         "s1-hook",
         &["agent", "hook", "stop", "--client", "claude"],
@@ -701,12 +712,7 @@ fn loader_run(
         .env("HOME", &f.home)
         .env(
             "PATH",
-            format!(
-                "{}:{}:{}",
-                private.display(),
-                f.bin.display(),
-                f.real_path
-            ),
+            format!("{}:{}:{}", private.display(), f.bin.display(), f.real_path),
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -792,20 +798,25 @@ fn an_explicit_loader_run_refuses_a_required_restart_on_every_surface() {
         ("mcp", vec!["mcp"], "", false),
         (
             "daemon",
-            vec!["daemon", "start", "--foreground", "--socket", socket.to_str().unwrap()],
+            vec![
+                "daemon",
+                "start",
+                "--foreground",
+                "--socket",
+                socket.to_str().unwrap(),
+            ],
             "",
             false,
         ),
         ("agent-check", vec!["agent", "check"], "", false),
-        ("hook-stop", vec!["agent", "hook", "stop", "--client", "claude"], &stop, true),
+        (
+            "hook-stop",
+            vec!["agent", "hook", "stop", "--client", "claude"],
+            &stop,
+            true,
+        ),
     ];
-    let record = |case: &str, out: &Output| {
-        deep_diff_forge_testkit::rerun::record(&format!(
-            "PDOOR-L-RECORD case={case} interpreter={loader} arch={} exit={:?}",
-            std::env::consts::ARCH,
-            out.status.code()
-        ));
-    };
+    let record = |case: &str, out: &Output| loader_record(&loader, case, out);
     let plain = [loader.clone()];
     let _ = f.calls();
     for (name, args, input, hook) in &surfaces {
@@ -815,16 +826,68 @@ fn an_explicit_loader_run_refuses_a_required_restart_on_every_surface() {
         loader_refused(&case, &out, *hook);
         assert!(f.calls().is_empty(), "{case}: a Git started");
         let started = deep_diff_forge_testkit::canaries_started(&[&cwd, &private]);
-        assert!(started.is_empty(), "{case}: a canary was executed: {started:?}");
+        assert!(
+            started.is_empty(),
+            "{case}: a canary was executed: {started:?}"
+        );
         assert!(!socket.exists(), "{case}: the daemon made its socket");
     }
+    loader_option_cases(&f, &loader, &help, &cwd, &private);
+    loader_clean_controls(&f, &loader, &cwd, &private, &surfaces);
+    let direct_dirty = loader_run(&f, &cwd, &private, &[], &["./old", "./new"], "", true);
+    let direct_clean = loader_run(&f, &cwd, &private, &[], &["./old", "./new"], "", false);
+    record("file-pair/direct-dirty", &direct_dirty);
+    assert_eq!(
+        (
+            direct_dirty.status.code(),
+            &direct_dirty.stdout,
+            &direct_dirty.stderr
+        ),
+        (
+            direct_clean.status.code(),
+            &direct_clean.stdout,
+            &direct_clean.stderr
+        ),
+        "the direct run with the descriptor restarts and answers as without it"
+    );
+    let started = deep_diff_forge_testkit::canaries_started(&[&cwd, &private]);
+    assert!(
+        started.is_empty(),
+        "the controls: a canary was executed: {started:?}"
+    );
+    loader_daemon_control(&f, &loader, &cwd, &socket);
+}
+
+/// One `PDOOR-L-RECORD` line: the case, the interpreter, the architecture and the exit.
+fn loader_record(loader: &str, case: &str, out: &Output) {
+    deep_diff_forge_testkit::rerun::record(&format!(
+        "PDOOR-L-RECORD case={case} interpreter={loader} arch={} exit={:?}",
+        std::env::consts::ARCH,
+        out.status.code()
+    ));
+}
+
+/// The explicit-loader member's file pair with each loader option, the descriptor handed: C3,
+/// no canary. An option the loader does not list in its `--help` is recorded as not run.
+fn loader_option_cases(f: &Fixture, loader: &str, help: &str, cwd: &Path, private: &Path) {
+    let loader = loader.to_owned();
     let options: [(&str, Vec<String>); 3] = [
         (
             "--library-path",
-            vec![loader.clone(), "--library-path".into(), private.to_str().unwrap().into()],
+            vec![
+                loader.clone(),
+                "--library-path".into(),
+                private.to_str().unwrap().into(),
+            ],
         ),
-        ("--preload", vec![loader.clone(), "--preload".into(), "libc.so.6".into()]),
-        ("--argv0", vec![loader.clone(), "--argv0".into(), "rpc".into()]),
+        (
+            "--preload",
+            vec![loader.clone(), "--preload".into(), "libc.so.6".into()],
+        ),
+        (
+            "--argv0",
+            vec![loader.clone(), "--argv0".into(), "rpc".into()],
+        ),
     ];
     for (option, prefix) in &options {
         let case = format!("file-pair/loader{option}-dirty");
@@ -835,48 +898,68 @@ fn an_explicit_loader_run_refuses_a_required_restart_on_every_surface() {
             ));
             continue;
         }
-        let out = loader_run(&f, &cwd, &private, prefix, &["./old", "./new"], "", true);
-        record(&case, &out);
+        let out = loader_run(f, cwd, private, prefix, &["./old", "./new"], "", true);
+        loader_record(&loader, &case, &out);
         loader_refused(&case, &out, false);
-        let started = deep_diff_forge_testkit::canaries_started(&[&cwd, &private]);
-        assert!(started.is_empty(), "{case}: a canary was executed: {started:?}");
+        let started = deep_diff_forge_testkit::canaries_started(&[cwd, private]);
+        assert!(
+            started.is_empty(),
+            "{case}: a canary was executed: {started:?}"
+        );
     }
-    // The controls: without the descriptor the loader run answers as the direct run.
+}
+
+/// The explicit-loader member's controls: without the descriptor each loader run answers as the
+/// direct run (the daemon apart: [`loader_daemon_control`]).
+fn loader_clean_controls(
+    f: &Fixture,
+    loader: &str,
+    cwd: &Path,
+    private: &Path,
+    surfaces: &[(&str, Vec<&str>, &str, bool)],
+) {
+    let plain = [loader.to_owned()];
     for (name, args, input, _) in surfaces.iter().filter(|(name, ..)| *name != "daemon") {
-        let direct = loader_run(&f, &cwd, &private, &[], args, input, false);
+        let direct = loader_run(f, cwd, private, &[], args, input, false);
         let _ = f.calls();
-        let via = loader_run(&f, &cwd, &private, &plain, args, input, false);
+        let via = loader_run(f, cwd, private, &plain, args, input, false);
         let _ = f.calls();
-        record(&format!("{name}/loader-clean"), &via);
+        loader_record(loader, &format!("{name}/loader-clean"), &via);
         // The hook names the program it runs as (the loader, under it) in its advice.
-        let named = std::fs::canonicalize(&loader).unwrap();
-        let as_direct = |bytes: &[u8]| {
-            String::from_utf8_lossy(bytes).replace(named.to_str().unwrap(), BIN)
-        };
+        let named = std::fs::canonicalize(loader).unwrap();
+        let as_direct =
+            |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(named.to_str().unwrap(), BIN);
         assert_eq!(
-            (via.status.code(), as_direct(&via.stdout), as_direct(&via.stderr)),
-            (direct.status.code(), as_direct(&direct.stdout), as_direct(&direct.stderr)),
+            (
+                via.status.code(),
+                as_direct(&via.stdout),
+                as_direct(&via.stderr)
+            ),
+            (
+                direct.status.code(),
+                as_direct(&direct.stdout),
+                as_direct(&direct.stderr)
+            ),
             "{name}: the loader run without a descriptor answers as the direct run"
         );
     }
-    let direct_dirty = loader_run(&f, &cwd, &private, &[], &["./old", "./new"], "", true);
-    let direct_clean = loader_run(&f, &cwd, &private, &[], &["./old", "./new"], "", false);
-    record("file-pair/direct-dirty", &direct_dirty);
-    assert_eq!(
-        (direct_dirty.status.code(), &direct_dirty.stdout, &direct_dirty.stderr),
-        (direct_clean.status.code(), &direct_clean.stdout, &direct_clean.stderr),
-        "the direct run with the descriptor restarts and answers as without it"
-    );
-    let started = deep_diff_forge_testkit::canaries_started(&[&cwd, &private]);
-    assert!(started.is_empty(), "the controls: a canary was executed: {started:?}");
-    // The daemon's control: through the loader without a descriptor it listens; `daemon stop`
-    // ends it.
+}
+
+/// The explicit-loader member's daemon control: through the loader without a descriptor the
+/// daemon listens, and `daemon stop` ends it with exit 0.
+fn loader_daemon_control(f: &Fixture, loader: &str, cwd: &Path, socket: &Path) {
     let (mut child, _) = {
-        let mut command = Command::new(&loader);
+        let mut command = Command::new(loader);
         command
             .arg(BIN)
-            .args(["daemon", "start", "--foreground", "--socket", socket.to_str().unwrap()])
-            .current_dir(&cwd)
+            .args([
+                "daemon",
+                "start",
+                "--foreground",
+                "--socket",
+                socket.to_str().unwrap(),
+            ])
+            .current_dir(cwd)
             .env_clear()
             .env("HOME", &f.home)
             .env("PATH", format!("{}:{}", f.bin.display(), f.real_path))
@@ -888,7 +971,7 @@ fn an_explicit_loader_run_refuses_a_required_restart_on_every_surface() {
         (child, pid)
     };
     let listened = until(std::time::Duration::from_secs(30), || {
-        std::os::unix::net::UnixStream::connect(&socket).is_ok()
+        std::os::unix::net::UnixStream::connect(socket).is_ok()
     });
     let stopped = Command::new(BIN)
         .args(["daemon", "stop", "--socket", socket.to_str().unwrap()])
@@ -900,7 +983,11 @@ fn an_explicit_loader_run_refuses_a_required_restart_on_every_surface() {
         .unwrap();
     let status = ended(&mut child, std::time::Duration::from_secs(20));
     assert!(listened, "daemon/loader-clean: it did not listen");
-    assert_eq!(stopped.status.code(), Some(0), "daemon/loader-clean: the stop");
+    assert_eq!(
+        stopped.status.code(),
+        Some(0),
+        "daemon/loader-clean: the stop"
+    );
     assert_eq!(
         status.and_then(|s| s.code()),
         Some(0),
