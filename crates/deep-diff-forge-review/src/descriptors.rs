@@ -7,12 +7,12 @@ use deep_diff_forge_core::descriptors::{Mode, Uncertain};
 use std::os::fd::RawFd;
 
 /// The one line a child-program door gets when this process holds a descriptor above 2 that is
-/// open across `exec` (Vesper's answer 1, section 3).
-pub(crate) const FOUND: &str = "council: a direct library call holds an inherited descriptor outside standard input, output and error; no program was started";
-/// The one line a child-program door gets when the reading is uncertain (Vesper's answer 1,
-/// section 3).
-pub(crate) const UNCERTAIN: &str =
-    "council: inherited descriptors could not be checked; no program was started";
+/// open across `exec` (Vesper's answer 2 on lane GDOOR, section 3, Astra's A-M3).
+pub(crate) const FOUND: &str = "council: an inheritable descriptor was found outside standard input, output and error; the requested child was not started";
+/// The one line a child-program door gets when the reading is uncertain (Vesper's answer 2 on
+/// lane GDOOR, section 3, Astra's A-M3). The CLI's own first reading has its own line
+/// (`cli::ENTRY_UNCERTAIN`).
+pub(crate) const UNCERTAIN: &str = "council: inherited descriptors could not be checked completely; the requested child was not started";
 
 /// The inheritable descriptors above 2 this process holds now: one complete reading
 /// (`deep_diff_forge_core::descriptors::inheritable`) by the rule of `mode`: the CLI door's two
@@ -155,11 +155,11 @@ mod tests {
     fn the_refusal_lines_are_exact_and_name_no_descriptor() {
         assert_eq!(
             FOUND,
-            "council: a direct library call holds an inherited descriptor outside standard input, output and error; no program was started"
+            "council: an inheritable descriptor was found outside standard input, output and error; the requested child was not started"
         );
         assert_eq!(
             UNCERTAIN,
-            "council: inherited descriptors could not be checked; no program was started"
+            "council: inherited descriptors could not be checked completely; the requested child was not started"
         );
         for words in [FOUND, UNCERTAIN] {
             assert!(!words.bytes().any(|b| b.is_ascii_digit()), "{words}");

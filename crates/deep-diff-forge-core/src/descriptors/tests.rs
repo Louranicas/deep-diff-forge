@@ -1,12 +1,11 @@
 use super::{
-    BOUNDS, Bounds, EVERY, Ended, Mode, Uncertain, inheritable, inheritable_from, reserve,
-    reserved, restart, restart_ended, testing,
+    BOUNDS, Bounds, EVERY, EXECUTABLE_UNPROVEN, Ended, Mode, RestartError, Uncertain, image,
+    inheritable, inheritable_from, reserve, reserved, restart, restart_ended, testing,
 };
 use nix::fcntl::OFlag;
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt as _;
-use std::path::Path;
 use std::time::Duration;
 
 /// A record with `flags` as its flags line.
@@ -14,7 +13,8 @@ fn record(flags: &str) -> Vec<u8> {
     format!("pos:\t0\n{flags}\nmnt_id:\t15\nino:\t42\n").into_bytes()
 }
 /// [`inheritable_from`] in [`Mode::EntryStrict`] over `names` with `records(number)` as each
-/// record, under `bounds`, the clock standing still.
+/// record, under `bounds`, the clock standing still, no held descriptor named (the members of
+/// the self-evidence check name theirs).
 fn reading(
     names: &[&str],
     records: impl Fn(RawFd) -> std::io::Result<Vec<u8>>,
@@ -31,6 +31,7 @@ fn reading_in(
 ) -> Result<Vec<RawFd>, Uncertain> {
     inheritable_from(
         mode,
+        &[],
         names.iter().map(|name| Ok(name.as_bytes().to_vec())),
         |number, _| records(number),
         bounds,
@@ -164,6 +165,7 @@ fn an_entry_or_record_error_refuses_and_is_not_read_again() {
     assert_eq!(
         inheritable_from(
             Mode::EntryStrict,
+            &[],
             entries,
             |_, _| Ok(record("flags:\t02")),
             &BOUNDS,
@@ -247,6 +249,7 @@ fn every_bound_refuses_when_exceeded_and_never_returns_part() {
     let mut clock = Duration::ZERO;
     let late = inheritable_from(
         Mode::EntryStrict,
+        &[],
         ["3", "4"].iter().map(|name| Ok(name.as_bytes().to_vec())),
         |_, _| Ok(record("flags:\t02")),
         &bounds,
@@ -279,6 +282,93 @@ fn the_errors_name_no_descriptor() {
             for word in ["pipe", "socket", "anon_inode", "/", "inode"] {
                 assert!(!shown.contains(word), "{shown}: {word}");
             }
+        }
+    }
+}
+
+/// Lane GDOOR ruling 1, N1 (the reviewer's note; Vesper's answer 2, section 2, item 4): the
+/// record phase's own time check, through the reading's clock seam: the clock stays within the
+/// bound through the final name and passes it only once a record has been read; the reading is
+/// [`Uncertain::Bound`], never the list.
+#[test]
+fn the_time_bound_is_checked_after_a_record_is_read() {
+    let read = std::rc::Rc::new(std::cell::Cell::new(false));
+    let records_read = read.clone();
+    let bounds = Bounds {
+        time: Duration::from_secs(1),
+        ..BOUNDS
+    };
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        read.set(false);
+        let records_read = records_read.clone();
+        let found = inheritable_from(
+            mode,
+            &[],
+            ["3"].iter().map(|name| Ok(name.as_bytes().to_vec())),
+            |_, _| {
+                records_read.set(true);
+                Ok(record("flags:\t02"))
+            },
+            &bounds,
+            &mut || {
+                if read.get() {
+                    Duration::from_millis(1001)
+                } else {
+                    Duration::ZERO
+                }
+            },
+        );
+        assert!(read.get(), "{mode:?}: no record was read");
+        assert_eq!(
+            found,
+            Err(Uncertain::Bound),
+            "{mode:?}: the time bound passed after a record was read"
+        );
+    }
+}
+
+/// Lane GDOOR ruling 1, M1 (Vesper's answer 2, section 1b), on given tables: every held number
+/// must be listed, 0 to 2 included; a listing without one, or an empty one, is
+/// [`Uncertain::Entry`] in both modes; with all of them listed the reading goes on and returns an
+/// inheritable control, never a held number.
+#[test]
+fn every_held_number_must_be_listed_also_below_3() {
+    let records = |number: RawFd| {
+        Ok(record(if number == 9 {
+            "flags:\t02"
+        } else {
+            "flags:\t02000002"
+        }))
+    };
+    let held = [0, 5, 6];
+    let read = |mode: Mode, names: &[&str]| {
+        inheritable_from(
+            mode,
+            &held,
+            names.iter().map(|name| Ok(name.as_bytes().to_vec())),
+            |number, _| records(number),
+            &BOUNDS,
+            &mut || Duration::ZERO,
+        )
+    };
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        assert_eq!(
+            read(mode, &[".", "..", "0", "1", "2", "5", "6", "9"]),
+            Ok(vec![9]),
+            "{mode:?}: every held number listed"
+        );
+        for names in [
+            &[][..],
+            &[".", ".."][..],
+            &[".", "..", "1", "2", "5", "6", "9"][..],
+            &[".", "..", "0", "1", "2", "6", "9"][..],
+            &[".", "..", "0", "1", "2", "5", "9"][..],
+        ] {
+            assert_eq!(
+                read(mode, names),
+                Err(Uncertain::Entry),
+                "{mode:?}: the listing {names:?} lacks a held number"
+            );
         }
     }
 }
@@ -340,6 +430,13 @@ fn listed() -> Vec<RawFd> {
                 .unwrap()
         })
         .filter(|descriptor| *descriptor > 2)
+        .collect::<Vec<RawFd>>()
+        .into_iter()
+        // The listing's own descriptor is closed by now: a close action for its number could
+        // close what the restart opens under it.
+        .filter(|descriptor| {
+            std::fs::symlink_metadata(format!("/proc/self/fd/{descriptor}")).is_ok()
+        })
         .collect()
 }
 /// `true` in the clean re-run of the test `name`, where its body runs and ends with [`ran`];
@@ -352,14 +449,12 @@ fn clean(name: &str) -> bool {
         assert_eq!(running, name, "the re-run of another test reached this one");
         return true;
     }
-    let exe = std::env::current_exe().unwrap();
     let code = restart(
         &listed(),
-        &exe,
         &alone(name),
         &environment(&[(RERUN, name.into())]),
     )
-    .unwrap();
+    .unwrap_or_else(|error| panic!("the clean re-run of {name} was not started: {error:?}"));
     assert_eq!(
         code, RAN,
         "the clean re-run of {name} (its words are above)"
@@ -423,9 +518,13 @@ fn this_process_s_own_table_is_read_completely() {
 #[test]
 #[expect(clippy::disallowed_methods, reason = "test: reads what it must find")]
 fn the_restarted_half() {
-    let Some(expects) = std::env::var_os(HALF_EXPECTS) else {
+    let Some(mut expects) = std::env::var_os(HALF_EXPECTS) else {
         return;
     };
+    // `@PATH`: what the step between the plan and the spawn wrote there.
+    if let Some(path) = expects.to_str().and_then(|text| text.strip_prefix('@')) {
+        expects = std::fs::read_to_string(path).unwrap().into();
+    }
     let found = match inheritable(Mode::EntryStrict) {
         Ok(found) => format!("{found:?}"),
         Err(uncertain) => format!("{uncertain:?}"),
@@ -499,19 +598,24 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
             }
             _ => {}
         }
-        // The step's pipe takes the two lowest free numbers: the ones a probe pipe takes now.
+        // The step's pipe takes numbers only known when it runs (the restart holds its executable's
+        // handle by then): the step writes them where the restarted half reads its expectation.
+        let written = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("gdoor-made-{}", std::process::id()));
         let expected = if case == "made" {
-            let (probe_read, probe_write) = inheritable_pipe();
-            let mut numbers = vec![probe_read.as_raw_fd(), probe_write.as_raw_fd()];
-            numbers.sort_unstable();
-            format!("{numbers:?}")
+            let (made, there) = (made.clone(), written.clone());
+            testing::give_between_then(move || {
+                let mut numbers = made.borrow().clone();
+                numbers.sort_unstable();
+                std::fs::write(&there, format!("{numbers:?}")).unwrap();
+            });
+            format!("@{}", written.display())
         } else {
             "[]".to_owned()
         };
-        let exe = std::env::current_exe().unwrap();
         let code = restart(
             &plan,
-            &exe,
             &alone(HALF),
             &environment(&[
                 (HALF_EXPECTS, expected.clone().into()),
@@ -524,9 +628,10 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
             "{case}: the restarted half must find {expected} (its words are above)"
         );
         if case == "made" {
-            let mut made = made.borrow().clone();
-            made.sort_unstable();
-            assert_eq!(format!("{made:?}"), expected, "made: the step's pipe");
+            let mut numbers = made.borrow().clone();
+            numbers.sort_unstable();
+            assert_eq!(numbers.len(), 2, "made: the step's pipe");
+            let _ = std::fs::remove_file(&written);
         }
         drop((a, b, kept));
     }
@@ -534,30 +639,91 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
 }
 
 /// Item 5: a close action that cannot be added (a number out of range) and a spawn that fails
-/// are errors, and nothing is started.
+/// are errors after the image is bound, and nothing is started; the started program's exit status
+/// is returned.
 #[test]
 fn a_close_action_or_spawn_failure_is_an_error() {
-    let args = [c("x")];
+    const HALF: &str = "descriptors::tests::the_restarted_half";
     for bad in [-1, RawFd::MAX] {
         assert!(
-            restart(&[bad], Path::new("/bin/true"), &args, &[]).is_err(),
+            matches!(restart(&[bad], &alone(HALF), &[]), Err(RestartError::Io(_))),
             "the close action for {bad}"
         );
+        assert_eq!(testing::take_spawned(), None, "the close action for {bad}");
     }
-    let missing = restart(&[], Path::new("/nonexistent/ddf-gdoor"), &args, &[]);
-    assert_eq!(
-        missing.map_err(|e| e.kind()),
-        Err(std::io::ErrorKind::NotFound),
-        "a program that does not exist"
+    testing::give_spawn_program("/nonexistent/ddf-gdoor");
+    let missing = restart(&[], &alone(HALF), &[]);
+    assert!(
+        matches!(&missing, Err(RestartError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound),
+        "a program that does not exist: {missing:?}"
     );
     assert_eq!(
-        restart(&[], Path::new("/bin/true"), &args, &[]).ok(),
+        restart(
+            &[],
+            &alone("descriptors::tests::no_such_test"),
+            &environment(&[])
+        )
+        .ok(),
         Some(0)
     );
     assert_eq!(
-        restart(&[], Path::new("/bin/false"), &args, &[]).ok(),
-        Some(1)
+        restart(
+            &[],
+            &alone("descriptors::tests::the_restarted_exit"),
+            &environment(&[(EXIT, "set".into())])
+        )
+        .ok(),
+        Some(EXITED)
     );
+}
+
+/// What the restarted program sets as its exit status in
+/// [`a_close_action_or_spawn_failure_is_an_error`].
+const EXIT: &str = "DDF_GDOOR_CORE_EXIT";
+
+/// The status [`the_restarted_exit`] exits with.
+const EXITED: i32 = 9;
+
+/// Run by [`restart`] with `EXIT` set: exits with [`EXITED`]; otherwise nothing.
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test: reads its marker")]
+fn the_restarted_exit() {
+    if std::env::var_os(EXIT).is_some() {
+        std::process::exit(EXITED);
+    }
+}
+
+/// A planned number that the image's handle takes (another thread closed it after the reading)
+/// is not closed by its close action: the handle moves to a number outside the plan, and the
+/// restart starts it.
+#[test]
+fn a_planned_number_the_image_handle_takes_is_not_closed_under_it() {
+    const HALF: &str = "descriptors::tests::the_restarted_half";
+    if !clean("descriptors::tests::a_planned_number_the_image_handle_takes_is_not_closed_under_it")
+    {
+        return;
+    }
+    let (read, write) = inheritable_pipe();
+    let mut plan = vec![read.as_raw_fd(), write.as_raw_fd()];
+    plan.sort_unstable();
+    // Both planned numbers are free again: the image's handle takes the lower one.
+    drop((read, write));
+    let code = restart(
+        &plan,
+        &alone(HALF),
+        &environment(&[(HALF_EXPECTS, "[]".into()), (RERUN, HALF.into())]),
+    );
+    let spawned = testing::take_spawned();
+    assert_eq!(code.as_ref().ok(), Some(&RAN), "{code:?}");
+    let number = spawned
+        .as_deref()
+        .and_then(|program| program.strip_prefix("/proc/thread-self/fd/"))
+        .and_then(|number| number.parse::<RawFd>().ok());
+    assert!(
+        number.is_some_and(|number| !plan.contains(&number)),
+        "{spawned:?} is on the plan {plan:?}"
+    );
+    ran();
 }
 
 /// A reserved marker (lane GDOOR, KI-457; Vesper's answer 0, item 5: the marker is removed from
@@ -626,11 +792,9 @@ fn the_ending_half() {
 #[test]
 fn a_restarted_program_s_end_is_reported_and_repeated() {
     use nix::sys::signal::Signal;
-    let exe = std::env::current_exe().unwrap();
     let end = |how: &str| {
         restart_ended(
             &[],
-            &exe,
             &alone("descriptors::tests::the_ending_half"),
             &environment(&[(ENDS, how.into())]),
         )
@@ -655,25 +819,13 @@ fn a_restarted_program_s_end_is_reported_and_repeated() {
             "{signal:?} blocked before it was raised"
         );
     }
-    let sh = |script: &str| {
-        restart_ended(
-            &[],
-            Path::new("/bin/sh"),
-            &[c("sh"), c("-c"), c(script)],
-            &[],
-        )
-        .unwrap()
-    };
-    assert_eq!(sh("exit 3"), Ended::Exited(3));
-    assert_eq!(sh("kill -TERM $$"), Ended::Signaled(Signal::SIGTERM));
     assert_eq!(Ended::Signaled(Signal::SIGTERM).code(), 143);
     assert_eq!(Ended::Exited(3).code(), 3);
     assert_eq!(
         restart(
             &[],
-            Path::new("/bin/sh"),
-            &[c("sh"), c("-c"), c("kill -TERM $$")],
-            &[]
+            &alone("descriptors::tests::the_ending_half"),
+            &environment(&[(ENDS, "signal-SIGTERM".into())]),
         )
         .ok(),
         Some(143)
@@ -974,4 +1126,1055 @@ fn concurrent_readings_without_churn_find_the_control_and_omit_nothing() {
     let (readings, omitted) = readings_beside(None);
     assert_eq!((readings, omitted), (400, 0), "unchurned readings");
     ran();
+}
+
+// ---- lane GDOOR ruling 1: the calling thread's table (Vesper's answer 2, sections 1 and 2) ----
+
+/// The listing's name of `number`.
+fn named(names: &[std::io::Result<Vec<u8>>], number: RawFd) -> bool {
+    names
+        .iter()
+        .any(|name| matches!(name, Ok(name) if *name == number.to_string().into_bytes()))
+}
+
+/// Her member 1: the real reader given a completed empty listing (no name at all, or `.` and `..`
+/// only) is [`Uncertain::Entry`] in both modes.
+#[test]
+fn an_empty_listing_is_no_view_of_the_table() {
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        for keep_dots in [false, true] {
+            testing::give_listing(move |names, _| {
+                names.clear();
+                if keep_dots {
+                    names.push(Ok(b".".to_vec()));
+                    names.push(Ok(b"..".to_vec()));
+                }
+            });
+            assert_eq!(
+                inheritable(mode),
+                Err(Uncertain::Entry),
+                "an empty listing (dots kept: {keep_dots}), {mode:?}"
+            );
+        }
+    }
+}
+
+/// Her member 2: the real reader given its completed listing without one of its three held
+/// descriptors (each in turn) is [`Uncertain::Entry`] in both modes.
+#[test]
+fn a_listing_without_a_held_descriptor_is_no_view_of_the_table() {
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        for which in 0..3 {
+            let removed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = removed.clone();
+            testing::give_listing(move |names, held| {
+                let number = held[which];
+                seen.set(named(names, number));
+                names.retain(
+                    |name| !matches!(name, Ok(name) if *name == number.to_string().into_bytes()),
+                );
+            });
+            assert_eq!(
+                inheritable(mode),
+                Err(Uncertain::Entry),
+                "the listing without held descriptor {which}, {mode:?}"
+            );
+            assert!(
+                removed.get(),
+                "held descriptor {which} was not listed before it was removed, {mode:?}"
+            );
+        }
+    }
+}
+
+/// Her member 3: with its three held descriptors listed (each checked in the listing) beside a
+/// stable inheritable control, the real reader returns the control and none of the three, in
+/// both modes.
+#[test]
+fn the_held_descriptors_listed_beside_a_control_return_the_control() {
+    const NAME: &str =
+        "descriptors::tests::the_held_descriptors_listed_beside_a_control_return_the_control";
+    if !clean(NAME) {
+        return;
+    }
+    let (read, write) = inheritable_pipe();
+    let mut control = vec![read.as_raw_fd(), write.as_raw_fd()];
+    control.sort_unstable();
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        let listed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = listed.clone();
+        testing::give_listing(move |names, held| {
+            seen.set(Some((held, held.map(|number| named(names, number)))));
+        });
+        let mut found = inheritable(mode).unwrap();
+        found.sort_unstable();
+        let (held, present) = listed.get().expect("the listing was not given to the seam");
+        assert_eq!(
+            present, [true; 3],
+            "{mode:?}: the held descriptors {held:?} listed"
+        );
+        assert_eq!(found, control, "{mode:?}: the control");
+        assert!(
+            held.iter().all(|number| !found.contains(number)),
+            "{mode:?}: a held descriptor was returned"
+        );
+    }
+    drop((read, write));
+    ran();
+}
+
+/// Her member 4: the real reader opens `/proc/thread-self` and, with the main thread alive, finds
+/// a stable inheritable control in both modes, on the thread the harness runs it on and on a
+/// second thread.
+#[test]
+fn the_real_reader_reads_the_calling_thread_s_table() {
+    const NAME: &str = "descriptors::tests::the_real_reader_reads_the_calling_thread_s_table";
+    if !clean(NAME) {
+        return;
+    }
+    let (read, write) = inheritable_pipe();
+    let mut control = vec![read.as_raw_fd(), write.as_raw_fd()];
+    control.sort_unstable();
+    let on_this_thread = |control: &[RawFd]| {
+        for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+            let mut found = inheritable(mode).unwrap();
+            found.sort_unstable();
+            assert_eq!(found, control, "{mode:?}: the control");
+            assert_eq!(
+                testing::take_opened(),
+                Some("/proc/thread-self"),
+                "{mode:?}: the directory the reading opened"
+            );
+        }
+    };
+    on_this_thread(&control);
+    let second = control.clone();
+    std::thread::spawn(move || on_this_thread(&second))
+        .join()
+        .unwrap();
+    drop((read, write));
+    ran();
+}
+
+/// Lane GDOOR ruling 1, L3 (the reviewer's low; Vesper's answer 2, section 2, item 3): the real
+/// listing's entry bound, through the reading's bounds seam: with the entries the clean table
+/// lists as the bound the reading completes and finds the control; with one fewer, the listing's
+/// `entries + 1` sentinel makes it [`Uncertain::Bound`], never a truncated success, in both modes.
+#[test]
+fn the_real_listing_s_entry_bound_refuses_and_never_returns_part() {
+    const NAME: &str =
+        "descriptors::tests::the_real_listing_s_entry_bound_refuses_and_never_returns_part";
+    if !clean(NAME) {
+        return;
+    }
+    let pipes: Vec<(OwnedFd, OwnedFd)> = (0..4).map(|_| inheritable_pipe()).collect();
+    let mut control: Vec<RawFd> = pipes
+        .iter()
+        .flat_map(|(read, write)| [read.as_raw_fd(), write.as_raw_fd()])
+        .collect();
+    control.sort_unstable();
+    let count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen = count.clone();
+    testing::give_listing(move |names, _| seen.set(names.len()));
+    let mut found = inheritable(Mode::EntryStrict).unwrap();
+    found.sort_unstable();
+    assert_eq!(found, control, "the unbounded reading");
+    let entries = count.get();
+    assert!(entries >= 13, "the clean listing holds {entries} entries");
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        testing::give_bounds(Bounds { entries, ..BOUNDS });
+        let mut found = inheritable(mode).unwrap();
+        found.sort_unstable();
+        assert_eq!(found, control, "{mode:?}: the listing at its bound");
+        testing::give_bounds(Bounds {
+            entries: entries - 1,
+            ..BOUNDS
+        });
+        assert_eq!(
+            inheritable(mode),
+            Err(Uncertain::Bound),
+            "{mode:?}: the real listing one entry over its bound"
+        );
+    }
+    drop(pipes);
+    ran();
+}
+
+/// Lane GDOOR ruling 1, Part N5 (Vesper's answer 3 on lane PDOOR, section 4): a held
+/// `/proc/thread-self` handle whose filesystem type is not procfs is no view of the table, in both
+/// modes, through the type seam; the seam is used by one reading only.
+#[test]
+fn a_proc_handle_that_is_not_procfs_is_no_view_of_the_table() {
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        testing::give_filesystem_type(nix::sys::statfs::TMPFS_MAGIC);
+        assert_eq!(
+            inheritable(mode),
+            Err(Uncertain::Directory),
+            "{mode:?}: a tmpfs type at the held procfs handle"
+        );
+        // The seam is used once: the next reading of this thread meets the real procfs (its
+        // other answers depend on the harness's other threads, so only this one is asserted).
+        assert_ne!(
+            inheritable(Mode::ConcurrentSpawn),
+            Err(Uncertain::Directory),
+            "{mode:?}: the real reading after it"
+        );
+    }
+}
+
+/// Lane GDOOR ruling 1, Part N5, the real negative control (where `bwrap` can make a mount
+/// namespace): this test binary is run again under `bwrap` with a tmpfs at `/proc` holding a fake
+/// `thread-self` whose `fd` lists 0 to 63 and whose `fdinfo` records all say close-on-exec (a clean
+/// table that names the reading's own held numbers); the reading there must be
+/// [`Uncertain::Directory`]. Where `bwrap` is missing or cannot start, it prints why and proves
+/// nothing.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: reads its re-run variable and starts bwrap under a deadline"
+)]
+fn a_tmpfs_mounted_at_proc_gives_no_reading() {
+    // A scratch directory beside this test binary (on disk), removed at the end.
+    struct Removed(std::path::PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    const CHILD: &str = "DDF_GDOOR_N5_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        println!(
+            "N5-CHILD: /proc type {:?}; tmpfs {}; reading {:?}",
+            nix::sys::statfs::statfs("/proc").map(|s| s.filesystem_type()),
+            nix::sys::statfs::statfs("/proc")
+                .is_ok_and(|s| s.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC),
+            inheritable(Mode::EntryStrict)
+        );
+        return;
+    }
+    let scratch = Removed(
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("gdoor-n5-{}", std::process::id())),
+    );
+    std::fs::create_dir(&scratch.0).unwrap();
+    let record = scratch.0.join("record");
+    std::fs::write(&record, "pos:\t0\nflags:\t02000002\nmnt_id:\t1\nino:\t1\n").unwrap();
+    let mut args: Vec<std::ffi::OsString> = [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/proc",
+        "--dir",
+        "/proc/thread-self/fd",
+        "--dir",
+        "/proc/thread-self/fdinfo",
+    ]
+    .iter()
+    .map(Into::into)
+    .collect();
+    for number in 0..64 {
+        args.extend([
+            "--symlink".into(),
+            "/dev/null".into(),
+            format!("/proc/thread-self/fd/{number}").into(),
+        ]);
+        args.extend([
+            "--ro-bind".into(),
+            record.clone().into_os_string(),
+            format!("/proc/thread-self/fdinfo/{number}").into(),
+        ]);
+    }
+    args.extend([
+        std::env::current_exe().unwrap().into_os_string(),
+        "--exact".into(),
+        "descriptors::tests::a_tmpfs_mounted_at_proc_gives_no_reading".into(),
+        "--nocapture".into(),
+        "--test-threads=1".into(),
+    ]);
+    let mut command = std::process::Command::new("bwrap");
+    command.args(&args).env(CHILD, "1");
+    let limits = crate::process::Limits {
+        time: Duration::from_secs(60),
+        stdout_bytes: 1 << 20,
+        stderr_bytes: 1 << 20,
+    };
+    let done = match crate::process::run_bounded(&mut command, &[], limits) {
+        Ok(done) => done,
+        Err(error) => {
+            println!("N5-CONTROL: not run: bwrap could not be started: {error}");
+            return;
+        }
+    };
+    let out = String::from_utf8_lossy(&done.stdout);
+    // libtest prints the test's name on the same line before the child's own words.
+    let line = out
+        .lines()
+        .find_map(|line| line.split_once("N5-CHILD:").map(|(_, words)| words));
+    let Some(line) = line else {
+        println!(
+            "N5-CONTROL: not run: bwrap did not run the test (exit {:?}; stdout {}; stderr {})",
+            done.status.code(),
+            out.trim(),
+            String::from_utf8_lossy(&done.stderr).trim()
+        );
+        return;
+    };
+    println!("N5-CONTROL: ran under bwrap: {line}");
+    assert!(
+        line.contains("; tmpfs true;"),
+        "the control's /proc is not a tmpfs: {line}"
+    );
+    assert!(
+        line.ends_with("reading Err(Directory)"),
+        "a tmpfs at /proc gave a reading: {line}"
+    );
+}
+
+// ---- Lane GDOOR ruling 1, Part L: the restart binds the running image (Vesper's answers 3a, 3b) ----
+
+/// One line straight to standard error (the harness does not hold it back): a hosted run's log
+/// shows it whether the member passes or not.
+fn record_line(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Her 3b member 1 (the direct control, on whatever filesystem holds this test binary: the lane's
+/// target on btrfs, where the `maps` device differs from the handle's) with 3a's direct dirty
+/// case: in a clean re-run, an inheritable pipe and an inheritable socket pair; the restart binds
+/// the running image, starts it through its held descriptor (`/proc/thread-self/fd/N`, never a
+/// name), exactly once, and the restarted half's own complete reading finds no inheritable
+/// descriptor: neither the pipe, the sockets nor the executable's handle survived the `exec`.
+/// The record line names only `device-equal`, `inode-equal`, the comparison and the restart count.
+#[test]
+fn a_direct_restart_binds_the_running_image_and_starts_its_held_descriptor() {
+    const NAME: &str = "descriptors::tests::a_direct_restart_binds_the_running_image_and_starts_its_held_descriptor";
+    const HALF: &str = "descriptors::tests::the_restarted_half";
+    if !clean(NAME) {
+        return;
+    }
+    let (read, write) = inheritable_pipe();
+    let (left, right) = std::os::unix::net::UnixStream::pair().unwrap();
+    for socket in [&left, &right] {
+        nix::fcntl::fcntl(
+            socket,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
+    }
+    let mut plan = inheritable(Mode::EntryStrict).unwrap();
+    plan.sort_unstable();
+    let mut held = vec![
+        read.as_raw_fd(),
+        write.as_raw_fd(),
+        left.as_raw_fd(),
+        right.as_raw_fd(),
+    ];
+    held.sort_unstable();
+    assert_eq!(
+        plan, held,
+        "the control: the pipe and the sockets are inheritable"
+    );
+    let code = restart(
+        &plan,
+        &alone(HALF),
+        &environment(&[(HALF_EXPECTS, "[]".into()), (RERUN, HALF.into())]),
+    );
+    let spawned = testing::take_spawned();
+    let image = testing::take_image_record();
+    assert_eq!(
+        code.as_ref().ok(),
+        Some(&RAN),
+        "the restarted half must find no inheritable descriptor: {code:?}"
+    );
+    let number = spawned
+        .as_deref()
+        .and_then(|program| program.strip_prefix("/proc/thread-self/fd/"))
+        .and_then(|number| number.parse::<RawFd>().ok());
+    assert!(
+        number.is_some_and(|number| number > 2 && !plan.contains(&number)),
+        "the restart started {spawned:?}, not its held descriptor of the image"
+    );
+    let image = image.expect("the bound image's record");
+    assert!(
+        image.inode_equal && image.compared > 0 && !image.layout.is_empty(),
+        "{image:?}"
+    );
+    record_line(&format!(
+        "GDOOR-L-DIRECT: device-equal={} inode-equal={} comparison=equal compared-bytes={} \
+         layout={} restarts=1 answer={RAN}",
+        image.device_equal, image.inode_equal, image.compared, image.layout
+    ));
+    drop((read, write, left, right));
+    ran();
+}
+
+/// 3b member 4 at the restart (with 3a section 2.2): an image that cannot be bound, a live image
+/// that differs from its file in one byte (a counterfeit whose file is the same inode) and a
+/// mapping changed by the time `maps` is read again each give
+/// [`RestartError::ExecutableUnproven`], whose words are the fixed line; no step between the plan
+/// and the spawn runs and nothing is started.
+#[test]
+fn an_image_that_cannot_be_bound_starts_nothing() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    const NAME: &str = "descriptors::tests::an_image_that_cannot_be_bound_starts_nothing";
+    const HALF: &str = "descriptors::tests::the_restarted_half";
+    if !clean(NAME) {
+        return;
+    }
+    let cases: [(&str, fn()); 4] = [
+        ("unbound", testing::give_image_fault),
+        ("a counterfeit live image", || testing::give_mem_change(0)),
+        ("a changed mapping", testing::give_maps_change),
+        (
+            "an executable handle of another inode",
+            testing::give_inode_change,
+        ),
+    ];
+    for (case, give) in cases {
+        give();
+        let stepped = Rc::new(Cell::new(false));
+        let step = stepped.clone();
+        testing::give_between(move || step.set(true));
+        let answer = restart(
+            &[],
+            &alone(HALF),
+            &environment(&[(HALF_EXPECTS, "[]".into()), (RERUN, HALF.into())]),
+        );
+        let started = testing::take_spawned();
+        testing::give_between(|| {});
+        testing::between_plan_and_spawn();
+        assert!(
+            matches!(answer, Err(RestartError::ExecutableUnproven)),
+            "{case}: was restarted: {answer:?}"
+        );
+        assert_eq!(started, None, "{case}: a program was started");
+        assert!(!stepped.get(), "{case}: the restart planned");
+        assert_eq!(
+            RestartError::ExecutableUnproven.to_string(),
+            EXECUTABLE_UNPROVEN
+        );
+    }
+    // The control: the same restart, unchanged, binds and starts.
+    assert_eq!(
+        restart(
+            &[],
+            &alone(HALF),
+            &environment(&[(HALF_EXPECTS, "[]".into()), (RERUN, HALF.into())]),
+        )
+        .ok(),
+        Some(RAN)
+    );
+    ran();
+}
+
+/// 3b member 6 (the swap control): a copy of this test binary, started by its name, renames that
+/// name away and puts a recording script under it, then restarts: the restarted program is the
+/// original image (its `/proc/self/exe` names the renamed file) and the script records nothing.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: reads its phase and starts the copy and `cp` under a deadline"
+)]
+fn a_replaced_executable_name_does_not_redirect_the_restart() {
+    const NAME: &str =
+        "descriptors::tests::a_replaced_executable_name_does_not_redirect_the_restart";
+    struct RemovedDir(std::path::PathBuf);
+    impl Drop for RemovedDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    const PHASE: &str = "DDF_GDOOR_SWAP_PHASE";
+    const DIR: &str = "DDF_GDOOR_SWAP_DIR";
+    let args = |image: &std::path::Path| {
+        vec![
+            c(image.as_os_str().as_encoded_bytes()),
+            c(NAME),
+            c("--exact"),
+            c("--nocapture"),
+            c("--test-threads=1"),
+        ]
+    };
+    match std::env::var_os(PHASE)
+        .as_deref()
+        .and_then(|phase| phase.to_str())
+    {
+        Some("2") => {
+            println!(
+                "SWAP-PHASE2 exe {}",
+                std::fs::read_link("/proc/self/exe").unwrap().display()
+            );
+            ran();
+        }
+        Some("1") => {
+            let dir = std::path::PathBuf::from(std::env::var_os(DIR).unwrap());
+            let image = dir.join("image");
+            std::fs::rename(&image, dir.join("image.orig")).unwrap();
+            let record = dir.join("replacement-started");
+            std::fs::write(
+                &image,
+                format!(
+                    "#!/bin/sh\necho started >> '{}'\nexit 97\n",
+                    record.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&image, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            let (read, write) = inheritable_pipe();
+            let plan = inheritable(Mode::ConcurrentSpawn).unwrap();
+            let code = restart(&plan, &args(&image), &environment(&[(PHASE, "2".into())]));
+            println!("SWAP-PHASE1 restart {code:?}");
+            drop((read, write));
+            if code.as_ref().ok() == Some(&RAN) {
+                std::process::exit(RAN);
+            }
+            panic!("the swap's restart: {code:?}");
+        }
+        _ => {}
+    }
+    let exe = std::env::current_exe().unwrap();
+    let dir = RemovedDir(exe.with_file_name(format!("gdoor-swap-{}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let image = dir.0.join("image");
+    let limits = crate::process::Limits {
+        time: Duration::from_secs(120),
+        stdout_bytes: 1 << 20,
+        stderr_bytes: 1 << 20,
+    };
+    // The copy is made by a child (`cp`), so no writer of it is ever held in this process.
+    let mut copy = std::process::Command::new("cp");
+    copy.arg(&exe).arg(&image);
+    let copied = crate::process::run_bounded(&mut copy, &[], limits).unwrap();
+    assert!(copied.status.success(), "the copy of the test binary");
+    let mut first = std::process::Command::new(&image);
+    first
+        .args(args(&image).iter().skip(1).map(|arg| arg.to_str().unwrap()))
+        .env(PHASE, "1")
+        .env(DIR, &dir.0);
+    let done = crate::process::run_bounded(&mut first, &[], limits).unwrap();
+    let out = String::from_utf8_lossy(&done.stdout);
+    assert_eq!(
+        done.status.code(),
+        Some(RAN),
+        "the swap: {out} {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert!(
+        !dir.0.join("replacement-started").exists(),
+        "the restart started the replacement: {out}"
+    );
+    let original = dir.0.join("image.orig");
+    assert!(
+        out.contains(&format!("SWAP-PHASE2 exe {}", original.display())),
+        "the restarted program is not the original image: {out}"
+    );
+}
+
+// ---- The image proof on given bytes (3b member 4 and member 5) ----
+
+/// A source of given bytes at a base offset; `short` ends it early (a short read).
+struct Bytes {
+    base: u64,
+    data: Vec<u8>,
+    short: Option<u64>,
+}
+
+impl image::At for Bytes {
+    fn at(&mut self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let end = self.short.unwrap_or(u64::MAX);
+        let Some(index) = offset.checked_sub(self.base) else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        if offset >= end {
+            return Ok(0);
+        }
+        let index = usize::try_from(index).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let rest = self.data.get(index..).unwrap_or(&[]);
+        let limit = usize::try_from((end - offset).min(buf.len() as u64))
+            .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let count = rest.len().min(limit);
+        buf[..count].copy_from_slice(&rest[..count]);
+        Ok(count)
+    }
+}
+
+/// The load bias of the given image's live copy.
+const BIAS: u64 = 0x5555_0000_0000;
+
+/// Program-header entries: type, flags, offset, address, file size, memory size.
+type Loads = Vec<(u32, u32, u64, u64, u64, u64)>;
+
+/// A given ELF image: its file, the program-header entries (type, flags, offset, address, file
+/// size, memory size) and the file offset of its program-header table.
+struct Given {
+    file: Vec<u8>,
+    loads: Loads,
+    table: usize,
+}
+
+impl Given {
+    /// Read-only (headers) at 0, executable at 0x1000 (two pages, the anchor in the first),
+    /// read-only at 0x3000, writable at 0x3800 (loaded at 0x4800).
+    fn new() -> Self {
+        let mut file: Vec<u8> = (0..0x3a00_u32)
+            .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).unwrap())
+            .collect();
+        file[..64].fill(0);
+        Self {
+            file: std::mem::take(&mut file),
+            loads: vec![
+                (1, 4, 0, 0, 0x800, 0x800),
+                (1, 5, 0x1000, 0x1000, 0x2000, 0x2000),
+                (1, 4, 0x3000, 0x3000, 0x400, 0x400),
+                (1, 6, 0x3800, 0x4800, 0x200, 0x400),
+            ],
+            table: 64,
+        }
+    }
+    /// The shape of one non-writable segment (lane GDOOR ruling 2, Vesper's answer 4): read and
+    /// executable at file offset 0, holding the ELF header, the program-header table, the text
+    /// with the anchor and later read-only bytes (to 0x3400); writable at 0x3800 (loaded at 0x4800).
+    fn one_segment() -> Self {
+        let mut given = Self::new();
+        given.loads = vec![
+            (1, 5, 0, 0, 0x3400, 0x3400),
+            (1, 6, 0x3800, 0x4800, 0x200, 0x400),
+        ];
+        given
+    }
+    /// The file with its header and program headers written.
+    fn bytes(&self, change: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+        let mut file = self.file.clone();
+        file[..4].copy_from_slice(b"\x7fELF");
+        file[4] = 2;
+        file[5] = 1;
+        file[6] = 1;
+        file[16..18].copy_from_slice(&3_u16.to_le_bytes());
+        file[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        file[32..40].copy_from_slice(&(self.table as u64).to_le_bytes());
+        file[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        file[56..58].copy_from_slice(&u16::try_from(self.loads.len()).unwrap().to_le_bytes());
+        for (index, (kind, flags, offset, vaddr, filesz, memsz)) in self.loads.iter().enumerate() {
+            let at = self.table + index * 56;
+            file[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            file[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+            file[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+            file[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+            file[at + 24..at + 32].copy_from_slice(&vaddr.to_le_bytes());
+            file[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+            file[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
+            file[at + 48..at + 56].copy_from_slice(&0x1000_u64.to_le_bytes());
+        }
+        change(&mut file);
+        file
+    }
+}
+
+/// The live copy of `file` as the loader maps it at [`BIAS`]: each loadable segment's file bytes
+/// at its address (the writable one's relocated: each byte changed), zero elsewhere.
+fn live(file: &[u8], loads: &Loads) -> Vec<u8> {
+    let mut memory = vec![0_u8; 0x5000];
+    for (_, flags, offset, vaddr, filesz, _) in loads {
+        let (offset, vaddr, filesz) = (
+            usize::try_from(*offset).unwrap(),
+            usize::try_from(*vaddr).unwrap(),
+            usize::try_from(*filesz).unwrap(),
+        );
+        for i in 0..filesz {
+            memory[vaddr + i] = if flags & 2 == 0 {
+                file[offset + i]
+            } else {
+                file[offset + i] ^ 0x5a
+            };
+        }
+    }
+    memory
+}
+
+/// The executable mapping of the given image's live copy, with the anchor in its first page.
+fn given_mapping() -> (image::Mapping, u64) {
+    let maps = format!(
+        "{:x}-{:x} r-xp 00001000 00:26 7 /given\n",
+        BIAS + 0x1000,
+        BIAS + 0x3000
+    );
+    let mapping =
+        image::anchor_mapping(maps.as_bytes(), BIAS + 0x1100, &image::IMAGE_BOUNDS).unwrap();
+    (mapping, BIAS + 0x1100)
+}
+
+/// [`image::prove`] on `file` against `memory`, under `bounds`, the clock at `now`.
+fn prove_given(
+    file: &[u8],
+    memory: Vec<u8>,
+    short_file: Option<u64>,
+    short_live: Option<u64>,
+    bounds: &image::ImageBounds,
+    now: Duration,
+) -> Result<u64, image::Unproven> {
+    let (mapping, anchor) = given_mapping();
+    let len = file.len() as u64;
+    let mut file = Bytes {
+        base: 0,
+        data: file.to_vec(),
+        short: short_file,
+    };
+    let mut memory = Bytes {
+        base: BIAS,
+        data: memory,
+        short: short_live,
+    };
+    image::prove(
+        &mapping,
+        anchor,
+        &mut file,
+        len,
+        &mut memory,
+        bounds,
+        &mut || now,
+    )
+}
+
+/// 3b member 4 (the ELF and parser seams): the given image is proved, its non-writable segments
+/// compared; each malformed header or segment table is unproven. The live copy of each malformed
+/// image carries the same bytes, so its refusal is the parser's own and not the comparison's.
+#[test]
+fn the_image_proof_refuses_every_malformed_image() {
+    let given = Given::new();
+    let good = given.bytes(|_| {});
+    let memory = || live(&good, &given.loads);
+    let bounds = image::IMAGE_BOUNDS;
+    assert_eq!(
+        prove_given(&good, memory(), None, None, &bounds, Duration::ZERO),
+        Ok(0x800 + 0x2000 + 0x400),
+        "the control: the given image, its writable segment relocated"
+    );
+    let header = |at: usize, value: &'static [u8]| {
+        given.bytes(move |file| file[at..at + value.len()].copy_from_slice(value))
+    };
+    let malformed: Vec<(&str, Vec<u8>)> = vec![
+        ("a wrong magic", header(0, b"\x7fELG")),
+        ("the 32-bit class", header(4, &[1])),
+        ("the other byte order", header(5, &[2])),
+        ("version 0", header(20, &[0, 0, 0, 0])),
+        ("a relocatable object", header(16, &[1, 0])),
+        ("a wrong program-header size", header(54, &[32, 0])),
+        ("no program header", header(56, &[0, 0])),
+        (
+            "more program headers than the bound",
+            header(56, &[0xff, 0xff]),
+        ),
+        (
+            "a table offset that overflows",
+            header(32, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        ),
+        (
+            "a table outside the file",
+            header(32, &[0, 0x3a, 0, 0, 0, 0, 0, 0]),
+        ),
+    ];
+    for (case, file) in malformed {
+        assert_eq!(
+            prove_given(
+                &file,
+                live(&file, &given.loads),
+                None,
+                None,
+                &bounds,
+                Duration::ZERO
+            ),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
+    let with = |change: &dyn Fn(&mut Loads)| {
+        let mut given = Given::new();
+        change(&mut given.loads);
+        given.bytes(|_| {})
+    };
+    let segments: Vec<(&str, Vec<u8>)> = vec![
+        ("no executable segment", with(&|loads| loads[1].1 = 4)),
+        ("overlapping segments", with(&|loads| loads[2].3 = 0x2800)),
+        (
+            "a segment outside the file",
+            with(&|loads| loads[2].4 = 0x10_0000),
+        ),
+        (
+            "more in the file than in memory",
+            with(&|loads| loads[2].5 = 0x100),
+        ),
+        (
+            "no segment holds the anchor",
+            with(&|loads| loads[1].3 = 0x1200),
+        ),
+        (
+            "the anchor's segment is writable",
+            with(&|loads| loads[1].1 = 7),
+        ),
+        (
+            "no compared segment holds the headers",
+            with(&|loads| {
+                loads[0].1 = 6;
+                loads[2].1 = 6;
+            }),
+        ),
+    ];
+    for (case, file) in segments {
+        assert_eq!(
+            prove_given(
+                &file,
+                live(&file, &given.loads),
+                None,
+                None,
+                &bounds,
+                Duration::ZERO
+            ),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
+}
+
+/// 3b member 4 (the comparison's seams) and member 5 (the relocation control): a differing header,
+/// anchor-segment or independent read-only byte, a short read of either side, the byte ceiling and
+/// the time bound are each unproven; a differing writable byte is not compared.
+#[test]
+fn the_image_proof_compares_every_read_only_segment_and_refuses_every_shortfall() {
+    let given = Given::new();
+    let good = given.bytes(|_| {});
+    let memory = || live(&good, &given.loads);
+    let bounds = image::IMAGE_BOUNDS;
+    let differs = |at: u64| {
+        let mut memory = memory();
+        memory[usize::try_from(at).unwrap()] ^= 1;
+        memory
+    };
+    let small = image::ImageBounds {
+        image_bytes: 0x1000,
+        ..bounds
+    };
+    let cases: Vec<(&str, Result<u64, image::Unproven>)> = vec![
+        (
+            "a header byte differs",
+            prove_given(&good, differs(0x10), None, None, &bounds, Duration::ZERO),
+        ),
+        (
+            "an anchor-segment byte a page past the anchor differs",
+            prove_given(&good, differs(0x2800), None, None, &bounds, Duration::ZERO),
+        ),
+        (
+            "an independent read-only byte differs",
+            prove_given(&good, differs(0x3010), None, None, &bounds, Duration::ZERO),
+        ),
+        (
+            "a short live read",
+            prove_given(
+                &good,
+                memory(),
+                None,
+                Some(BIAS + 0x3100),
+                &bounds,
+                Duration::ZERO,
+            ),
+        ),
+        (
+            "a short file read",
+            prove_given(&good, memory(), Some(0x2100), None, &bounds, Duration::ZERO),
+        ),
+        (
+            "a short read of both sides at the same byte",
+            prove_given(
+                &good,
+                memory(),
+                Some(0x3100),
+                Some(BIAS + 0x3100),
+                &bounds,
+                Duration::ZERO,
+            ),
+        ),
+        (
+            "over the byte ceiling",
+            prove_given(&good, memory(), None, None, &small, Duration::ZERO),
+        ),
+        (
+            "over the time bound",
+            prove_given(&good, memory(), None, None, &bounds, Duration::from_secs(6)),
+        ),
+    ];
+    for (case, answer) in cases {
+        assert_eq!(answer, Err(image::Unproven), "{case}");
+    }
+    // Member 5: a writable byte that differs in another way is still not compared.
+    let mut relocated = memory();
+    relocated[0x4810] ^= 0xff;
+    assert_eq!(
+        prove_given(&good, relocated, None, None, &bounds, Duration::ZERO),
+        Ok(0x800 + 0x2000 + 0x400),
+        "a differing writable byte"
+    );
+}
+
+/// Lane GDOOR ruling 2, Vesper's answer 4 (her required members on given bytes): one read-only
+/// executable segment at file offset 0 that holds the ELF header, the whole program-header table,
+/// the anchor's text and later read-only bytes is proved, its writable segment free to differ;
+/// a differing late read-only, ELF-header, program-header or anchor-text byte is each unproven
+/// on its own named assertion; a sole non-writable segment at a nonzero offset, or one that ends
+/// before or inside the program-header table, is unproven; and so is an executable segment at
+/// offset 0 that does not reach the anchor.
+#[test]
+fn the_image_proof_takes_one_read_only_executable_segment_that_holds_the_headers() {
+    let bounds = image::IMAGE_BOUNDS;
+    let given = Given::one_segment();
+    let good = given.bytes(|_| {});
+    let memory = || live(&good, &given.loads);
+    assert_eq!(
+        prove_given(&good, memory(), None, None, &bounds, Duration::ZERO),
+        Ok(0x3400),
+        "the one read-only executable segment that holds the headers"
+    );
+    let mut relocated = memory();
+    relocated[0x4810] ^= 0xff;
+    assert_eq!(
+        prove_given(&good, relocated, None, None, &bounds, Duration::ZERO),
+        Ok(0x3400),
+        "the one segment's image with a differing writable byte"
+    );
+    // The late byte first: a proof that compares only the anchor's page admits it alone.
+    for (case, at) in [
+        ("a late read-only byte differs", 0x3300),
+        ("an ELF-header byte differs", 0x08),
+        ("a program-header byte differs", 0x70),
+        ("an anchor-text byte differs", 0x1100),
+    ] {
+        let mut differs = memory();
+        differs[at] ^= 1;
+        assert_eq!(
+            prove_given(&good, differs, None, None, &bounds, Duration::ZERO),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
+    let shaped = |loads: Loads, table: usize| {
+        let mut given = Given::one_segment();
+        given.loads = loads;
+        given.table = table;
+        let file = given.bytes(|_| {});
+        let memory = live(&file, &given.loads);
+        (file, memory)
+    };
+    let writable = (1, 6, 0x3800, 0x4800, 0x200, 0x400);
+    let refused = [
+        (
+            "a sole non-writable segment at a nonzero offset",
+            shaped(vec![(1, 5, 0x1000, 0x1000, 0x2400, 0x2400), writable], 64),
+        ),
+        (
+            "a sole non-writable segment that ends before the program-header table",
+            shaped(vec![(1, 5, 0, 0, 0x3400, 0x3400), writable], 0x3500),
+        ),
+        (
+            "a sole non-writable segment that ends inside the program-header table",
+            shaped(vec![(1, 5, 0, 0, 0x3400, 0x3400), writable], 0x33c0),
+        ),
+        (
+            "the anchor outside every compared executable segment",
+            shaped(vec![(1, 5, 0, 0, 0x1080, 0x1080), writable], 64),
+        ),
+        (
+            "a sole non-writable segment one byte short of the program-header table's end",
+            shaped(
+                vec![(1, 5, 0, 0, 0x3400, 0x3400), writable],
+                0x3400 - 2 * 56 + 1,
+            ),
+        ),
+    ];
+    let (file, memory) = shaped(
+        vec![(1, 5, 0, 0, 0x3400, 0x3400), writable],
+        0x3400 - 2 * 56,
+    );
+    assert_eq!(
+        prove_given(&file, memory, None, None, &bounds, Duration::ZERO),
+        Ok(0x3400),
+        "a sole non-writable segment that ends exactly at the program-header table's end"
+    );
+    for (case, (file, memory)) in refused {
+        assert_eq!(
+            prove_given(&file, memory, None, None, &bounds, Duration::ZERO),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
+}
+
+/// 3b step 2 on given `maps`: the one private, executable, file-backed mapping that holds the
+/// anchor; every other shape is unproven.
+#[test]
+fn the_anchor_mapping_is_one_private_executable_file_backed_line() {
+    let bounds = image::IMAGE_BOUNDS;
+    let at = 0x1100_u64;
+    let line =
+        |perms: &str, inode: &str| format!("1000-3000 {perms} 00001000 fd:01 {inode} /x y\n");
+    let ok = format!("0-1000 r--p 00000000 fd:01 7 /x\n{}", line("r-xp", "7"));
+    let found = image::anchor_mapping(ok.as_bytes(), at, &bounds).unwrap();
+    assert_eq!(
+        (
+            found.start,
+            found.end,
+            found.offset,
+            found.device,
+            found.inode
+        ),
+        (0x1000, 0x3000, 0x1000, (0xfd, 1), 7)
+    );
+    let cases: Vec<(&str, String, image::ImageBounds)> = vec![
+        (
+            "no line holds it",
+            "0-1000 r-xp 00000000 fd:01 7 /x\n".to_owned(),
+            bounds,
+        ),
+        (
+            "two lines hold it",
+            format!("{ok}1000-2000 r-xp 00000000 fd:01 7 /x\n"),
+            bounds,
+        ),
+        ("not executable", line("r--p", "7"), bounds),
+        ("shared", line("r-xs", "7"), bounds),
+        ("anonymous", line("r-xp", "0"), bounds),
+        (
+            "a malformed line elsewhere",
+            format!("{ok}zz-1 r--p 0 0:0 0\n"),
+            bounds,
+        ),
+        ("no final line feed", ok.trim_end().to_owned(), bounds),
+        (
+            "over the byte bound",
+            ok.clone(),
+            image::ImageBounds {
+                maps_bytes: 10,
+                ..bounds
+            },
+        ),
+        (
+            "over the line bound",
+            ok.clone(),
+            image::ImageBounds {
+                maps_lines: 1,
+                ..bounds
+            },
+        ),
+    ];
+    for (case, maps, bounds) in cases {
+        assert_eq!(
+            image::anchor_mapping(maps.as_bytes(), at, &bounds),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
 }

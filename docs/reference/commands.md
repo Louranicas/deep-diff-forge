@@ -239,6 +239,12 @@ deep-diff-forge council [--allow-unaudited-git-minor MAJOR.MINOR] {example|prepa
 Council help and `council example` remain available on all supported systems. The other seven council subcommands require Linux, including both tuicr commands without `--execute`. Off Linux, once the CLI has parsed startup options and handled help, those subcommands exit 4 before starting any program. The diagnostic is `council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started`. See
 [Review council and evidence gates](quality-gates.md#review-council-and-evidence-gates).
 
+On Linux, the seven commands above require readable procfs, including `/proc/thread-self/fd` and `/proc/thread-self/fdinfo`. This interface requires Linux 3.17 or later; an older, hidden or incompatible procfs fails closed for child-producing council commands. A sandbox that hides these directories cannot run them. If the controller cannot complete its initial descriptor check, the command exits 4 with empty standard output and prints `error: council: inherited descriptors could not be checked completely; no program was started` on standard error. Each descriptor reading has a five-second wall-time limit; exceeding it is an uncertain-reading refusal, including under host load.
+
+If the first check finds descriptors above 2 that would remain open across `exec`, the controller restarts once with a close action for each. The restarted controller checks again and refuses if it cannot complete the check or still finds such a descriptor. Leave `DDF_COUNCIL_RESTARTED_BY` unset. Council help and `council example` do not require this check.
+
+See [SECURITY.md](../../SECURITY.md) under “Council child programs” for how DDF binds the executable used for a restart and when an explicit-loader, emulator or instrumentation-wrapper invocation is refused.
+
 ---
 
 See also: [`CLAUDE_CODE_BASH_CLI`](../CLAUDE_CODE_BASH_CLI.md) · [`BASH_API_CONTRACTS`](../BASH_API_CONTRACTS.md).

@@ -6,11 +6,10 @@
 //!
 //! # Inherited descriptors
 //!
-//! Direct review-library calls make a fail-closed descriptor reading immediately before each
-//! child-program boundary, but the library does not stop another thread in the embedding process
-//! from creating or clearing close-on-exec on a descriptor after that reading. A multithreaded
-//! embedder must serialize inheritable-descriptor creation across the call or invoke the council
-//! CLI, whose pre-dispatch restart and second reading provide the supported containment boundary.
+//! Direct review-library calls check descriptors before each child-program operation. Another
+//! thread can change the descriptor table between the check and the launch, so a multithreaded
+//! embedder must serialize descriptor changes with child creation or invoke the council CLI, which
+//! checks before dispatch and checks again if it restarts.
 pub mod cli;
 mod descriptors;
 mod execution;
@@ -710,6 +709,98 @@ mod child_programs_tests {
                 ],
             );
         }
+    }
+
+    /// Lane GDOOR ruling 1, L1 (the reviewer's low; Vesper's answer 2, section 2, item 1): the
+    /// first council Git operation of a process, a clean re-run with a cold admission cache, made
+    /// beside an inheritable pipe (bound by its identity: the reading finds exactly its two
+    /// numbers, each naming the pipe's inode), refuses with the exact found line, and the Git
+    /// stand-in first on PATH logs no call at all, the admission's `version` included.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables and makes a scratch repository with the real Git"
+    )]
+    fn the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version() {
+        use child_programs_testing::{calls, is_rerun_of, make_stand_ins, rerun_alone};
+        use std::os::fd::AsRawFd as _;
+        const NAME: &str = "child_programs_tests::the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version";
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        if is_rerun_of(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            let bin = dir.join("bin");
+            let (read, write) = nix::unistd::pipe().unwrap();
+            let inode = nix::sys::stat::fstat(&read).unwrap().st_ino;
+            let mut pipe = vec![read.as_raw_fd(), write.as_raw_fd()];
+            pipe.sort_unstable();
+            let mut found = deep_diff_forge_core::descriptors::inheritable(
+                deep_diff_forge_core::descriptors::Mode::ConcurrentSpawn,
+            )
+            .unwrap();
+            found.sort_unstable();
+            assert_eq!(
+                found, pipe,
+                "the reading before the call finds exactly the pipe"
+            );
+            for number in &found {
+                assert_eq!(
+                    std::fs::read_link(format!("/proc/thread-self/fd/{number}"))
+                        .unwrap()
+                        .to_str(),
+                    Some(format!("pipe:[{inode}]").as_str()),
+                    "descriptor {number} is the pipe"
+                );
+            }
+            let answer = storage::git_bytes(&dir.join("repo"), &["rev-parse", "HEAD"], 1024)
+                .map(drop)
+                .map_err(|failure| failure.0);
+            assert_eq!(
+                calls(&bin, "git"),
+                Vec::<String>::new(),
+                "the first council Git beside an inheritable pipe: the Git stand-in logged a call"
+            );
+            assert_eq!(
+                answer,
+                Err(crate::descriptors::FOUND.to_owned()),
+                "the first council Git beside an inheritable pipe"
+            );
+            drop((read, write));
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-first-git");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        std::fs::write(repository.join("x.rs"), "fn b() {}\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "x.rs"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            // The real Git: the stand-ins' directory is not on this process's PATH.
+            let made = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repository)
+                .status()
+                .unwrap();
+            assert!(made.success(), "{args:?}");
+        }
+        rerun_alone(NAME, &bin, &[("DDF_MACX_DIR", scratch.path().into())]);
     }
 
     /// Every file under `dir` but its stand-ins' directory `bin`, with its length.

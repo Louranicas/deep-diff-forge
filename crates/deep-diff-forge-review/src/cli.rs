@@ -35,10 +35,10 @@ fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
         return Ok((HELP.into(), exit::COUNCIL_COMPLETED));
     }
     let command = args.first().map_or("help", String::as_str);
-    // Off Linux every command that may start a program refuses here, whole, before any argument
-    // is read and before any program starts (KI-454, lane MACX); help and `example` start none.
-    // On Linux all seven have passed the product's descriptor door before this dispatch
-    // ([`may_start_programs`]).
+    // Off Linux every command that may start a program refuses here, whole, before
+    // subcommand-specific processing and before any program starts (KI-454, lane MACX); help and
+    // `example` start none. On Linux all seven have passed the product's descriptor door before
+    // this dispatch ([`may_start_programs`]).
     if may_start_programs(args) {
         crate::child_programs_admitted()?;
     }
@@ -139,16 +139,20 @@ pub enum DoorRefusal {
 pub fn door_refusal_words(refusal: &DoorRefusal) -> String {
     match refusal {
         DoorRefusal::Survivor => STAYED_OPEN.to_owned(),
-        DoorRefusal::Unchecked => crate::descriptors::UNCERTAIN.to_owned(),
-        DoorRefusal::RestartFailed(error) => format!(
-            "council: could not re-start the controller without its inherited descriptors: {error}"
-        ),
+        DoorRefusal::Unchecked => ENTRY_UNCERTAIN.to_owned(),
+        DoorRefusal::RestartFailed(error) => {
+            format!("council: controller restart or supervision failed: {error}")
+        }
         DoorRefusal::Marker => STRAY_MARKER.to_owned(),
     }
 }
 /// The restarted controller's refusal when its own complete reading finds an inheritable
-/// descriptor above 2 (lane GDOOR; the words are the lane's, put to Vesper with the review).
-const STAYED_OPEN: &str = "council: an inherited descriptor outside standard input, output and error stayed open after the controller restarted itself; no program was started";
+/// descriptor above 2 (Vesper's answer 2 on lane GDOOR, section 3, Astra's A-M3).
+const STAYED_OPEN: &str = "council: the restarted controller found an inheritable descriptor outside standard input, output and error and refused the command";
+/// The CLI door's uncertainty refusal, its first reading's and the restarted controller's: a
+/// separate constant from the per-child line (Vesper's answer 2 on lane GDOOR, section 3).
+pub(crate) const ENTRY_UNCERTAIN: &str =
+    "council: inherited descriptors could not be checked completely; no program was started";
 /// The refusal of a restart marker that names no waiting controller (lane PDOOR; Vesper's answer
 /// 2 on the lane's door, section 1 (c), verbatim: her line C4's shape with the council's prefix;
 /// the council's exit 4 is kept).

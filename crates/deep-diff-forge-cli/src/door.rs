@@ -312,14 +312,11 @@ fn restart_without(
     env.push(c_string(
         format!("{RESTARTED_BY}={}", std::process::id()).into_bytes(),
     )?);
-    // Linux names this very executable even if its file was replaced since it started.
-    deep_diff_forge_core::descriptors::restart_ended(
-        inherited,
-        std::path::Path::new("/proc/self/exe"),
-        &args,
-        &env,
-    )
-    .map_err(|error| failed(&error))
+    // The file that backs this controller's live code, bound and started through its held
+    // descriptor; where it cannot be bound nothing is started (lane GDOOR ruling 1, Part L, and
+    // Vesper's answers 3, 3a and 3b on lane PDOOR): the shared crate's one restart.
+    deep_diff_forge_core::descriptors::restart_ended(inherited, &args, &env)
+        .map_err(|error| failed(&error))
 }
 
 /// The restarted controller's check: arm `pdeathsig`; then `starter`, the marker's value, must be

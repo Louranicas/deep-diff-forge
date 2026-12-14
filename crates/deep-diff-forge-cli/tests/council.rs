@@ -4210,6 +4210,14 @@ impl Fixture {
     /// `council ARGS` with the inherited pipe on descriptor 9: its output (exit status from the
     /// status file) and what reached the pipe (one `PID NAME` line per child that held it).
     fn marked(&self, args: &[&str]) -> (Option<i32>, Output, Vec<String>) {
+        self.marked_with(args, &[])
+    }
+    /// [`Fixture::marked`] with `env` set in the command's environment as well.
+    fn marked_with(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Option<i32>, Output, Vec<String>) {
         let mark = self.root.join("pipe-9.txt");
         let status = self.root.join("pipe-9.status");
         let _ = fs::remove_file(&status);
@@ -4229,6 +4237,7 @@ impl Fixture {
                 None => sh.env_remove(name),
             };
         }
+        sh.envs(env.iter().copied());
         let out = sh.output().unwrap();
         let code = fs::read_to_string(&status)
             .ok()
@@ -4397,6 +4406,50 @@ fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) 
         );
         assert!(!f.run.exists(), "{place}: a run directory off Linux");
     }
+    if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS
+        && matches!(family, "review" | "gate" | "export-tuicr" | "import-tuicr")
+    {
+        marker_off_linux(&f, &forms);
+    }
+}
+
+/// Lane MACX ruling 2, row C2 (Vesper's exact closure): off Linux each form of the four
+/// restart-eligible families, run again with `DDF_COUNCIL_RESTARTED_BY=not-a-controller`, exits 4
+/// with empty standard output, exactly the one line on standard error and every stand-in log
+/// unchanged, asserted together: a descriptor door that ran before the platform refusal would
+/// answer the marker in its own words. Only on the off-Linux branch: a Linux run never sets the
+/// stray marker.
+fn marker_off_linux(f: &Fixture, forms: &[Vec<String>]) {
+    for form in forms {
+        let args: Vec<&str> = form.iter().map(String::as_str).collect();
+        f.clear_records();
+        let (exit, out, marks) =
+            f.marked_with(&args, &[("DDF_COUNCIL_RESTARTED_BY", "not-a-controller")]);
+        let started: Vec<String> = f
+            .records()
+            .iter()
+            .filter(|(_, _, calls)| !calls.is_empty())
+            .map(|(door, log, calls)| format!("{door} ({log}: {calls:?})"))
+            .chain(marks.iter().map(|mark| format!("pipe: {mark}")))
+            .collect();
+        assert_eq!(
+            (
+                exit,
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+                started,
+            ),
+            (
+                Some(4),
+                String::new(),
+                format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE),
+                Vec::<String>::new(),
+            ),
+            "council {} with DDF_COUNCIL_RESTARTED_BY=not-a-controller off Linux: exit, stdout, \
+             stderr, the stand-ins started",
+            args.join(" ")
+        );
+    }
 }
 
 #[test]
@@ -4542,23 +4595,55 @@ exec '@REAL@' "$@"
 /// marker descriptors at numbers bash allocates (10 and up, open across `exec`): the write end of
 /// the pipe whose reader (waited for) copies what any holder writes into `mark-pipe`, and the file `mark-file`
 /// for appending; their targets go to `identity`, their numbers to `$GDOOR_MARKS`, the
-/// subshell's process id to `$GDOOR_WRAPPER`; the subshell's own table (by `$GDOOR_LISTER`) to
-/// `wrapper-fds`; the controller's exit status to `status`. All in the directory `$0`.
+/// subshell's process id to `$GDOOR_WRAPPER`. Then it closes every other descriptor above 2 it
+/// holds (what the test process handed down, as a hosted runner's does: lane GDOOR ruling 1,
+/// part C), so the clean run is clean and the marked run holds exactly its two markers by
+/// construction; its own table (by `$GDOOR_LISTER`) goes to `wrapper-fds`; the controller's exit
+/// status to `status`. All in the directory `$0`. Lane GDOOR ruling 1, Part L: descriptors named
+/// in `$GDOOR_KEEP` (a socket pair a front end opened, inheritable) are kept as further markers,
+/// their targets after the two; the words of `$GDOOR_PREFIX` (an explicit loader and its options)
+/// go before the controller; both variables are removed from the environment first.
 const GDOOR_WRAPPER: &str = r#"d=$0; how=$1; shift
-exec 3>&1
+keep=$GDOOR_KEEP; prefix=$GDOOR_PREFIX; unset GDOOR_KEEP GDOOR_PREFIX
+exec {out}>&1
 {
   if [ "$how" = marked ]; then exec {pipe}>&1; fi
-  exec 1>&3 3>&-
+  exec 1>&$out {out}>&-
   export GDOOR_WRAPPER=$BASHPID GDOOR_MARKS=
   if [ "$how" = marked ]; then
     exec {file}>>"$d/mark-file"
-    GDOOR_MARKS="$pipe $file"
+    GDOOR_MARKS="$pipe $file${keep:+ $keep}"
     printf '%s\n%s\n' "$(readlink /proc/$BASHPID/fd/$pipe)" "$(readlink /proc/$BASHPID/fd/$file)" > "$d/identity"
+    for k in $keep; do readlink "/proc/$BASHPID/fd/$k" >> "$d/identity"; done
   fi
+  for p in /proc/$BASHPID/fd/*; do
+    n=${p##*/}
+    case " $GDOOR_MARKS " in *" $n "*) continue ;; esac
+    if [ "$n" -gt 2 ]; then eval "exec $n>&-"; fi
+  done
   /bin/bash "$GDOOR_LISTER" $BASHPID wrapper > "$d/wrapper-fds"
-  "$@"
+  $prefix "$@"
   echo $? > "$d/status"
 } | cat > "$d/mark-pipe""#;
+
+/// How [`Fixture::gdoor_as`] starts the wrapper (lane GDOOR ruling 1, Part L).
+#[derive(Default)]
+struct GdoorSetup {
+    socket: bool,
+    prefix: Vec<String>,
+    cwd: Option<PathBuf>,
+    path_first: Option<PathBuf>,
+}
+
+/// The front end of [`GdoorSetup::socket`]: an inheritable socket pair, its numbers in
+/// `$GDOOR_KEEP`, then `bash -c` with its own arguments.
+const GDOOR_SOCKET_FRONT: &str = r#"import os, socket, sys
+a, b = socket.socketpair()
+a.set_inheritable(True)
+b.set_inheritable(True)
+os.environ["GDOOR_KEEP"] = "%d %d" % (a.fileno(), b.fileno())
+os.execv("/bin/bash", ["/bin/bash", "-c"] + sys.argv[1:])
+"#;
 
 /// One council call through [`GDOOR_WRAPPER`]: what it printed, its exit status, the stand-ins'
 /// `fds.log` lines, the two markers' identities and what reached them.
@@ -4594,15 +4679,28 @@ impl Fixture {
     }
     /// `council ARGS` through [`GDOOR_WRAPPER`], `marked` or `clean`, with every log emptied first.
     fn gdoor(&self, args: &[&str], how: &str) -> GdoorRun {
+        self.gdoor_as(args, how, &GdoorSetup::default())
+    }
+    /// [`Fixture::gdoor`] as `setup` says: an inheritable socket pair opened by a front end
+    /// (`python3`) before the wrapper, kept as markers; an explicit loader and its options before
+    /// the controller; the controller's working directory; a directory first on its `PATH`.
+    fn gdoor_as(&self, args: &[&str], how: &str, setup: &GdoorSetup) -> GdoorRun {
         let dir = self.root.join(format!("gdoor-{how}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         self.clear_records();
         let _ = fs::remove_file(self.bin.join("fds.log"));
         let inner = self.command(args, "normal");
-        let mut bash = Command::new("/bin/bash");
-        bash.arg("-c")
-            .arg(GDOOR_WRAPPER)
+        let mut bash = if setup.socket {
+            let mut front = Command::new("/usr/bin/python3");
+            front.args(["-I", "-c", GDOOR_SOCKET_FRONT]);
+            front
+        } else {
+            let mut bash = Command::new("/bin/bash");
+            bash.arg("-c");
+            bash
+        };
+        bash.arg(GDOOR_WRAPPER)
             .arg(&dir)
             .arg(how)
             .env("GDOOR_LISTER", self.bin.join("lister"))
@@ -4614,6 +4712,32 @@ impl Fixture {
                 Some(value) => bash.env(name, value),
                 None => bash.env_remove(name),
             };
+        }
+        if !setup.prefix.is_empty() {
+            assert!(
+                setup
+                    .prefix
+                    .iter()
+                    .all(|word| !word.contains(char::is_whitespace)),
+                "a loader word with white space: {:?}",
+                setup.prefix
+            );
+            bash.env("GDOOR_PREFIX", setup.prefix.join(" "));
+        }
+        if let Some(cwd) = &setup.cwd {
+            bash.current_dir(cwd);
+        }
+        if let Some(first) = &setup.path_first {
+            let path = inner
+                .get_envs()
+                .find(|(name, _)| *name == "PATH")
+                .and_then(|(_, value)| value)
+                .unwrap()
+                .to_owned();
+            bash.env(
+                "PATH",
+                format!("{}:{}", first.display(), path.to_str().unwrap()),
+            );
         }
         let out = bash.output().unwrap();
         let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
@@ -4647,6 +4771,7 @@ fn no_child_holds_an_inherited_descriptor(family: &str, children: &[&str]) {
     if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
         return;
     }
+    gdoor_record_this_test_process();
     let mut runs = Vec::new();
     for how in ["marked", "clean"] {
         let f = Fixture::new();
@@ -4744,6 +4869,38 @@ fn no_child_holds_an_inherited_descriptor(family: &str, children: &[&str]) {
     gdoor_same_answer(family, &runs[0], &runs[1]);
 }
 
+/// Lane GDOOR ruling 1, part C: one line, once per test process, straight to standard error (the
+/// harness does not hold it back), with how many descriptors above 2 open across `exec` this test
+/// process held at its first descriptor member (a count, no target): a hosted runner's test process
+/// is started with some, which the wrapper's clean run closes.
+fn gdoor_record_this_test_process() {
+    use std::io::Write as _;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let count = fs::read_dir("/proc/thread-self/fd")
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().to_str()?.parse::<u32>().ok())
+            .filter(|number| *number > 2)
+            .filter(|number| {
+                fs::read_to_string(format!("/proc/thread-self/fdinfo/{number}"))
+                    .ok()
+                    .and_then(|info| {
+                        info.lines()
+                            .find_map(|line| line.strip_prefix("flags:"))
+                            .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+                    })
+                    .is_some_and(|flags| {
+                        flags & nix::fcntl::OFlag::O_CLOEXEC.bits().cast_unsigned() == 0
+                    })
+            })
+            .count();
+        let _ = writeln!(
+            std::io::stderr(),
+            "GDOOR-RECORD: this test process held {count} descriptors above 2 open across exec at its first descriptor member"
+        );
+    });
+}
+
 /// One family's marked and clean runs printed the same exit status, standard error and standard
 /// output, line by line after [`gdoor_normal`].
 fn gdoor_same_answer(
@@ -4806,6 +4963,248 @@ fn gdoor_normal(f: &Fixture, text: &[u8]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Lane GDOOR ruling 1, Part L (Vesper's answers 3a and 3b on lane PDOOR): the council's line
+/// when the restart cannot bind its executable to the running DDF image.
+const GDOOR_UNPROVEN_LINE: &str = "error: council: controller restart or supervision failed: the executable to restart could not be bound to the running DDF image\n";
+
+/// What one case of the loader matrix shows, for its record line: the host and the binary.
+fn gdoor_l_host() -> String {
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let commit = std::env::var("GITHUB_SHA").ok().or_else(|| {
+        Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    });
+    let digest = Command::new("sha256sum")
+        .arg(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .output()
+        .ok()
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+        });
+    format!(
+        "kernel={} arch={} commit={} binary-sha256={}",
+        kernel.trim(),
+        std::env::consts::ARCH,
+        commit.as_deref().unwrap_or("unknown"),
+        digest.as_deref().unwrap_or("unknown")
+    )
+}
+
+/// A loader case that must refuse: exit 4, exactly [`GDOOR_UNPROVEN_LINE`] on standard error,
+/// nothing on standard output, no stand-in started, nothing written into a marker.
+fn gdoor_l_refused(f: &Fixture, run: &GdoorRun, case: &str, place: &str) {
+    assert_eq!(run.status, Some(4), "{place}: the exit status");
+    assert_eq!(
+        String::from_utf8_lossy(&run.out.stderr),
+        GDOOR_UNPROVEN_LINE,
+        "{case}: the fixed restart-failure line"
+    );
+    assert!(run.out.stdout.is_empty(), "{place}: standard output");
+    let used: Vec<&str> = f
+        .records()
+        .iter()
+        .filter(|(_, _, calls)| !calls.is_empty())
+        .map(|(_, log, _)| *log)
+        .collect();
+    assert!(used.is_empty(), "{place}: a child was started: {used:?}");
+    assert!(
+        run.lines.is_empty(),
+        "{place}: a stand-in ran: {:?}",
+        run.lines
+    );
+    assert_eq!(run.marks, "", "{place}: something wrote into a marker");
+}
+
+/// One case of [`an_explicit_loader_run_refuses_a_required_restart_and_executes_no_canary`]: its
+/// record line and assertions; the answer where the case gives the ordinary one, `None` where it
+/// refuses.
+fn gdoor_l_case(
+    loader: &std::path::Path,
+    case: &str,
+    words: &[&str],
+    how: &str,
+    socket: bool,
+    record: &dyn Fn(String),
+) -> Option<(Option<i32>, String, String)> {
+    let f = Fixture::new();
+    f.record_gdoor();
+    let (cwd, private) = (f.root.join("canary-cwd"), f.root.join("canary-private"));
+    for dir in [&cwd, &private] {
+        fs::create_dir(dir).unwrap();
+        for name in ["council", "deep-diff-forge"] {
+            let _ = deep_diff_forge_testkit::place_canary(dir, name);
+        }
+    }
+    let prefix: Vec<String> = words
+        .iter()
+        .map(|word| match *word {
+            "LOADER" => loader.to_str().unwrap().to_owned(),
+            "PRIVATE" => private.to_str().unwrap().to_owned(),
+            other => other.to_owned(),
+        })
+        .collect();
+    let forms = family_forms(&f, "prepare");
+    let args: Vec<&str> = forms[0].iter().map(String::as_str).collect();
+    let setup = GdoorSetup {
+        socket,
+        prefix,
+        cwd: Some(cwd.clone()),
+        path_first: Some(private.clone()),
+    };
+    let run = f.gdoor_as(&args, how, &setup);
+    let started = deep_diff_forge_testkit::canaries_started(&[&cwd, &private]);
+    let invocation = words
+        .iter()
+        .map(|word| match *word {
+            "LOADER" => "loader",
+            "PRIVATE" => "DIR",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    let depths: Vec<&str> = run
+        .lines
+        .iter()
+        .filter(|line| line.starts_with("git ") && line.contains(" depth "))
+        .map(|line| line.rsplit(' ').next().unwrap())
+        .collect();
+    record(format!(
+        "case={case} interpreter={} invocation={} descriptors={} exit={:?} git-depths={depths:?}",
+        loader.display(),
+        if invocation.is_empty() {
+            "direct"
+        } else {
+            &invocation
+        },
+        if how == "marked" {
+            "pipe+file+socket-pair"
+        } else {
+            "none"
+        },
+        run.status
+    ));
+    let place = format!("{case}: {}", String::from_utf8_lossy(&run.out.stderr));
+    assert!(
+        started.is_empty(),
+        "{place}: a canary was executed: {started:?}"
+    );
+    if how == "marked" {
+        assert_eq!(run.identity.len(), 4, "{place}: the markers' identities");
+        assert!(
+            run.identity[2].starts_with("socket:["),
+            "{:?}",
+            run.identity
+        );
+        for target in &run.identity {
+            assert!(
+                run.wrapper
+                    .lines()
+                    .any(|line| line.ends_with(&format!(" inheritable {target}"))),
+                "{place}: the control: the wrapper does not hold {target} inheritable: {}",
+                run.wrapper
+            );
+        }
+    }
+    let answer = (
+        run.status,
+        gdoor_normal(&f, &run.out.stderr),
+        gdoor_normal(&f, &run.out.stdout),
+    );
+    if case.starts_with("loader-") && how == "marked" {
+        gdoor_l_refused(&f, &run, case, &place);
+        return None;
+    }
+    assert!(!depths.is_empty(), "{place}: no Git depth recorded");
+    let parents = if how == "marked" { "3" } else { "2" };
+    assert!(
+        depths.iter().all(|depth| *depth == parents),
+        "{place}: each Git's parents up to the wrapper (3: exactly one restart; 2: none): {depths:?}"
+    );
+    Some(answer)
+}
+
+/// Lane GDOOR ruling 1, Part L, the council loader matrix (Vesper's answer 3a, section 2.2, and
+/// 3b, section 2, member 3), with `council prepare` (its first program is Git): DDF run through
+/// its own program interpreter as an explicit loader (with no option, `--library-path DIR`,
+/// `--preload libc.so.6`, `--argv0 council`), by a wrapper that holds an identity-bound pipe, a
+/// file and an inheritable socket pair, gives the fixed restart-failure line, exit 4 and empty
+/// standard output, starts no Git or other child, and executes no canary: canaries named `council`
+/// and `deep-diff-forge` stand in the controller's working directory and in a private directory
+/// that is first on its `PATH` and is the loader's library directory. Without a descriptor the
+/// loader run gives the ordinary answer; a direct run with the pipe, the file and the socket pair
+/// restarts exactly once (each Git three parents below the wrapper) and gives the ordinary answer.
+/// One `GDOOR-L-RECORD` line per case.
+#[test]
+fn an_explicit_loader_run_refuses_a_required_restart_and_executes_no_canary() {
+    if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        return;
+    }
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_deep-diff-forge"));
+    let host = gdoor_l_host();
+    let record = |line: String| {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "GDOOR-L-RECORD: {line} {host}");
+    };
+    let Some(loader) = deep_diff_forge_testkit::interpreter(&program) else {
+        record("case=all interpreter=none exit=not-run".to_owned());
+        return;
+    };
+    let help = Command::new(&loader)
+        .arg("--help")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let cases: [(&str, &[&str], &str, bool); 7] = [
+        ("direct-clean", &[], "clean", false),
+        ("direct-dirty", &[], "marked", true),
+        ("loader-clean", &["LOADER"], "clean", false),
+        ("loader-dirty", &["LOADER"], "marked", true),
+        (
+            "loader-library-path",
+            &["LOADER", "--library-path", "PRIVATE"],
+            "marked",
+            true,
+        ),
+        (
+            "loader-preload",
+            &["LOADER", "--preload", "libc.so.6"],
+            "marked",
+            true,
+        ),
+        (
+            "loader-argv0",
+            &["LOADER", "--argv0", "council"],
+            "marked",
+            true,
+        ),
+    ];
+    let mut clean = None;
+    for (case, words, how, socket) in cases {
+        if let Some(option) = words.iter().find(|word| word.starts_with("--"))
+            && !help.contains(option)
+        {
+            record(format!(
+                "case={case} interpreter={} invocation=loader{option} exit=not-run (the loader has no {option})",
+                loader.display()
+            ));
+            continue;
+        }
+        let Some(answer) = gdoor_l_case(&loader, case, words, how, socket, &record) else {
+            continue;
+        };
+        match &clean {
+            None => clean = Some(answer),
+            Some(clean) => gdoor_same_answer(case, &answer, clean),
+        }
+    }
 }
 
 #[test]
@@ -4874,7 +5273,7 @@ fn off_linux_a_stray_restart_marker_meets_the_platform_refusal_first() {
 }
 
 /// Lane GDOOR (KI-457; Vesper's answer 0, section 3 and section 4, item 5): a restart marker in
-/// the caller's environment that names no live parent waiting for this controller (a process
+/// the caller's environment that does not name this controller's parent (a process
 /// that has ended, or one that is alive but not its parent) is refused with the words that say to
 /// unset it, exit 4, before any program: no stand-in is called and no run directory is made. Since
 /// lane PDOOR (KI-460) the marker is the product's one door's, `DDF_RESTARTED_BY`.
