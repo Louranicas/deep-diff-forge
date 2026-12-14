@@ -54,6 +54,8 @@ pub(crate) fn exit_code(err: &GitAcquireError) -> i32 {
         // CFGHOOK of 0.11.2): the repository cannot be read as it stands, as for a Git failure
         | GitAcquireError::ConfigurationHook { .. }
         | GitAcquireError::ConfigurationUnreadable
+        // the listing after a command that can run a hook did not complete (ruling 8 of the lane)
+        | GitAcquireError::ConfigurationUnchecked
         // a Git version not admitted for hook-free reads: as Git that cannot be run
         | GitAcquireError::GitNotAdmitted(_) => exit::IO,
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: retrying

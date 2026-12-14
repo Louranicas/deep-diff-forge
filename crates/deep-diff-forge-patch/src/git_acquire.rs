@@ -460,6 +460,24 @@ fn next_pause(pause: std::time::Duration) -> std::time::Duration {
     (pause * 2).min(std::time::Duration::from_millis(20))
 }
 
+/// The time the configuration listing after a Git command that can run a hook has when that
+/// command was stopped at the read's deadline (lane CFGHOOK of 0.11.2, ruling 8: Vesper's
+/// answer 16, form B, and answer 17): fixed, its own, and given at most once in a read (see
+/// `Runner::output_reading`).
+pub const POST_TIMEOUT_LISTING_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A listing after a command that can run a hook that did not complete: the refusal
+/// [`GitAcquireError::ConfigurationUnchecked`], kept as [`MET`]'s (ruling 8 of lane CFGHOOK:
+/// Vesper's answer 18: launch, time, output budget, read or wait). Its own refusals (a hook, a
+/// listing not in Git's form) stay as they are.
+fn unchecked(error: GitAcquireError) -> GitAcquireError {
+    if error.refuses_the_read() {
+        error
+    } else {
+        met(GitAcquireError::ConfigurationUnchecked)
+    }
+}
+
 /// The acquisition's deadline: now plus its time limit.
 #[expect(
     clippy::disallowed_methods,
@@ -567,6 +585,19 @@ impl Runner<'_> {
     /// a hook key before refuses it unstarted; a hook key after discards its answer, whatever it
     /// was, with words that say a hook may already have run. Neither listing can stop a writer
     /// that adds a hook after the first and removes it before the second (`SECURITY.md`, L3b).
+    ///
+    /// Every command of that kind gets its listing after it (ruling 8 of the lane: Vesper's
+    /// answers 16 to 18, KI-451). A command stopped at the deadline (the Git process DDF started
+    /// is killed and reaped; a process it started may survive, as `SECURITY.md` states) has its
+    /// listing under [`POST_TIMEOUT_LISTING_ALLOWANCE`] of its own, with the same Git, environment,
+    /// directory and output cap: clear, the command's own timeout is returned; a hook, or a
+    /// listing not in Git's form, is that refusal; a listing that does not complete in the
+    /// allowance is [`GitAcquireError::ConfigurationUnchecked`]. The listing after a command
+    /// that ended in time has the read's deadline; one that does not complete is
+    /// [`GitAcquireError::ConfigurationUnchecked`] too. A listing before a command that never
+    /// started keeps its own error. The allowance is given only after a command that started
+    /// and ran out of the read's time; past that deadline no command of the read is started, so
+    /// each read spends at most one.
     fn output_reading(
         &self,
         command: &'static str,
@@ -599,15 +630,34 @@ impl Runner<'_> {
         if let Some(seam) = self.options.seam {
             seam(SeamAt::BeforeCommand, &self.cwd, args);
         }
+        // Past the read's deadline the command is not started (it would be killed at once, with
+        // the same error): so no command of a read starts after the one the deadline stopped, and
+        // the read has at most one allowance below.
+        if time_left(self.deadline).is_zero() {
+            return Err(GitAcquireError::TimedOut {
+                command,
+                limit_ms: self.options.time_limit.as_millis(),
+            });
+        }
         let done = self.output_spawned(command, args, ok_codes, budget, input);
         if let Some(seam) = self.options.seam {
             seam(SeamAt::AfterCommand, &self.cwd, args);
         }
-        // A command stopped at the deadline leaves no time to list in; it is not answered.
-        if matches!(done, Err(GitAcquireError::TimedOut { .. })) {
-            return done;
-        }
-        self.refuse_hooks(true).map_err(named)?;
+        // The listing after the command, always (KI-451): after a command stopped at the
+        // deadline, in an allowance of its own; a listing that does not complete refuses the
+        // read, whatever the command did.
+        let listed = if matches!(done, Err(GitAcquireError::TimedOut { .. })) {
+            Runner {
+                options: self.options,
+                cwd: self.cwd.clone(),
+                deadline: deadline_after(POST_TIMEOUT_LISTING_ALLOWANCE),
+                config_env: self.config_env.clone(),
+            }
+            .refuse_hooks(true)
+        } else {
+            self.refuse_hooks(true)
+        };
+        listed.map_err(unchecked)?;
         done
     }
 
@@ -3085,7 +3135,7 @@ pub fn acquire_within(
 
 /// The first refusal of this process that says a hook may run or the Git is not admitted
 /// ([`GitAcquireError::ConfigurationHook`], [`GitAcquireError::ConfigurationUnreadable`],
-/// [`GitAcquireError::GitNotAdmitted`]), wherever a launcher of this crate met it (lane CFGHOOK of
+/// [`GitAcquireError::ConfigurationUnchecked`], [`GitAcquireError::GitNotAdmitted`]), wherever a launcher of this crate met it (lane CFGHOOK of
 /// 0.11.2): the hooks read it after an event, so a refusal that a caller turned into other words
 /// still holds the stop.
 static MET: std::sync::Mutex<Option<GitAcquireError>> = std::sync::Mutex::new(None);

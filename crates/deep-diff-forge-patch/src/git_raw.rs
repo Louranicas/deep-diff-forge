@@ -266,6 +266,14 @@ pub enum GitAcquireError {
     /// (`<scope>\0<key>\0` pairs, the last ended by a NUL), so whether it defines a hook is not
     /// known, and the read is refused (lane CFGHOOK of 0.11.2).
     ConfigurationUnreadable,
+    /// The configuration listing after a Git command that can run a hook did not complete (it
+    /// could not be started, ran out of its time, went over its output budget, or could not be
+    /// read or waited for), so DDF cannot establish that the configuration was hook-free after
+    /// that command, and the read has no answer (lane CFGHOOK of 0.11.2, ruling 8: Vesper's
+    /// answer 18). A listing that completed in a form that is not Git's is
+    /// [`Self::ConfigurationUnreadable`]; a listing before a command that never started keeps
+    /// its own error.
+    ConfigurationUnchecked,
     /// A side of a direct file comparison could not be inspected (missing, unreadable).
     FileUnreadable {
         /// `old` or `new`.
@@ -286,7 +294,8 @@ pub enum GitAcquireError {
 }
 
 pub use deep_diff_forge_core::git::{
-    CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNREADABLE,
+    CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNCHECKED,
+    CONFIGURATION_UNREADABLE,
 };
 
 impl std::fmt::Display for GitAcquireError {
@@ -341,6 +350,7 @@ impl std::fmt::Display for GitAcquireError {
             Self::ConfigurationHook { after: false } => f.write_str(CONFIGURATION_HOOK_BEFORE),
             Self::ConfigurationHook { after: true } => f.write_str(CONFIGURATION_HOOK_AFTER),
             Self::ConfigurationUnreadable => f.write_str(CONFIGURATION_UNREADABLE),
+            Self::ConfigurationUnchecked => f.write_str(CONFIGURATION_UNCHECKED),
             Self::GitNotAdmitted(refusal) => write!(f, "{refusal}"),
             Self::FileUnreadable { side, detail } => {
                 write!(f, "cannot read the {side} file: {detail}")
@@ -355,7 +365,7 @@ impl std::error::Error for GitAcquireError {}
 impl GitAcquireError {
     /// Whether this refusal says that a hook may run or that the Git is not admitted
     /// ([`Self::ConfigurationHook`], before or after a command, [`Self::ConfigurationUnreadable`],
-    /// [`Self::GitNotAdmitted`]; lane CFGHOOK of 0.11.2). Such a refusal is returned to the
+    /// [`Self::ConfigurationUnchecked`], [`Self::GitNotAdmitted`]; lane CFGHOOK of 0.11.2). Such a refusal is returned to the
     /// caller wherever it is met: it is never read as a failed second reading, an attribute, a
     /// directory not looked at or an empty listing (review of lane CFGHOOK, the Claude
     /// reviewer's M1: the second reading's listings were swallowed and the answer returned).
@@ -365,6 +375,7 @@ impl GitAcquireError {
             self,
             Self::ConfigurationHook { .. }
                 | Self::ConfigurationUnreadable
+                | Self::ConfigurationUnchecked
                 | Self::GitNotAdmitted(_)
         )
     }

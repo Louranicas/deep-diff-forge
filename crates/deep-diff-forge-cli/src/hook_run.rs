@@ -396,6 +396,10 @@ pub(crate) enum HoldCause {
     Definition,
     /// The configuration listing is not in Git's form: whether it defines a hook is not known.
     Unreadable,
+    /// The configuration listing after a Git command that can run a hook did not complete
+    /// (ruling 8 of the lane: Vesper's answer 18). Late by its nature: it follows a command that
+    /// started, so it is held in [`HoldPhase::Late`] wherever it is met.
+    Unchecked,
     /// The Git version is not admitted for hook-free repository reads (its own words in every
     /// phase).
     Version(deep_diff_forge_core::git_admission::Refusal),
@@ -427,6 +431,10 @@ const HOLD_LATE_DEFINITION: &str = "HOLD (this stop is blocked): DDF encountered
 /// unreadable listing"), verbatim.
 const HOLD_LATE_UNREADABLE: &str = "HOLD (this stop is blocked): DDF could not read Git's configuration listing in the expected form during this operation. It cannot tell whether the configuration defines a hook, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry.";
 
+/// Vesper's words for a listing after a command that can run a hook that did not complete
+/// (answer 18, section (c)), verbatim. Late in every phase.
+const HOLD_UNCHECKED: &str = "HOLD (this stop is blocked): DDF could not complete Git's configuration listing after a command that can run a hook. DDF cannot establish that the configuration was hook-free after that command, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry.";
+
 /// What the stop's words begin with; the other callers say the cause without it.
 const HOLD_STOP_PREFIX: &str = "HOLD (this stop is blocked): ";
 
@@ -447,6 +455,7 @@ impl Hold {
         match error {
             GitAcquireError::ConfigurationHook { .. } => Some(HoldCause::Definition),
             GitAcquireError::ConfigurationUnreadable => Some(HoldCause::Unreadable),
+            GitAcquireError::ConfigurationUnchecked => Some(HoldCause::Unchecked),
             GitAcquireError::GitNotAdmitted(refusal) => Some(HoldCause::Version(refusal.clone())),
             _ => None,
         }
@@ -461,11 +470,15 @@ impl Hold {
     }
 
     /// The hold a refusal found by [`held_at`] or a door stands for: phase
-    /// [`HoldPhase::Initial`].
+    /// [`HoldPhase::Initial`], except [`HoldCause::Unchecked`], which is late wherever it is met.
     fn found_first(error: &GitAcquireError) -> Option<Self> {
-        Self::cause_of(error).map(|cause| Self {
-            cause,
-            phase: HoldPhase::Initial,
+        Self::cause_of(error).map(|cause| {
+            let phase = if cause == HoldCause::Unchecked {
+                HoldPhase::Late
+            } else {
+                HoldPhase::Initial
+            };
+            Self { cause, phase }
         })
     }
 
@@ -475,7 +488,8 @@ impl Hold {
     }
 
     /// What a held stop says: for a hook definition and an unreadable listing, Vesper's four
-    /// texts by cause and phase (answer 8, section 3); for a version, her words for a newer minor
+    /// texts by cause and phase (answer 8, section 3); for a listing after a command that did not
+    /// complete, her one late text (answer 18); for a version, her words for a newer minor
     /// (answer 2, item 3), for 2.54 the same shape in the lane's words, for another refused line
     /// the lane's words (for a reader's wording), the same in both phases.
     pub(crate) fn stop_words(&self) -> String {
@@ -485,6 +499,7 @@ impl Hold {
             (HoldCause::Unreadable, HoldPhase::Initial) => HOLD_UNREADABLE.to_owned(),
             (HoldCause::Definition, HoldPhase::Late) => HOLD_LATE_DEFINITION.to_owned(),
             (HoldCause::Unreadable, HoldPhase::Late) => HOLD_LATE_UNREADABLE.to_owned(),
+            (HoldCause::Unchecked, _) => HOLD_UNCHECKED.to_owned(),
             (HoldCause::Version(Refusal::Newer { major, minor, .. }), _) => format!(
                 "HOLD (this stop is blocked): Git {major}.{minor} is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git {major}.{minor}, or use an audited Git version."
             ),
@@ -21286,5 +21301,140 @@ mod tests {
             holds[2].stop_words(),
             "HOLD (this stop is blocked): Git 2.57 is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git 2.57, or use an audited Git version."
         );
+    }
+    /// Ruling 8 of lane CFGHOOK (Vesper's answer 18, section (c)): a listing after a command
+    /// that can run a hook that did not complete is a hold of its own cause, late wherever it is
+    /// met: the stop says her words; a session's start and a tool's end say the cause without
+    /// "This hook recorded nothing." and with her no-pass suffix; every stop under it is blocked.
+    #[test]
+    fn an_unchecked_listing_holds_late_with_its_own_words() {
+        let error = GitAcquireError::ConfigurationUnchecked;
+        let found = Hold::found_first(&error).unwrap();
+        let met = Hold::met_on_the_way(&error).unwrap();
+        assert_eq!(found, met, "found first is not late");
+        assert_eq!(found.phase(), HoldPhase::Late);
+        assert_eq!(
+            found.stop_words(),
+            "HOLD (this stop is blocked): DDF could not complete Git's configuration listing after a command that can run a hook. DDF cannot establish that the configuration was hook-free after that command, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry."
+        );
+        assert_ne!(
+            found.stop_words(),
+            Hold::met_on_the_way(&GitAcquireError::ConfigurationUnreadable)
+                .unwrap()
+                .stop_words(),
+            "the late unreadable words were reused"
+        );
+        let input = hook::Input {
+            session: "s".to_owned(),
+            cwd: String::new(),
+            stop_hook_active: false,
+            source: String::new(),
+        };
+        for event in [Event::SessionStart, Event::PostTool] {
+            let said: Value =
+                serde_json::from_str(&held_output(event, "claude", &input, &found)).unwrap();
+            assert_eq!(
+                said["systemMessage"],
+                format!(
+                    "deep-diff-forge: HOLD. {} {HOLD_NO_PASS}",
+                    found.cause_words()
+                ),
+                "{event:?}"
+            );
+            assert!(
+                !said["systemMessage"]
+                    .as_str()
+                    .unwrap()
+                    .contains(HOLD_RECORDED_NOTHING),
+                "{event:?}: an initial hold's words"
+            );
+        }
+        for active in [false, true] {
+            let said: Value = serde_json::from_str(&held_stop("claude", active, &found)).unwrap();
+            assert_eq!(said["decision"], "block", "{active}: {said}");
+            assert_eq!(said["reason"], found.stop_words().as_str());
+        }
+    }
+
+    /// Ruling 8 of lane CFGHOOK (Vesper's answer 17, Q2): the absolute bound of a stop's looks
+    /// at what it only names, on a chosen clock. The looks run in [`LOOK_TIME`] up to one
+    /// absolute deadline (`end`): first the submodules (in at most half of it), then each other
+    /// working tree in the share [`Looks::turn`] gives from what is left of `end` at its turn. A
+    /// look that hangs runs its whole time, is stopped, and then spends the listing allowance
+    /// after it ([`deep_diff_forge_patch::POST_TIMEOUT_LISTING_ALLOWANCE`]); a look that does not
+    /// hang ends at once. For every mix of hanging and quick looks among up to [`OTHER_TREES`]
+    /// trees and several starting times: every look starts before `end`; only the last look
+    /// started can end after `end`, by at most the allowance, which is within [`STOP_RESERVE`];
+    /// a tree whose turn comes with no time is counted as not reached and starts nothing. The
+    /// clock is the member's: `end.left()` before each turn is `end` less the clock
+    /// (`other_trees`), and nothing else of the product is driven here.
+    #[test]
+    fn the_looks_pass_their_deadline_once_by_at_most_the_listing_allowance() {
+        let allowance = deep_diff_forge_patch::POST_TIMEOUT_LISTING_ALLOWANCE;
+        assert!(
+            allowance < STOP_RESERVE,
+            "the allowance does not fit the reserve"
+        );
+        let quick = Duration::from_millis(5);
+        let mut cases = 0_usize;
+        for end in [
+            LOOK_TIME,
+            LOOK_TIME / 2,
+            Duration::from_millis(1500),
+            LOOK_SHARE * 2,
+            LOOK_SHARE,
+        ] {
+            for trees in 0..=OTHER_TREES {
+                // which looks hang: the submodules' (bit 0), then each tree's; every mix for up to
+                // six trees, and for more the mixes of the first six with the rest alike
+                let bits = trees.min(6) + 1;
+                for mix in 0_u32..(1 << bits) {
+                    let hangs = |look: usize| mix & (1 << look.min(bits - 1)) != 0;
+                    let mut now = Duration::ZERO;
+                    let mut ended: Vec<Duration> = Vec::new();
+                    // the submodules, in at most half the looking time
+                    let deadline = end.min(now + LOOK_TIME / 2);
+                    now = if hangs(0) {
+                        deadline + allowance
+                    } else {
+                        now + quick
+                    };
+                    ended.push(now);
+                    let mut looks = Looks::new(trees);
+                    let mut skipped = 0_usize;
+                    for tree in 1..=trees {
+                        let Some(share) = looks.turn(end.saturating_sub(now), false) else {
+                            skipped += 1;
+                            continue;
+                        };
+                        assert!(now < end, "a look started at {now:?}, past {end:?}");
+                        now = if hangs(tree) {
+                            now + share + allowance
+                        } else {
+                            now + quick.min(share)
+                        };
+                        ended.push(now);
+                    }
+                    for (n, at) in ended.iter().enumerate() {
+                        if *at > end {
+                            assert_eq!(
+                                n,
+                                ended.len() - 1,
+                                "a look that was not the last one started ended past the deadline ({end:?}, {trees} trees, mix {mix:b})"
+                            );
+                            assert!(
+                                at.saturating_sub(end) <= allowance,
+                                "{at:?} past {end:?} by more than the allowance"
+                            );
+                        }
+                    }
+                    assert!(now <= end + allowance);
+                    assert_eq!(looks.late.0, skipped, "not reached and not counted");
+                    assert_eq!(ended.len() - 1 + skipped, trees);
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases > 1000, "(control) only {cases} cases were run");
     }
 }

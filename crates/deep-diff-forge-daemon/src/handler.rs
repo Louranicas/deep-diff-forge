@@ -934,12 +934,13 @@ const ECHO_BYTES: usize = 1024;
 /// A `review.change` acquisition error as the daemon answers it.
 fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) -> RpcError {
     match e {
-        // The configuration defines a hook, or its listing cannot be read for one (lane CFGHOOK
-        // of 0.11.2): a refusal of the repository as it stands, as the look inside it is; the
+        // The configuration defines a hook, or its listing cannot be read for one, or did not
+        // complete after a command that can run one (lane CFGHOOK of 0.11.2): a refusal of the repository as it stands, as the look inside it is; the
         // words are fixed and repeat nothing of the configuration.
         deep_diff_forge_patch::GitAcquireError::InvalidSelection { .. }
         | deep_diff_forge_patch::GitAcquireError::ConfigurationHook { .. }
-        | deep_diff_forge_patch::GitAcquireError::ConfigurationUnreadable => {
+        | deep_diff_forge_patch::GitAcquireError::ConfigurationUnreadable
+        | deep_diff_forge_patch::GitAcquireError::ConfigurationUnchecked => {
             RpcError::invalid_params(e.to_string())
         }
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: the command

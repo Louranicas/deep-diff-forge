@@ -344,18 +344,29 @@ fn admitted() -> Result<()> {
     }
 }
 /// The configuration listing for `repository`, run as [`git_input`] runs Git, refused where it
-/// defines a hook or is not in Git's form (`after`: it follows a command that can run one).
+/// defines a hook or is not in Git's form (`after`: it follows a command that can run one). A
+/// listing after such a command that does not complete (it cannot be started, runs out of its
+/// time, goes over its budget or fails) is refused with the words of the patch crate's
+/// `ConfigurationUnchecked` (ruling 8 of lane CFGHOOK of 0.11.2: Vesper's answer 18); one before
+/// a command keeps its own failure.
 fn refuse_configuration_hooks(repository: &Path, after: bool) -> Result<()> {
     use deep_diff_forge_core::git::{
-        CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNREADABLE, HookScan,
-        LISTING_CONFIG, LISTING_CONFIG_BUDGET, hook_scan,
+        CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNCHECKED,
+        CONFIGURATION_UNREADABLE, HookScan, LISTING_CONFIG, LISTING_CONFIG_BUDGET, hook_scan,
     };
     let listing = git_input_unlisted(
         repository,
         &LISTING_CONFIG,
         &[],
         LISTING_CONFIG_BUDGET as u64,
-    )?;
+    )
+    .map_err(|failed| {
+        if after {
+            ReviewFailure(CONFIGURATION_UNCHECKED.into())
+        } else {
+            failed
+        }
+    })?;
     match hook_scan(&listing) {
         HookScan::Clear => Ok(()),
         HookScan::Hook if after => Err(ReviewFailure(CONFIGURATION_HOOK_AFTER.into())),

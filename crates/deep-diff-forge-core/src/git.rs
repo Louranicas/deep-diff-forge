@@ -354,6 +354,11 @@ pub const CONFIGURATION_HOOK_AFTER: &str = "the Git configuration defined a hook
 /// words, for a reader).
 pub const CONFIGURATION_UNREADABLE: &str = "Git's configuration listing was not in the form Git writes, so whether it defines a hook is not known, and deep-diff-forge refuses the read";
 
+/// What `ConfigurationUnchecked` of the patch crate's `GitAcquireError` says: the configuration
+/// listing after a Git command that can run a hook did not complete (lane CFGHOOK of 0.11.2,
+/// ruling 8: Vesper's answer 18, section (c), verbatim).
+pub const CONFIGURATION_UNCHECKED: &str = "DDF could not complete Git's configuration listing after a command that can run a hook. DDF cannot establish that the configuration was hook-free after that command, so the repository read has no answer.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
