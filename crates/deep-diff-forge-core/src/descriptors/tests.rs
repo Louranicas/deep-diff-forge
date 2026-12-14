@@ -2012,7 +2012,23 @@ fn the_image_proof_takes_one_read_only_executable_segment_that_holds_the_headers
             "the anchor outside every compared executable segment",
             shaped(vec![(1, 5, 0, 0, 0x1080, 0x1080), writable], 64),
         ),
+        (
+            "a sole non-writable segment one byte short of the program-header table's end",
+            shaped(
+                vec![(1, 5, 0, 0, 0x3400, 0x3400), writable],
+                0x3400 - 2 * 56 + 1,
+            ),
+        ),
     ];
+    let (file, memory) = shaped(
+        vec![(1, 5, 0, 0, 0x3400, 0x3400), writable],
+        0x3400 - 2 * 56,
+    );
+    assert_eq!(
+        prove_given(&file, memory, None, None, &bounds, Duration::ZERO),
+        Ok(0x3400),
+        "a sole non-writable segment that ends exactly at the program-header table's end"
+    );
     for (case, (file, memory)) in refused {
         assert_eq!(
             prove_given(&file, memory, None, None, &bounds, Duration::ZERO),
