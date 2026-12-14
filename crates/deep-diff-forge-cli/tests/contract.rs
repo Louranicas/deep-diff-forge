@@ -2914,3 +2914,78 @@ fn macx_neither_categorical_descriptor_sentence_is_retained() {
         }
     }
 }
+
+// Lane POSTL of 0.11.2, ruling 3: the KI-468 texts of the fix round, each verbatim from Vesper's
+// answer 7a, section 3 (`carry-review/ruling-texts/fix-round/`).
+/// `docs/reference/commands.md`, the listing after a command that can run a hook.
+const POSTL_K1: &str = "During patch acquisition, DDF checks the Git configuration again after each command that can run a hook. If the command times out, or if less than one second remains when DDF prepares the check after a command that finished in time, the listing gets up to one second from its own start. Otherwise it uses the rest of the read's time. A listing that finishes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A clear listing preserves the command's result, including a timeout. A hook definition, a malformed listing or a listing that does not complete stops the read without a review. In a Stop, time spent on the listing counts against the shared deadline for looking at trees.";
+/// `SECURITY.md`, the listing after such a command (KI-451, KI-468).
+const POSTL_K2: &str = "Every acquisition command that can run a hook requires a configuration listing after it starts, including when the command times out (KI-451, KI-468). The listing follows the command and uses the same admitted Git, environment, directory and 1 MiB output cap. If the command timed out, DDF gives the listing a separate one-second deadline (`POST_TIMEOUT_LISTING_ALLOWANCE`). If the command ended in time, DDF uses the ordinary read deadline when at least one second remains. With less time left, including when that deadline has just passed, DDF gives that listing up to one second from its own start. Completing before the ordinary deadline consumes no extension. Completing at or after it consumes the top-level acquisition look's one extension, after which that look starts no later Git command that can run a hook. A clear listing keeps the command's own result, including its timeout (for a binary second reading, the documented `unread`). A hook definition (`ConfigurationHook`), a malformed listing (`ConfigurationUnreadable`) or a listing that cannot start or complete within its time and output limits, be read or be waited for (`ConfigurationUnchecked`) refuses the read without an answer. A listing before a command that never started keeps its own error.";
+/// `SECURITY.md`, the first sentence group of the one extension per look.
+const POSTL_K3: &str = "Each top-level acquisition look can consume at most one separate one-second listing extension, whether the command timed out or finished in time. Selecting the one-second deadline does not consume the extension when the listing completes before the ordinary deadline; work may continue and a later listing may select it again. A listing that completes at or after the ordinary deadline consumes it. No later Git command that can run a hook starts in that look, including from another helper read; commands that cannot run a hook remain subject to the ordinary deadline. Related helper reads share an explicit private allowance scope. Failure to read or update that scope refuses later hook-capable work.";
+
+/// Lane POSTL of 0.11.2, ruling 3: each KI-468 text of the fix round byte for byte in its place,
+/// the member sentence after the kept member list (her answer 7's sentence, amended by the lane in
+/// its member names only), and none of the strings they replaced, nor the granted form her answer
+/// 7a superseded, in the file that held or would have held it.
+#[test]
+fn lane_postl_ki468_texts_stand_and_what_they_replaced_is_gone() {
+    let commands = repo_text("docs/reference/commands.md");
+    let security = repo_text("SECURITY.md");
+    let members = "KI-468 is covered by `an_in_time_listing_cut_by_the_reads_deadline_has_the_allowance_once`, `a_definition_at_the_allowance_listing_is_the_answer`, `an_allowance_listing_that_does_not_complete_refuses_with_no_answer`, `an_allowance_listing_not_in_gits_form_is_unreadable`, `a_status_with_more_than_a_second_left_takes_no_allowance`, `a_listing_that_completes_before_the_deadline_consumes_no_extension`, `a_listing_that_completes_past_the_deadline_consumes_the_extension`, `the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing`, `one_look_s_status_and_submodule_walk_share_one_extension` and `a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds`. The control is `out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook`. The Linux surface check is `an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface`.";
+    assert_eq!(
+        commands
+            .matches(&format!("\n{POSTL_K1} A binary section stays\n"))
+            .count(),
+        1,
+        "commands.md: the KI-468 text not once in its place"
+    );
+    for place in [
+        format!("\n  {POSTL_K2} Members: `"),
+        format!("_by_at_most_the_listing_allowance`. {members}\n"),
+        format!("\n  {POSTL_K3} In a Stop that looks at several trees,"),
+    ] {
+        assert_eq!(
+            security.matches(&place).count(),
+            1,
+            "SECURITY.md: not once in its place: {place}"
+        );
+    }
+    for (file, text, stale) in [
+        (
+            "commands.md",
+            &commands,
+            "DDF gives its required post-command configuration listing a separate one-second allowance, at most once per read",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Every command classed as able to run a hook has its listing after it",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Each acquisition read can start at most one separate post-timeout listing",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Each acquisition read can use at most one separate one-second listing allowance",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "DDF records the in-time allowance by absolute deadline",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "a_read_that_took_the_allowance_starts_no_later_command_that_can_run_a_hook",
+        ),
+    ] {
+        assert!(
+            !text.contains(stale),
+            "{file}: a superseded string stands: {stale}"
+        );
+    }
+}
