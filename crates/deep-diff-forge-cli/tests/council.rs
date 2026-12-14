@@ -4371,6 +4371,18 @@ fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) 
             );
             continue;
         }
+        // Each door family's own assertion and the pipe's, reported together, first.
+        let mut started: Vec<String> = records
+            .iter()
+            .filter(|(_, _, calls)| !calls.is_empty())
+            .map(|(door, log, calls)| format!("{door} was started off Linux ({log}: {calls:?})"))
+            .collect();
+        if !marks.is_empty() {
+            started.push(format!(
+                "a child received the inherited pipe off Linux (PID NAME: {marks:?})"
+            ));
+        }
+        assert!(started.is_empty(), "{place}: {}", started.join("; "));
         assert_eq!(exit, Some(4), "{place}: exit off Linux");
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
@@ -4383,18 +4395,6 @@ fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) 
             String::from_utf8_lossy(&out.stdout)
         );
         assert!(!f.run.exists(), "{place}: a run directory off Linux");
-        // Each door family's own assertion, all of them reported together.
-        let started: Vec<String> = records
-            .iter()
-            .filter(|(_, _, calls)| !calls.is_empty())
-            .map(|(door, log, calls)| format!("{door} was started off Linux ({log}: {calls:?})"))
-            .collect();
-        assert!(started.is_empty(), "{place}: {}", started.join("; "));
-        assert_eq!(
-            marks,
-            Vec::<String>::new(),
-            "{place}: a child received the inherited pipe off Linux (PID NAME)"
-        );
     }
 }
 

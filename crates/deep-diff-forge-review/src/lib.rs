@@ -330,7 +330,7 @@ mod child_programs_tests {
         reason = "test: reads the re-run's variables and makes a scratch repository with the real Git"
     )]
     fn every_published_entry_point_refuses_off_linux_before_a_program_starts() {
-        use child_programs_testing::{STAND_INS, calls, is_rerun_of, make_stand_ins, rerun_alone};
+        use child_programs_testing::{STAND_INS, calls, is_rerun_of, make_stand_ins};
         if is_rerun_of(ENTRY_MEMBER) {
             let entry = std::env::var("DDF_MACX_ENTRY").unwrap();
             let dir = std::path::PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
@@ -371,7 +371,7 @@ mod child_programs_tests {
                     .unwrap();
                 assert!(made.success(), "{args:?}");
             }
-            rerun_alone(
+            let rerun = child_programs_testing::rerun_outcome(
                 ENTRY_MEMBER,
                 &bin,
                 &[
@@ -380,6 +380,7 @@ mod child_programs_tests {
                 ],
             );
             if entry == "control" {
+                assert!(rerun.0, "{}", rerun.1);
                 assert!(
                     !calls(&bin, "git").is_empty(),
                     "control: the stand-in Git logged no call"
@@ -393,6 +394,7 @@ mod child_programs_tests {
                     "{entry}: the stand-in {name} was called"
                 );
             }
+            assert!(rerun.0, "{}", rerun.1);
             assert!(
                 !scratch.path().join("run").exists(),
                 "{entry}: a run was made"
