@@ -30,8 +30,23 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   contains one line, `note: syntax highlighting was unavailable (parse time budget exceeded);
   showing terminal-safe uncoloured text`. The note contains no path or source text. Scripts that
   treat any stderr output as failure may now reject a successful fallback. Check the exit status for
-  command failure and handle this note separately if colour is required. Other plain-text fallbacks
-  remain silent.
+  command failure and handle this note separately if colour is required. An unrecognised extension
+  and a successful query with no spans still give uncoloured text without a note.
+- **Scripts using `highlight` with colour enabled** (KI-436). Five previously silent fallbacks now
+  write one note to stderr. The note identifies a source byte limit, syntax tree node or depth
+  limit, grammar load failure or highlight query compilation failure. Stdout still contains
+  terminal-safe uncoloured text and the command still exits 0. Scripts that reject any stderr
+  output may now reject a successful fallback. Check the exit status for command failure. If you
+  only need plain text, use `--no-color`. Empty stderr alone does not guarantee coloured output.
+
+### Changed (API of `deep-diff-forge-syntax`)
+
+- **New public items for highlighting** (KI-439). `highlight_checked(language, source)` returns a
+  `HighlightOutcome`: `Highlighted(spans)`, whose spans may be empty, or the reason highlighting
+  was unavailable: `UnsupportedLanguage`, `GrammarUnavailable`, `ByteBudgetExceeded`,
+  `TimeBudgetExceeded`, `NodeBudgetExceeded`, `DepthLimitExceeded` or `QueryUnavailable`.
+  `HighlightOutcome::into_spans` returns the spans of `Highlighted` and an empty vector for every
+  other outcome, as `highlight` does.
 
 ### Changed (cockpit redraws on large patches)
 

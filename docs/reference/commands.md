@@ -263,8 +263,14 @@ terminal-safe uncoloured text to stdout, exits 0 and writes this one line to std
 
     note: syntax highlighting was unavailable (parse time budget exceeded); showing terminal-safe uncoloured text
 
-Unsupported languages, the byte, node and depth limits, an unavailable highlight query and a
-successful query with no spans also give uncoloured text. None of these produces the timeout note.
+With colour on, `highlight` also prints terminal-safe uncoloured text to stdout and exits 0 if the
+source exceeds the byte limit or the syntax tree exceeds the node or depth limit. It does the same on
+failure to load the grammar for a supported language or to compile the highlight query. In each case
+it writes one line to stderr in the format above, naming the cause in parentheses.
+
+An unrecognised extension or a successful query with no spans gives uncoloured text without a note.
+A successful highlight also emits no note. With colour off, `highlight` skips the highlighting checks
+and emits none of these notes.
 
 ## Machine surfaces
 
