@@ -619,9 +619,10 @@ fn is_record(name: &str) -> bool {
 }
 
 /// KI-432 (Q4). Neither non-reading fake updates the session. Empty output
-/// fails output validation. A parseable comment that names the requested draft but is absent
-/// from the session fails the session re-read. In both cases the export command must exit 4
-/// without a completion record. The normal fake creates the notes and a record.
+/// fails output validation. The other reply matches the planned target and
+/// draft state, but the session lacks the returned ID and requested content.
+/// Both exports must exit 4 without a completion record. The normal fake
+/// creates the notes and a record.
 #[test]
 fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
     for (mode, refusal) in [
@@ -632,8 +633,8 @@ fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
         let f = Fixture::new();
         let session = f.session("session.json", |_| {});
         if mode == "noreadwell" {
-            // (Vesper, report 1, M1) the planned targets, in plan order, so that the fake's reply
-            // names exactly the requested draft of every note without reading its input
+            // Save the targets in plan order so each fake reply can match the
+            // requested location without reading the note from standard input.
             let plan = json(&f.export(&session, &[], "normal"));
             let targets: Vec<serde_json::Value> = plan["notes"]
                 .as_array()
@@ -674,7 +675,7 @@ fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
         assert_eq!(
             out.status.code(),
             Some(4),
-            "{mode}: the export of a tuicr that read no input did not stop: {}",
+            "{mode}: expected the export command to exit 4 after review add read no input: {}",
             stderr(&out)
         );
         assert!(
