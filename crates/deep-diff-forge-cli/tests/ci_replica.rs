@@ -593,6 +593,9 @@ fn supply_chain_pin_failures(script: &str) -> Vec<String> {
 /// - It does not inspect the implementation of `step`, sourced files, shell startup state,
 ///   functions, aliases, command lookup through `PATH`, or changes made before the pinned block
 ///   runs.
+/// - It does not establish that the four pinned lines run as commands: a line ending in `\`
+///   directly above the block, a heredoc, a conditional or an `exit` before it can keep them from
+///   running while the pinned text is unchanged.
 /// - It does not establish the process's starting `HOME`, `CARGO_HOME`, Cargo
 ///   network/registry/index/protocol variables, or other inherited environment.
 /// - It does not inspect user-level `$CARGO_HOME/audit.toml` or other user-level Cargo
