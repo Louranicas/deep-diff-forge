@@ -194,10 +194,7 @@ fn a_file_git_cannot_open_after_the_checks_is_exit_3_not_an_empty_review() {
     );
     let env = [ISOLATE[0], ISOLATE[1], ("PATH", bin.to_str().unwrap())];
     let cwd = Scratch::new("file-pair-cwd");
-    let (code, stdout, stderr) = (0..100)
-        .map(|_| ddf_in(cwd.path(), &env, &[&old, &new, "--json"]))
-        .find(|(_, _, stderr)| !stderr.contains("os error 26"))
-        .unwrap();
+    let (code, stdout, stderr) = ddf_in(cwd.path(), &env, &[&old, &new, "--json"]);
     assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
     assert_eq!(
         stderr,

@@ -103,47 +103,6 @@ fn made_program(path: &Path, body: &str) {
     assert!(status.success(), "the program was not made");
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "door: a stub Git that hit ETXTBSY is retried after a short pause"
-)]
-fn pause_for_busy_stub() {
-    std::thread::sleep(std::time::Duration::from_millis(10));
-}
-
-/// `acquire_git` with a freshly written stub Git. A sibling test thread that forks while the
-/// stub is still open for writing holds a writable descriptor until its own `exec`, so running
-/// the stub can briefly fail with ETXTBSY; that is a test-harness race, not Git behaviour, so
-/// the spawn is retried.
-fn acquire_stub(
-    root: &Path,
-    selection: &GitSelection,
-    options: &GitAcquireOptions,
-) -> Result<GitAcquisition, GitAcquireError> {
-    for _ in 0..100 {
-        match acquire_git(root, selection, options) {
-            Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                pause_for_busy_stub();
-            }
-            other => return other,
-        }
-    }
-    acquire_git(root, selection, options)
-}
-
-/// `git_version` with a freshly written stub Git, retried on ETXTBSY as [`acquire_stub`] is.
-fn git_version_stub(root: &Path, options: &GitAcquireOptions) -> Result<String, GitAcquireError> {
-    for _ in 0..100 {
-        match git_version(root, options) {
-            Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                pause_for_busy_stub();
-            }
-            other => return other,
-        }
-    }
-    git_version(root, options)
-}
-
 /// Base commit plus a dirty working tree covering every required case.
 fn fixture(name: &str) -> Fixture {
     let scratch = Scratch::new(&format!("git-acq-{name}"));
@@ -635,7 +594,7 @@ fn a_stalled_git_is_stopped_at_the_time_limit() {
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &opts);
+    let result = acquire_git(&fx.root, &GitSelection::WorkingTree, &opts);
     let took = started.elapsed();
     assert!(
         matches!(
@@ -668,7 +627,7 @@ fn a_surviving_child_cannot_stretch_the_time_limit() {
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &opts);
+    let result = acquire_git(&fx.root, &GitSelection::WorkingTree, &opts);
     assert!(
         matches!(result, Err(GitAcquireError::TimedOut { .. })),
         "{result:?}"
@@ -1428,7 +1387,7 @@ fn git_version_reports_the_version_and_is_bounded() {
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = git_version_stub(&fx.root, &stalled);
+    let result = git_version(&fx.root, &stalled);
     assert!(
         matches!(
             result,
@@ -1568,14 +1527,6 @@ fn diff_files_refuses_any_git_answer_but_silence_or_a_clean_patch() {
             git_program: stub.into_os_string(),
             ..options(false)
         };
-        for _ in 0..100 {
-            match diff_files(&old, &new, &opts) {
-                Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                    pause_for_busy_stub();
-                }
-                other => return other,
-            }
-        }
         diff_files(&old, &new, &opts)
     };
     assert_eq!(
@@ -1661,7 +1612,7 @@ fn a_git_helper_that_outlives_git_cannot_stretch_the_acquisition() {
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &opts);
+    let result = acquire_git(&fx.root, &GitSelection::WorkingTree, &opts);
     let took = started.elapsed();
     assert!(
         took < std::time::Duration::from_secs(4),
@@ -2424,18 +2375,7 @@ fn what_the_look_at_nested_git_directories_lets_through_is_answered_as_before() 
             time_limit: std::time::Duration::from_secs(2),
             ..options(true)
         };
-        let mut answer = None;
-        for _ in 0..100 {
-            let (got, took) = within_untracked(&r, &top.join("root"), &opts);
-            if let Err(GitAcquireError::Spawn { detail, .. }) = &got
-                && detail.contains("os error 26")
-            {
-                continue;
-            }
-            answer = Some((got, took));
-            break;
-        }
-        let (answer, took) = answer.unwrap();
+        let (answer, took) = within_untracked(&r, &top.join("root"), &opts);
         assert!(
             matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
             "{form}: {:?}",

@@ -4240,14 +4240,6 @@ mod runner_tests {
     use deep_diff_forge_testkit::Scratch;
     use std::os::unix::fs::PermissionsExt as _;
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "door: a stub Git that hit ETXTBSY is retried after a short pause"
-    )]
-    fn pause_for_busy_stub() {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-
     /// A stand-in Git that ignores its arguments and prints exactly `bytes` bytes.
     fn printing(name: &str, bytes: usize) -> (Scratch, GitAcquireOptions) {
         stub(name, &format!("head -c {bytes} /dev/zero | tr '\\0' x\n"))
@@ -5645,18 +5637,7 @@ mod runner_tests {
             deadline: deadline_after(options.time_limit),
             config_env: Vec::new(),
         };
-        // A sibling test that forks while the stub is still open for writing can make the
-        // first exec fail with ETXTBSY; retry that harness race (see tests/git_acquire.rs).
-        let mut kept = runner.run("stub", &[], &[0], 100);
-        for _ in 0..100 {
-            match &kept {
-                Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                    pause_for_busy_stub();
-                    kept = runner.run("stub", &[], &[0], 100);
-                }
-                _ => break,
-            }
-        }
+        let kept = runner.run("stub", &[], &[0], 100);
         assert_eq!(kept.unwrap().len(), 100);
         assert_eq!(
             runner.run("stub", &[], &[0], usize::MAX).unwrap().len(),
@@ -5683,16 +5664,7 @@ mod runner_tests {
             deadline: deadline_after(options.time_limit),
             config_env: Vec::new(),
         };
-        let mut failed = runner.run("stub", &[], &[0], 100);
-        for _ in 0..100 {
-            match &failed {
-                Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                    pause_for_busy_stub();
-                    failed = runner.run("stub", &[], &[0], 100);
-                }
-                _ => break,
-            }
-        }
+        let failed = runner.run("stub", &[], &[0], 100);
         let Err(GitAcquireError::CommandFailed {
             command: "stub",
             code: Some(128),
@@ -5722,18 +5694,7 @@ mod runner_tests {
                 deadline: deadline_after(options.time_limit),
                 config_env,
             };
-            let mut seen = runner.run("stub", &[], &[0], 100);
-            for _ in 0..100 {
-                match &seen {
-                    Err(GitAcquireError::Spawn { detail, .. })
-                        if detail.contains("os error 26") =>
-                    {
-                        pause_for_busy_stub();
-                        seen = runner.run("stub", &[], &[0], 100);
-                    }
-                    _ => break,
-                }
-            }
+            let seen = runner.run("stub", &[], &[0], 100);
             assert_eq!(
                 String::from_utf8_lossy(&seen.unwrap()),
                 "1",
@@ -6366,11 +6327,7 @@ mod index_listing_tests {
             config_env: Vec::new(),
         };
         let started = std::time::Instant::now();
-        // (a stand-in Git written just now can be busy for a moment: ETXTBSY)
-        let mut done = runner.index_listing_within(Gitlinks::new(kept_most), record_most);
-        if matches!(&done, Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("busy")) {
-            done = runner.index_listing_within(Gitlinks::new(kept_most), record_most);
-        }
+        let done = runner.index_listing_within(Gitlinks::new(kept_most), record_most);
         (
             done.map(|inner| inner.map(|kept| kept.paths().collect())),
             started.elapsed(),
