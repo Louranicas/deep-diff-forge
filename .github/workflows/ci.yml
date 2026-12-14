@@ -227,6 +227,12 @@ jobs:
         # The workspace's tests less those crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE names,
         # then those alone on one thread; both with --no-fail-fast (one run reports every failing
         # test binary, not just the first). scripts/ci_local.sh runs the same script.
+        # Lane PDOOR's closing (Vesper's answer 9, section 4): this runner is the one that runs the
+        # hidden-procfs member for real, so here a missing or unusable sandbox without /proc fails
+        # that member instead of recording "NOT RUN" (the arm64 job and the local gate still record
+        # it and establish nothing).
+        env:
+          DDF_PDOOR_REQUIRE_SANDBOX: "1"
         run: scripts/test_step.sh
       - name: docs
         # Mirror the docs.rs build so a broken intra-doc link fails CI, not the
