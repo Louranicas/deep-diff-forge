@@ -533,6 +533,8 @@ fn bound_image() -> Result<std::os::fd::OwnedFd, RestartError> {
         fstat(&read).map_err(unproven)?,
     );
     let inode = read_is.st_ino;
+    #[cfg(test)]
+    let inode = testing::changed_inode(inode);
     if (kept_is.st_dev, kept_is.st_ino) != (read_is.st_dev, read_is.st_ino)
         || inode != mapping.inode
     {
@@ -698,6 +700,20 @@ mod testing {
         static SPAWNED: RefCell<Option<String>> = const { RefCell::new(None) };
         static IMAGE: Cell<Option<ImageRecord>> = const { Cell::new(None) };
         static MAPS_CHANGE: Cell<bool> = const { Cell::new(false) };
+        static INODE_CHANGE: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Make this thread's next image binding find the inode of its executable handle another
+    /// than the anchor mapping's (the handle's own inode plus one).
+    pub(super) fn give_inode_change() {
+        INODE_CHANGE.set(true);
+    }
+    /// `inode`, or, once after [`give_inode_change`], `inode` plus one.
+    pub(super) fn changed_inode(inode: u64) -> u64 {
+        if INODE_CHANGE.take() {
+            inode.wrapping_add(1)
+        } else {
+            inode
+        }
     }
     /// Make this thread's next image binding find its mapping changed at the second reading of
     /// `maps` (its inode field another).

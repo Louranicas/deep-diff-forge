@@ -1443,11 +1443,19 @@ fn a_direct_restart_binds_the_running_image_and_starts_its_held_descriptor() {
 fn an_image_that_cannot_be_bound_starts_nothing() {
     use std::cell::Cell;
     use std::rc::Rc;
+    const NAME: &str = "descriptors::tests::an_image_that_cannot_be_bound_starts_nothing";
     const HALF: &str = "descriptors::tests::the_restarted_half";
-    let cases: [(&str, fn()); 3] = [
+    if !clean(NAME) {
+        return;
+    }
+    let cases: [(&str, fn()); 4] = [
         ("unbound", testing::give_image_fault),
         ("a counterfeit live image", || testing::give_mem_change(0)),
         ("a changed mapping", testing::give_maps_change),
+        (
+            "an executable handle of another inode",
+            testing::give_inode_change,
+        ),
     ];
     for (case, give) in cases {
         give();
@@ -1483,6 +1491,7 @@ fn an_image_that_cannot_be_bound_starts_nothing() {
         .ok(),
         Some(RAN)
     );
+    ran();
 }
 
 /// 3b member 6 (the swap control): a copy of this test binary, started by its name, renames that
@@ -1886,6 +1895,17 @@ fn the_image_proof_compares_every_read_only_segment_and_refuses_every_shortfall(
         (
             "a short file read",
             prove_given(&good, memory(), Some(0x2100), None, &bounds, Duration::ZERO),
+        ),
+        (
+            "a short read of both sides at the same byte",
+            prove_given(
+                &good,
+                memory(),
+                Some(0x3100),
+                Some(BIAS + 0x3100),
+                &bounds,
+                Duration::ZERO,
+            ),
         ),
         (
             "over the byte ceiling",
