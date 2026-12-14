@@ -259,6 +259,17 @@ pub fn hook_scan(listing: &[u8]) -> HookScan {
 /// exits before the index refresh (`builtin/diff.c` lines 514 to 517, the refresh at line 650).
 /// Able: `diff`, `status`, `add`, `read-tree`, `write-tree`, `update-index`, `init`, and any
 /// other.
+///
+/// The rule (Vesper's answer 9, section 2, verbatim): Only the fixed option/subcommand prefix
+/// before the first `--` may classify a Git command as audited non-event-capable. Every word
+/// after the first `--` is an operand or path and must not affect that classification. A
+/// repository-controlled path may never turn an otherwise event-capable command into a
+/// read-class command. Unknown, malformed or ambiguous argument shapes are able.
+///
+/// So a global option that takes its value as the next word (`-C`, `--git-dir`, `--work-tree`,
+/// `--namespace`, `--config-env`, `--attr-source`) is an ambiguous shape: the command is able
+/// (the product passes none of them; ruling 6 of lane CFGHOOK, row C2a, the audit of every word
+/// test).
 #[must_use]
 pub fn able_to_run_a_hook<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
     const NOT_ABLE: &[&str] = &[
@@ -278,7 +289,13 @@ pub fn able_to_run_a_hook<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
     let mut words = args.iter();
     let subcommand = loop {
         match words.next().map(|word| word.as_ref().as_encoded_bytes()) {
-            None => return true,
+            // (no subcommand, or a global option whose value is the next word: an ambiguous
+            // shape is able)
+            None
+            | Some(
+                b"-C" | b"--git-dir" | b"--work-tree" | b"--namespace" | b"--config-env"
+                | b"--attr-source",
+            ) => return true,
             Some(b"-c") => {
                 let _ = words.next();
             }
@@ -288,7 +305,13 @@ pub fn able_to_run_a_hook<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
     };
     let rest: Vec<&[u8]> = words.map(|word| word.as_ref().as_encoded_bytes()).collect();
     match subcommand {
-        b"diff" => !rest.contains(&b"--no-index".as_slice()),
+        // (Git looks for `--no-index` only before `--`, `builtin/diff.c` v2.56.1 lines 446 to
+        // 452: past it the word is a path, and the diff is an ordinary one that can refresh the
+        // index; review of lane CFGHOOK, the Claude reviewer's L1)
+        b"diff" => !rest
+            .split(|word| *word == b"--".as_slice())
+            .next()
+            .is_some_and(|options| options.contains(&b"--no-index".as_slice())),
         b"worktree" => rest.first() != Some(&b"list".as_slice()),
         word => !NOT_ABLE.iter().any(|name| name.as_bytes() == word),
     }
@@ -500,6 +523,19 @@ mod tests {
             &["-c", "a.b=c", "diff", "--cached"],
             &["gc", "--auto"],
             &["commit"],
+            // (a path named `--no-index` after `--` is a path: review of lane CFGHOOK, L1)
+            &["diff", "HEAD", "--", "--no-index"],
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--text",
+                "HEAD",
+                "--",
+                "--no-index",
+            ],
+            // (a global option whose value is the next word: an ambiguous shape is able)
+            &["-C", "x", "rev-parse"],
+            &["--git-dir", "rev-parse", "diff", "--no-index", "a", "b"],
             &[],
             &["-c"],
         ] {
@@ -527,6 +563,9 @@ mod tests {
                 "a",
                 "b",
             ],
+            // (Vesper's answer 9, section 2: `--no-index` before `--` is the comparison of two
+            // files)
+            &["diff", "--no-index", "--", "old", "new"],
         ] {
             assert!(!able_to_run_a_hook(args), "{args:?}");
         }

@@ -168,17 +168,22 @@ pub struct GitAcquireOptions {
     /// [`GitAcquireError::TimedOut`]: a stalled filesystem or a hung hook cannot hang the caller.
     pub time_limit: std::time::Duration,
     /// A test's seam (lane CFGHOOK of 0.11.2, Vesper's answer 2, item 1, member 6): called with the
-    /// command's directory right after the configuration listing before a Git command that can run
-    /// a hook ([`SeamAt::BeforeCommand`]), and right after that command, before the listing after
-    /// it ([`SeamAt::AfterCommand`]). The product never sets it; only a caller in Rust can.
+    /// command's directory and arguments, for a Git command that can run a hook: before its
+    /// admission and its listing ([`SeamAt::BeforeAdmission`]; ruling 6 of the lane, C1a: a
+    /// definition present before the second reading, an unreadable listing before it and a refused
+    /// Git at it), right after the configuration listing before it ([`SeamAt::BeforeCommand`]),
+    /// and right after it, before the listing after it ([`SeamAt::AfterCommand`]). The product
+    /// never sets it; only a caller in Rust can.
     #[doc(hidden)]
-    pub seam: Option<fn(SeamAt, &Path)>,
+    pub seam: Option<fn(SeamAt, &Path, &[&OsStr])>,
 }
 
 /// Where [`GitAcquireOptions::seam`] is called.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeamAt {
+    /// Before the admission and the listing of a Git command that can run a hook.
+    BeforeAdmission,
     /// After the listing before a Git command that can run a hook, before that command starts.
     BeforeCommand,
     /// After that command ended, before the listing after it.
@@ -563,12 +568,16 @@ impl Runner<'_> {
         budget: usize,
         input: Option<&Path>,
     ) -> Result<GitOutput, GitAcquireError> {
+        let able = able_to_run_a_hook(args);
+        if able && let Some(seam) = self.options.seam {
+            seam(SeamAt::BeforeAdmission, &self.cwd, args);
+        }
         // `git version` is the admission's own question; every other command waits for the
         // admission of this request (lane CFGHOOK of 0.11.2: `deep_diff_forge_core::git_admission`).
         if args.first().is_none_or(|first| *first != "version") {
             self.admitted(command)?;
         }
-        if !able_to_run_a_hook(args) {
+        if !able {
             return self.output_spawned(command, args, ok_codes, budget, input);
         }
         // (a listing that runs out of the time is the command's own time running out: it is named
@@ -581,11 +590,11 @@ impl Runner<'_> {
         };
         self.refuse_hooks(false).map_err(named)?;
         if let Some(seam) = self.options.seam {
-            seam(SeamAt::BeforeCommand, &self.cwd);
+            seam(SeamAt::BeforeCommand, &self.cwd, args);
         }
         let done = self.output_spawned(command, args, ok_codes, budget, input);
         if let Some(seam) = self.options.seam {
-            seam(SeamAt::AfterCommand, &self.cwd);
+            seam(SeamAt::AfterCommand, &self.cwd, args);
         }
         // A command stopped at the deadline leaves no time to list in; it is not answered.
         if matches!(done, Err(GitAcquireError::TimedOut { .. })) {
@@ -2590,8 +2599,11 @@ fn look_at_nested(
     let Ok(tracked) = runner.index_listing(Tracked::new(INDEX_KEPT_MOST))? else {
         return Ok(Err(Indirection::NestedUnlooked));
     };
-    let Ok(mut ignore) = CheckIgnore::start(runner) else {
-        return Ok(Err(Indirection::NestedUnlooked));
+    let mut ignore = match CheckIgnore::start(runner) {
+        Ok(ignore) => ignore,
+        // (a refused Git is the caller's refusal, not a directory not looked at)
+        Err(refused) if refused.refuses_the_read() => return Err(refused),
+        Err(_) => return Ok(Err(Indirection::NestedUnlooked)),
     };
     // each directory with its node in `tracked`, if it is a directory of a tracked path
     let mut queue = std::collections::VecDeque::from([(Vec::new(), Some(Tracked::ROOT))]);
@@ -3090,6 +3102,14 @@ pub fn configuration_refusal_met() -> Option<GitAcquireError> {
         .clone()
 }
 
+/// Forget the refusal kept by [`configuration_refusal_met`] (lane CFGHOOK of 0.11.2; Vesper's
+/// answer 10, point 1): `agent doctor --gate` calls it once at its request's entry, before any
+/// check that may start Git, so what its guard reads after the gate was met by this request.
+pub fn clear_configuration_refusal_met() {
+    *MET.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 /// The configuration of a checked repository ([`repository_dirs`], [`look_inside`]), listed once
 /// with `GIT_DIR` and `GIT_WORK_TREE` pinned as [`acquire_checked`] pins them (lane CFGHOOK of
 /// 0.11.2, ruling 0, row 4): what [`configuration_listed`] read, for [`acquire_within_listed`].
@@ -3276,7 +3296,7 @@ fn acquire_at(
     } else {
         Vec::new()
     };
-    let diff = read_binary_again(&runner, &diff, &selection_args);
+    let diff = read_binary_again(&runner, &diff, &selection_args)?;
     Ok(Ok(GitAcquisition {
         root,
         selection: selection.clone(),
@@ -3429,11 +3449,18 @@ impl<'a> OnTheWay<'a> {
 /// other outcome with no used text section keeps the known cause or is `unread`: a reading Git
 /// failed or cut, and a valid UTF-8 reading not used for any reason (the parser refused it alone,
 /// it is not one change, it still says binary, or the whole patch with the readings did not parse).
+///
+/// # Errors
+///
+/// A refusal that says a hook may run or that the Git is not admitted, met by `git check-attr`
+/// or by the second reading and its configuration listings
+/// ([`GitAcquireError::refuses_the_read`]): the read gives no answer (review of lane CFGHOOK,
+/// the Claude reviewer's M1: such a refusal marked the file and the answer was returned).
 fn read_binary_again(
     runner: &Runner<'_>,
     first: &StructuredDiff,
     selection: &[OsString],
-) -> StructuredDiff {
+) -> Result<StructuredDiff, GitAcquireError> {
     let mut read = first.clone();
     let mut labelled = first.clone();
     let (mut replaced, mut out_of_time) = (false, false);
@@ -3443,22 +3470,29 @@ fn read_binary_again(
             continue;
         }
         let unread = (DiffSuppression::Unread, None);
-        let (cause, out) =
-            if let Some(Ok(cause)) = (!out_of_time).then(|| suppression(runner, &change)) {
-                match second_reading(runner, &read, &change, selection) {
-                    Ok(Some(out)) => (cause, Some(out)),
-                    no => {
-                        out_of_time = matches!(no, Err(GitAcquireError::TimedOut { .. }));
-                        match cause {
-                            DiffSuppression::Content => unread,
-                            told => (told, None),
-                        }
+        let asked = (!out_of_time).then(|| suppression(runner, &change));
+        if let Some(Err(refused)) = asked
+            .as_ref()
+            .filter(|asked| asked.as_ref().is_err_and(GitAcquireError::refuses_the_read))
+        {
+            return Err(refused.clone());
+        }
+        let (cause, out) = if let Some(Ok(cause)) = asked {
+            match second_reading(runner, &read, &change, selection) {
+                Ok(Some(out)) => (cause, Some(out)),
+                Err(refused) if refused.refuses_the_read() => return Err(refused),
+                no => {
+                    out_of_time = matches!(no, Err(GitAcquireError::TimedOut { .. }));
+                    match cause {
+                        DiffSuppression::Content => unread,
+                        told => (told, None),
                     }
                 }
-            } else {
-                out_of_time = true;
-                unread
-            };
+            }
+        } else {
+            out_of_time = true;
+            unread
+        };
         let utf8 = matches!(&out, Some(out) if std::str::from_utf8(out).is_ok());
         let again = out.and_then(|out| {
             let mut again = StructuredDiff::default();
@@ -3512,9 +3546,9 @@ fn read_binary_again(
     }
     // Patch truth first: the whole patch must still parse to one file per block.
     if replaced && read.capture().is_ok() {
-        read
+        Ok(read)
     } else {
-        labelled
+        Ok(labelled)
     }
 }
 
@@ -3573,6 +3607,8 @@ fn second_reading(
         Err(cut @ (GitAcquireError::TimedOut { .. } | GitAcquireError::BudgetExceeded { .. })) => {
             Err(cut)
         }
+        // (a configuration hook or a refused Git: the caller's, never no reading)
+        Err(refused) if refused.refuses_the_read() => Err(refused),
         Err(_) => Ok(None),
     }
 }
@@ -3709,7 +3745,9 @@ fn wide_encoding(patch: &[u8]) -> [bool; 2] {
 /// Why Git called `change`'s file binary: [`DiffSuppression::Content`] when `git check-attr`
 /// says the path's `diff` attribute is unspecified (or set), else
 /// [`DiffSuppression::Attribute`], also when the path cannot be passed as an argument or
-/// `git check-attr` fails in any way but by the time limit (its 64 KiB output cap included).
+/// `git check-attr` fails in any way but by the time limit (its 64 KiB output cap included) or by
+/// a refusal that says a hook may run or that the Git is not admitted
+/// ([`GitAcquireError::refuses_the_read`], returned as it is).
 /// Attribute raises the label whatever the text reading gives;
 /// content raises it only beside a text reading. A question cut off by the time limit is an
 /// error, not an answer (S3.27.d).
@@ -3729,6 +3767,7 @@ fn suppression(
             Ok(DiffSuppression::Content)
         }
         Err(cut @ GitAcquireError::TimedOut { .. }) => Err(cut),
+        Err(refused) if refused.refuses_the_read() => Err(refused),
         _ => Ok(DiffSuppression::Attribute),
     }
 }

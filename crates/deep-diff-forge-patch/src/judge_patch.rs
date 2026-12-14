@@ -565,8 +565,13 @@ fn working_tree(
         64 * 1024,
     );
     if let Err(error) = added {
+        // (a configuration hook or a refused Git is returned as it is, and no later Git command
+        // runs: review of lane CFGHOOK, Vesper's answer 9, conditions 1 and 3)
+        if error.refuses_the_read() {
+            return Err(JudgePatchError::Failed(error));
+        }
         let (paths, whole) = match opens {
-            Some(opens) => unreadable_paths(from, &staging, opens, deadline),
+            Some(opens) => unreadable_paths(from, &staging, opens, deadline)?,
             None => (Vec::new(), true),
         };
         return Err(if paths.is_empty() {
@@ -630,7 +635,7 @@ fn unreadable_paths(
     staging: &Runner,
     opens: Opens<'_>,
     deadline: std::time::Instant,
-) -> (Vec<std::path::PathBuf>, bool) {
+) -> Result<(Vec<std::path::PathBuf>, bool), GitAcquireError> {
     let others = staging
         .run(
             "git ls-files",
@@ -643,12 +648,25 @@ fn unreadable_paths(
             &[0],
             INDEX_LISTING_CAP,
         )
-        .unwrap_or_default();
+        .or_else(|error| {
+            // (a refused Git is the caller's refusal, never an empty listing)
+            if error.refuses_the_read() {
+                Err(error)
+            } else {
+                Ok(Vec::new())
+            }
+        })?;
     let untracked = others
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty() && !path.ends_with(b"/"));
     let paths = from.indexed.iter().map(Vec::as_slice).chain(untracked);
-    unreadable_among(&from.root, paths, opens, UNREADABLE_LOOKED, deadline)
+    Ok(unreadable_among(
+        &from.root,
+        paths,
+        opens,
+        UNREADABLE_LOOKED,
+        deadline,
+    ))
 }
 
 /// Of `paths` under `root`, the regular files (by `symlink_metadata`: no link is followed, and

@@ -302,13 +302,34 @@ pub(crate) fn git_input(
     input: &[u8],
     cap: u64,
 ) -> Result<Vec<u8>> {
+    git_input_or_hold(repository, args, input, cap)?
+}
+/// [`git_bytes`] with a hold apart from the command's own failure: the outer error is the hold
+/// (the Git is not admitted, or a configuration listing defines a hook, cannot be read or does not
+/// run), the inner one the command's own failure. A caller may read the inner error as "no bytes";
+/// it never reads the outer one so (ruling 6 of lane CFGHOOK of 0.11.2, row C1: the Claude
+/// reviewer's M1; Vesper's answer 9, section 1: a mandatory refusal is never degraded).
+pub(crate) fn git_bytes_or_hold(
+    repository: &Path,
+    args: &[&str],
+    cap: u64,
+) -> Result<Result<Vec<u8>>> {
+    git_input_or_hold(repository, args, &[], cap)
+}
+/// [`git_input`] with the hold apart, as [`git_bytes_or_hold`] says.
+fn git_input_or_hold(
+    repository: &Path,
+    args: &[&str],
+    input: &[u8],
+    cap: u64,
+) -> Result<Result<Vec<u8>>> {
     admitted()?;
     refuse_configuration_hooks(repository, false)?;
     let done = git_input_unlisted(repository, args, input, cap);
     if deep_diff_forge_core::git::able_to_run_a_hook(args) {
         refuse_configuration_hooks(repository, true)?;
     }
-    done
+    Ok(done)
 }
 /// The admission of the Git [`git_command`] runs, for this process's request (lane CFGHOOK of
 /// 0.11.2: `deep_diff_forge_core::git_admission`): a council command is one request.
@@ -1095,6 +1116,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Ruling 6 of lane CFGHOOK, row C1 (the council's site in the audit): a hook the
+    /// configuration defines is a hold, the outer error, which the council's import never reads
+    /// as a file the session lacks (`tuicr::Binding::session_bytes`, `journal::check_file`); a
+    /// blob that is not there is the inner error, as before. Plant C1-CN (the hold folded into the
+    /// inner error) turns the first assertion red.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: makes a scratch repository with the real Git"
+    )]
+    fn a_configuration_hook_is_a_hold_and_a_missing_blob_is_not() {
+        let scratch = Scratch::new("c1-hold");
+        let repository = scratch.join("repo");
+        fs::create_dir_all(&repository).unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .current_dir(&repository)
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        git(&["init", "-q"]);
+        fs::write(repository.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        let blob = |path: &str| git_bytes_or_hold(&repository, &["cat-file", "blob", path], 1024);
+        // (controls) the blob is read; a blob that is not there is the inner error
+        assert_eq!(blob(":a.txt").unwrap().unwrap(), b"a\n");
+        assert!(
+            blob(":missing.txt").unwrap().is_err(),
+            "(control) a missing blob"
+        );
+        git(&["config", "hook.c1probe.command", "true"]);
+        let held = blob(":a.txt");
+        assert!(
+            matches!(&held, Err(ReviewFailure(words)) if words == deep_diff_forge_core::git::CONFIGURATION_HOOK_BEFORE),
+            "C1 COUNCIL: a configuration hook was not the outer error (a hold): {held:?}"
+        );
     }
 
     #[test]

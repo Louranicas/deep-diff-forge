@@ -352,6 +352,24 @@ impl std::fmt::Display for GitAcquireError {
 
 impl std::error::Error for GitAcquireError {}
 
+impl GitAcquireError {
+    /// Whether this refusal says that a hook may run or that the Git is not admitted
+    /// ([`Self::ConfigurationHook`], before or after a command, [`Self::ConfigurationUnreadable`],
+    /// [`Self::GitNotAdmitted`]; lane CFGHOOK of 0.11.2). Such a refusal is returned to the
+    /// caller wherever it is met: it is never read as a failed second reading, an attribute, a
+    /// directory not looked at or an empty listing (review of lane CFGHOOK, the Claude
+    /// reviewer's M1: the second reading's listings were swallowed and the answer returned).
+    #[must_use]
+    pub const fn refuses_the_read(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfigurationHook { .. }
+                | Self::ConfigurationUnreadable
+                | Self::GitNotAdmitted(_)
+        )
+    }
+}
+
 /// Raw records paired with the exact patch bytes they describe.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StructuredDiff {

@@ -133,6 +133,21 @@ if [ "$sub" = version ]; then
   exit 0
 fi
 printf '%s\n' "$sub" >> "$here/calls"
+# (ruling 6 of the lane, C1a: the second reading, a writer at a chosen call, an unreadable listing)
+case " $* " in *" --text "*) printf 'second-reading\n' >> "$here/calls";; esac
+for at in check-attr text; do
+  case "$at" in text) word=--text;; *) word=$at;; esac
+  case " $* " in *" $word "*)
+    if [ -f "$here/hook-at-$at" ] && [ ! -f "$here/hook-done" ]; then
+      : > "$here/hook-done"
+      printf '[hook "evil"]\n\tcommand = true\n\tevent = post-index-change\n' >> "$PWD/.git/config"
+    fi
+    if [ -f "$here/garbage-at-$at" ]; then : > "$here/garbage"; fi;;
+  esac
+done
+case " $* " in *" --list "*"--show-scope"*)
+  if [ -f "$here/garbage" ]; then printf 'local'; printf '\0'; printf 'core.bare'; exit 0; fi;;
+esac
 case " $* " in *" config hook.ddfprobe."*) [ -f "$here/swallow" ] && exit 0;; esac
 if [ -f "$here/nohooks" ]; then exec '{real}' -c core.hooksPath=/dev/null "$@"; fi
 exec '{real}' "$@"
@@ -729,4 +744,182 @@ fn apple_system_git_is_admitted_on_macos() {
         "Apple's Git ({line}) was not admitted: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// A binary file `b.bin` changed in the working tree of `s`, so a working-tree read reads it again
+/// with `--text` (S3.20); the stand-in's flags of an earlier member are gone.
+fn with_binary_change(s: &Stand) {
+    for name in ["hook-done", "garbage", "hook-at-check-attr", "hook-at-text"] {
+        let _ = std::fs::remove_file(s.bin.join(name));
+    }
+    std::fs::write(s.root.join("b.bin"), b"a\0b\n").unwrap();
+    git(&s.root, &["add", "b.bin"]);
+    git(&s.root, &["commit", "-q", "-m", "binary"]);
+    std::fs::write(s.root.join("b.bin"), b"a\0c\n").unwrap();
+}
+
+/// Undo what a writer at the second reading left: its hook definition and the stand-in's flags.
+fn without_writer(s: &Stand) {
+    let config = s.root.join(".git/config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    if let Some(at) = text.find("[hook \"evil\"]") {
+        std::fs::write(&config, &text[..at]).unwrap();
+    }
+    for name in [
+        "hook-done",
+        "garbage",
+        "hook-at-check-attr",
+        "hook-at-text",
+        "garbage-at-check-attr",
+        "garbage-at-text",
+    ] {
+        let _ = std::fs::remove_file(s.bin.join(name));
+    }
+}
+
+/// `--git-working-tree` from the repository: exit code, standard output and standard error.
+fn one_shot(s: &Stand) -> (Option<i32>, Vec<u8>, String) {
+    let out = s.run(&["--git-working-tree", "--acquisition-json"], &[], "");
+    (
+        out.status.code(),
+        out.stdout,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Ruling 6 of the lane, C1 and C1a (the Claude reviewer's M1; Vesper's answer 9, section 1, the
+/// four doors): a writer at the second reading of a binary change: a definition inserted at that
+/// command, after its listing before it (found by the listing after it: the words that a hook may
+/// already have run), or inserted at the attribute query just before it (found by its listing
+/// before it: the second reading never starts); an unreadable listing at either place. Each door
+/// gives no answer: RPC and the daemon's `review.change` error -32602 with the refusal's own
+/// words, MCP `isError`, the one-shot read exit 3 with nothing on standard output. The control:
+/// with no writer, each door answers. Plants C1-SR and C1-RB turn the rows `after` red on their
+/// own door's assertion.
+#[test]
+fn a_refusal_at_the_second_reading_gives_no_answer_at_any_door() {
+    use deep_diff_forge_patch::{
+        CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNREADABLE,
+    };
+    let s = Stand::new("second-reading");
+    s.says("git version 2.56.1");
+    with_binary_change(&s);
+    // (control) no writer: every door answers, and the second reading ran
+    let _ = s.calls();
+    assert_eq!(s.rpc(&[], &[]), Ok(()), "(control) rpc");
+    assert!(
+        s.calls().iter().any(|call| call == "second-reading"),
+        "(control) no second reading at rpc"
+    );
+    assert!(!s.mcp(&[]).0, "(control) mcp");
+    let (code, stdout, said) = one_shot(&s);
+    assert_eq!(code, Some(0), "(control) the one-shot read: {said}");
+    assert!(
+        !stdout.is_empty(),
+        "(control) the one-shot read said nothing"
+    );
+    for (row, flag, words, started) in [
+        ("after", "hook-at-text", CONFIGURATION_HOOK_AFTER, true),
+        (
+            "before",
+            "hook-at-check-attr",
+            CONFIGURATION_HOOK_BEFORE,
+            false,
+        ),
+        (
+            "unreadable after",
+            "garbage-at-text",
+            CONFIGURATION_UNREADABLE,
+            true,
+        ),
+        (
+            "unreadable before",
+            "garbage-at-check-attr",
+            CONFIGURATION_UNREADABLE,
+            false,
+        ),
+    ] {
+        let at = |door: &str| {
+            without_writer(&s);
+            std::fs::write(s.bin.join(flag), "").unwrap();
+            let _ = s.calls();
+            door.to_owned()
+        };
+        let door = at("rpc");
+        let answer = s.rpc(&[], &[]);
+        assert_eq!(
+            answer,
+            Err((-32602, words.to_owned())),
+            "{row}, {door}: not the refusal's own error"
+        );
+        assert_eq!(
+            s.calls().iter().any(|call| call == "second-reading"),
+            started,
+            "{row}, {door}: the second reading's start"
+        );
+        let door = at("mcp");
+        let (error, text) = s.mcp(&[]);
+        assert!(error, "{row}, {door}: an answer was returned: {text}");
+        let door = at("the one-shot read");
+        let (code, stdout, said) = one_shot(&s);
+        assert_eq!(code, Some(3), "{row}, {door}: {said}");
+        assert!(
+            stdout.is_empty(),
+            "{row}, {door}: an answer was written: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+    }
+    without_writer(&s);
+}
+
+/// Ruling 6 of the lane, C4 (the Claude reviewer's L3): one MCP server admits per request: the
+/// first `review_change` with an audited Git answers; the second, after the Git names a newer
+/// minor, is a tool error with no repository-dependent Git started. Plant MCP-REQ (no
+/// `begin_request()` in `mcp.rs`) turns the second request's assertion red.
+#[test]
+fn an_mcp_server_admits_per_request() {
+    let s = Stand::new("mcp-per-request");
+    s.says("git version 2.56.1");
+    let mut child = s
+        .command(&["mcp", "--allow-repo", s.allowed.to_str().unwrap()], &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut send = |request: &Value| -> Value {
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let _ = send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+    );
+    let call = |id: u32| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "review_change", "arguments": {"repo": s.root, "selection": "working_tree"}}});
+    let first = send(&call(1));
+    assert_eq!(
+        first["result"]["isError"].as_bool(),
+        Some(false),
+        "(control) the first request: {first}"
+    );
+    s.says("git version 2.57.0");
+    let _ = s.calls();
+    let second = send(&call(2));
+    assert_eq!(
+        second["result"]["isError"].as_bool(),
+        Some(true),
+        "MCP PER REQUEST: the second request was answered with the first request's admission: {second}"
+    );
+    assert_eq!(
+        s.calls(),
+        Vec::<String>::new(),
+        "MCP PER REQUEST: Git ran at the second request"
+    );
+    drop(send);
+    let _ = child.kill();
+    let _ = child.wait();
 }

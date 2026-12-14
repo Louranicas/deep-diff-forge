@@ -528,29 +528,37 @@ pub(crate) struct Binding<'a> {
 }
 impl Binding<'_> {
     /// Bytes the session reviews for `path`, or why there are none.
-    pub(crate) fn session_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
-        match &self.revision {
+    ///
+    /// # Errors
+    /// The outer error is a Git hold (the Git is not admitted, or a configuration listing defines
+    /// a hook or cannot be read): the session's bytes are unknown, and no caller reads it as a
+    /// file the session lacks (ruling 6 of lane CFGHOOK of 0.11.2, row C1). The inner error is
+    /// the file's own absence or failure.
+    pub(crate) fn session_bytes(&self, path: &str) -> Result<std::result::Result<Vec<u8>, String>> {
+        Ok(match &self.revision {
             Revision::WorkingTree => {
                 let file = self.repository.join(path);
-                let canonical = fs::canonicalize(&file).map_err(|e| e.to_string())?;
-                if !canonical.starts_with(&self.repository) {
-                    return Err("working-tree path escapes the repository".into());
+                match fs::canonicalize(&file) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(canonical) if !canonical.starts_with(&self.repository) => {
+                        Err("working-tree path escapes the repository".into())
+                    }
+                    Ok(_) => storage::read_bytes(&file, SOURCE_CAP).map_err(|e| e.to_string()),
                 }
-                storage::read_bytes(&file, SOURCE_CAP).map_err(|e| e.to_string())
             }
-            Revision::Index => storage::git_bytes(
+            Revision::Index => storage::git_bytes_or_hold(
                 &self.repository,
                 &["cat-file", "blob", &format!(":{path}")],
                 SOURCE_CAP,
-            )
+            )?
             .map_err(|e| format!("index has no blob: {e}")),
-            Revision::Commit(sha) => storage::git_bytes(
+            Revision::Commit(sha) => storage::git_bytes_or_hold(
                 &self.repository,
                 &["cat-file", "blob", &format!("{sha}:{path}")],
                 SOURCE_CAP,
-            )
+            )?
             .map_err(|e| format!("commit {sha} has no blob: {e}")),
-        }
+        })
     }
     /// Resolve a finding's target: the first candidate-file citation, verified against sealed bytes.
     fn target(&self, finding: &crate::Finding) -> Result<Target> {
@@ -583,7 +591,7 @@ impl Binding<'_> {
         if !self.session.files.contains_key(path) {
             return Err(unanchored("the session does not list this file"));
         }
-        let reviewed = self.session_bytes(path).map_err(|e| unanchored(&e))?;
+        let reviewed = self.session_bytes(path)?.map_err(|e| unanchored(&e))?;
         if reviewed != sealed {
             return Err(unanchored(&format!(
                 "the {} bytes the session reviews differ from the sealed snapshot",
