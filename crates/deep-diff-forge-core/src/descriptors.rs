@@ -256,6 +256,31 @@ pub fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
     found
 }
 
+/// The variables a caller of [`restart`] reserves as its marker (the name is the caller's): no
+/// program a launcher of this crate starts is given one ([`reserved`]).
+static RESERVED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Reserve `name`, the variable by which a caller of [`restart`] tells the started program that
+/// it was re-started: from now on this crate's launchers (the Git admission's `git version`)
+/// remove it from every program they start, as the caller's own launchers must.
+pub fn reserve(name: &'static str) {
+    let mut reserved = RESERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !reserved.contains(&name) {
+        reserved.push(name);
+    }
+}
+
+/// The variables reserved by [`reserve`]: a launcher removes each from the program it starts.
+#[must_use]
+pub fn reserved() -> Vec<&'static str> {
+    RESERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Start `program` with `args` and `env` through `posix_spawn`, with a close action for each of
 /// `inherited` (a reading's list: [`inheritable`]), wait for it and return its exit status (128
 /// plus the number of the signal that ended it). The caller decides what the started program is

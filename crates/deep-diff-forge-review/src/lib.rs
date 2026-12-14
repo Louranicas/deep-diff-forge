@@ -604,6 +604,214 @@ mod child_programs_tests {
             other => panic!("no entry point {other}"),
         }
     }
+
+    const GDOOR_MEMBER: &str =
+        "child_programs_tests::every_published_entry_point_refuses_an_inherited_descriptor";
+    /// Each entry point's first child family: the stand-in whose log shows the clean control
+    /// reached it.
+    const GDOOR_FIRST: [(&str, &str); 6] = [
+        ("run_reviewer", "git"),
+        ("run_gate", "podman"),
+        ("export_tuicr", "tuicr"),
+        ("import_tuicr", "git"),
+        ("prepare", "git"),
+        ("source_fingerprint", "git"),
+    ];
+
+    /// Lane GDOOR (KI-457; Vesper's answer 0, section 4, items 4 and 5, and D5): on Linux, called
+    /// directly on a prepared run, each published entry point (`run_reviewer`, `run_gate`,
+    /// `export_tuicr`, `import_tuicr`, `prepare`, `source_fingerprint`) refuses beside an
+    /// inheritable pipe with the one found line and on each fault of the reading with the one
+    /// uncertainty line, before any program: none of the five stand-ins logs a call and the
+    /// scratch directory (the run, the session, the repository) is unchanged. Beside a
+    /// close-on-exec pipe only, each reaches its first child (the clean control). Each entry point
+    /// runs in a clean re-run of its own, with stand-ins of its own first on PATH.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables and makes a scratch repository with the real Git"
+    )]
+    fn every_published_entry_point_refuses_an_inherited_descriptor() {
+        use child_programs_testing::{is_rerun_of, make_stand_ins, rerun_alone};
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        if is_rerun_of(GDOOR_MEMBER) {
+            let entry = std::env::var("DDF_GDOOR_ENTRY").unwrap();
+            let dir = std::path::PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            gdoor_entry_point(&entry, &dir);
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        for (entry, _) in GDOOR_FIRST {
+            let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-entry");
+            let bin = scratch.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            make_stand_ins(&bin);
+            let repository = scratch.path().join("repo");
+            std::fs::create_dir(&repository).unwrap();
+            std::fs::write(repository.join("x.rs"), "fn b() {}\n").unwrap();
+            for args in [
+                &["init", "-q"][..],
+                &["add", "x.rs"],
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
+            ] {
+                // The real Git: the stand-ins' directory is not on this process's PATH.
+                let made = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repository)
+                    .status()
+                    .unwrap();
+                assert!(made.success(), "{args:?}");
+            }
+            rerun_alone(
+                GDOOR_MEMBER,
+                &bin,
+                &[
+                    ("DDF_GDOOR_ENTRY", entry.into()),
+                    ("DDF_MACX_DIR", scratch.path().into()),
+                    ("DDF_COUNCIL_GATE_IMAGE", "fake-gate".into()),
+                ],
+            );
+        }
+    }
+
+    /// Every file under `dir` but its stand-ins' directory `bin`, with its length.
+    fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+        let mut files = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(next) = todo.pop() {
+            for entry in std::fs::read_dir(&next).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let kind = entry.file_type().unwrap();
+                if path == dir.join("bin") {
+                    continue;
+                }
+                if kind.is_dir() {
+                    todo.push(path.clone());
+                }
+                files.push((path, entry.metadata().unwrap().len()));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// In the re-run: prepare a run of `dir`'s repository and write a staged tuicr session with
+    /// one review-level comment, then hold `entry` to [`crate::descriptors::testing::door_member`].
+    fn gdoor_entry_point(entry: &str, dir: &std::path::Path) {
+        use child_programs_testing::calls;
+        let bin = dir.join("bin");
+        let repository = dir.join("repo");
+        let run = dir.join("run");
+        let session = dir.join("session.json");
+        let request = |dir: &std::path::Path| {
+            let analysis = dir.join("analysis.json");
+            std::fs::write(
+                &analysis,
+                include_str!("../../../fixtures/council/analysis.json"),
+            )
+            .unwrap();
+            let decision = dir.join("decision.md");
+            std::fs::write(&decision, "Assess the captured API boundary.\n").unwrap();
+            let mut request = cli::example();
+            request.profile = Profile::Roster;
+            request.reviewers.truncate(2);
+            request.repository = repository.display().to_string();
+            request.analysis_file = analysis.display().to_string();
+            request.decision_file = decision.display().to_string();
+            request
+        };
+        let manifest = prepare(request(dir), &run).unwrap();
+        let head = storage::git_bytes(&repository, &["rev-parse", "HEAD"], 1024).unwrap();
+        let tuicr_session = serde_json::json!({
+            "id": "00000000-0000-4000-8000-000000000001", "version": "1.3",
+            "repo_path": repository, "branch_name": null,
+            "base_commit": String::from_utf8(head).unwrap().trim(),
+            "diff_source": "staged", "commit_range": null, "pr_session_key": null,
+            "created_at": "2026-10-25T00:00:00Z", "updated_at": "2026-10-25T00:00:00Z",
+            "review_comments": [{"id": "c-1", "content": "decision c-1", "author": "Luke"}],
+            "files": {"x.rs": {"path": "x.rs", "reviewed": false, "status": "modified",
+                "file_comments": [], "line_comments": {}, "reviewed_hunks": [], "content_hash": 0}},
+            "session_notes": null
+        });
+        std::fs::write(&session, serde_json::to_vec(&tuicr_session).unwrap()).unwrap();
+        let reviewer = manifest.request.reviewers[0].id.clone();
+        for name in child_programs_testing::STAND_INS {
+            let _ = std::fs::remove_file(bin.join(format!("{name}.log")));
+        }
+        let before = files_under(dir);
+        let first = GDOOR_FIRST
+            .iter()
+            .find(|(name, _)| *name == entry)
+            .map(|(_, first)| *first)
+            .unwrap();
+        let reached = || !calls(&bin, first).is_empty();
+        let others_quiet = || {
+            for name in child_programs_testing::STAND_INS {
+                assert_eq!(
+                    calls(&bin, name),
+                    Vec::<String>::new(),
+                    "{entry}: the stand-in {name} was called"
+                );
+            }
+            assert_eq!(
+                files_under(dir),
+                before,
+                "{entry}: the scratch directory changed"
+            );
+        };
+        let words = |failure: ReviewFailure| failure.0;
+        let mut fresh = 0;
+        let call = || -> std::result::Result<(), String> {
+            match entry {
+                "run_reviewer" => run_reviewer(&run, &reviewer, Round::Independent)
+                    .map(drop)
+                    .map_err(words),
+                "run_gate" => run_gate(&run, Gate::Tests).map(drop).map_err(words),
+                "export_tuicr" => {
+                    let options = ExportOptions {
+                        execute: true,
+                        allow_review_level: false,
+                    };
+                    match export_tuicr(&run, &session, options) {
+                        Ok(_) => Ok(()),
+                        Err(TuicrExportError::Run(ReviewFailure(words))) => Err(words),
+                        Err(other) => Err(format!("{other:?}")),
+                    }
+                }
+                "import_tuicr" => {
+                    match import_tuicr(&run, &session, ImportOptions { execute: false }) {
+                        Ok(_) => Ok(()),
+                        Err(TuicrImportError::Session(TuicrExportError::Run(ReviewFailure(
+                            words,
+                        )))) => Err(words),
+                        Err(other) => Err(format!("{other:?}")),
+                    }
+                }
+                "prepare" => {
+                    fresh += 1;
+                    prepare(request(dir), &dir.join(format!("run-{fresh}")))
+                        .map(drop)
+                        .map_err(words)
+                }
+                "source_fingerprint" => source_fingerprint(&repository).map(drop).map_err(words),
+                other => panic!("no entry point {other}"),
+            }
+        };
+        crate::descriptors::testing::door_member(entry, call, reached, others_quiet);
+    }
 }
 
 #[cfg(test)]

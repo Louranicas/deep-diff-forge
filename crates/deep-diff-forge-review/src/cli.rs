@@ -121,6 +121,8 @@ pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
 )]
 fn start_without_inherited_descriptors() -> Result<Option<i32>> {
     use std::os::unix::ffi::OsStringExt as _;
+    // The shared crate's launchers (the Git admission's `git version`) remove the marker too.
+    deep_diff_forge_core::descriptors::reserve(RESTARTED_BY);
     if let Some(starter) = std::env::var_os(RESTARTED_BY) {
         restarted(&starter)?;
         return Ok(None);

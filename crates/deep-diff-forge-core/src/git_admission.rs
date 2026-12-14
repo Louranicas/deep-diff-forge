@@ -481,6 +481,10 @@ fn version_output(
     for name in crate::git::ENV_REMOVED {
         command.env_remove(name);
     }
+    // A re-started caller's marker is not Git's (lane GDOOR, KI-457).
+    for name in crate::descriptors::reserved() {
+        command.env_remove(name);
+    }
     command.envs(crate::git::ENV_SET.iter().copied());
     command.args(crate::git::ARGS).arg("version");
     bounded(&mut command, "git version", time)

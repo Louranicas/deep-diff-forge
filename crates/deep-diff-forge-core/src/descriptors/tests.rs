@@ -1,4 +1,7 @@
-use super::{BOUNDS, Bounds, EVERY, Uncertain, inheritable, inheritable_from, restart, testing};
+use super::{
+    BOUNDS, Bounds, EVERY, Uncertain, inheritable, inheritable_from, reserve, reserved, restart,
+    testing,
+};
 use nix::fcntl::OFlag;
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -534,5 +537,20 @@ fn a_close_action_or_spawn_failure_is_an_error() {
     assert_eq!(
         restart(&[], Path::new("/bin/false"), &args, &[]).ok(),
         Some(1)
+    );
+}
+
+/// A reserved marker (lane GDOOR, KI-457; Vesper's answer 0, item 5: the marker is removed from
+/// every child) is listed once however often it is reserved.
+#[test]
+fn a_reserved_marker_is_listed_once() {
+    reserve("DDF_GDOOR_CORE_MARKER");
+    reserve("DDF_GDOOR_CORE_MARKER");
+    assert_eq!(
+        reserved()
+            .iter()
+            .filter(|name| **name == "DDF_GDOOR_CORE_MARKER")
+            .count(),
+        1
     );
 }

@@ -77,6 +77,42 @@ pub(crate) mod testing {
         let _restore = Restore(FAULT.replace(Some(fault)));
         f()
     }
+    /// The member of one child-program door or entry point (lane GDOOR; Vesper's answer 0,
+    /// section 4, items 4 and 5, and section 2, D5), in a clean re-run: beside an inheritable pipe
+    /// `call` refuses with [`super::FOUND`], and on each fault of the reading with
+    /// [`super::UNCERTAIN`]; each time `reached` (did a child start, or a command get made) stays
+    /// false and `unchanged` holds (no result or job artifact). Beside a close-on-exec pipe only,
+    /// `call` is not refused by the reading and `reached` turns true (the clean control).
+    pub(crate) fn door_member(
+        place: &str,
+        mut call: impl FnMut() -> Result<(), String>,
+        reached: impl Fn() -> bool,
+        unchanged: impl Fn(),
+    ) {
+        let refused = |answer: Result<(), String>, line: &str, case: &str| {
+            assert_eq!(answer, Err(line.to_owned()), "{place}: {case}");
+            assert!(!reached(), "{place}: {case}: a child was started");
+            unchanged();
+        };
+        let (read, write) = nix::unistd::pipe().unwrap();
+        refused(call(), super::FOUND, "an inheritable pipe");
+        drop((read, write));
+        for kind in EVERY {
+            refused(
+                with_fault(kind, &mut call),
+                super::UNCERTAIN,
+                &format!("the fault {kind:?}"),
+            );
+        }
+        let cloexec = std::io::pipe().unwrap();
+        let answer = call();
+        assert!(
+            !matches!(&answer, Err(words) if words == super::FOUND || words == super::UNCERTAIN),
+            "{place}: the clean control was refused: {answer:?}"
+        );
+        assert!(reached(), "{place}: the clean control started no child");
+        drop(cloexec);
+    }
     /// Every kind of [`Uncertain`].
     pub(crate) const EVERY: [Uncertain; 6] = [
         Uncertain::Directory,

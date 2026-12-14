@@ -1779,4 +1779,34 @@ mod child_programs_tests {
             );
         }
     }
+
+    /// Lane GDOOR (KI-457; Vesper's answer 0, D6 and section 4, item 4): on Linux, the runtime's
+    /// door refuses beside an inheritable descriptor and on each fault of the reading, before its
+    /// command is made: the stand-in logs nothing; beside a close-on-exec pipe only, it runs.
+    #[test]
+    fn the_runtime_door_refuses_an_inherited_descriptor() {
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        crate::clean_rerun!(the_runtime_door_refuses_an_inherited_descriptor);
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-runtime-door");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let sandbox = Sandbox {
+            runtime: vec![bin.join("podman").to_str().unwrap().to_owned()],
+            image: "fake-gate".into(),
+        };
+        crate::descriptors::testing::door_member(
+            "the runtime's door",
+            || {
+                sandbox
+                    .control(&["image", "inspect", "fake-gate"])
+                    .map(drop)
+                    .map_err(|ReviewFailure(words)| words)
+            },
+            || !calls(&bin, "podman").is_empty(),
+            || {},
+        );
+    }
 }

@@ -1279,4 +1279,30 @@ mod child_programs_tests {
             assert_eq!(calls(&bin, "tuicr"), ["--version"], "control");
         }
     }
+
+    /// Lane GDOOR (KI-457; Vesper's answer 0, D6 and section 4, item 4): on Linux, tuicr's door
+    /// refuses beside an inheritable descriptor and on each fault of the reading, before its
+    /// command is made: the stand-in logs nothing; beside a close-on-exec pipe only, it runs.
+    #[test]
+    fn the_tuicr_door_refuses_an_inherited_descriptor() {
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        crate::clean_rerun!(the_tuicr_door_refuses_an_inherited_descriptor);
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-tuicr-door");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let binary = bin.join("tuicr");
+        crate::descriptors::testing::door_member(
+            "tuicr's door",
+            || match tuicr(&binary, scratch.path(), &["--version"], b"") {
+                Ok(_) => Ok(()),
+                Err(TuicrExportError::Run(ReviewFailure(words))) => Err(words),
+                Err(other) => Err(format!("{other:?}")),
+            },
+            || !calls(&bin, "tuicr").is_empty(),
+            || {},
+        );
+    }
 }

@@ -4492,3 +4492,389 @@ fn council_help_and_example_answer_everywhere_and_start_no_program() {
         );
     }
 }
+
+// ---- KI-457 (lane GDOOR): on Linux no council child holds a caller's inheritable descriptor ----
+
+/// `lister PID NAME`: one line per descriptor above 2 of the waiting process PID (`NAME PID fd N
+/// inheritable|cloexec TARGET`), read by this separate process so that PID's own table is still,
+/// then `NAME PID depth D`: the number of parents from PID up to `$GDOOR_WRAPPER` (0 without it).
+const GDOOR_LISTER: &str = r#"#!/bin/bash
+PATH=/usr/bin:/bin
+p=$1; name=$2
+for f in /proc/$p/fd/*; do
+  n=${f##*/}
+  [ "$n" -gt 2 ] 2>/dev/null || continue
+  fl=$(sed -n 's/^flags:[[:space:]]*//p' "/proc/$p/fdinfo/$n" 2>/dev/null)
+  if [ -z "$fl" ]; then echo "$name $p fd $n unreadable"; continue; fi
+  if (( (8#$fl & 8#2000000) == 0 )); then k=inheritable; else k=cloexec; fi
+  echo "$name $p fd $n $k $(readlink "/proc/$p/fd/$n")"
+done
+d=0; q=$p
+while [ -n "$GDOOR_WRAPPER" ] && [ "$q" != "$GDOOR_WRAPPER" ] && [ "$q" -gt 1 ]; do
+  q=$(sed 's/^.*) //' "/proc/$q/stat" | cut -d' ' -f2); d=$((d+1))
+done
+echo "$name $p depth $d"
+"#;
+
+/// A recording stand-in for lane GDOOR: it logs its arguments as [`RECORDER`] does, has
+/// `lister` list its own table into `fds.log` (and, for Git, the table of a child it starts: what
+/// a program Git starts would hold, once that child runs its own program), writes `PID NAME` into each marker descriptor it holds, notes
+/// the restart marker if it was given it, then runs the program it stands in for.
+const GDOOR_RECORDER: &str = r#"#!/bin/bash
+log='@DIR@/calls-@NAME@.log'
+case "$1" in --version) log='@DIR@/calls-@NAME@-version.log' ;; esac
+printf '%s\n' "$*" >> "$log"
+/bin/bash '@DIR@/lister' $$ @NAME@ >> '@DIR@/fds.log'
+for m in $GDOOR_MARKS; do if (true >&$m) 2>/dev/null; then printf '%s @NAME@\n' "$$" >&$m; fi; done
+if [ -n "${DDF_COUNCIL_RESTARTED_BY+set}" ]; then echo "@NAME@ $$ marker" >> '@DIR@/fds.log'; fi
+if [ @NAME@ = git ]; then
+  /bin/sleep 5 & c=$!
+  s=$(readlink -f /bin/sleep); i=0
+  until [ "$(readlink /proc/$c/exe)" = "$s" ] || [ $i -ge 500 ]; do i=$((i+1)); /bin/sleep 0.01; done
+  /bin/bash '@DIR@/lister' $c git-child >> '@DIR@/fds.log'
+  kill $c; wait $c 2>/dev/null
+fi
+exec '@REAL@' "$@"
+"#;
+
+/// Runs the controller (`$2...`) from a subshell that, when `$1` is `marked`, first opens two
+/// marker descriptors at numbers bash allocates (10 and up, open across `exec`): the write end of
+/// the pipe whose reader (waited for) copies what any holder writes into `mark-pipe`, and the file `mark-file`
+/// for appending; their targets go to `identity`, their numbers to `$GDOOR_MARKS`, the
+/// subshell's process id to `$GDOOR_WRAPPER`; the subshell's own table (by `$GDOOR_LISTER`) to
+/// `wrapper-fds`; the controller's exit status to `status`. All in the directory `$0`.
+const GDOOR_WRAPPER: &str = r#"d=$0; how=$1; shift
+exec 3>&1
+{
+  if [ "$how" = marked ]; then exec {pipe}>&1; fi
+  exec 1>&3 3>&-
+  export GDOOR_WRAPPER=$BASHPID GDOOR_MARKS=
+  if [ "$how" = marked ]; then
+    exec {file}>>"$d/mark-file"
+    GDOOR_MARKS="$pipe $file"
+    printf '%s\n%s\n' "$(readlink /proc/$BASHPID/fd/$pipe)" "$(readlink /proc/$BASHPID/fd/$file)" > "$d/identity"
+  fi
+  /bin/bash "$GDOOR_LISTER" $BASHPID wrapper > "$d/wrapper-fds"
+  "$@"
+  echo $? > "$d/status"
+} | cat > "$d/mark-pipe""#;
+
+/// One council call through [`GDOOR_WRAPPER`]: what it printed, its exit status, the stand-ins'
+/// `fds.log` lines, the two markers' identities and what reached them.
+struct GdoorRun {
+    out: Output,
+    status: Option<i32>,
+    lines: Vec<String>,
+    identity: Vec<String>,
+    marks: String,
+    wrapper: String,
+}
+
+impl Fixture {
+    /// [`Fixture::record`], with the stand-ins of lane GDOOR in place of [`RECORDER`].
+    fn record_gdoor(&self) {
+        self.record();
+        let real = |name: &str| self.bin.join(format!("{name}.real"));
+        let git = real_git(&self.bin);
+        for name in ["git", "codex", "claude", "podman", "tuicr"] {
+            let target = if name == "git" {
+                git.clone()
+            } else {
+                real(name)
+            };
+            let text = GDOOR_RECORDER
+                .replace("@DIR@", self.bin.to_str().unwrap())
+                .replace("@NAME@", name)
+                .replace("@REAL@", target.to_str().unwrap());
+            fs::write(self.bin.join(name), text).unwrap();
+            fs::set_permissions(self.bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(self.bin.join("lister"), GDOOR_LISTER).unwrap();
+    }
+    /// `council ARGS` through [`GDOOR_WRAPPER`], `marked` or `clean`, with every log emptied first.
+    fn gdoor(&self, args: &[&str], how: &str) -> GdoorRun {
+        let dir = self.root.join(format!("gdoor-{how}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        self.clear_records();
+        let _ = fs::remove_file(self.bin.join("fds.log"));
+        let inner = self.command(args, "normal");
+        let mut bash = Command::new("/bin/bash");
+        bash.arg("-c")
+            .arg(GDOOR_WRAPPER)
+            .arg(&dir)
+            .arg(how)
+            .env("GDOOR_LISTER", self.bin.join("lister"))
+            .arg(inner.get_program())
+            .args(inner.get_args())
+            .stdin(Stdio::null());
+        for (name, value) in inner.get_envs() {
+            match value {
+                Some(value) => bash.env(name, value),
+                None => bash.env_remove(name),
+            };
+        }
+        let out = bash.output().unwrap();
+        let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+        GdoorRun {
+            status: read("status").trim().parse().ok(),
+            lines: fs::read_to_string(self.bin.join("fds.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            identity: read("identity").lines().map(str::to_owned).collect(),
+            marks: read("mark-pipe") + &read("mark-file"),
+            wrapper: read("wrapper-fds"),
+            out,
+        }
+    }
+}
+
+/// Lane GDOOR (KI-457; Vesper's answer 0, section 4, items 2, 3 and 5, and section 3): one
+/// command family's executing form, run twice on fresh fixtures: with two marker descriptors (a
+/// pipe and a file, at numbers bash allocates, open across `exec`) and without. In the marked
+/// run: the two markers are bound by their targets (`pipe:[inode]`, the file's path) and neither
+/// target appears in any stand-in's table or in the table of the child the Git stand-in starts;
+/// no stand-in or Git's child holds any inheritable descriptor above 2; nothing reaches either
+/// marker; no stand-in is given the restart marker; each Git runs three parents below the
+/// wrapper (the restarted controller's child: the first controller started none, and there was
+/// exactly one restart), the clean run's two; the first Git call is the admission's `git
+/// version`. Both runs reach `children` (the logs that are not empty) and print the same exit
+/// status, standard error and standard output (the fixture's own path and run id aside).
+fn no_child_holds_an_inherited_descriptor(family: &str, children: &[&str]) {
+    if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        return;
+    }
+    let mut runs = Vec::new();
+    for how in ["marked", "clean"] {
+        let f = Fixture::new();
+        f.record_gdoor();
+        family_inputs(&f, family);
+        let forms = family_forms(&f, family);
+        let form = forms.last().unwrap();
+        let args: Vec<&str> = form.iter().map(String::as_str).collect();
+        let run = f.gdoor(&args, how);
+        let place = format!("council {family} ({how})");
+        let used: Vec<&str> = f
+            .records()
+            .iter()
+            .filter(|(_, _, calls)| !calls.is_empty())
+            .map(|(_, log, _)| *log)
+            .collect();
+        assert_eq!(used, children, "{place}: the logs that are not empty");
+        let inheritable: Vec<&String> = run
+            .lines
+            .iter()
+            .filter(|line| line.contains(" inheritable ") || line.ends_with(" unreadable"))
+            .collect();
+        assert!(
+            inheritable.is_empty(),
+            "{place}: a child holds an inheritable descriptor above 2: {inheritable:?}"
+        );
+        if how == "marked" {
+            assert_eq!(run.identity.len(), 2, "{place}: the markers' identities");
+            assert!(run.identity[0].starts_with("pipe:["), "{:?}", run.identity);
+            assert!(
+                run.identity[1].ends_with("/mark-file"),
+                "{:?}",
+                run.identity
+            );
+            // The control: the process that starts the controller holds both, inheritable.
+            for target in &run.identity {
+                assert!(
+                    run.wrapper
+                        .lines()
+                        .any(|line| line.ends_with(&format!(" inheritable {target}"))),
+                    "{place}: the control: the wrapper does not hold {target} inheritable: {}",
+                    run.wrapper
+                );
+            }
+            for target in &run.identity {
+                let holders: Vec<&String> = run
+                    .lines
+                    .iter()
+                    .filter(|line| line.ends_with(&format!(" {target}")))
+                    .collect();
+                assert!(
+                    holders.is_empty(),
+                    "{place}: a child holds the marker {target}: {holders:?}"
+                );
+            }
+            assert_eq!(run.marks, "", "{place}: a child wrote into a marker");
+        }
+        assert!(
+            !run.lines.iter().any(|line| line.ends_with(" marker")),
+            "{place}: a child was given the restart marker: {:?}",
+            run.lines
+        );
+        let depths: Vec<&str> = run
+            .lines
+            .iter()
+            .filter(|line| line.starts_with("git ") && line.contains(" depth "))
+            .map(|line| line.rsplit(' ').next().unwrap())
+            .collect();
+        if children.contains(&"git") {
+            let parents = if how == "marked" { "3" } else { "2" };
+            assert!(!depths.is_empty(), "{place}: no Git depth recorded");
+            assert!(
+                depths.iter().all(|depth| *depth == parents),
+                "{place}: each Git's parents up to the wrapper (3: the restarted controller's \
+                 child after one restart; 2: the first controller's): {depths:?}"
+            );
+            let calls = fs::read_to_string(f.bin.join("calls-git.log")).unwrap();
+            assert!(
+                calls.lines().next().unwrap().ends_with(" version"),
+                "{place}: the first Git call is not the admission's `git version`: {calls}"
+            );
+        }
+        runs.push((
+            run.status,
+            gdoor_normal(&f, &run.out.stderr),
+            gdoor_normal(&f, &run.out.stdout),
+        ));
+    }
+    gdoor_same_answer(family, &runs[0], &runs[1]);
+}
+
+/// One family's marked and clean runs printed the same exit status, standard error and standard
+/// output, line by line after [`gdoor_normal`].
+fn gdoor_same_answer(
+    family: &str,
+    marked: &(Option<i32>, String, String),
+    clean: &(Option<i32>, String, String),
+) {
+    let ((marked_status, marked_err, marked_out), (clean_status, clean_err, clean_out)) =
+        (marked, clean);
+    assert_eq!(
+        marked_status, clean_status,
+        "council {family}: the exit status"
+    );
+    for (what, marked, clean) in [
+        ("stderr", marked_err, clean_err),
+        ("stdout", marked_out, clean_out),
+    ] {
+        let differ: Vec<(&str, &str)> = marked
+            .lines()
+            .zip(clean.lines())
+            .filter(|(a, b)| a != b)
+            .collect();
+        assert!(
+            differ.is_empty() && marked.lines().count() == clean.lines().count(),
+            "council {family}: the marked run's {what} differs from the clean run's: {differ:?}"
+        );
+    }
+}
+
+/// `text` with what differs between two fixtures' runs of one command replaced: the fixture's
+/// root, the run's id, commit, tree and output digests (40 or 64 hexadecimal digits in quotes)
+/// and the time a run took.
+fn gdoor_normal(f: &Fixture, text: &[u8]) -> String {
+    let manifest = fs::read(f.run.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let mut text = String::from_utf8_lossy(text).replace(f.root.to_str().unwrap(), "<ROOT>");
+    if let Some(id) = manifest.as_ref().and_then(|m| m["run_id"].as_str()) {
+        text = text.replace(id, "<RUN>");
+    }
+    // Each fixture's commit has its own id, and so its own tree and output digests; a
+    // run's time is its own.
+    text.lines()
+        .map(|line| {
+            if line.trim_start().starts_with("\"elapsed_ms\": ") {
+                return "<ELAPSED>".to_owned();
+            }
+            line.split('"')
+                .map(|piece| {
+                    let digest = matches!(piece.len(), 40 | 64)
+                        && piece.bytes().all(|b| b.is_ascii_hexdigit());
+                    if digest { "<DIGEST>" } else { piece }
+                })
+                .collect::<Vec<_>>()
+                .join("\"")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn council_prepare_gives_no_child_an_inherited_descriptor() {
+    no_child_holds_an_inherited_descriptor("prepare", &["git"]);
+}
+#[test]
+fn council_status_gives_no_child_an_inherited_descriptor() {
+    no_child_holds_an_inherited_descriptor("status", &["git"]);
+}
+#[test]
+fn council_import_gives_no_child_an_inherited_descriptor() {
+    no_child_holds_an_inherited_descriptor("import", &["git"]);
+}
+#[test]
+fn council_review_gives_no_child_an_inherited_descriptor() {
+    no_child_holds_an_inherited_descriptor("review", &["git", "codex", "codex-version"]);
+}
+#[test]
+fn council_gate_gives_no_child_an_inherited_descriptor() {
+    no_child_holds_an_inherited_descriptor("gate", &["git", "podman"]);
+}
+#[test]
+fn council_export_tuicr_gives_no_child_an_inherited_descriptor() {
+    no_child_holds_an_inherited_descriptor("export-tuicr", &["tuicr"]);
+}
+#[test]
+fn council_import_tuicr_gives_no_child_an_inherited_descriptor() {
+    no_child_holds_an_inherited_descriptor("import-tuicr", &[]);
+}
+
+/// Lane GDOOR (KI-457; Vesper's answer 0, section 3 and section 4, item 5): a restart marker in
+/// the caller's environment that names no live parent waiting for this controller (a process
+/// that has ended, or one that is alive but not its parent) is refused with the words that say to
+/// unset it, exit 4, before any program: no stand-in is called and no run directory is made.
+#[test]
+fn a_restart_marker_naming_no_waiting_parent_is_refused_before_any_program() {
+    let Some(f) = Fixture::started() else { return };
+    f.record();
+    let mut ended = Command::new("/bin/true").spawn().unwrap();
+    let ended_id = ended.id().to_string();
+    ended.wait().unwrap();
+    // Alive, and not the controller's parent (this process is).
+    let mut other = Command::new("/bin/sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let other_id = other.id().to_string();
+    for marker in [ended_id, other_id] {
+        f.clear_records();
+        let out = f
+            .command(
+                &[
+                    "prepare",
+                    f.request.to_str().unwrap(),
+                    f.run.to_str().unwrap(),
+                ],
+                "normal",
+            )
+            .env("DDF_COUNCIL_RESTARTED_BY", &marker)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{marker}: {stderr}");
+        assert!(
+            stderr.contains("DDF_COUNCIL_RESTARTED_BY is set in the caller's environment"),
+            "{marker}: {stderr}"
+        );
+        assert!(out.stdout.is_empty(), "{marker}: a result was printed");
+        for (family, log, calls) in f.records() {
+            assert_eq!(
+                calls,
+                Vec::<String>::new(),
+                "{marker}: {family} ({log}) was started"
+            );
+        }
+        assert!(!f.run.exists(), "{marker}: a run directory was made");
+    }
+    other.kill().unwrap();
+    other.wait().unwrap();
+}

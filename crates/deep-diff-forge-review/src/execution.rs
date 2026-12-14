@@ -1562,4 +1562,53 @@ mod child_programs_tests {
             assert_eq!(calls(&bin, "codex"), ["--version"], "control");
         }
     }
+
+    /// Lane GDOOR (KI-457; Vesper's answer 0, D6 and section 4, item 4): on Linux, the job door
+    /// (a gate's program and a provider's) and the provider's `--version` door refuse beside an
+    /// inheritable descriptor and on each fault of the reading, before the command is made: the
+    /// stand-in logs nothing and the job directory stays empty; beside a close-on-exec pipe only,
+    /// each proceeds (the command is made; the stand-in logs `--version`).
+    #[test]
+    fn the_job_and_version_doors_refuse_an_inherited_descriptor() {
+        use std::cell::Cell;
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        crate::clean_rerun!(the_job_and_version_doors_refuse_an_inherited_descriptor);
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-exec-doors");
+        let bin = scratch.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let provider = bin.join("codex");
+        let provider = provider.to_str().unwrap();
+        let stderr = scratch.path().join("stderr.log");
+        fs::write(&stderr, "").unwrap();
+        let jobdir = scratch.path().join("job");
+        fs::create_dir(&jobdir).unwrap();
+        let words = |failure: ReviewFailure| failure.0;
+        for gate in [true, false] {
+            let made = Cell::new(false);
+            crate::descriptors::testing::door_member(
+                &format!("the job door (gate {gate})"),
+                || {
+                    let command = job_command(provider, gate, &[], &stderr).map_err(words)?;
+                    made.set(command.is_some());
+                    Ok(())
+                },
+                || made.get(),
+                || assert_eq!(fs::read_to_string(&stderr).unwrap(), ""),
+            );
+        }
+        crate::descriptors::testing::door_member(
+            "the provider's --version door",
+            || record_provider(&jobdir, provider, scratch.path(), &[]).map_err(words),
+            || !calls(&bin, "codex").is_empty(),
+            || {
+                assert!(
+                    fs::read_dir(&jobdir).unwrap().next().is_none(),
+                    "the job directory was written"
+                );
+            },
+        );
+    }
 }
