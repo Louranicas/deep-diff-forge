@@ -1178,6 +1178,46 @@ mod descriptor_boundary_tests {
         }
     }
 
+    /// A call that finds this request's decision kept (no `git version` starts) reads too: the
+    /// call's own reading is the only one there, and it refuses (her answer 0, section 9: "on
+    /// every `require`/`require_within` call").
+    #[test]
+    fn a_kept_decision_s_call_reads_first() {
+        // A fresh program per case: the path of a stand-in names its kept decision.
+        for (case, words) in [
+            ("kept-found", DESCRIPTOR_FOUND),
+            ("kept-unchecked", DESCRIPTORS_UNCHECKED),
+        ] {
+            let dir = scratch(case);
+            let (stub, called) = stand_in(&dir);
+            descriptor_testing::readings();
+            descriptor_testing::answer(&[None, None]);
+            assert!(require(&stub, &[]).is_ok(), "(control) the first call");
+            assert_eq!(
+                descriptor_testing::readings(),
+                2,
+                "the first call's and its start's"
+            );
+            let versions = std::fs::read_to_string(&called).unwrap();
+            descriptor_testing::answer(&[Some(words)]);
+            refused_with(
+                require_within(&stub, &[], Duration::from_secs(5)),
+                words,
+                "the kept decision's call",
+            );
+            assert_eq!(
+                descriptor_testing::readings(),
+                1,
+                "the kept call's one reading"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&called).unwrap(),
+                versions,
+                "`git version` started again"
+            );
+        }
+    }
+
     #[test]
     fn the_start_of_git_version_reads_again() {
         let dir = scratch("start");
