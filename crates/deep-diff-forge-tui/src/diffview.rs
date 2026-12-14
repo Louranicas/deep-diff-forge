@@ -38,6 +38,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 mod judge;
+mod kept;
 
 use judge::{FrameJudge, Mode};
 
@@ -4011,6 +4012,8 @@ mod tests {
     /// comparison-budget warning can clear sooner on a redraw").
     #[test]
     fn every_frame_is_the_frame_of_079836dd() {
+        // One kept view, as the store of commit `c9feefa1` (Vesper's answer 1, section 3).
+        let _one_view = judge::KeptLimitsFor::one_view();
         let app = every_note_review();
         let frames = assert_frames_of_079836dd(
             "every note",
@@ -4077,6 +4080,8 @@ mod tests {
     #[ignore = "reads a corpus named by DDF_TUIW_CORPUS"]
     #[expect(clippy::disallowed_methods, reason = "test: the corpus list's path")]
     fn every_frame_is_the_frame_of_079836dd_on_a_corpus() {
+        // One kept view, as the store of commit `c9feefa1` (Vesper's answer 1, section 3).
+        let _one_view = judge::KeptLimitsFor::one_view();
         let Ok(corpus_list) = std::env::var("DDF_TUIW_CORPUS") else {
             return;
         };
@@ -4108,6 +4113,1045 @@ mod tests {
             patches += 1;
         }
         println!("patches {patches}; frames {frames}; every frame the frame of 079836dd");
+    }
+
+    /// The review of [`a_revisit_differs_from_the_landed_frame_only_in_its_footer`]: a keycap pair
+    /// and a pair whose difference the cut hides (a width note and a look-alike note, both kept),
+    /// then forty pairs of different texts whose readings complete as "differ", with no note.
+    fn revisit_review() -> ReviewApp {
+        use std::fmt::Write as _;
+        let mut patch = String::from("--- a/r.txt\n+++ b/r.txt\n@@ -1,42 +1,42 @@\n");
+        patch.push_str("-k = 1\u{FE0F}\u{20E3}\n");
+        let _ = writeln!(patch, "-\u{e9}{}A", "a".repeat(150));
+        for i in 0..40 {
+            let _ = writeln!(patch, "-\u{e9}line {i} old");
+        }
+        patch.push_str("+k = 2\u{FE0F}\u{20E3}\n");
+        let _ = writeln!(patch, "+\u{e9}{}B", "a".repeat(150));
+        for i in 0..40 {
+            let _ = writeln!(patch, "+\u{e9}line {i} new");
+        }
+        ReviewApp::from_review(&parse(&patch).unwrap())
+    }
+
+    /// The pairs given only the released reading that a footer counts (none without one).
+    fn base_only(footer: Option<&Footer>) -> usize {
+        match footer {
+            None => 0,
+            Some(Footer::Rows(rows)) => {
+                let text = rows.concat();
+                let digits: String = text
+                    .rsplit(": ")
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect();
+                digits.parse().unwrap()
+            }
+            Some(Footer::Resize(_)) => panic!("the member's pane shows a footer"),
+        }
+    }
+
+    /// The rows a frame's footer leaves of a pane of `height` rows.
+    fn rows_left(height: usize, frame: &WindowFrame) -> usize {
+        height
+            - frame.3.as_ref().map_or(0, |footer| match footer {
+                Footer::Rows(rows) => rows.len(),
+                Footer::Resize(_) => height,
+            })
+    }
+
+    /// Lane TUI-W4, Vesper's member 9: over a walk of views with returns (after another palette,
+    /// width, wrap and layout, and after four other views), each frame of the tip under the
+    /// released limits against the frame of the landed store (one view, as at `c9feefa1`), a frame
+    /// budget that runs out part-way. In this walk, each first visit and each return to an evicted
+    /// view is the landed frame byte for byte. On a return, the document is the same (its rows,
+    /// total and first row's place) and every row both frames show is the row a fresh frame with no
+    /// budget shows at that place in the document; where the footers differ, the tip's counts fewer
+    /// pairs than the landed one, and the rows differ only by those the footer gave back. The
+    /// fixture's cut pairs complete as "differ" (no note): a cut pair completing with a note is not
+    /// in this member.
+    #[test]
+    fn a_revisit_differs_from_the_landed_frame_only_in_its_footer() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Same,
+            FooterOnly,
+        }
+        use Then::{FooterOnly, Same};
+        let (dark, mid) = (ThemeKind::Dark.palette(), ThemeKind::Midnight.palette());
+        let (wrap, layout) = (Some(AppEvent::ToggleWrap), Some(AppEvent::ToggleLayout));
+        let steps = [
+            (None, dark, 80, Same),
+            (None, mid, 80, Same),
+            (None, dark, 80, FooterOnly),
+            (None, dark, 81, Same),
+            (None, mid, 81, Same),
+            (None, dark, 81, FooterOnly),
+            (None, dark, 80, FooterOnly),
+            (wrap, dark, 80, Same),
+            (None, mid, 80, Same),
+            (wrap, dark, 80, FooterOnly),
+            (layout, dark, 80, Same),
+            (None, mid, 80, Same),
+            (layout, dark, 80, FooterOnly),
+            (None, mid, 82, Same),
+            (None, dark, 83, Same),
+            (None, mid, 83, Same),
+            (None, dark, 84, Same),
+            (None, dark, 80, Same),
+        ];
+        let (height, deltas) = (12, [0, 9]);
+        let walk = |budgets: Option<(usize, usize)>, fresh: bool| {
+            judge::clear_stores();
+            set_test_budgets(budgets);
+            let mut app = revisit_review();
+            let mut frames = Vec::new();
+            for (event, palette, width, _) in steps {
+                if let Some(event) = event {
+                    app.handle(event);
+                }
+                for delta in deltas {
+                    if fresh {
+                        judge::clear_stores();
+                    }
+                    let w = diff_window(&app, &palette, width, delta, height);
+                    frames.push((w.lines, w.total, w.offset, w.footer));
+                }
+            }
+            set_test_budgets(None);
+            frames
+        };
+        let budget = Some((usize::MAX, 2500));
+        let reference = walk(None, true);
+        let then = {
+            let _one_view = judge::KeptLimitsFor::one_view();
+            walk(budget, false)
+        };
+        let now = walk(budget, false);
+        let mut fewer = 0;
+        for (k, (((now, then), reference), step)) in now
+            .iter()
+            .zip(&then)
+            .zip(&reference)
+            .zip(steps.iter().flat_map(|step| [step, step]))
+            .enumerate()
+        {
+            if step.3 == Same || base_only(now.3.as_ref()) == base_only(then.3.as_ref()) {
+                assert_eq!(now, then, "frame {k}: the frame is not the landed store's");
+                continue;
+            }
+            assert_eq!(
+                (now.1, now.2, then.1, then.2),
+                (reference.1, reference.2, reference.1, reference.2),
+                "frame {k}: the document or its first row's place moved"
+            );
+            for (name, frame) in [("tip", now), ("landed", then)] {
+                assert_eq!(
+                    frame.0[..],
+                    reference.0[..frame.0.len()],
+                    "frame {k}, {name}: a row is not the document's row at its place"
+                );
+            }
+            assert!(
+                base_only(now.3.as_ref()) < base_only(then.3.as_ref()),
+                "frame {k}: the revisit counts more pairs than the landed frame"
+            );
+            assert_eq!(
+                (now.0.len(), then.0.len()),
+                (rows_left(height, now), rows_left(height, then)),
+                "frame {k}: the rows are not those the footer leaves"
+            );
+            fewer += 1;
+        }
+        assert!(
+            fewer > 0,
+            "no return counted fewer pairs than the landed frame: the member compares nothing"
+        );
+    }
+
+    /// The review of [`three_skipped_pairs_complete_on_a_return_as_a_fresh_frame`]: a keycap pair
+    /// and a pair of dots whose difference only the CJK reading cuts (a width note and a
+    /// look-alike note, completed on a cold frame), forty pairs whose readings complete as
+    /// "differ", then three pairs a cold frame leaves to the released reading: dots again (a fresh
+    /// frame finds them alike), a keycap pair (width undecided) and a pair that differs.
+    fn skipped_review() -> ReviewApp {
+        use std::fmt::Write as _;
+        let dots = "\u{b7}".repeat(36);
+        let mut patch = String::from("--- a/s.txt\n+++ b/s.txt\n@@ -1,45 +1,45 @@\n");
+        patch.push_str("-k = 1\u{FE0F}\u{20E3}\n");
+        let _ = writeln!(patch, "-{dots}X");
+        for i in 0..40 {
+            let _ = writeln!(patch, "-\u{e9}line {i} old");
+        }
+        let _ = writeln!(patch, "-{dots}P");
+        patch.push_str("-k = 3\u{FE0F}\u{20E3}\n-\u{e9}p\n");
+        patch.push_str("+k = 2\u{FE0F}\u{20E3}\n");
+        let _ = writeln!(patch, "+{dots}Y");
+        for i in 0..40 {
+            let _ = writeln!(patch, "+\u{e9}line {i} new");
+        }
+        let _ = writeln!(patch, "+{dots}Q");
+        patch.push_str("+k = 4\u{FE0F}\u{20E3}\n+\u{e9}q\n");
+        ReviewApp::from_review(&parse(&patch).unwrap())
+    }
+
+    /// A row's text, without its styles.
+    fn plain_row(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    /// Lane TUI-W4, Vesper's answer 3, C: three pairs a cold frame left to the released reading
+    /// (a fresh full-budget frame finds them alike, width undecided and different) complete on a
+    /// return to the view after another, because the earlier pairs' kept answers spend nothing.
+    /// The cold frame is the landed store's (one view), whose own return is cold again. On the
+    /// return, every row of the cold frame stays as it was; the look-alike note and the width
+    /// note appear at their pairs' places, as the fresh frame draws them; the pair that differs
+    /// adds no row; the footer goes, as the fresh frame has none; each window shows the
+    /// document's rows at its place. After four other views the return is the cold frame again.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture, its oracle and the exact row delta read together"
+    )]
+    fn three_skipped_pairs_complete_on_a_return_as_a_fresh_frame() {
+        let app = skipped_review();
+        let (dark, mid, mono) = (
+            ThemeKind::Dark.palette(),
+            ThemeKind::Midnight.palette(),
+            ThemeKind::Mono.palette(),
+        );
+        let width = 75;
+        let whole = |palette: &Palette, width: usize| {
+            let w = diff_window(&app, palette, width, 0, 100_000);
+            (w.lines, w.total, w.offset, w.footer)
+        };
+        judge::clear_stores();
+        set_test_budgets(None);
+        let fresh = whole(&dark, width);
+        // The smallest frame budget at which a cold frame leaves exactly the last three pairs.
+        let cold_at = |frame: usize| {
+            judge::clear_stores();
+            set_test_budgets(Some((usize::MAX, frame)));
+            whole(&dark, width)
+        };
+        let (mut low, mut high) = (0_usize, 1 << 20);
+        while low < high {
+            let middle = low.midpoint(high);
+            if base_only(cold_at(middle).3.as_ref()) <= 3 {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        let budget = Some((usize::MAX, low));
+        let cold = cold_at(low);
+        assert_eq!(
+            (fresh.3.is_none(), base_only(cold.3.as_ref())),
+            (true, 3),
+            "the fixture: the cold frame does not leave exactly the three last pairs"
+        );
+        let landed = {
+            let _one_view = judge::KeptLimitsFor::one_view();
+            judge::clear_stores();
+            set_test_budgets(budget);
+            let first = whole(&dark, width);
+            whole(&mid, width);
+            (first, whole(&dark, width))
+        };
+        assert_eq!(landed.0, cold, "the cold frame is not the landed store's");
+        assert_eq!(
+            landed.1, cold,
+            "the landed store's return is not its cold frame"
+        );
+        judge::clear_stores();
+        set_test_budgets(budget);
+        assert_eq!(
+            whole(&dark, width),
+            cold,
+            "a first visit is not the cold frame"
+        );
+        whole(&mid, width);
+        let back = whole(&dark, width);
+        let windows: Vec<WindowFrame> = [0, 20, 50]
+            .into_iter()
+            .map(|delta| {
+                let w = diff_window(&app, &dark, width, delta, 12);
+                (w.lines, w.total, w.offset, w.footer)
+            })
+            .collect();
+        // The exact delta: the fresh frame is the cold one with one block of note rows after the
+        // look-alike pair's added row and one after the width pair's.
+        let after = |needle: &str| {
+            cold.0
+                .iter()
+                .position(|line| plain_row(line).contains(needle))
+                .map_or(usize::MAX, |at| at + 1)
+        };
+        let (a, w) = (after("\u{b7}Q"), after("k = 4"));
+        let found = |from: usize, row: usize| {
+            fresh
+                .0
+                .get(from..)
+                .and_then(|rest| rest.iter().position(|line| Some(line) == cold.0.get(row)))
+                .unwrap_or(usize::MAX)
+        };
+        let alike_rows = if a < w && w < cold.0.len() {
+            found(a, a)
+        } else {
+            usize::MAX
+        };
+        let width_rows = found(w.saturating_add(alike_rows), w);
+        assert!(
+            alike_rows > 0
+                && alike_rows < usize::MAX
+                && width_rows > 0
+                && width_rows < usize::MAX
+                && fresh.0.len() == cold.0.len() + alike_rows + width_rows
+                && fresh.1 == cold.1 + alike_rows + width_rows,
+            "the fixture: the fresh frame is not the cold one with two blocks of note rows"
+        );
+        let alike_notes = &fresh.0[a..a + alike_rows];
+        let width_notes = &fresh.0[w + alike_rows..w + alike_rows + width_rows];
+        let words = |rows: &[Line<'_>]| rows.iter().map(plain_row).collect::<String>();
+        assert!(
+            words(alike_notes).contains("different") && words(width_notes).contains("undecided"),
+            "the fixture: the note blocks are not the look-alike and width notes"
+        );
+        let mut expected: Vec<Line<'static>> = cold.0[..a].to_vec();
+        expected.extend_from_slice(alike_notes);
+        expected.extend_from_slice(&cold.0[a..w]);
+        expected.extend_from_slice(width_notes);
+        expected.extend_from_slice(&cold.0[w..]);
+        assert_eq!(
+            expected, fresh.0,
+            "the fixture: the fresh frame is not the cold frame with the two notes"
+        );
+        assert_eq!(
+            back.0.get(..a),
+            Some(&cold.0[..a]),
+            "the return changed a row the cold frame completed"
+        );
+        assert_eq!(
+            back.0.get(a..a + alike_rows),
+            Some(alike_notes),
+            "the look-alike note did not appear at its pair as the fresh frame draws it"
+        );
+        assert_eq!(
+            back.0.get(a + alike_rows..w + alike_rows),
+            Some(&cold.0[a..w]),
+            "the return changed a row between the two notes"
+        );
+        assert_eq!(
+            back.0.get(w + alike_rows..w + alike_rows + width_rows),
+            Some(width_notes),
+            "the width note did not appear at its pair as the fresh frame draws it"
+        );
+        assert_eq!(
+            back.0.get(w + alike_rows + width_rows..),
+            Some(&cold.0[w..]),
+            "the pair that differs gained a row, or a later row changed"
+        );
+        assert_eq!(back, fresh, "the return is not the fresh full-budget frame");
+        for (k, window) in windows.iter().enumerate() {
+            assert_eq!(
+                (window.1, window.3.is_none()),
+                (back.1, true),
+                "window {k}: not the return's document"
+            );
+            assert_eq!(
+                back.0.get(window.2..window.2 + window.0.len()),
+                Some(&window.0[..]),
+                "window {k}: a row is not the document's row at its place"
+            );
+            assert_eq!(
+                window.0.len(),
+                12.min(back.1 - window.2),
+                "window {k}: rows missing"
+            );
+        }
+        // Four other views drop the view: its return is cold again.
+        for (palette, other) in [
+            (&mid, width),
+            (&mono, width),
+            (&dark, width + 1),
+            (&dark, width + 2),
+        ] {
+            whole(palette, other);
+        }
+        let evicted = whole(&dark, width);
+        set_test_budgets(None);
+        assert_eq!(
+            evicted, cold,
+            "a return after four other views is not the cold frame"
+        );
+    }
+
+    /// The pairs of `app` whose texts differ, in document order: each removed line with the
+    /// added line it pairs with, as both layouts pair them.
+    fn pairs_of(app: &ReviewApp) -> Vec<(&PatchLine, &PatchLine)> {
+        app.content()
+            .iter()
+            .flat_map(|file| &file.patch_twin.hunks)
+            .flat_map(|hunk| pair_hunk(&hunk.lines))
+            .filter_map(|pair| match pair {
+                (Some(old), Some(new))
+                    if old.kind == PatchLineKind::Removed && old.text != new.text =>
+                {
+                    Some((old, new))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The answers one view keeps after a frame, in the order of [`pairs_of`].
+    type Answers = Vec<Option<judge::Verdict>>;
+
+    /// The frame's document of `app` at `width`, as [`diff_window`] makes it.
+    fn document_at(app: &ReviewApp, width: usize) -> judge::Document {
+        judge::Document {
+            id: app.document_id(),
+            width,
+            side: app.layout() == LayoutMode::SideBySide,
+            wrap: app.wrap_lines(),
+        }
+    }
+
+    /// The answers the view of `palette` at `width` keeps for the pairs of `app`.
+    fn answers(app: &ReviewApp, palette: &Palette, width: usize) -> Answers {
+        let document = document_at(app, width);
+        pairs_of(app)
+            .into_iter()
+            .map(|pair| judge::kept_answer(document, *palette, pair))
+            .collect()
+    }
+
+    /// The memo's geometry key for the pairs of `app`'s first file at `width`, as the frame's
+    /// rows make their mode.
+    fn memo_key_at(app: &ReviewApp, width: usize) -> (bool, usize, usize, usize, bool) {
+        let options = RowOptions {
+            fold: app.fold(),
+            side: app.layout() == LayoutMode::SideBySide,
+            width,
+            wrap_lines: app.wrap_lines(),
+            gutter: gutter_width(&app.content()[0]),
+        };
+        judge::memo_key(if options.side {
+            Mode::Side(options.col(), options.wrap_lines)
+        } else {
+            Mode::Inline(options)
+        })
+    }
+
+    /// Whether `row` is a row of a `\` note: inline, the note's indent and then its text in the
+    /// note style; side by side, a cell in the note style on each side of the divider.
+    fn is_note_row(row: &Line<'_>, palette: &Palette) -> bool {
+        let note = note_style(palette);
+        match &row.spans[..] {
+            [indent, text] => {
+                indent.style == Style::default()
+                    && indent.content.bytes().all(|byte| byte == b' ')
+                    && text.style == note
+            }
+            [left, divider, right] => {
+                left.style == note
+                    && right.style == note
+                    && divider.content == " │ "
+                    && divider.style == Style::default().fg(palette.border)
+            }
+            _ => false,
+        }
+    }
+
+    /// A frame's rows from the document's first row by coordinate: its source rows (every row
+    /// that is not a note row), and after each the note rows drawn below it before the next
+    /// source row. Where the frame ends before its document does, the last source row and its
+    /// note rows are left out, as the frame may have cut them.
+    fn by_coordinate(
+        frame: &WindowFrame,
+        palette: &Palette,
+    ) -> (Vec<Line<'static>>, Vec<Vec<Line<'static>>>) {
+        assert!(
+            frame.2 == 0 && frame.0.len() <= frame.1,
+            "the frame does not start at the document's first row"
+        );
+        let (mut rows, mut notes) = (Vec::new(), Vec::<Vec<Line<'static>>>::new());
+        for row in &frame.0 {
+            if is_note_row(row, palette) {
+                notes
+                    .last_mut()
+                    .expect("a note row before the first source row")
+                    .push(row.clone());
+            } else {
+                rows.push(row.clone());
+                notes.push(Vec::new());
+            }
+        }
+        if frame.0.len() < frame.1 {
+            rows.pop();
+            notes.pop();
+        }
+        (rows, notes)
+    }
+
+    /// The reference of one view (Vesper's answer 5): the fresh full-budget frame and the floor,
+    /// the frame whose added readings all stop at once (frame budget 0), with the answers their
+    /// view keeps. They have the same source rows; their note rows differ only after a pair whose
+    /// note needs the added readings, which `owner` names at that coordinate (an index of
+    /// [`pairs_of`]). Where a document is longer than the frames, the coordinates both frames
+    /// show whole are kept, and `cut` says so.
+    struct Oracle {
+        cut: bool,
+        frame: WindowFrame,
+        fresh: Answers,
+        rows: Vec<Line<'static>>,
+        fresh_notes: Vec<Vec<Line<'static>>>,
+        floor_notes: Vec<Vec<Line<'static>>>,
+        owner: Vec<Option<usize>>,
+    }
+
+    /// The [`Oracle`] of the view of `palette` at `width`; the stores are emptied before each
+    /// frame and after the last, and the test budgets are cleared.
+    fn oracle(app: &ReviewApp, palette: &Palette, width: usize) -> Oracle {
+        let judged = |budgets: Option<(usize, usize)>| {
+            judge::clear_stores();
+            set_test_budgets(budgets);
+            let w = diff_window(app, palette, width, 0, 100_000);
+            let answers = answers(app, palette, width);
+            judge::clear_stores();
+            set_test_budgets(None);
+            ((w.lines, w.total, w.offset, w.footer), answers)
+        };
+        let (fresh_frame, fresh) = judged(None);
+        let (floor_frame, floor) = judged(Some((usize::MAX, 0)));
+        assert!(
+            fresh_frame.3.is_none(),
+            "the oracle: the fresh frame did not complete every pair"
+        );
+        let cut = fresh_frame.0.len() < fresh_frame.1 || floor_frame.0.len() < floor_frame.1;
+        let (mut rows, mut fresh_notes) = by_coordinate(&fresh_frame, palette);
+        let (floor_rows, mut floor_notes) = by_coordinate(&floor_frame, palette);
+        let shown = rows.len().min(floor_rows.len());
+        assert!(
+            (cut || rows.len() == floor_rows.len()) && rows[..shown] == floor_rows[..shown],
+            "the oracle: the floor's source rows are not the fresh frame's"
+        );
+        rows.truncate(shown);
+        fresh_notes.truncate(shown);
+        floor_notes.truncate(shown);
+        let mut noted = Vec::new();
+        for (k, (fresh, floor)) in fresh.iter().zip(&floor).enumerate() {
+            assert!(
+                floor.is_none() || floor == fresh,
+                "the oracle, pair {k}: the floor's answer is not the fresh one"
+            );
+            if floor.is_none() && fresh.is_none_or(|verdict| verdict.note().is_some()) {
+                noted.push(k);
+            }
+        }
+        let mut noted = noted.into_iter();
+        let mut owner = Vec::new();
+        for (c, (fresh, floor)) in fresh_notes.iter().zip(&floor_notes).enumerate() {
+            owner.push((fresh != floor).then(|| {
+                assert!(
+                    fresh.len() > floor.len() && fresh.starts_with(floor),
+                    "the oracle, after source row {c}: the floor's note rows do not begin the fresh ones"
+                );
+                noted
+                    .next()
+                    .expect("the oracle: note rows the fresh frame adds and no pair's note")
+            }));
+        }
+        assert!(
+            cut || noted.next().is_none(),
+            "the oracle: a pair's note that the fresh frame does not add"
+        );
+        Oracle {
+            cut,
+            frame: fresh_frame,
+            fresh,
+            rows,
+            fresh_notes,
+            floor_notes,
+            owner,
+        }
+    }
+
+    /// Vesper's answer 5, section 1, for one frame of the oracle's view from the document's
+    /// first row and the answers its view keeps right after it, over the coordinates both show
+    /// whole. Every source row is the fresh frame's at its coordinate; every
+    /// answer kept is the fresh judgement of its pair; after a pair the frame completed, the note
+    /// rows are the fresh frame's; after a pair the frame did not complete, the floor's (either,
+    /// for a pair whose fresh answer is not kept: a contextual result); every other note row is
+    /// the fresh frame's.
+    fn assert_by_pair_and_coordinate(
+        label: &str,
+        (frame, answers): (&WindowFrame, &Answers),
+        oracle: &Oracle,
+        palette: &Palette,
+    ) {
+        let (rows, notes) = by_coordinate(frame, palette);
+        let shown = rows.len().min(oracle.rows.len());
+        assert!(
+            (oracle.cut || frame.0.len() < frame.1 || rows.len() == oracle.rows.len())
+                && rows[..shown] == oracle.rows[..shown],
+            "{label}: a source row is not the fresh frame's row at its coordinate"
+        );
+        assert_eq!(answers.len(), oracle.fresh.len(), "{label}: the pairs");
+        for (k, (now, fresh)) in answers.iter().zip(&oracle.fresh).enumerate() {
+            assert!(
+                now.is_none() || now == fresh,
+                "{label}, pair {k}: a completed pair's verdict is not the fresh judgement"
+            );
+        }
+        for (c, (now, owner)) in notes.iter().zip(&oracle.owner).take(shown).enumerate() {
+            let (fresh, floor) = (&oracle.fresh_notes[c], &oracle.floor_notes[c]);
+            let allowed = match *owner {
+                Some(k) if answers[k].is_none() && oracle.fresh[k].is_none() => {
+                    now == fresh || now == floor
+                }
+                Some(k) if answers[k].is_none() => now == floor,
+                _ => now == fresh,
+            };
+            assert!(
+                allowed,
+                "{label}, after source row {c}: a note row is not the fresh judgement's for its pair's state"
+            );
+        }
+    }
+
+    /// What [`first_visits_after_returns`] found at one frame budget.
+    #[derive(Default)]
+    struct FirstVisits {
+        /// The two builds completed different pairs on a first visit whose memo key is shared.
+        differ: bool,
+        /// A trusted note of the landed control is absent on the tip, its pair counted.
+        counted: bool,
+        /// The first visits compared byte for byte.
+        identical: usize,
+    }
+
+    /// Vesper's answer 5, section 2, at frame budget `budget`, on `skipped_review` with frames at
+    /// height 100,000. Side by side and inline, three histories end in a first visit with Dark: the
+    /// returns (Dark, Midnight, Mono, Dark, Midnight, Mono, Dark at width 81), then width 82; the
+    /// same returns, then width 83; no return (Midnight, Mono, Dark at width 81), then width 82.
+    /// Each history runs once with the released limits (the tip) and once with the landed one-view
+    /// control. Before the first visit, its view is not kept, and it is not the width-81 view; the
+    /// memo key is shared only side by side at width 82. Each first visit counts every pair it did
+    /// not complete, exactly, and holds [`assert_by_pair_and_coordinate`]. The two builds' first
+    /// visits are byte-identical where they completed the same pairs, and always where the memo key
+    /// is not shared or no view was returned to.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one history, its proofs and every clause read together"
+    )]
+    fn first_visits_after_returns(budget: usize) -> FirstVisits {
+        let (dark, mid, mono) = (
+            ThemeKind::Dark.palette(),
+            ThemeKind::Midnight.palette(),
+            ThemeKind::Mono.palette(),
+        );
+        let returns = [
+            (dark, 81),
+            (mid, 81),
+            (mono, 81),
+            (dark, 81),
+            (mid, 81),
+            (mono, 81),
+            (dark, 81),
+        ];
+        let no_return = [(mid, 81), (mono, 81), (dark, 81)];
+        let mut app = skipped_review();
+        let pairs = pairs_of(&app).len();
+        let mut found = FirstVisits::default();
+        for side in [false, true] {
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            assert_eq!(
+                app.layout() == LayoutMode::SideBySide,
+                side,
+                "the fixture: the layout"
+            );
+            for (walk, last) in [(&returns[..], 82), (&returns[..], 83), (&no_return[..], 82)] {
+                let label = format!(
+                    "budget {budget}, side {side}, {} visits at width 81, then width {last}",
+                    walk.len()
+                );
+                let oracle = oracle(&app, &dark, last);
+                assert!(
+                    pairs == 45 && !oracle.cut && oracle.fresh.iter().all(Option::is_some),
+                    "{label}: the fixture: a pair the fresh frame does not keep"
+                );
+                let run = |one_view: bool| {
+                    let _limits = one_view.then(judge::KeptLimitsFor::one_view);
+                    judge::clear_stores();
+                    set_test_budgets(Some((usize::MAX, budget)));
+                    for (palette, width) in walk {
+                        let _ = diff_window(&app, palette, *width, 0, 100_000);
+                    }
+                    let before = judge::kept_views();
+                    let w = diff_window(&app, &dark, last, 0, 100_000);
+                    set_test_budgets(None);
+                    let answers = answers(&app, &dark, last);
+                    ((w.lines, w.total, w.offset, w.footer), answers, before)
+                };
+                let (landed, now) = (run(true), run(false));
+                let (other, first) = (document_at(&app, 81), document_at(&app, last));
+                let shares = memo_key_at(&app, 81) == memo_key_at(&app, last);
+                assert_eq!(
+                    shares,
+                    side && last == 82,
+                    "{label}: the fixture: which views share the memo's key"
+                );
+                for (name, run) in [("tip", &now), ("landed", &landed)] {
+                    assert!(
+                        other != first && run.2.iter().all(|(document, _)| *document != first),
+                        "{label}, {name}: before the first visit its view is kept, or it is the width-81 view"
+                    );
+                }
+                for (name, run) in [("tip", &now), ("landed", &landed)] {
+                    let kept = run.1.iter().filter(|answer| answer.is_some()).count();
+                    assert_eq!(
+                        (base_only(run.0.3.as_ref()), run.0.3.is_none()),
+                        (pairs - kept, kept == pairs),
+                        "{label}, {name}: every pair not completed by this frame is counted exactly once"
+                    );
+                    assert_by_pair_and_coordinate(
+                        &format!("{label}, {name}"),
+                        (&run.0, &run.1),
+                        &oracle,
+                        &dark,
+                    );
+                }
+                let completed =
+                    |answers: &Answers| answers.iter().map(Option::is_some).collect::<Vec<bool>>();
+                let same = completed(&now.1) == completed(&landed.1);
+                if shares && walk.len() == returns.len() {
+                    if same {
+                        assert!(
+                            now.0 == landed.0,
+                            "{label}: two first visits that complete the same pairs are not byte-identical"
+                        );
+                        found.identical += 1;
+                    }
+                    found.differ |= !same;
+                    let (tip_notes, landed_notes) = (
+                        by_coordinate(&now.0, &dark).1,
+                        by_coordinate(&landed.0, &dark).1,
+                    );
+                    found.counted |= oracle.owner.iter().enumerate().any(|(c, owner)| {
+                        owner.is_some_and(|k| {
+                            landed.1[k].is_some()
+                                && now.1[k].is_none()
+                                && landed_notes[c] == oracle.fresh_notes[c]
+                                && tip_notes[c] != landed_notes[c]
+                        })
+                    });
+                } else {
+                    assert!(
+                        same && now.0 == landed.0,
+                        "{label}: a first visit the memo cannot carry returns into is not the landed frame byte for byte"
+                    );
+                    found.identical += 1;
+                }
+            }
+        }
+        found
+    }
+
+    /// Lane TUI-W4, Vesper's answer 5, section 2: [`first_visits_after_returns`] at frame budget
+    /// 3,000, where the fixture is not vacuous: a pair only the landed control completes carries
+    /// a trusted note there that the tip does not show, the pair counted in its warning.
+    #[test]
+    fn a_first_visit_after_returns_keeps_the_restated_condition() {
+        let found = first_visits_after_returns(3000);
+        set_test_budgets(None);
+        assert!(
+            found.differ && found.counted,
+            "the fixture: at budget 3,000 expected different completed sets and a pair with a trusted note on the one-view control left unfinished on the tip"
+        );
+        assert_eq!(
+            found.identical, 5,
+            "the first visits compared byte for byte"
+        );
+    }
+
+    /// Lane TUI-W4, Vesper's answer 5, section 2: [`first_visits_after_returns`] at every frame
+    /// budget from 100 to 5,950 in steps of 50. Some budget completes different pairs at width
+    /// 82; every clause holds at every budget. Run it in release: `cargo test --release -p
+    /// deep-diff-forge-tui --lib -- --ignored --exact
+    /// diffview::tests::a_first_visit_after_returns_keeps_the_restated_condition_at_every_budget
+    /// --nocapture`.
+    #[test]
+    #[ignore = "a sweep of 118 frame budgets: run it in release"]
+    fn a_first_visit_after_returns_keeps_the_restated_condition_at_every_budget() {
+        let (mut differ, mut counted, mut identical) = (0_usize, 0_usize, 0_usize);
+        for budget in (100..=5950).step_by(50) {
+            let found = first_visits_after_returns(budget);
+            differ += usize::from(found.differ);
+            counted += usize::from(found.counted);
+            identical += found.identical;
+        }
+        set_test_budgets(None);
+        println!(
+            "budgets 118, side-by-side width 82 after returns: completed sets differ at {differ} budgets, the tip leaves a pair with a one-view note unfinished at {counted} budgets, byte-identical first visits across all histories {identical}"
+        );
+        assert!(
+            differ > 0,
+            "no budget completes different pairs at width 82"
+        );
+    }
+
+    /// One visit consists of a frame requested at height 100,000 followed by the sampled windows.
+    type Visit = (WindowFrame, Vec<WindowFrame>);
+
+    /// Request up to 100,000 rows at offset zero, then sample each height and scroll position. Read
+    /// the answers the view keeps right after that frame, before the windows.
+    fn visit(
+        app: &ReviewApp,
+        palette: &Palette,
+        width: usize,
+        (heights, deltas): (&[usize], &[usize]),
+    ) -> (Visit, Answers) {
+        let frame = |delta: usize, height: usize| {
+            let w = diff_window(app, palette, width, delta, height);
+            (w.lines, w.total, w.offset, w.footer)
+        };
+        let whole = frame(0, 100_000);
+        let kept = answers(app, palette, width);
+        let windows = heights
+            .iter()
+            .flat_map(|&height| deltas.iter().map(move |&delta| (delta, height)))
+            .map(|(delta, height)| frame(delta, height))
+            .collect();
+        ((whole, windows), kept)
+    }
+
+    /// Visit Dark, Midnight, Mono and Dark with the same geometry. A memo lookup requires the same
+    /// palette, and storing a result under a different palette replaces the memo.
+    fn returns_within_four_views(
+        app: &ReviewApp,
+        width: usize,
+        windows: (&[usize], &[usize]),
+    ) -> Vec<(Visit, Answers)> {
+        [
+            ThemeKind::Dark,
+            ThemeKind::Midnight,
+            ThemeKind::Mono,
+            ThemeKind::Dark,
+        ]
+        .map(ThemeKind::palette)
+        .iter()
+        .map(|palette| visit(app, palette, width, windows))
+        .collect()
+    }
+
+    /// Whether `rows` holds `part` in order (each row of `part` matched to a later row).
+    fn holds_in_order(rows: &[Line<'_>], part: &[Line<'_>]) -> bool {
+        let mut rest = rows.iter();
+        part.iter().all(|row| rest.any(|other| other == row))
+    }
+
+    /// Compare the sampled return with the initial and fresh-reference visits. Match source rows
+    /// and completed note rows by document/pair identity and coordinate; ordered-subsequence
+    /// checks additionally constrain screen order but do not establish identity. Without an
+    /// initial footer require equal visits. Otherwise require the initial frame's completed rows
+    /// at their original coordinates, permit only fresh-oracle notes for newly completed pairs,
+    /// require a nonincreasing exact displayed count, and check sampled window offsets against
+    /// the return. The separate three-pair test is the focused placement member; this member
+    /// also enforces coordinate identity over its corpus.
+    fn assert_a_return_keeps_its_rules(
+        label: &str,
+        (cold, back): (&(Visit, Answers), &(Visit, Answers)),
+        oracle: &Oracle,
+        palette: &Palette,
+    ) -> bool {
+        let (((cold_whole, _), cold_kept), ((whole, windows), back_kept)) = (cold, back);
+        if cold_whole.3.is_none() {
+            assert_eq!(
+                back, cold,
+                "{label}: a return to a complete view is not its frame"
+            );
+            return false;
+        }
+        assert_by_pair_and_coordinate(
+            &format!("{label}, the first visit"),
+            (cold_whole, cold_kept),
+            oracle,
+            palette,
+        );
+        assert_by_pair_and_coordinate(
+            &format!("{label}, the return"),
+            (whole, back_kept),
+            oracle,
+            palette,
+        );
+        for (k, (then, now)) in cold_kept.iter().zip(back_kept).enumerate() {
+            assert!(
+                then.is_none() || now == then,
+                "{label}, pair {k}: a pair the first visit completed is not completed as it was on the return"
+            );
+        }
+        let fresh = &oracle.frame;
+        assert!(
+            holds_in_order(&whole.0, &cold_whole.0) && whole.1 >= cold_whole.1,
+            "{label}: a row of the cold frame changed or disappeared on the return"
+        );
+        assert!(
+            holds_in_order(&fresh.0, &whole.0),
+            "{label}: the return drew a row the fresh full-budget frame does not draw"
+        );
+        assert!(
+            base_only(whole.3.as_ref()) <= base_only(cold_whole.3.as_ref()),
+            "{label}: the return counted more pairs than its cold frame"
+        );
+        for (k, window) in windows.iter().enumerate() {
+            if window.1 == whole.1 {
+                assert_eq!(
+                    whole.0.get(window.2..window.2 + window.0.len()),
+                    Some(&window.0[..]),
+                    "{label}, window {k}: a row is not the document's row at its place"
+                );
+            } else {
+                assert!(
+                    window.1 > whole.1 && holds_in_order(&fresh.0, &window.0),
+                    "{label}, window {k}: a row the fresh full-budget frame does not draw"
+                );
+            }
+        }
+        base_only(whole.3.as_ref()) < base_only(cold_whole.3.as_ref())
+    }
+
+    /// Lane TUI-W4, Vesper's answer 3, B: the floor's review, budgets and drawing path, visited
+    /// within the kept answers' reach (A, B, C, A: three palettes of one width and layout, for two
+    /// widths and three combinations of layout and wrap). The first visits are the landed store's
+    /// frames (one view) byte for byte, and the landed store's return to A is its first visit; the
+    /// tip's return keeps the rules of [`assert_a_return_keeps_its_rules`], and at least one return
+    /// reduces the displayed count.
+    #[test]
+    fn a_return_within_four_views_keeps_the_landed_first_visits() {
+        let windows: (&[usize], &[usize]) = (&[3, 25], &[0, 1, 8, 55, 1000]);
+        let dark = ThemeKind::Dark.palette();
+        let mut gained = 0;
+        for budgets in [None, Some((64, usize::MAX)), Some((usize::MAX, 3000))] {
+            let mut app = every_note_review();
+            for toggle in [
+                None,
+                Some(AppEvent::ToggleLayout),
+                Some(AppEvent::ToggleWrap),
+            ] {
+                if let Some(event) = toggle {
+                    app.handle(event);
+                }
+                for width in [30, 66] {
+                    let label = format!(
+                        "budgets {budgets:?}, {:?}, wrap {}, width {width}",
+                        app.layout(),
+                        app.wrap_lines()
+                    );
+                    let oracle = oracle(&app, &dark, width);
+                    set_test_budgets(budgets);
+                    let landed = {
+                        let _one_view = judge::KeptLimitsFor::one_view();
+                        returns_within_four_views(&app, width, windows)
+                    };
+                    judge::clear_stores();
+                    let now = returns_within_four_views(&app, width, windows);
+                    for (k, (now, landed)) in now.iter().zip(&landed).take(3).enumerate() {
+                        assert_eq!(
+                            now, landed,
+                            "{label}, visit {k}: a first visit is not the landed store's frame"
+                        );
+                    }
+                    assert_eq!(
+                        landed[3], landed[0],
+                        "{label}: the landed store's return to A is not its first visit"
+                    );
+                    if assert_a_return_keeps_its_rules(&label, (&now[0], &now[3]), &oracle, &dark) {
+                        gained += 1;
+                    }
+                }
+            }
+        }
+        set_test_budgets(None);
+        assert!(
+            gained > 0,
+            "no return within four views reduced the displayed count"
+        );
+    }
+
+    /// For each readable patch accepted by the parser from `DDF_TUIW_CORPUS`, sample the three
+    /// palettes and return at width 100 inline with test budgets `(usize::MAX, 3000)`. Compare the
+    /// first visits with the one-view control, require its return to equal its first visit, and
+    /// apply `assert_a_return_keeps_its_rules` to the four-view return. At least one return must
+    /// reduce the displayed count. Run it in release: `DDF_TUIW_CORPUS=… cargo test --release -p
+    /// deep-diff-forge-tui --lib -- --ignored --exact
+    /// diffview::tests::a_return_within_four_views_keeps_the_landed_first_visits_on_a_corpus
+    /// --nocapture`.
+    #[test]
+    #[ignore = "reads a corpus named by DDF_TUIW_CORPUS"]
+    #[expect(clippy::disallowed_methods, reason = "test: the corpus list's path")]
+    fn a_return_within_four_views_keeps_the_landed_first_visits_on_a_corpus() {
+        let Ok(corpus_list) = std::env::var("DDF_TUIW_CORPUS") else {
+            return;
+        };
+        let root = std::path::Path::new(&corpus_list)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let windows: (&[usize], &[usize]) = (&[20], &[0, 40]);
+        let (dark, width) = (ThemeKind::Dark.palette(), 100);
+        let (mut patches, mut gained, mut cut) = (0_usize, 0_usize, 0_usize);
+        for rel in std::fs::read_to_string(&corpus_list).unwrap().lines() {
+            let Ok(bytes) = std::fs::read(root.join(rel)) else {
+                continue;
+            };
+            let decoded = deep_diff_forge_patch::decode(&bytes);
+            let Ok(files) = deep_diff_forge_patch::parse_decoded(
+                &decoded,
+                deep_diff_forge_patch::ParseOptions::default(),
+            ) else {
+                continue;
+            };
+            let app = ReviewApp::from_review(&files);
+            let oracle = oracle(&app, &dark, width);
+            cut += usize::from(oracle.cut);
+            set_test_budgets(Some((usize::MAX, 3000)));
+            let landed = {
+                let _one_view = judge::KeptLimitsFor::one_view();
+                returns_within_four_views(&app, width, windows)
+            };
+            judge::clear_stores();
+            let now = returns_within_four_views(&app, width, windows);
+            set_test_budgets(None);
+            for (k, (now, landed)) in now.iter().zip(&landed).take(3).enumerate() {
+                assert_eq!(
+                    now, landed,
+                    "{rel}, visit {k}: a first visit is not the landed store's frame"
+                );
+            }
+            assert_eq!(
+                landed[3], landed[0],
+                "{rel}: the landed store's return to A is not its first visit"
+            );
+            if assert_a_return_keeps_its_rules(rel, (&now[0], &now[3]), &oracle, &dark) {
+                gained += 1;
+            }
+            patches += 1;
+        }
+        println!(
+            "patches {patches}, returns with a lower displayed count {gained}, patches with a truncated fresh or floor frame {cut}"
+        );
+        assert!(
+            gained > 0,
+            "no return within four views reduced the displayed count"
+        );
     }
 
     /// Lane TUI-W3 row 1: the note rows of every note text, in every window, are the rows of

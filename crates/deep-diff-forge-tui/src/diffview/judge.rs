@@ -29,6 +29,7 @@
 //! The thread memo and the document cache can retain `Alike`, `Differ` and width uncertainty across
 //! frames. Geometry uncertainty, budget refusals and skipped comparisons stay in the current frame.
 
+use super::kept::{Limits, Tables};
 use super::{
     Col, RowOptions, base_reading, chunk_count, inline_row, inline_row_chunk, inline_text_cells,
     inline_text_width, needs_escaping, reads_alike, side_row, side_text_cells, side_text_width,
@@ -193,9 +194,13 @@ pub(crate) struct Document {
 }
 
 impl FrameJudge {
-    /// Start a frame for this document. Reuse retained results for matching geometry and palette,
-    /// and store eligible results up to the document limit.
+    /// Start a frame for this document: another review's retained results are dropped first.
+    /// Reuse retained results for matching geometry and palette, and store eligible results up
+    /// to the limits of the kept answers.
     pub(crate) fn of(document: Document) -> Self {
+        // The one door: another review's kept answers go before this frame asks or keeps
+        // anything (Vesper's answer 0).
+        Kept::begin(document);
         Self {
             document: Some(document),
             ..Self::default()
@@ -1046,67 +1051,100 @@ impl Memo {
 
 // ===== the document's kept answers =====
 
-/// Keep at most `KEPT_PAIRS` stable results by line-address pair for one document, geometry and
-/// palette per thread. A lookup for a different combination misses. The first stable insertion or
-/// equal-text claim for a different combination replaces the previous table. The lines' places
-/// identify the pairs because the app's content is never changed while it lives and a clone is
-/// another document ([`crate::state::DocumentId`]).
-#[derive(Default)]
-struct Kept {
-    of: Option<(Document, Palette)>,
-    verdicts: HashMap<(usize, usize), StableVerdict>,
-}
-
-/// Keep up to 524,288 stable results for pairs with different text. Each needs two patch
-/// lines, so a patch within the parser's 1,000,000-line limit cannot fill the table.
-/// A library caller can supply a larger review directly. On the measured 64-bit build
-/// an entry occupies 24 bytes. With one control byte per bucket and 1,048,576 buckets
-/// at the limit, the table occupies about 25 MiB. Further pairs can still hit the thread memo.
-const KEPT_PAIRS: usize = 1 << 19;
+/// The cockpit's kept answers ([`Tables`]): a view is the whole frame `Document` and the whole
+/// `Palette`, compared exactly. Whatever else can change a pair's answer is fixed while a
+/// review lives (its lines, paths and languages; the readings, escaping and tab policy of this
+/// binary). A later change that can alter a reading's input (`Mode::key`, language detection,
+/// displayed text, syntax style, palette reading, width models, row builders, pair identity)
+/// either enters this key or begins a new review, which drops every view (Vesper's answer 0).
+type KeptView = (Document, Palette);
 
 thread_local! {
-    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+    static KEPT: RefCell<Tables<KeptView, StableVerdict>> = RefCell::new(Tables::default());
 }
 
-impl Kept {
-    fn get(document: Document, palette: &Palette, pair: (usize, usize)) -> Option<Verdict> {
-        KEPT.with_borrow(|kept| {
-            (kept.of == Some((document, *palette)))
-                .then(|| kept.verdicts.get(&pair).copied())
-                .flatten()
-                .map(StableVerdict::verdict)
+/// The bounds in force (a test may lower them).
+fn kept_limits() -> Limits {
+    #[cfg(test)]
+    if let Some(limits) = TEST_KEPT_LIMITS.with(std::cell::Cell::get) {
+        return limits;
+    }
+    Limits::RELEASED
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bounds a test sets for this thread ([`KeptLimitsFor`]).
+    static TEST_KEPT_LIMITS: std::cell::Cell<Option<Limits>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// This thread's kept-answer bounds set for a scope: the earlier ones come back when it ends,
+/// a panic included (tests).
+#[cfg(test)]
+pub(crate) struct KeptLimitsFor(Option<Limits>);
+
+#[cfg(test)]
+impl KeptLimitsFor {
+    /// Sets `limits` until the value is dropped.
+    pub(crate) fn set(limits: Limits) -> Self {
+        Self(TEST_KEPT_LIMITS.with(|set| set.replace(Some(limits))))
+    }
+
+    /// One view, as the store of commit `c9feefa1` kept (the landed floor members).
+    pub(crate) fn one_view() -> Self {
+        Self::set(Limits {
+            views: 1,
+            ..Limits::RELEASED
         })
+    }
+}
+
+#[cfg(test)]
+impl Drop for KeptLimitsFor {
+    fn drop(&mut self) {
+        TEST_KEPT_LIMITS.with(|set| set.set(self.0));
+    }
+}
+
+/// This thread's kept answers, by view.
+struct Kept;
+
+impl Kept {
+    /// Begins a frame of `document`: another review's kept answers are all dropped now.
+    fn begin(document: Document) {
+        KEPT.with_borrow_mut(|kept| kept.begin(document.id));
+    }
+
+    fn get(document: Document, palette: &Palette, pair: (usize, usize)) -> Option<Verdict> {
+        KEPT.with_borrow_mut(|kept| kept.get(document.id, &(document, *palette), pair))
+            .map(StableVerdict::verdict)
     }
 
     fn keep(document: Document, palette: &Palette, pair: (usize, usize), verdict: StableVerdict) {
         KEPT.with_borrow_mut(|kept| {
-            kept.take_for(document, palette);
-            if kept.verdicts.len() < KEPT_PAIRS {
-                kept.verdicts.insert(pair, verdict);
-            }
+            kept.keep(
+                document.id,
+                &(document, *palette),
+                pair,
+                verdict,
+                kept_limits(),
+            );
         });
     }
 
-    /// Makes the kept answers `document`'s with `palette`, as a keep does, keeping none (lane
-    /// TUI-W3 row 2: a pair of equal texts).
+    /// Makes `document`'s view with `palette` the one used last, keeping no pair (lane TUI-W3
+    /// row 2: a pair of equal texts).
     fn claim(document: Document, palette: &Palette) {
-        KEPT.with_borrow_mut(|kept| kept.take_for(document, palette));
+        KEPT.with_borrow_mut(|kept| {
+            kept.claim(document.id, &(document, *palette), kept_limits());
+        });
     }
 
-    /// Replaces the kept answers when they are another document's or palette's.
-    fn take_for(&mut self, document: Document, palette: &Palette) {
-        if self.of != Some((document, *palette)) {
-            *self = Kept {
-                of: Some((document, *palette)),
-                verdicts: HashMap::new(),
-            };
-        }
-    }
-
-    /// The answers kept for the document (tests).
+    /// The answers kept for every view (tests).
     #[cfg(test)]
     fn len() -> usize {
-        KEPT.with_borrow(|kept| kept.verdicts.len())
+        KEPT.with_borrow(Tables::entries)
     }
 }
 
@@ -1114,13 +1152,41 @@ impl Kept {
 #[cfg(test)]
 pub(super) fn clear_stores() {
     Memo::clear();
-    KEPT.with_borrow_mut(|kept| *kept = Kept::default());
+    KEPT.with_borrow_mut(|kept| *kept = Tables::default());
+}
+
+/// The memo's geometry key of `mode` (tests of other modules).
+#[cfg(test)]
+pub(super) fn memo_key(mode: Mode) -> (bool, usize, usize, usize, bool) {
+    mode.key()
+}
+
+/// The views this thread keeps answers for, used last first (tests of other modules).
+#[cfg(test)]
+pub(super) fn kept_views() -> Vec<(Document, Palette)> {
+    KEPT.with_borrow(Tables::views)
+}
+
+/// The answer the view of `document` and `palette` keeps for the pair `old`, `new`, read as a
+/// frame reads it (tests of other modules).
+#[cfg(test)]
+pub(super) fn kept_answer(
+    document: Document,
+    palette: Palette,
+    (old, new): (&PatchLine, &PatchLine),
+) -> Option<Verdict> {
+    let pair = (
+        std::ptr::from_ref(old) as usize,
+        std::ptr::from_ref(new) as usize,
+    );
+    Kept::get(document, &palette, pair)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cells::grapheme_cells;
+    use crate::diffview::kept::{KEPT_PAIRS, KEPT_TABLE_BYTES};
     use crate::state::{AppEvent, LayoutMode, ReviewApp};
     use crate::theme::ThemeKind;
     use deep_diff_forge_core::PatchLineKind;
@@ -1795,8 +1861,77 @@ mod tests {
         assert_eq!(Kept::len(), 300);
     }
 
-    /// Lane TUI-W fix round, row 3: the document's kept answers are bounded: past [`KEPT_PAIRS`]
-    /// a pair is not kept; another document empties them.
+    /// Check that the counted objects for four views take less than 1 MiB. Together with the 63 MiB
+    /// backing-array allowance this bounds the counted store below 64 MiB.
+    #[test]
+    fn the_kept_objects_are_under_one_mib() {
+        let objects = Tables::<KeptView, StableVerdict>::object_bytes();
+        println!("the kept answers' objects: {objects} bytes");
+        assert!(
+            objects < 1 << 20 && KEPT_TABLE_BYTES + (1 << 20) <= 64 << 20,
+            "the kept answers' objects take {objects} bytes"
+        );
+    }
+
+    /// The high-water mark of this process's resident memory in kB (`VmHWM`).
+    #[cfg(target_os = "linux")]
+    fn high_water_kib() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status
+            .lines()
+            .find(|line| line.starts_with("VmHWM:"))
+            .unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// On Linux, populate two synthetic views with 524,288 entries each and check their entry and
+    /// view counts. Require a process `VmHWM` rise of at least 48 MiB for this corroborating run. A
+    /// smaller rise is inconclusive even if both views were populated. There is no upper RSS
+    /// assertion. The growth test checks capacities and the external instrument measures requested
+    /// bytes separately. Other platforms skip the measurement. Run it alone: `cargo test --release
+    /// -p deep-diff-forge-tui --lib -- --ignored --exact
+    /// diffview::judge::tests::the_kept_answers_high_water_mark --test-threads=1 --nocapture`.
+    #[test]
+    #[ignore = "Linux only; reads the process's resident high-water mark; run alone"]
+    fn the_kept_answers_high_water_mark() {
+        #[cfg(not(target_os = "linux"))]
+        println!("SKIPPED: not Linux; this member proves nothing about allocation here");
+        #[cfg(target_os = "linux")]
+        {
+            const MIN_RISE_KIB: usize = 48 << 10;
+            let pal = palette();
+            let views = [100, 101].map(|width| Document {
+                id: u64::MAX - 60,
+                width,
+                side: false,
+                wrap: false,
+            });
+            clear_stores();
+            let before = high_water_kib();
+            for doc in views {
+                for k in 0..KEPT_PAIRS {
+                    Kept::keep(doc, &pal, (k, k), StableVerdict::Differ);
+                }
+            }
+            let after = high_water_kib();
+            let ran = (Kept::len(), kept_views().len());
+            clear_stores();
+            let rise = after.saturating_sub(before);
+            println!("VmHWM before {before} kB, after {after} kB, rise {rise} kB; kept {ran:?}");
+            assert_eq!(
+                ran,
+                (2 * KEPT_PAIRS, 2),
+                "INCONCLUSIVE: two views did not reach the per-view entry limit"
+            );
+            assert!(
+                rise >= MIN_RISE_KIB,
+                "INCONCLUSIVE: the high-water mark rose {rise} kB, under the stated {MIN_RISE_KIB}"
+            );
+        }
+    }
+
+    /// After one view reaches `KEPT_PAIRS`, it declines further pairs. Starting a different review
+    /// drops the previous review's tables.
     #[test]
     fn the_kept_answers_are_bounded() {
         let doc = Document {
@@ -2177,9 +2312,14 @@ mod tests {
 
     /// Lane TUI-W2, row 1 (Vesper's answer 5, her third member; the geometry half of lane TUI-W's
     /// `geometry_and_width_answers_are_never_kept`). A broken geometry, pair-budget refusal or
-    /// frame skip leaves no cached answer for this pair. The memo stays empty and the document
-    /// table has one entry. With normal readings and budgets the pair is read again. A completed
-    /// `Differ` result can enter both stores.
+    /// frame skip leaves no cached answer for this pair. The memo stays empty and the kept answers
+    /// hold none (another review's one entry goes at the frame's begin, lane TUI-W4). With normal
+    /// readings and budgets the pair is read again. A completed
+    /// `Differ` result can enter both stores. Since lane TUI-W4 the seeded entry is another
+    /// review's, which the frame's door drops, so two things are shown apart: no kept entry after
+    /// the contextual result proves that result was not inserted (admitting every `Undecided`
+    /// makes that assertion fail), and the door's drop of another review's answers is proven by
+    /// `another_review_drops_every_view_before_its_frame_asks` and the plant that removes the door.
     #[test]
     fn contextual_undecided_results_are_never_kept() {
         fn broken(_: (&PatchLine, &PatchLine), _: Language, _: &Palette, _: Mode) -> Drawn {
@@ -2213,8 +2353,8 @@ mod tests {
         ];
         for (name, drawn, budgets, expected) in stopped {
             Memo::clear();
-            // Another document's one kept answer: the document's store is untouched while it
-            // still holds it.
+            // Another review's one kept answer: this frame's begin drops it (lane TUI-W4), so the
+            // kept answers' emptiness below is about the contextual result alone.
             Kept::keep(
                 Document { id: 1, ..doc },
                 &pal,
@@ -2242,8 +2382,8 @@ mod tests {
             );
             assert_eq!(
                 Kept::len(),
-                1,
-                "{name}: expected one document entry after the contextual result"
+                0,
+                "{name}: expected no kept entry after the contextual result"
             );
             reset_counters();
             let verdict =
@@ -2683,6 +2823,518 @@ mod tests {
         assert_eq!(judge(&old, &new, inline(60, false)), Verdict::Alike);
         assert_eq!(judge(&old, &new, inline(140, false)), Verdict::Differ);
         assert_eq!(judge(&old, &new, inline(60, false)), Verdict::Alike);
+    }
+    // ===== lane TUI-W4: the kept answers of up to four views (Vesper's answers 0 and 1) =====
+
+    /// The frame mode of `doc`: inline or side by side, at its width and wrap.
+    fn mode_of(doc: Document) -> Mode {
+        if doc.side {
+            side(doc.width, doc.wrap)
+        } else {
+            inline(doc.width, doc.wrap)
+        }
+    }
+
+    /// The three stable answers on real pairs at 60 cells inline: a pair whose difference the cut
+    /// hides (alike), two different texts (differ) and a keycap pair (width undecided).
+    fn stable_pairs() -> [(PatchLine, PatchLine); 3] {
+        [
+            pair(
+                &format!("\u{e9}{}A", "a".repeat(60)),
+                &format!("\u{e9}{}B", "a".repeat(60)),
+            ),
+            pair("\u{e9}p", "\u{e9}q"),
+            pair(WIDTH_PAIRS[0].0, WIDTH_PAIRS[0].1),
+        ]
+    }
+
+    /// One frame of `doc` with `pal` over `pairs`: its verdicts and the added readings it ran.
+    fn frame_over(
+        doc: Document,
+        pal: &Palette,
+        pairs: &[(PatchLine, PatchLine)],
+    ) -> (Vec<Verdict>, usize) {
+        reset_counters();
+        let mut frame = FrameJudge::of(doc);
+        let verdicts = pairs
+            .iter()
+            .map(|(old, new)| frame.judge(old, new, Language::Unsupported, pal, mode_of(doc)))
+            .collect();
+        (verdicts, added_ran())
+    }
+
+    /// The views kept now, used last first.
+    fn kept_views() -> Vec<KeptView> {
+        KEPT.with_borrow(Tables::views)
+    }
+
+    fn palettes() -> [Palette; 3] {
+        [ThemeKind::Dark, ThemeKind::Midnight, ThemeKind::Mono].map(ThemeKind::palette)
+    }
+
+    /// Lane TUI-W4, Vesper's member 1: an alike, a differ and a width answer, made in view A, are
+    /// answered on a return to A after a visit to B as a fresh judgement answers them, with their
+    /// notes, and no added reading runs (the memo emptied first, so only the kept answers can
+    /// answer): for B another width, layout, wrap or palette, and A in every palette.
+    #[test]
+    fn a_revisit_answers_from_its_own_view_as_a_fresh_judgement() {
+        let pairs = stable_pairs();
+        let a = Document {
+            id: u64::MAX - 40,
+            width: 60,
+            side: false,
+            wrap: false,
+        };
+        for pal in palettes() {
+            let mut others = vec![
+                ("width", Document { width: 61, ..a }, pal),
+                ("layout", Document { side: true, ..a }, pal),
+                ("wrap", Document { wrap: true, ..a }, pal),
+            ];
+            others.extend(
+                palettes()
+                    .into_iter()
+                    .filter(|other| *other != pal)
+                    .map(|other| ("palette", a, other)),
+            );
+            for (name, b, b_pal) in others {
+                clear_stores();
+                let fresh = frame_over(a, &pal, &pairs);
+                assert_eq!(
+                    fresh.0,
+                    [
+                        Verdict::Alike,
+                        Verdict::Differ,
+                        Verdict::Undecided(Why::Width)
+                    ],
+                    "the fixture's three stable answers"
+                );
+                frame_over(b, &b_pal, &pairs);
+                Memo::clear();
+                let back = frame_over(a, &pal, &pairs);
+                assert_eq!(
+                    back,
+                    (fresh.0.clone(), 0),
+                    "{name}: a revisit did not answer from its own view as a fresh judgement"
+                );
+                assert_eq!(
+                    back.0.iter().map(|v| v.note()).collect::<Vec<_>>(),
+                    fresh.0.iter().map(|v| v.note()).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// Lane TUI-W4, Vesper's member 2: a geometry failure, a pair-budget refusal and a frame skip
+    /// made in view A are not kept for A; after a visit to B, a return to A with the real readings
+    /// and budgets reads the pair again.
+    #[test]
+    fn contextual_results_are_read_again_on_a_revisit() {
+        fn broken(_: (&PatchLine, &PatchLine), _: Language, _: &Palette, _: Mode) -> Drawn {
+            Drawn::Broken
+        }
+        let pal = palette();
+        let a = Document {
+            id: u64::MAX - 43,
+            width: 100,
+            side: false,
+            wrap: false,
+        };
+        let b = Document { width: 101, ..a };
+        let (old, new) = WIDTH_PAIRS[0];
+        let keycap = pair(old, new);
+        let base = old.len() + new.len();
+        let stopped: [Stopped; 3] = [
+            ("geometry", broken, None, Verdict::Undecided(Why::Geometry)),
+            (
+                "the pair's budget",
+                Readings::RELEASED.drawn,
+                Some((1, usize::MAX)),
+                Verdict::Undecided(Why::Budget),
+            ),
+            (
+                "the frame's budget",
+                Readings::RELEASED.drawn,
+                Some((usize::MAX, base)),
+                Verdict::Skipped,
+            ),
+        ];
+        for (name, drawn, budgets, expected) in stopped {
+            clear_stores();
+            TEST_BUDGETS.with(|b| b.set(budgets));
+            let verdict = FrameJudge::of(a).judge_using(
+                (&keycap.0, &keycap.1),
+                Language::Unsupported,
+                &pal,
+                mode_of(a),
+                Readings {
+                    drawn,
+                    ..Readings::RELEASED
+                },
+            );
+            TEST_BUDGETS.with(|b| b.set(None));
+            assert_eq!(verdict, expected, "{name}");
+            frame_over(b, &pal, std::slice::from_ref(&keycap));
+            assert_eq!(
+                KEPT.with_borrow(|kept| kept.entries_of(&(a, pal)))
+                    .unwrap_or(0),
+                0,
+                "{name}: a contextual result was kept for its view"
+            );
+            let back = frame_over(a, &pal, std::slice::from_ref(&keycap));
+            assert_eq!(
+                back,
+                (vec![Verdict::Undecided(Why::Width)], 1),
+                "{name}: a contextual result came back on a revisit"
+            );
+        }
+    }
+
+    /// Lane TUI-W4, Vesper's member 3: a view is its whole key. A first visit to another review,
+    /// width, layout, wrap or palette is answered by no kept answer (the memo emptied first);
+    /// a return to the exact earlier view is (another review's frame drops it: cold). Two pairs of
+    /// the same texts in another language and gutter: the kept answer is found by the pair's
+    /// place, not its text.
+    #[test]
+    fn a_view_is_its_whole_key() {
+        let pairs = stable_pairs();
+        let (dark, mono) = (palette(), ThemeKind::Mono.palette());
+        let a = Document {
+            id: u64::MAX - 41,
+            width: 60,
+            side: false,
+            wrap: false,
+        };
+        let others = [
+            ("width", Document { width: 61, ..a }, dark),
+            ("layout", Document { side: true, ..a }, dark),
+            ("wrap", Document { wrap: true, ..a }, dark),
+            ("palette", a, mono),
+            (
+                "review",
+                Document {
+                    id: u64::MAX - 42,
+                    ..a
+                },
+                dark,
+            ),
+        ];
+        for (name, b, b_pal) in others {
+            clear_stores();
+            let cold = frame_over(a, &dark, &pairs).1;
+            assert!(cold > 0, "the fixture runs added readings");
+            Memo::clear();
+            let first = frame_over(b, &b_pal, &pairs);
+            assert_eq!(
+                first.1,
+                frame_over_cold(b, &b_pal, &pairs),
+                "{name}: a first visit was answered from another view"
+            );
+            Memo::clear();
+            let back = frame_over(a, &dark, &pairs).1;
+            let expected = if name == "review" { cold } else { 0 };
+            assert_eq!(
+                back, expected,
+                "{name}: a return to the earlier view was not answered by its own kept answers"
+            );
+        }
+        clear_stores();
+        let (first, second) = (pair("\u{e9}p", "\u{e9}q"), pair("\u{e9}p", "\u{e9}q"));
+        FrameJudge::of(a).judge(
+            &first.0,
+            &first.1,
+            Language::Unsupported,
+            &dark,
+            inline(60, false),
+        );
+        Memo::clear();
+        reset_counters();
+        let other_gutter = Mode::Inline(RowOptions {
+            fold: true,
+            side: false,
+            width: 60,
+            wrap_lines: false,
+            gutter: 12,
+        });
+        FrameJudge::of(a).judge(&second.0, &second.1, Language::Rust, &dark, other_gutter);
+        assert_eq!(
+            added_ran(),
+            1,
+            "a kept answer was found by its text, not its place"
+        );
+    }
+
+    /// The added readings a cold frame of `doc` runs over `pairs` (both stores emptied first and
+    /// after).
+    fn frame_over_cold(doc: Document, pal: &Palette, pairs: &[(PatchLine, PatchLine)]) -> usize {
+        let saved = KEPT.with_borrow_mut(std::mem::take);
+        Memo::clear();
+        let ran = frame_over(doc, pal, pairs).1;
+        KEPT.with_borrow_mut(|kept| *kept = saved);
+        Memo::clear();
+        ran
+    }
+
+    /// Lane TUI-W4, Vesper's member 4: a frame of another review drops every view of the first at
+    /// once, before it asks or keeps anything: a frame that judges nothing, a frame of equal texts
+    /// only and a frame the memo answers wholly. With the separate memo cleared, returning to the
+    /// first review requires fresh comparisons.
+    #[test]
+    fn another_review_drops_every_view_before_its_frame_asks() {
+        let pairs = stable_pairs();
+        let (pal, mono) = (palette(), ThemeKind::Mono.palette());
+        let a = Document {
+            id: u64::MAX - 44,
+            width: 60,
+            side: false,
+            wrap: false,
+        };
+        let b = Document {
+            id: u64::MAX - 45,
+            ..a
+        };
+        let same = pair("same", "same");
+        let populate = || {
+            clear_stores();
+            for each in palettes() {
+                frame_over(a, &each, &pairs);
+            }
+            assert_eq!(kept_views().len(), 3, "the fixture keeps three views");
+        };
+        populate();
+        let _ = FrameJudge::of(b);
+        assert_eq!(
+            (kept_views(), Kept::len()),
+            (vec![], 0),
+            "a frame of another review that judged nothing left the first one's views"
+        );
+        populate();
+        let mut frame = FrameJudge::of(b);
+        assert!(
+            kept_views().is_empty(),
+            "a frame of another review began with the first one's views"
+        );
+        frame.judge(&same.0, &same.1, Language::Unsupported, &pal, mode_of(b));
+        assert_eq!(
+            (kept_views(), Kept::len()),
+            (vec![(b, pal)], 0),
+            "a frame of equal texts left the first review's views"
+        );
+        // The last palette populated is Mono: the memo holds its answers for these texts.
+        populate();
+        let copies = stable_pairs();
+        let mut frame = FrameJudge::of(b);
+        assert!(
+            kept_views().is_empty(),
+            "a frame the memo answers began with the first review's views"
+        );
+        reset_counters();
+        for (old, new) in &copies {
+            frame.judge(old, new, Language::Unsupported, &mono, mode_of(b));
+        }
+        assert_eq!(added_ran(), 0, "the memo did not answer the frame wholly");
+        assert!(
+            kept_views().iter().all(|(doc, _)| doc.id == b.id),
+            "a frame the memo answered left the first review's views"
+        );
+        Memo::clear();
+        assert!(
+            frame_over(a, &pal, &pairs).1 > 0,
+            "a return to the first review was not cold"
+        );
+    }
+
+    /// Lane TUI-W4, Vesper's member 8: a cold view's frame counts the pairs it gives only the
+    /// released reading as the landed store's (one view) does; a revisit, after another view,
+    /// counts exactly the pairs a fresh frame of the uncompleted ones would (its kept answers,
+    /// width and alike notes included, spend nothing and count nothing); after four other views
+    /// the view is cold again and counts as before.
+    #[test]
+    fn a_revisit_counts_only_the_pairs_its_frame_did_not_complete() {
+        let (pal, mid) = (palette(), ThemeKind::Midnight.palette());
+        let a = Document {
+            id: u64::MAX - 46,
+            width: 100,
+            side: false,
+            wrap: false,
+        };
+        let mut pairs = vec![
+            pair(WIDTH_PAIRS[0].0, WIDTH_PAIRS[0].1),
+            pair(
+                &format!("\u{e9}{}A", "a".repeat(100)),
+                &format!("\u{e9}{}B", "a".repeat(100)),
+            ),
+        ];
+        pairs.extend((0..40).map(|i| {
+            pair(
+                &format!("\u{e9}line {i} old"),
+                &format!("\u{e9}line {i} new"),
+            )
+        }));
+        let walk = |doc: Document, p: &Palette, pairs: &[(PatchLine, PatchLine)]| {
+            let mut frame = FrameJudge::of(doc);
+            let verdicts: Vec<Verdict> = pairs
+                .iter()
+                .map(|(old, new)| frame.judge(old, new, Language::Unsupported, p, mode_of(doc)))
+                .collect();
+            (verdicts, frame.skipped_when_spent())
+        };
+        TEST_BUDGETS.with(|b| b.set(Some((usize::MAX, 1500))));
+        clear_stores();
+        let landed = {
+            let _one_view = KeptLimitsFor::one_view();
+            walk(a, &pal, &pairs)
+        };
+        clear_stores();
+        let cold = walk(a, &pal, &pairs);
+        assert_eq!(
+            cold, landed,
+            "a cold view's frame is not the landed store's"
+        );
+        let cold_count = cold.1.expect("the fixture's frame budget runs out");
+        assert_eq!(cold.0[0], Verdict::Undecided(Why::Width));
+        assert_eq!(cold.0[1], Verdict::Alike);
+        // What a fresh frame makes of the pairs the cold frame did not complete.
+        let rest: Vec<(PatchLine, PatchLine)> = (0..pairs.len())
+            .filter(|&i| cold.0[i] == Verdict::Skipped)
+            .map(|i| pairs[i].clone())
+            .collect();
+        clear_stores();
+        let expected = walk(
+            Document {
+                id: u64::MAX - 47,
+                ..a
+            },
+            &pal,
+            &rest,
+        );
+        clear_stores();
+        walk(a, &pal, &pairs);
+        walk(a, &mid, &pairs);
+        let revisit = walk(a, &pal, &pairs);
+        assert_eq!(
+            revisit.1, expected.1,
+            "the revisit's count is not the count of the pairs its frame did not complete"
+        );
+        assert!(
+            revisit.1.unwrap_or(0) < cold_count,
+            "the revisit counted no fewer"
+        );
+        let (mut kept, mut fresh) = (Vec::new(), Vec::new());
+        for (i, verdict) in revisit.0.iter().enumerate() {
+            if cold.0[i] == Verdict::Skipped {
+                fresh.push(*verdict);
+            } else {
+                kept.push((*verdict, cold.0[i]));
+            }
+        }
+        assert!(
+            kept.iter().all(|(now, then)| now == then),
+            "a kept answer or its note changed on the revisit"
+        );
+        assert_eq!(fresh, expected.0);
+        for width in 101..105 {
+            walk(Document { width, ..a }, &pal, &pairs);
+        }
+        Memo::clear();
+        let evicted = walk(a, &pal, &pairs);
+        TEST_BUDGETS.with(|b| b.set(None));
+        assert_eq!(
+            evicted, cold,
+            "an evicted view's frame did not count as a cold one"
+        );
+    }
+
+    /// Lane TUI-W4, Vesper's member 7, beside
+    /// [`an_equal_text_pair_claims_the_kept_answers_as_its_keep_did`]: an equal-text claim makes
+    /// its exact view the one used last, keeps no pair and counts toward the bound of views;
+    /// another review's claim still drops every view.
+    #[test]
+    fn a_claim_uses_its_view_and_keeps_nothing() {
+        let pal = palette();
+        let a = Document {
+            id: u64::MAX - 48,
+            width: 100,
+            side: false,
+            wrap: false,
+        };
+        let (old, new) = WIDTH_PAIRS[0];
+        let keycap = pair(old, new);
+        let same = pair("same", "same");
+        clear_stores();
+        let views: Vec<Document> = (0..4)
+            .map(|k| Document {
+                width: 100 + k,
+                ..a
+            })
+            .collect();
+        for doc in &views {
+            frame_over(*doc, &pal, std::slice::from_ref(&keycap));
+        }
+        FrameJudge::of(views[0]).judge(&same.0, &same.1, Language::Unsupported, &pal, mode_of(a));
+        assert_eq!(Kept::len(), 4, "a claim kept a pair");
+        let fifth = Document { width: 200, ..a };
+        FrameJudge::of(fifth).judge(&same.0, &same.1, Language::Unsupported, &pal, mode_of(a));
+        assert_eq!(
+            kept_views(),
+            [fifth, views[0], views[3], views[2]].map(|doc| (doc, pal)),
+            "a claim did not make its view the one used last, or a new view by a claim did not \
+             count toward the bound of views"
+        );
+        let b = Document {
+            id: u64::MAX - 49,
+            ..a
+        };
+        FrameJudge::of(b).judge(&same.0, &same.1, Language::Unsupported, &pal, mode_of(a));
+        assert_eq!(
+            kept_views(),
+            [(b, pal)],
+            "another review's claim left the first one's views"
+        );
+    }
+
+    /// Lane TUI-W4, Vesper's member 10: the kept answers are this thread's (the cockpit renders
+    /// on one thread; its only other thread watches signals), and emptying the stores empties
+    /// every view, its use order and its bytes.
+    #[test]
+    fn the_kept_answers_are_this_threads_and_cleared_whole() {
+        let pairs = stable_pairs();
+        let pal = palette();
+        let a = Document {
+            id: u64::MAX - 50,
+            width: 60,
+            side: false,
+            wrap: false,
+        };
+        clear_stores();
+        for width in [60, 61, 62] {
+            frame_over(Document { width, ..a }, &pal, &pairs);
+        }
+        assert!(Kept::len() > 0);
+        let key = (
+            std::ptr::from_ref(&pairs[1].0) as usize,
+            std::ptr::from_ref(&pairs[1].1) as usize,
+        );
+        let elsewhere = std::thread::spawn(move || {
+            (Kept::len(), Kept::get(a, &ThemeKind::Dark.palette(), key))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            elsewhere,
+            (0, None),
+            "another thread saw this thread's kept answers"
+        );
+        clear_stores();
+        assert_eq!(
+            (
+                Kept::len(),
+                kept_views().len(),
+                KEPT.with_borrow(Tables::array_bytes)
+            ),
+            (0, 0, Some(0)),
+            "emptying the stores left a view or its bytes"
+        );
     }
 }
 

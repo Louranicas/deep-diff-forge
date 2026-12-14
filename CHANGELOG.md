@@ -13,6 +13,27 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Changed behaviour (lane LEDGER-V, KI-434)
 
 - **Wholeness readers refuse inconsistent newly qualified pairs.** `agent verify-branch` refuses a ledger with a record whose `verdict_sha256_status` disagrees with its digest or its unit, or is not one this build writes, as it refuses any record that is not whole, and names the line. A record with no status, as every earlier build wrote, is read as before. Older binaries ignore the member and cannot detect that damage. The stop's frontier reads the recorded outcome as before.
+### Changed (lane TUI-W4: kept answers for revisited views, KI-422)
+
+- The cockpit retains stable completed look-alike decisions for a bounded number of views of the
+  current immutable review. Returning to an exact width, layout, wrap and palette can therefore
+  reuse prior decisions. Cache hits consume no frame comparison budget, so the current frame's
+  “pairs given only the released reading” warning can be smaller or absent. A first visit, an
+  evicted view, or a different review gets no decisions from these retained tables.
+- The cockpit keeps at most four views of one review, with up to 524,288 results per view and
+  1,048,576 in total. A fifth view displaces the least recently used view. Shared entry or
+  allocation limits can displace views earlier. Switching reviews clears those tables. A visit with
+  no retained table can still use the separate text cache. Because that separate cache has its own
+  history and can share a key between distinct views, a first visit after returns need not complete
+  the same pairs as the one-view build within the frame budget; every pair it does not complete is
+  included in the warning. On a return, a previously skipped comparison can add a look-alike or
+  uncertain-width note. The new note or a shorter warning can move rows on screen without changing
+  the source or earlier completed notes.
+- The retained tables cap their requested backing allocation at 63 MiB and keep the counted store
+  objects below 1 MiB. This is an allocation-request bound, not a process-RSS bound: allocator
+  metadata, page rounding, unrelated process pages and memory retained by the allocator can make the
+  resident high-water rise larger. The release receipt records the isolated requested-byte peak and
+  the allocator-specific RSS corroboration separately.
 
 ### Fixed (KI-424, collecting a judge's output after exit)
 
@@ -69,12 +90,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the released reading. On each of the next three scrolls, `079836dd` repeated the warning. This
   build reused results for changed pairs and showed three more rows of the patch in place of the
   warning.
-- In two tmux runs at 80×20 with 300,000 keycap pairs inline, each of the next five presses after
-  the first in a `j` or Ctrl-d sequence used 6–8 CPU ticks, compared with 31–60 on `079836dd` and
-  1–2 on `d8acb3f7`. Side by side at 100×20 on a 986,435-line patch, context lines filled the
-  cache on `079836dd` before the last 100,000 keycap pairs. A press used 10–12 ticks on this
-  build, 154–261 on `079836dd` and 2–4 on `d8acb3f7`. Changing wrap, layout or theme can still
-  cause expensive comparisons to run again (KI-422).
+- In two tmux runs of TUI-W3 at 80×20 with 300,000 keycap pairs inline, each of the next five
+  presses after the first in a `j` or Ctrl-d sequence used 6–8 CPU ticks, compared with 31–60 on
+  `079836dd` and 1–2 on `d8acb3f7`. Side by side at 100×20 on a 986,435-line patch, context lines
+  filled the cache on `079836dd` before the last 100,000 keycap pairs. A press used 10–12 ticks on
+  TUI-W3, 154–261 on `079836dd` and 2–4 on `d8acb3f7`. TUI-W3 kept only one view. TUI-W4 can reuse
+  completed comparisons when you return to a retained view. First visits, unfinished comparisons and
+  returns after eviction can still be expensive (KI-422).
 
 ### Changed (lane TUI-W: the cockpit's one width and its look-alike judgement)
 
