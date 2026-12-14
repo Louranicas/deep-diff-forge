@@ -4662,7 +4662,13 @@ fn no_child_holds_an_inherited_descriptor(family: &str, children: &[&str]) {
             .filter(|(_, _, calls)| !calls.is_empty())
             .map(|(_, log, _)| *log)
             .collect();
-        assert_eq!(used, children, "{place}: the logs that are not empty");
+        assert_eq!(
+            used,
+            children,
+            "{place}: the logs that are not empty (exit {:?}; stderr: {})",
+            run.status,
+            String::from_utf8_lossy(&run.out.stderr)
+        );
         let inheritable: Vec<&String> = run
             .lines
             .iter()

@@ -812,6 +812,21 @@ mod child_programs_tests {
         };
         crate::descriptors::testing::door_member(entry, call, reached, others_quiet);
     }
+
+    /// Lane GDOOR (Vesper's answer 0, D8): a clean re-run closes the descriptors this process
+    /// holds when it starts it: beside an inheritable pipe held across the re-run's start, the
+    /// re-run's own complete reading finds none.
+    #[test]
+    fn a_clean_rerun_holds_no_inheritable_descriptor() {
+        let held = (!child_programs_testing::in_rerun()).then(|| nix::unistd::pipe().unwrap());
+        crate::clean_rerun!(a_clean_rerun_holds_no_inheritable_descriptor);
+        assert_eq!(
+            deep_diff_forge_core::descriptors::inheritable(),
+            Ok(vec![]),
+            "the re-run holds an inheritable descriptor"
+        );
+        drop(held);
+    }
 }
 
 #[cfg(test)]
