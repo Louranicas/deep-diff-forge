@@ -969,11 +969,16 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `state.damaged` or `hold.claims_unverified`: Reason classes, below), `blocked_turns` (1
   for a unit that blocked the stop), `agent_checks` (`runs` and `failed`: the records of
   `agent check --session` of this session since its last stop record), `ignored_elsewhere` (null: not counted yet, which
-  is never 0), `seals` (the SHA-256 of the policy and of the ranker the verdict was sealed
-  to; for a commit also of its patch and of the verdict document; null when the judge did not
-  run) and, from 0.11.1, `policy_snapshot_sha256` (the SHA-256 of what the stop took the
-  project's accepted policy from: the ledger's first whole baseline record and the accepted
-  policy's digest; a record of 0.11.0 has none, and is read as before). A unit judged under two
+  is never 0), `seals` (null when the judge did not run; described below) and, from 0.11.1,
+  `policy_snapshot_sha256` (the SHA-256 of what the stop took the project's accepted policy
+  from: the ledger's first whole baseline record and the accepted policy's digest; a record of
+  0.11.0 has none, and is read as before).
+
+  `seals` records SHA-256 evidence for the policy and ranker attempt and, for a commit, its patch. In records written by this release and earlier, `verdict_sha256` may be the digest of any collected judge stdout that passed UTF-8, duplicate-key and JSON parsing, including output Deep-Diff Forge did not accept as a verdict or bind to the recorded inputs; its presence proves neither acceptance nor binding. A tree has null patch and verdict digests, and `seals` is null when no judge attempt supplied seals.
+
+  In records written before KI-434, `seals.verdict_sha256` can be the digest of any duplicate-free JSON output from the judge; its presence does not establish that Deep-Diff Forge accepted the output as a verdict. Stop and branch-verification decisions use the recorded outcome and the accepted-policy rules, not this digest.
+
+  A unit judged under two
   policies (from 0.11.1) has one record for each, each with that run's seals and both with the
   unit's one outcome and class: a unit that one of them could not judge is `unjudged` in both,
   and a `pass` record is written only when both passed, so `agent verify-branch`, which takes

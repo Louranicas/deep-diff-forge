@@ -108,6 +108,7 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
 - **Changed behaviour, refused where 0.11.1 answered:**
 - **Six more inherited Git variables are removed from every Git call the product makes**
 - **The judge is started without the Git variables that widen its arguments**
+- **Stated (KI-434): a ledger record's `verdict_sha256` does not show that the judge's output was accepted.** In records written before KI-434, `seals.verdict_sha256` can be the digest of any duplicate-free JSON output from the judge; its presence does not establish that Deep-Diff Forge accepted the output as a verdict. Stop and branch-verification decisions use the recorded outcome and the accepted-policy rules, not this digest.
 
 ### The review council
 
