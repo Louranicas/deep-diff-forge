@@ -61,6 +61,12 @@
 //! names with `core.attributesFile` is still read (`SECURITY.md`: limit L2a states it for the
 //! repository's configuration; the same holds for the user's and the system's).
 //!
+//! More generally, `GitAcquireOptions::env` is library-caller authority: it is applied after
+//! the shared removal set and can restore any removed variable except `GIT_CONFIG_PARAMETERS`,
+//! which the runner removes again last. DDF's product call sites use that authority only for
+//! product-computed repository pins and fixed isolation; the product's environment-removal
+//! claim does not constrain an arbitrary caller of the published patch library.
+//!
 //! # Configuration trust
 //!
 //! A content filter (`filter.<name>.clean`, `smudge`, `process`) defined in the
@@ -70,9 +76,10 @@
 //! protected scope (`global`, `system`, `command`: `-c` and the caller's
 //! `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, which DDF's own entries are numbered after),
 //! such as Git LFS, is the user's own and runs, so the capture is what the
-//! repository would store. No scope can turn on fsmonitor, hooks, an external
-//! diff, textconv or a transport: those are overridden on the command line,
-//! which takes precedence over every file.
+//! repository would store. Product call sites override fsmonitor, external diff,
+//! textconv and transports. Static filesystem and configuration-hook definitions are
+//! disabled or refused; `SECURITY.md` states the concurrent insert/remove race and
+//! the unaudited-minor residual.
 
 use crate::git_raw::{
     GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath, StructuredDiff,
@@ -1761,7 +1768,7 @@ pub enum RepositoryDiscovery {
     /// The admitted Git, with this exact discovery, accepted no repository: it exited 128, wrote
     /// nothing on its standard output and, under `LC_ALL=C`, exactly one complete no-repository
     /// message audited for its admitted row (`no_repository_message`). This does not say that
-    /// no `.git` entry exists: an empty or damaged `.git` gives the same answer.
+    /// no `.git` entry exists: an empty or damaged `.git` can give the same answer.
     NoRepositoryAccepted,
 }
 
@@ -1836,7 +1843,8 @@ fn messages_audited(options: &GitAcquireOptions) -> bool {
 
 /// A door's one bounded repository discovery (lane CFGHOOK of 0.11.2, Vesper's answers 5 and
 /// 6): `git rev-parse` as [`repository_dirs`] runs it, with `LC_ALL=C` set last, classified once.
-/// Exit 0 is [`RepositoryDiscovery::Repository`]; exit 128 with nothing on the standard output and
+/// Exit 0 with a directory response accepted by `dirs_named` yields `Repository`. Exit 128 with
+/// nothing on the standard output and
 /// exactly one audited no-repository message (`no_repository_message`) from an audited row
 /// (`messages_audited`) is [`RepositoryDiscovery::NoRepositoryAccepted`]; everything else is
 /// refused: another status, a signal, a byte on the standard output, any other or changed

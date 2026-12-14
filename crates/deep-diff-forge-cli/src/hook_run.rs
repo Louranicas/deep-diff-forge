@@ -4427,7 +4427,9 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 /// `GIT_ALLOC_LIMIT=1` each made a Git call of the hook fail, so no judge started; `GIT_TRACE` or
 /// `GIT_TRACE2_EVENT` naming a file made the hook's Git write its arguments and the paths of its
 /// scratch repositories into that file; `GIT_CEILING_DIRECTORIES` reached the judge as the hook was
-/// given it. An operator who runs the hooks from an environment an agent can set trusts these
+/// given it. Those measurements preceded CFGHOOK. DDF now removes inherited
+/// `GIT_CONFIG_PARAMETERS` before starting Git. An operator who runs the hooks from an
+/// environment an agent can set trusts these
 /// variables as `PATH` is trusted (register KI-365: the hooks' Git started from a named environment
 /// is the open repair). `GIT_CONFIG`, `GIT_REFERENCE_BACKEND` and `GIT_QUARANTINE_PATH` reach
 /// neither the hook's Git nor the judge: since lane ENV-2 they are among the variables the product

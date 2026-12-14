@@ -19,16 +19,9 @@ selects the JSON form of `--rank`, `--diagnostics` and `--cluster` (and is accep
 refused when given twice; here only `--address` and `--path` repeat (and `--allow-repo` and
 `--workload` repeat on their own commands).
 
-A Git read (`--git-*`, and the servers' and the council's reads) first asks `git version` and
-refuses, exit 3, a Git this release does not admit for hook-free reads (2.54.x, a minor newer than
-2.56, a pre-release or development build, a vendor build other than Apple's), and a read whose
-effective Git configuration defines a hook (since 0.11.2, lane CFGHOOK:
-[SECURITY.md](../../SECURITY.md)). `--allow-unaudited-git-minor MAJOR.MINOR`, given once on the
-command line of a `--git-*` read, `rpc`, `mcp`, `daemon start` or `council`, or first on the command
-line of a direct comparison of two files, admits exactly that newer minor, admitted but unaudited;
-the hooks and `agent check` do not take it. `agent verify-branch`, `agent doctor --gate` and
-`agent policy-accept` list the effective Git configuration once after finding the repository and
-exit 3 on a hook definition, a refused Git or a listing they cannot read.
+Before repository work DDF checks the selected Git version. A refused version or a hook definition in the effective Git configuration stops a one-shot Git read with exit 3. RPC and daemon requests return error 3 for the version and -32602 for the definition. MCP returns a tool result with `isError: true`. Council preparation reports its own refusal. See [Git admission](../../SECURITY.md) for the version table and risks.
+
+To admit one exact newer minor for this process, give `--allow-unaudited-git-minor MAJOR.MINOR` once after the Git selection, `rpc`, `mcp`, `daemon start` or `council`. Only a direct file comparison takes it first. The agent commands have no override. After finding a repository, `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` make an initial configuration listing. A refused version, a hook definition at that check or a failed listing gives exit 3 without a document.
 
 | Mode | Output |
 | --- | --- |

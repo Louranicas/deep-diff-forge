@@ -16,14 +16,7 @@ bounded form: what fails and blocks; what fails and stands; what the judge holds
 no verdict (a commit that waits, one that is asked about again, one that cannot be judged);
 and what is named beside the verdict.
 
-**A Git hold blocks every stop (since 0.11.2, lane CFGHOOK, register KI-429).** Where the effective
-Git configuration defines a hook (`hook.<name>.command` or `hook.<name>.event`, in any scope) or
-the Git on `PATH` is a version this release does not admit (2.54.x, a minor newer than 2.56, a
-pre-release, a vendor build other than Apple's: [SECURITY.md](../../SECURITY.md)), a hook reads no
-repository, runs no judge and writes nothing: a stop is blocked with fixed words, never UNJUDGED
-nor a pass, at every attempt while the cause stands; a session's start and a tool's end say
-HOLD; `agent check` exits 3. The hooks take no override. A non-repairable Git hold blocks the first stop attempt. On a client whose halt response DDF has verified, the repeated stop attempt ends the agent turn and shows the hold to the operator; it does not pass the stop. On other clients DDF continues to block while the cause stands. No client's halt
-response is verified in 0.11.2.
+**A Git hold blocks each Stop invocation that reaches DDF (since 0.11.2, lane CFGHOOK, register KI-429).** A refused Git version or a configuration-hook definition found at the initial check puts the hook on HOLD before it runs a judge or records session or ledger state. Checking for a definition requires repository discovery and a configuration read. A hold first encountered during later work replaces the answer and leaves earlier work and records in place. Session start and post-tool report HOLD. For each Stop hook invocation that reaches DDF while the cause stands, DDF returns a blocking decision and records no pass. DDF does not control whether a client invokes another stop, caps retries or overrides repeated blocks. In the measured headless Claude Code 2.1.346 client, the client ended the turn after nine consecutive blocks; DDF recorded no pass and the configuration hook did not run. `agent check` exits 3 without a judgement document. The hooks have no override. Correct the configuration or select an admitted Git for the hook process and retry. A non-repairable Git hold blocks the first stop attempt. On a client whose halt response DDF has verified, the repeated stop attempt ends the agent turn and shows the hold to the operator; it does not pass the stop. On other clients DDF continues to block while the cause stands. No shipped client halt response is enabled in 0.11.2. A non-shipping build was measured with Claude Code 2.1.346 headless: `continue:false` ended the turn with `stop_hook_prevented`, but the stop reason was observed only in the hook event and its display to an interactive operator was not verified. Therefore 0.11.2 continues to return a block on every Stop invocation that reaches DDF while the cause stands, subject to the client's own retry or override policy.
 
 A review at the end comes too late for an agent: it works one tool call at a time. With
 Claude Code's hooks, this binary tells the agent what its own change looks like while it is
@@ -482,7 +475,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, and `GIT_ALLOC_LIMIT=1`
   each made a Git call of the hook fail, so no judge started; `GIT_TRACE` or `GIT_TRACE2_EVENT` naming a
   file made the hook's Git write its arguments and the paths of its scratch repositories into that file;
-  `GIT_CEILING_DIRECTORIES` reached the judge as the hook was given it. An operator who runs the hooks
+  `GIT_CEILING_DIRECTORIES` reached the judge as the hook was given it. Those measurements preceded CFGHOOK. DDF now removes inherited `GIT_CONFIG_PARAMETERS` before starting Git. An operator who runs the hooks
   from an environment an agent can set trusts these variables as `PATH` is trusted (register KI-365: the
   hooks' Git started from a named environment is the open repair). `GIT_CONFIG`, `GIT_REFERENCE_BACKEND`
   and `GIT_QUARANTINE_PATH` reach neither the hook's Git nor the judge: since lane ENV-2 they are among
@@ -1117,8 +1110,11 @@ Ordinary workflows, which must never end in silence. These are said (a thing tha
 project and not judged at every stop while it is true, as stated above):
 
 - A session whose start no session-start hook recorded (the hook was installed after the
-  session began, or not at all): its base is where `HEAD` was at its first hook, and every
-  stop of it says that work committed before was not judged.
+  session began, or not at all, or a start that a Git hold kept from recording anything): its
+  base is where `HEAD` was when a later hook first recorded the project/base, and every stop of
+  it says that work committed before the project/base was recorded was not judged, except
+  where the project's ledger has it as made after the project was first recorded and with no
+  stop's verdict.
 - Uncommitted work that was already in the tree when the session began is inside what is
   judged: start sessions on a clean tree. The start says so when the tree is not clean.
 - Another repository: when the session's directory is in a repository that is not its

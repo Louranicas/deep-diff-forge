@@ -319,7 +319,7 @@ pub fn able_to_run_a_hook<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
 
 /// What `ConfigurationHook` of the patch crate's `GitAcquireError` says when the hook was found before the command
 /// (lane CFGHOOK of 0.11.2; the lane's words, for a reader).
-pub const CONFIGURATION_HOOK_BEFORE: &str = "the Git configuration this read would use defines a hook (a hook.<name>.command or hook.<name>.event key), and deep-diff-forge runs no hook, so it refuses the read: remove that hook definition, or scope it away from this repository and from deep-diff-forge's Git configuration";
+pub const CONFIGURATION_HOOK_BEFORE: &str = "the Git configuration this read would use defines a hook (a hook.<name>.command or hook.<name>.event key), so deep-diff-forge refuses this read: remove that hook definition, or scope it away from this repository and from deep-diff-forge's Git configuration";
 
 /// What `ConfigurationHook` of the patch crate's `GitAcquireError` says when the hook was found after the command
 /// (lane CFGHOOK of 0.11.2; "a hook may already have run" is Vesper's, answer 2, item 1; the rest
