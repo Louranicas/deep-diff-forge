@@ -17864,20 +17864,33 @@ fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
 
 /// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
 /// so a renamed or removed test leaves no stale name for a run that skips the list: a test
-/// function of this directory by its name, a unit test of a library by its path in it
-/// (`module::tests::name`).
+/// function of any crate's `tests/*.rs` by its name, defined there exactly once, a unit test of a
+/// library by its path in it (`module::tests::name`).
 #[test]
 fn the_load_sensitive_list_names_tests_that_exist() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let list = std::fs::read_to_string(tests.join("LOAD_SENSITIVE")).unwrap();
-    let mut sources = String::new();
-    for entry in std::fs::read_dir(&tests).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|extension| extension == "rs") {
-            sources.push_str(&std::fs::read_to_string(&path).unwrap());
+    let mut sources = Vec::new();
+    for krate in std::fs::read_dir(&crates).unwrap() {
+        let Ok(entries) = std::fs::read_dir(krate.unwrap().path().join("tests")) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "rs") {
+                sources.push(std::fs::read_to_string(&path).unwrap());
+            }
         }
     }
+    // how many times `fn NAME()` is written in the crates' `tests/*.rs`
+    let defined = |name: &str| -> usize {
+        let function = format!("fn {name}()");
+        sources
+            .iter()
+            .map(|text| text.matches(&function).count())
+            .sum()
+    };
     let names: Vec<&str> = list
         .lines()
         .filter_map(|line| line.split('#').next().map(str::trim))
@@ -17887,13 +17900,22 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     let unknown: Vec<&&str> = names
         .iter()
         .filter(|name| match name.rsplit_once("::") {
-            None => !sources.contains(&format!("fn {name}()")),
+            None => defined(name) == 0,
             Some((path, function)) => !a_unit_test_exists(&crates, path, function),
         })
         .collect();
     assert!(
         unknown.is_empty(),
         "LOAD_SENSITIVE names tests that are not here: {unknown:?}"
+    );
+    // the test step's second pass requires each listed name's result line exactly once
+    let more_than_once: Vec<&&str> = names
+        .iter()
+        .filter(|name| !name.contains("::") && defined(name) > 1)
+        .collect();
+    assert!(
+        more_than_once.is_empty(),
+        "LOAD_SENSITIVE names tests defined more than once in the crates' tests/*.rs: {more_than_once:?}"
     );
     // the reader of unit tests' paths, on a name that is there (a reader that always said no
     // would pass this test once no listed name has a module path)
