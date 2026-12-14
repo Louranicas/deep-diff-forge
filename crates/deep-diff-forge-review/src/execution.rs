@@ -1519,7 +1519,8 @@ mod child_programs_tests {
         fs::write(&stderr, "").unwrap();
         let jobdir = scratch.path().join("job");
         fs::create_dir(&jobdir).unwrap();
-        let jobs = [true, false].map(|gate| off_linux(|| job_command(provider, gate, &[], &stderr)));
+        let jobs =
+            [true, false].map(|gate| off_linux(|| job_command(provider, gate, &[], &stderr)));
         let version = off_linux(|| record_provider(&jobdir, provider, scratch.path(), &[]));
         assert_eq!(
             calls(&bin, "codex"),

@@ -1266,7 +1266,8 @@ mod tests {
         let repository = scratch.join("repo");
         fs::create_dir(&repository).unwrap();
         let dir = ("DDF_MACX_DIR", repository.clone().into_os_string());
-        let rerun = crate::child_programs_testing::rerun_outcome(MEMBER, &bin, std::slice::from_ref(&dir));
+        let rerun =
+            crate::child_programs_testing::rerun_outcome(MEMBER, &bin, std::slice::from_ref(&dir));
         assert_eq!(
             calls(&bin, "git"),
             Vec::<String>::new(),
@@ -1274,7 +1275,10 @@ mod tests {
         );
         assert!(rerun.0, "{}", rerun.1);
         if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
-            assert!(git_command(&repository).is_ok(), "(control) the Git command");
+            assert!(
+                git_command(&repository).is_ok(),
+                "(control) the Git command"
+            );
             rerun_alone(MEMBER, &bin, &[dir, ("DDF_MACX_CONTROL", "1".into())]);
             assert!(
                 !calls(&bin, "git").is_empty(),
