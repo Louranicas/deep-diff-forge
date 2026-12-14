@@ -454,7 +454,7 @@ fn clean(name: &str) -> bool {
         &alone(name),
         &environment(&[(RERUN, name.into())]),
     )
-    .unwrap();
+    .unwrap_or_else(|error| panic!("the clean re-run of {name} was not started: {error:?}"));
     assert_eq!(
         code, RAN,
         "the clean re-run of {name} (its words are above)"
@@ -1742,7 +1742,8 @@ fn prove_given(
 }
 
 /// 3b member 4 (the ELF and parser seams): the given image is proved, its non-writable segments
-/// compared; each malformed header or segment table is unproven.
+/// compared; each malformed header or segment table is unproven. The live copy of each malformed
+/// image carries the same bytes, so its refusal is the parser's own and not the comparison's.
 #[test]
 fn the_image_proof_refuses_every_malformed_image() {
     let given = Given::new();
@@ -1780,7 +1781,14 @@ fn the_image_proof_refuses_every_malformed_image() {
     ];
     for (case, file) in malformed {
         assert_eq!(
-            prove_given(&file, memory(), None, None, &bounds, Duration::ZERO),
+            prove_given(
+                &file,
+                live(&file, &given.loads),
+                None,
+                None,
+                &bounds,
+                Duration::ZERO
+            ),
             Err(image::Unproven),
             "{case}"
         );
@@ -1821,7 +1829,7 @@ fn the_image_proof_refuses_every_malformed_image() {
         assert_eq!(
             prove_given(
                 &file,
-                live(&good, &given.loads),
+                live(&file, &given.loads),
                 None,
                 None,
                 &bounds,
