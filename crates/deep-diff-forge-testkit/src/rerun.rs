@@ -50,12 +50,37 @@ pub fn clean_here(path: &str) -> bool {
         );
         return true;
     }
+    record(&format!("PDOOR-RECORD clean-rerun test={name}"));
     let (code, stdout, stderr) = rerun(name, &close_plan());
     assert!(
         code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
         "the clean re-run of {name} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
     );
+    forward_records(&stdout, &stderr);
     false
+}
+
+/// The prefixes of the lines a re-run's member writes for the record (lane PDOOR: the hosted
+/// run's record and the stop members' observations), which the outer run passes on to its own
+/// standard error: past the harness's capture, so they reach a CI job's log.
+pub const RECORD_PREFIXES: [&str; 2] = ["PDOOR-RECORD ", "PDOOR-OBSERVED "];
+
+/// Write `line` on this process's standard error directly (not through the harness's capture).
+pub fn record(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Pass on the re-run's record lines.
+fn forward_records(stdout: &str, stderr: &str) {
+    for line in stdout.lines().chain(stderr.lines()) {
+        if RECORD_PREFIXES
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            record(line);
+        }
+    }
 }
 
 /// Every descriptor above 2 this process lists, whatever its flags.
