@@ -8,6 +8,14 @@
 //! - A command run with an inheritable descriptor above 2 restarts once: its answer, standard
 //!   error and exit code are those of a run without one; every Git it starts holds no descriptor
 //!   of the caller's and no marker, and runs one process further from the caller.
+//! - The per-surface matrix (her answer 0, sections 3, 8 and 10): the five ways of stopping of her
+//!   S1 (a terminal's group signal, a TERM to the first controller alone, a client's hook timeout,
+//!   a signal the restarted controller ends by, and `daemon stop`) leave nothing a run without a
+//!   restart does not leave; the daemon runs in its restarted controller and answers concurrent
+//!   requests; a restarted hook answers and records as a clean one; `rpc` and `mcp` frame their
+//!   answers identically; with `/proc` hidden every child-producing command refuses and the
+//!   child-free controls answer (run where `bwrap` can make that sandbox).
+//! - The hosted run's record (her answer 2, section 3): lines prefixed `PDOOR-RECORD`.
 #![cfg(target_os = "linux")]
 #![expect(
     clippy::disallowed_methods,
@@ -24,16 +32,22 @@ const MARKER: &str = "DDF_RESTARTED_BY";
 /// Vesper's line C4 and reason H4 (answer 1, section 4), verbatim.
 const C4: &str = "deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started";
 const H4: &str = "DDF_RESTARTED_BY does not name this hook's waiting controller; unset it";
+/// Her line C2 and reason H2 (answer 1, section 4), verbatim.
+const C2: &str = "deep-diff-forge: inherited descriptors could not be checked completely; no program was started";
+const H2: &str = "inherited descriptors could not be checked completely";
 
 /// A repository with one committed file changed in the work tree, a recording `git` first on
-/// `PATH` (each call appends its marker, its parent's and grandparent's process ids and every
-/// descriptor's target to `calls.log`, then runs the real Git) and a home.
+/// `PATH` (each call appends its marker, its parent's and grandparent's process ids, every
+/// descriptor's target, its arguments and its own process id to `calls.log`, then runs the real
+/// Git, or, while the file `hang` exists, sleeps for a minute in its place) and a home.
 struct Fixture {
+    base: PathBuf,
     root: PathBuf,
     bin: PathBuf,
     home: PathBuf,
     log: PathBuf,
     held: PathBuf,
+    hang: PathBuf,
     real_path: String,
     _scratch: Scratch,
 }
@@ -88,6 +102,7 @@ impl Fixture {
         let held = base.join("held-by-the-caller");
         std::fs::write(&held, b"").unwrap();
         let log = base.join("calls.log");
+        let hang = base.join("hang");
         let real_path = std::env::var("PATH").unwrap();
         let real = String::from_utf8(
             Command::new("sh")
@@ -101,21 +116,34 @@ impl Fixture {
             r#"#!/bin/sh
 grand=$(awk '{{print $4}}' /proc/$PPID/stat)
 targets=$(for f in /proc/$$/fd/*; do n=${{f##*/}}; [ "$n" -gt 2 ] && readlink "$f"; done | tr '\n' ' ')
-printf '%s\t%s\t%s\t%s\t%s\n' "${{{MARKER}-unset}}" "$PPID" "$grand" "$targets" "$*" >> '{log}'
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${{{MARKER}-unset}}" "$PPID" "$grand" "$targets" "$*" "$$" >> '{log}'
+[ -e '{hang}' ] && exec sleep 60
 exec '{real}' "$@"
 "#,
             log = log.display(),
+            hang = hang.display(),
             real = real.trim()
         );
         program(&bin.join("git"), &script);
         Self {
+            base,
             root,
             bin,
             home,
             log,
             held,
+            hang,
             real_path,
             _scratch: scratch,
+        }
+    }
+
+    /// Every Git started from now on sleeps for a minute (`true`), or runs (`false`).
+    fn set_hang(&self, on: bool) {
+        if on {
+            std::fs::write(&self.hang, b"").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&self.hang);
         }
     }
 
@@ -130,6 +158,22 @@ exec '{real}' "$@"
         input: &str,
         hold: Option<&Path>,
     ) -> (Output, u32) {
+        let (child, pid) = self.spawn(args, extra, input, hold, false);
+        (child.wait_with_output().unwrap(), pid)
+    }
+
+    /// [`Fixture::run`]'s start, without the wait: the child (its input written and closed) and
+    /// its process id; with `group`, the child leads a process group of its own (as a terminal's
+    /// foreground job does).
+    fn spawn(
+        &self,
+        args: &[&str],
+        extra: &[(&str, &str)],
+        input: &str,
+        hold: Option<&Path>,
+        group: bool,
+    ) -> (std::process::Child, u32) {
+        use std::os::unix::process::CommandExt as _;
         let mut command = match hold {
             Some(path) => {
                 let mut command = Command::new("/bin/sh");
@@ -141,6 +185,9 @@ exec '{real}' "$@"
             }
             None => Command::new(BIN),
         };
+        if group {
+            command.process_group(0);
+        }
         let mut child = command
             .args(args)
             .current_dir(&self.root)
@@ -161,7 +208,7 @@ exec '{real}' "$@"
             let mut stdin = child.stdin.take().unwrap();
             let _ = stdin.write_all(input.as_bytes());
         }
-        (child.wait_with_output().unwrap(), pid)
+        (child, pid)
     }
 
     /// The recording `git`'s lines since the last call, taken.
@@ -187,6 +234,7 @@ fn a_stray_marker_refuses_every_engine_surface_before_any_program() {
         vec!["daemon", "start", "--socket", socket.to_str().unwrap()],
         vec!["agent", "check"],
         vec!["deploy", "doctor"],
+        vec!["bench", "--quick", "--workload", "rank_long_line"],
     ] {
         for marker in ["1", "", "x"] {
             let (out, _) = f.run(&args, &[(MARKER, marker)], "", None);
@@ -309,5 +357,1014 @@ fn a_held_descriptor_costs_one_restart_and_changes_no_answer() {
             "the first controller started Git: {call:?}"
         );
         assert_eq!(call[2], dirty_pid.to_string(), "one restart: {call:?}");
+    }
+}
+
+// ---- Lane PDOOR's per-surface matrix (Vesper's answer 0 on the lane's plan, sections 3, 8 and
+// 10, notes 3 and 4; ruling 0, section 2.3: her stop rule holds every member below).
+
+/// How long a process this file stops may take to be gone: the restarted controller of a
+/// controller that ended (by `pdeathsig`, or by the same signal), and a Git a stopped command left.
+const GONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `pid` has ended: no such process, or a zombie no one has reaped yet.
+fn gone(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z'))
+    })
+}
+
+/// Poll `done` every 10 ms until it is true or `within` has passed; whether it became true.
+fn until(within: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + within;
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The child's end within `within`, else `None` (it is then killed and reaped).
+fn ended(
+    child: &mut std::process::Child,
+    within: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let mut status = None;
+    until(within, || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    });
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    status
+}
+
+/// The direct children of `pid`.
+fn children_of(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect()
+}
+
+/// Every descriptor target of `pid`.
+fn targets_of(pid: u32) -> Vec<String> {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .map(|target| target.to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Send `signal` to `pid`, or to its process group with `group`.
+fn signal(pid: u32, signal: nix::sys::signal::Signal, group: bool) {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+    let sent = if group {
+        nix::sys::signal::killpg(pid, signal)
+    } else {
+        nix::sys::signal::kill(pid, signal)
+    };
+    sent.unwrap();
+}
+
+/// What one stopped run left: the signal the caller saw, and whether the restarted controller (in
+/// a run with a held descriptor) and the hung Git were still alive [`GONE_WITHIN`] later.
+#[derive(Debug, PartialEq, Eq)]
+struct Left {
+    by: Option<i32>,
+    restarted_alive: bool,
+    git_alive: bool,
+}
+
+/// Start `args` (with descriptor 7 held across `exec` when `hold`), wait for its first Git, which
+/// hangs; then `stop` it (given the first controller's process id and the restarted
+/// controller's, the Git's parent, when there is one) and read what is left. The Git is killed
+/// afterwards.
+fn stopped(
+    f: &Fixture,
+    args: &[&str],
+    input: &str,
+    hold: bool,
+    group: bool,
+    stop: impl FnOnce(u32, Option<u32>),
+) -> Left {
+    use std::os::unix::process::ExitStatusExt as _;
+    f.set_hang(true);
+    let _ = f.calls();
+    let (mut child, pid) = f.spawn(args, &[], input, hold.then_some(f.held.as_path()), group);
+    let mut first = None;
+    assert!(
+        until(std::time::Duration::from_secs(30), || {
+            first = f.calls().into_iter().next();
+            first.is_some()
+        }),
+        "{args:?}: no Git started"
+    );
+    let call = first.unwrap();
+    let parent: u32 = call[1].parse().unwrap();
+    let git: u32 = call[5].parse().unwrap();
+    let restarted = (parent != pid).then_some(parent);
+    assert_eq!(
+        restarted.is_some(),
+        hold,
+        "{args:?}: the Git's parent {call:?}"
+    );
+    stop(pid, restarted);
+    let status = ended(&mut child, std::time::Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("{args:?}: the first controller did not end"));
+    let left = Left {
+        by: status.signal(),
+        restarted_alive: restarted.is_some_and(|r| !until(GONE_WITHIN, || gone(r))),
+        git_alive: !until(GONE_WITHIN, || gone(git)),
+    };
+    f.set_hang(false);
+    if !gone(git) {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(git).unwrap()),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    if let Some(r) = restarted.filter(|r| !gone(*r)) {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(r).unwrap()),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    left
+}
+
+/// Her stop rule (ruling 0, section 2.3), for one way of stopping: the run with a held descriptor
+/// ends as the run without one did (the same signal); its restarted controller is gone within
+/// [`GONE_WITHIN`]; and its Git is left alive only where the run without a restart left its own
+/// Git alive (the existing behaviour: a Git in a process group of its own finishes on its own when
+/// its caller is killed, `deep_diff_forge_core::process`).
+fn the_restart_leaves_nothing_new(
+    name: &str,
+    args: &[&str],
+    input: impl Fn(&Fixture) -> String,
+    group: bool,
+    stop: impl Fn(u32, Option<u32>),
+) {
+    let f = Fixture::new(name);
+    let input = input(&f);
+    let clean = stopped(&f, args, &input, false, group, &stop);
+    let dirty = stopped(&f, args, &input, true, group, &stop);
+    assert!(
+        !dirty.restarted_alive,
+        "{name}: the restarted controller survived: {dirty:?}"
+    );
+    assert_eq!(dirty.by, clean.by, "{name}: the caller's view of the end");
+    assert!(
+        !dirty.git_alive || clean.git_alive,
+        "{name}: a Git outlived the stop only with the restart: {dirty:?} against {clean:?}"
+    );
+    deep_diff_forge_testkit::rerun::record(&format!(
+        "PDOOR-OBSERVED {name}: without a restart {clean:?}; with one {dirty:?}"
+    ));
+}
+
+/// A client's Stop event for the fixture's repository.
+fn stop_input(f: &Fixture) -> String {
+    serde_json::json!({
+        "session_id": "pdoor",
+        "cwd": f.root,
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+    })
+    .to_string()
+}
+
+/// S1, a signal from the terminal: SIGINT to the foreground process group ends the restart and
+/// its controller as it ends a run without one.
+#[test]
+fn a_terminal_group_signal_ends_the_restart_with_its_controller() {
+    deep_diff_forge_testkit::clean_rerun!(
+        a_terminal_group_signal_ends_the_restart_with_its_controller
+    );
+    the_restart_leaves_nothing_new(
+        "s1-terminal",
+        &["--git-working-tree"],
+        |_| String::new(),
+        true,
+        |pid, _| signal(pid, nix::sys::signal::Signal::SIGINT, true),
+    );
+}
+
+/// S1, a TERM to the first controller alone: its restarted controller gets its `pdeathsig`.
+#[test]
+fn a_parent_only_term_ends_the_restarted_controller() {
+    deep_diff_forge_testkit::clean_rerun!(a_parent_only_term_ends_the_restarted_controller);
+    the_restart_leaves_nothing_new(
+        "s1-term",
+        &["--git-working-tree"],
+        |_| String::new(),
+        false,
+        |pid, _| signal(pid, nix::sys::signal::Signal::SIGTERM, false),
+    );
+}
+
+/// S1, a client's hook timeout: the client kills the hook it started (SIGKILL, which no handler
+/// sees): the restarted hook ends by its `pdeathsig`.
+#[test]
+fn the_client_s_hook_timeout_ends_the_restarted_hook() {
+    deep_diff_forge_testkit::clean_rerun!(the_client_s_hook_timeout_ends_the_restarted_hook);
+    the_restart_leaves_nothing_new(
+        "s1-hook",
+        &["agent", "hook", "stop", "--client", "claude"],
+        stop_input,
+        false,
+        |pid, _| signal(pid, nix::sys::signal::Signal::SIGKILL, false),
+    );
+}
+
+/// S1, a signal the restarted controller ends by (option (ii)): the first controller raises the
+/// same signal, so its caller sees the end a run without a restart shows when that run gets it.
+#[test]
+fn a_signal_the_restarted_controller_ends_by_is_the_caller_s() {
+    deep_diff_forge_testkit::clean_rerun!(
+        a_signal_the_restarted_controller_ends_by_is_the_caller_s
+    );
+    the_restart_leaves_nothing_new(
+        "s1-child",
+        &["--git-working-tree"],
+        |_| String::new(),
+        false,
+        |pid, restarted| {
+            signal(
+                restarted.unwrap_or(pid),
+                nix::sys::signal::Signal::SIGUSR1,
+                false,
+            );
+        },
+    );
+}
+
+/// The daemon's two controllers (her answer 0, section 10, note 3): the first one, `pid`, has one
+/// child, one thread, the caller's descriptor `held` and neither a listener nor the lock `lock`;
+/// its child, the restarted controller (returned), holds the lock and a listener and not `held`.
+fn daemon_controllers(pid: u32, held: &Path, lock: &Path) -> u32 {
+    let restarted = children_of(pid);
+    assert_eq!(
+        restarted.len(),
+        1,
+        "the first controller's children: {restarted:?}"
+    );
+    let restarted = restarted[0];
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .count();
+    assert_eq!(tasks, 1, "the first controller's threads");
+    let (held, lock) = (held.to_str().unwrap(), lock.to_str().unwrap());
+    let first = targets_of(pid);
+    assert!(first.iter().any(|t| t == held), "(control) {first:?}");
+    assert!(
+        !first.iter().any(|t| t.starts_with("socket:") || t == lock),
+        "the first controller holds a listener or a lock: {first:?}"
+    );
+    let own = targets_of(restarted);
+    assert!(
+        own.iter().any(|t| t == lock),
+        "the restarted controller's lock: {own:?}"
+    );
+    assert!(own.iter().any(|t| t.starts_with("socket:")), "{own:?}");
+    assert!(
+        !own.iter().any(|t| t == held),
+        "the held descriptor reached it: {own:?}"
+    );
+    restarted
+}
+
+/// Six clients at once (the daemon serves eight connections), each on one connection of its
+/// own, four `review.change` requests each, to the daemon at `socket`: the answers.
+fn concurrent_reviews(socket: &Path, root: &Path) -> Vec<serde_json::Value> {
+    use std::io::{BufRead as _, Write as _};
+    std::thread::scope(|scope| {
+        let asks: Vec<_> = (0..6)
+            .map(|n| {
+                scope.spawn(move || {
+                    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+                    let mut answers = std::io::BufReader::new(stream.try_clone().unwrap());
+                    (0..4)
+                        .map(|k| {
+                            let request = serde_json::json!({"jsonrpc": "2.0", "id": n * 10 + k, "method": "review.change", "params": {"repo": root, "selection": "working_tree"}});
+                            writeln!(stream, "{request}").unwrap();
+                            let mut line = String::new();
+                            answers.read_line(&mut line).unwrap();
+                            serde_json::from_str::<serde_json::Value>(&line)
+                                .unwrap_or_else(|e| panic!("{e}: {line:?}"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        asks.into_iter()
+            .flat_map(|ask| ask.join().unwrap())
+            .collect()
+    })
+}
+
+/// One request line to the daemon at `socket` and its answer.
+fn ask_daemon(socket: &Path, request: &serde_json::Value) -> serde_json::Value {
+    use std::io::{BufRead as _, Write as _};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    writeln!(stream, "{request}").unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .unwrap();
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+}
+
+/// The daemon behind the door (her answer 0, section 10, note 3; S1, daemon stop; her answer 1,
+/// C5): started with a held descriptor, the first controller makes no lock, listener or thread and
+/// starts nothing but the restarted controller, which holds the lock and the listener and reports
+/// its own process id; repeated and concurrent requests that start Git answer (the library
+/// boundaries read in the concurrent mode beside the daemon's threads); `daemon stop` ends both
+/// controllers with the restarted one's exit code and leaves no child.
+#[test]
+fn the_daemon_runs_in_its_restarted_controller_and_stops_whole() {
+    deep_diff_forge_testkit::clean_rerun!(
+        the_daemon_runs_in_its_restarted_controller_and_stops_whole
+    );
+    let f = Fixture::new("daemon");
+    let socket = f.base.join("d").join("d.sock");
+    let lock = f.base.join("d").join("d.sock.lock");
+    let held = f.held.to_str().unwrap();
+    let (mut child, pid) = f.spawn(
+        &[
+            "daemon",
+            "start",
+            "--foreground",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--allow-repo",
+            f.root.to_str().unwrap(),
+        ],
+        &[],
+        "",
+        Some(&f.held),
+        false,
+    );
+    assert!(
+        until(std::time::Duration::from_secs(30), || {
+            std::os::unix::net::UnixStream::connect(&socket).is_ok()
+        }),
+        "the daemon did not listen"
+    );
+    let restarted = daemon_controllers(pid, &f.held, &lock);
+    for id in 1..=2 {
+        let health = ask_daemon(
+            &socket,
+            &serde_json::json!({"id": id, "method": "daemon.health"}),
+        );
+        assert_eq!(
+            health["result"]["pid"].as_u64(),
+            Some(u64::from(restarted)),
+            "{health}"
+        );
+    }
+    let _ = f.calls();
+    let answers = concurrent_reviews(&socket, &f.root);
+    assert_eq!(answers.len(), 24);
+    for answer in &answers {
+        assert!(
+            answer.get("error").is_none(),
+            "a concurrent request: {answer}"
+        );
+    }
+    let calls = f.calls();
+    assert!(!calls.is_empty(), "(control) the requests started Git");
+    for call in &calls {
+        assert_eq!(call[1], restarted.to_string(), "a Git's parent: {call:?}");
+        assert_eq!(call[0], "unset", "the marker reached Git: {call:?}");
+        assert!(
+            !call[3].contains(held),
+            "Git held the caller's descriptor: {call:?}"
+        );
+    }
+    let stop = Command::new(BIN)
+        .args(["daemon", "stop", "--socket", socket.to_str().unwrap()])
+        .env_clear()
+        .env("HOME", &f.home)
+        .env("PATH", &f.real_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        stop.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let status = ended(&mut child, std::time::Duration::from_secs(20))
+        .expect("the first controller did not end after the stop");
+    assert_eq!(status.code(), Some(0), "the first controller's end");
+    assert!(
+        until(GONE_WITHIN, || gone(restarted)),
+        "the restarted controller"
+    );
+    for call in &calls {
+        let git: u32 = call[5].parse().unwrap();
+        assert!(until(GONE_WITHIN, || gone(git)), "a Git survived: {call:?}");
+    }
+}
+
+/// The hooks behind the door (her answer 0, section 10, note 4): with a held descriptor, each
+/// event's document and exit code are those of a run without one in the same state (so the first
+/// controller read none of the event: the restarted one read all of it), the state the run leaves
+/// in the home is the same, and every Git runs one process further from the caller, without the
+/// marker or the descriptor.
+#[test]
+fn a_restarted_hook_answers_and_records_as_a_clean_one() {
+    deep_diff_forge_testkit::clean_rerun!(a_restarted_hook_answers_and_records_as_a_clean_one);
+    let f = Fixture::new("hook");
+    let held = f.held.to_str().unwrap().to_owned();
+    let start = serde_json::json!({
+        "session_id": "pdoor",
+        "cwd": f.root,
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    })
+    .to_string();
+    let stop = stop_input(&f);
+    let mut runs = Vec::new();
+    for hold in [None, Some(f.held.as_path())] {
+        let _ = std::fs::remove_dir_all(&f.home);
+        std::fs::create_dir(&f.home).unwrap();
+        fresh_repository(&f.root);
+        let _ = f.calls();
+        let mut said = Vec::new();
+        let mut pids = Vec::new();
+        for (event, input) in [("session-start", &start), ("stop", &stop)] {
+            let (out, pid) = f.run(
+                &["agent", "hook", event, "--client", "claude"],
+                &[],
+                input,
+                hold,
+            );
+            said.push((
+                event,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+            pids.push(pid);
+        }
+        runs.push((said, tree(&f.home), f.calls(), pids));
+    }
+    let (clean, dirty) = (&runs[0], &runs[1]);
+    assert_eq!(dirty.0, clean.0, "the hooks' documents and exit codes");
+    assert_eq!(dirty.1, clean.1, "the state the hooks left");
+    assert!(!dirty.2.is_empty(), "(control) the hooks started Git");
+    for call in &dirty.2 {
+        assert_eq!(call[0], "unset", "the marker reached Git: {call:?}");
+        assert!(
+            !call[3].contains(&held),
+            "Git held the caller's descriptor: {call:?}"
+        );
+        assert!(
+            dirty.3.iter().any(|pid| call[2] == pid.to_string()),
+            "a Git not one process further from the caller: {call:?}"
+        );
+    }
+}
+
+/// The fixture's repository made again at `root`, the same to the byte (its ledger, in `.git`,
+/// with it): one committed file at a fixed date, changed in the work tree.
+fn fresh_repository(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+    std::fs::create_dir(root).unwrap();
+    let date = "2026-12-14T00:00:00+00:00";
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "base"][..],
+    ] {
+        if args[0] == "add" {
+            std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        }
+        let out = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .args([
+                "-c",
+                "user.name=ddf",
+                "-c",
+                "user.email=ddf@example.invalid",
+            ])
+            .args(["-c", "commit.gpgSign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+    std::fs::write(root.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+}
+
+/// Every name under `dir`, relative, sorted.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, base: &Path, names: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            names.push(path.strip_prefix(base).unwrap().display().to_string());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                walk(&path, base, names);
+            }
+        }
+    }
+    let mut names = Vec::new();
+    walk(dir, dir, &mut names);
+    names.sort();
+    names
+}
+
+/// `rpc` and `mcp` behind the door (her answer 0, section 10, note 3): with a held descriptor,
+/// every byte each writes and its exit code are those of a run without one.
+#[test]
+fn rpc_and_mcp_frame_their_answers_identically_after_a_restart() {
+    deep_diff_forge_testkit::clean_rerun!(
+        rpc_and_mcp_frame_their_answers_identically_after_a_restart
+    );
+    let f = Fixture::new("framing");
+    let root = f.root.to_str().unwrap();
+    let review = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": {"repo": f.root, "selection": "working_tree"}});
+    let rpc_input = format!(
+        "{review}\nnot json\n{}\n",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "daemon.nonesuch"})
+    );
+    let mcp_input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "review_change", "arguments": {"repo": f.root, "selection": "working_tree"}}}),
+    ]
+    .iter()
+    .fold(String::new(), |mut input, line| {
+        use std::fmt::Write as _;
+        let _ = writeln!(input, "{line}");
+        input
+    });
+    for (args, input) in [
+        (vec!["rpc", "--allow-repo", root], rpc_input),
+        (vec!["mcp", "--allow-repo", root], mcp_input),
+    ] {
+        let (clean, _) = f.run(&args, &[], &input, None);
+        let clean_calls = f.calls();
+        let (dirty, pid) = f.run(&args, &[], &input, Some(&f.held));
+        let dirty_calls = f.calls();
+        assert_eq!(clean.status.code(), Some(0), "{args:?}");
+        assert_eq!(dirty.status.code(), clean.status.code(), "{args:?}");
+        assert_eq!(dirty.stdout, clean.stdout, "{args:?}: the framing");
+        assert_eq!(dirty.stderr, clean.stderr, "{args:?}");
+        assert!(!clean_calls.is_empty() && dirty_calls.len() == clean_calls.len());
+        for call in &dirty_calls {
+            assert_eq!(call[2], pid.to_string(), "{args:?}: one restart: {call:?}");
+        }
+    }
+}
+
+/// The system part of the sandbox without `/proc`: `/usr`, its links, `/etc` and `/dev`; no
+/// `--proc`.
+const SANDBOX: [&str; 17] = [
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--symlink",
+    "usr/lib64",
+    "/lib64",
+    "--symlink",
+    "usr/lib",
+    "/lib",
+    "--symlink",
+    "usr/bin",
+    "/bin",
+    "--ro-bind",
+    "/etc",
+    "/etc",
+    "--dev",
+    "/dev",
+];
+
+/// A sandbox without `/proc`, made by `bwrap` as the lane's plan measured it (no `--proc`), or why
+/// none can be made here.
+fn without_procfs(f: &Fixture) -> Result<Command, String> {
+    let probe = Command::new("bwrap")
+        .args(SANDBOX)
+        .args(["--", "/usr/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match probe {
+        Err(e) => return Err(format!("bwrap could not be started: {}", e.kind())),
+        Ok(out) if !out.status.success() => {
+            return Err(format!(
+                "bwrap could not make a sandbox: {}",
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            ));
+        }
+        Ok(_) => {}
+    }
+    let bin_dir = Path::new(BIN)
+        .parent()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let base = f.base.to_str().unwrap().to_owned();
+    let mut command = Command::new("bwrap");
+    command.args(SANDBOX).args([
+        "--bind",
+        &base,
+        &base,
+        "--ro-bind",
+        &bin_dir,
+        &bin_dir,
+        "--chdir",
+        f.root.to_str().unwrap(),
+        "--",
+    ]);
+    command
+        .env_clear()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", &f.home)
+        .env("PATH", format!("{}:/usr/bin", f.bin.display()));
+    Ok(command)
+}
+
+/// Her D8 (answer 0, section 8): with `/proc` hidden, every child-producing command refuses on its
+/// surface before any program (engine commands, `bench` and `agent check` among them: her line C2,
+/// nothing on standard output, exit 3; a hook: its did-not-run document with reason H2, exit 0;
+/// the council: its own words, exit 4), and the child-free controls answer as they do outside.
+/// Where no sandbox without `/proc` can be made here (no `bwrap`, or one that cannot run), it says
+/// so and checks nothing, unless `DDF_PDOOR_REQUIRE_SANDBOX` is set: then it fails.
+#[test]
+fn hidden_procfs_refuses_child_producing_commands_and_child_free_ones_answer() {
+    let f = Fixture::new("noproc");
+    if let Err(why) = without_procfs(&f) {
+        assert!(
+            std::env::var_os("DDF_PDOOR_REQUIRE_SANDBOX").is_none(),
+            "no sandbox without /proc: {why}"
+        );
+        deep_diff_forge_testkit::rerun::record(&format!(
+            "PDOOR-OBSERVED hidden-procfs member NOT RUN: {why}"
+        ));
+        return;
+    }
+    hidden_procfs_answers(&f);
+}
+
+/// The D8 member's checks in the sandbox without `/proc` [`without_procfs`] makes.
+fn hidden_procfs_answers(f: &Fixture) {
+    let _ = f.calls();
+    let run = |args: &[&str], input: &str| {
+        let mut command = without_procfs(f).unwrap();
+        let mut child = command
+            .arg(BIN)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        }
+        child.wait_with_output().unwrap()
+    };
+    let socket = f.home.join("d.sock");
+    let root = f.root.to_str().unwrap();
+    for args in [
+        vec!["--git-working-tree"],
+        vec!["bench", "--quick", "--workload", "rank_long_line"],
+        vec!["agent", "check"],
+        vec!["agent", "doctor", "--gate"],
+        vec!["rpc", "--allow-repo", root],
+        vec!["mcp", "--allow-repo", root],
+        vec!["deploy", "doctor"],
+        vec!["daemon", "start", "--socket", socket.to_str().unwrap()],
+    ] {
+        let out = run(&args, "{}\n");
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {:?}", out.stdout);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{C2}\n"),
+            "{args:?}"
+        );
+        assert!(f.calls().is_empty(), "{args:?}: a Git started");
+    }
+    let out = run(&["agent", "hook", "stop", "--client", "claude"], "{}");
+    assert_eq!(out.status.code(), Some(0));
+    let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        said,
+        serde_json::json!({ "systemMessage": format!("deep-diff-forge: UNJUDGED. The stop hook did not run: {H2}. Nothing was judged; that is not a pass.") })
+    );
+    let council = f.base.join("council");
+    let out = run(&["council", "status", council.to_str().unwrap()], "");
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(out.stdout, Vec::<u8>::new());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: council: inherited descriptors could not be checked; no program was started\n"
+    );
+    assert!(f.calls().is_empty(), "a Git started");
+    for args in [
+        vec!["--version"],
+        vec!["schema", "exit-codes"],
+        vec!["council", "example"],
+    ] {
+        let inside = run(&args, "");
+        let (outside, _) = f.run(&args, &[], "", None);
+        assert_eq!(inside.status.code(), Some(0), "{args:?}");
+        assert_eq!(inside.stdout, outside.stdout, "{args:?}");
+    }
+}
+
+// ---- The hosted run's record (Vesper's answer 2 on lane PDOOR's door, section 3; ruling 2,
+// section 3): lines prefixed `PDOOR-RECORD`, no descriptor target and no path.
+
+/// Write one record line past the harness's capture.
+fn say(line: &str) {
+    deep_diff_forge_testkit::rerun::record(&format!("PDOOR-RECORD {line}"));
+}
+
+/// A descriptor of this process made open across `exec`; its identity (`st_dev:st_ino`).
+fn inheritable(fd: &(impl std::os::fd::AsFd + std::os::fd::AsRawFd)) -> String {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    fcntl(fd, FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
+    identity(fd.as_raw_fd()).unwrap()
+}
+
+/// The identity (`st_dev:st_ino`) of what this process's descriptor `fd` refers to, read through
+/// its `/proc/self/fd` entry.
+fn identity(fd: std::os::fd::RawFd) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(format!("/proc/self/fd/{fd}"))
+        .ok()
+        .map(|meta| format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+/// This process's census: whether the shared reading completed, how many descriptors above 2 it
+/// lists, how many of them are open across `exec`, and whether one of those is `expected`.
+fn census(expected: Option<&str>) -> (bool, usize, usize, bool) {
+    let listed = std::fs::read_dir("/proc/self/fd").map_or(0, |entries| {
+        // (less the listing's own descriptor)
+        entries
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|n| *n > 2)
+            .count()
+            .saturating_sub(1)
+    });
+    match deep_diff_forge_core::descriptors::inheritable(
+        deep_diff_forge_core::descriptors::Mode::EntryStrict,
+    ) {
+        Ok(found) => {
+            let passed = expected.is_some_and(|expected| {
+                found
+                    .iter()
+                    .any(|fd| identity(*fd).as_deref() == Some(expected))
+            });
+            (true, listed, found.len(), passed)
+        }
+        Err(_) => (false, listed, 0, false),
+    }
+}
+
+/// The reader's probe (item 5): run alone by [`pdoor_record_of_this_runner`] with
+/// `PDOOR_RECORD_PROBE` naming a file and `PDOOR_RECORD_EXPECT` a passed descriptor's identity;
+/// it writes what the reading finds at its entry, then what it finds in its clean re-run, before
+/// that body goes on. Without them it does nothing.
+#[test]
+fn pdoor_record_probe() {
+    use std::io::Write as _;
+    let (Some(file), Some(expected)) = (
+        std::env::var_os("PDOOR_RECORD_PROBE"),
+        std::env::var("PDOOR_RECORD_EXPECT").ok(),
+    ) else {
+        return;
+    };
+    let mut out = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&file)
+        .unwrap();
+    let rerun = std::env::var_os(deep_diff_forge_testkit::rerun::MARKER).is_some();
+    let (complete, _, count, passed) = census(Some(&expected));
+    writeln!(
+        out,
+        "{} complete={complete} inheritable={count} passed={passed}",
+        if rerun { "body" } else { "entry" }
+    )
+    .unwrap();
+    deep_diff_forge_testkit::clean_rerun!(pdoor_record_probe);
+}
+
+/// Run [`pdoor_record_probe`] alone with this process's descriptors (one passed one among them):
+/// its two lines.
+fn probe_reader(f: &Fixture, expected: &str) -> String {
+    let file = f.base.join("probe.out");
+    let _ = std::fs::remove_file(&file);
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["pdoor_record_probe", "--exact", "--test-threads=1"])
+        .env_remove(deep_diff_forge_testkit::rerun::MARKER)
+        .env("PDOOR_RECORD_PROBE", &file)
+        .env("PDOOR_RECORD_EXPECT", expected)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "the probe: {out:?}");
+    std::fs::read_to_string(&file).unwrap()
+}
+
+/// The product with `args` and with this process's descriptors: its output and what its Gits
+/// show of it: restarts (Gits one process further from the caller), whether a Git held the
+/// identity `passed` or the marker, and whether the first controller started a Git.
+fn product_control(f: &Fixture, passed: Option<&str>) -> (Output, usize, bool, bool, bool) {
+    let (out, pid) = f.run(&["--git-working-tree"], &[], "", None);
+    let calls = f.calls();
+    assert!(!calls.is_empty(), "(control) Git ran");
+    let restarted = calls
+        .iter()
+        .filter(|call| call[2] == pid.to_string())
+        .count();
+    let held = passed.is_some_and(|passed| {
+        let ino = passed.rsplit(':').next().unwrap();
+        calls
+            .iter()
+            .any(|call| call[3].split(' ').any(|t| t.ends_with(&format!("[{ino}]"))))
+    });
+    let marker = calls.iter().any(|call| call[0] != "unset");
+    let first_started = calls.iter().any(|call| call[1] == pid.to_string());
+    (out, usize::from(restarted > 0), held, marker, first_started)
+}
+
+/// Items 1 to 4 of the record, at the test process's entry (before its clean re-run).
+fn record_entry() {
+    let version = |program: &str| {
+        Command::new(program)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .map_or_else(
+                || "unavailable".to_owned(),
+                |out| String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            )
+    };
+    say(&format!(
+        "item=1 commit={} arch={} kernel={} rustc=\"{}\" cargo=\"{}\" invocation=\"cargo test (this job's step; its own exit status is the step's)\" test-arguments={}",
+        std::env::var("GITHUB_SHA").unwrap_or_else(|_| "not-in-ci".into()),
+        std::env::consts::ARCH,
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map_or_else(|_| "unreadable".into(), |text| text.trim().to_owned()),
+        version("rustc"),
+        version("cargo"),
+        std::env::args().skip(1).collect::<Vec<_>>().join(" "),
+    ));
+    let (complete, listed, count, _) = census(None);
+    say(&format!(
+        "item=2 proc-self-fd-readable={} metadata-complete={complete}",
+        std::fs::read_dir("/proc/self/fd").is_ok()
+    ));
+    say(&format!(
+        "item=3 above-2={listed} inheritable={count} clean-rerun-of-this-member=yes (every clean re-run of the suite: lines PDOOR-RECORD clean-rerun)"
+    ));
+    say("item=4 the ordinary run's counts and any refusal: cargo's own lines in this job");
+}
+
+/// Items 5 and 7 for one passed descriptor `fd` of `kind`, made open across `exec` here: the
+/// reader finds it and the clean re-run removes it before the test body goes on; the product
+/// restarts once, no Git holds it or the marker, and the first controller starts no Git. The
+/// product's output.
+fn passed_control(
+    f: &Fixture,
+    kind: &str,
+    fd: &(impl std::os::fd::AsFd + std::os::fd::AsRawFd),
+) -> Output {
+    let passed = inheritable(fd);
+    let read = probe_reader(f, &passed);
+    say(&format!(
+        "item=5 kind={kind} {}",
+        read.trim_end().replace('\n', "; ")
+    ));
+    assert!(
+        read.contains("entry complete=true") && read.contains("passed=true"),
+        "{kind}: {read}"
+    );
+    assert!(
+        read.contains("body complete=true inheritable=0 passed=false"),
+        "{kind}: {read}"
+    );
+    let (out, restarts, held, marker, first_started) = product_control(f, Some(&passed));
+    say(&format!(
+        "item=7 kind={kind} restarts={restarts} descriptor-in-git={held} marker-in-descendants={marker} first-controller-started-git={first_started}"
+    ));
+    assert_eq!(
+        (restarts, held, marker, first_started),
+        (1, false, false, false),
+        "{kind}"
+    );
+    out
+}
+
+/// Item 7, the hooks: with a passed pipe, a session start's document and the state it leaves are
+/// those of a run without one.
+fn record_hooks(f: &Fixture) {
+    let start = |f: &Fixture| {
+        let _ = std::fs::remove_dir_all(&f.home);
+        std::fs::create_dir(&f.home).unwrap();
+        fresh_repository(&f.root);
+        let input = serde_json::json!({"session_id": "pdoor", "cwd": f.root, "hook_event_name": "SessionStart", "source": "startup"}).to_string();
+        let (out, _) = f.run(
+            &["agent", "hook", "session-start", "--client", "claude"],
+            &[],
+            &input,
+            None,
+        );
+        (out.stdout, tree(&f.home))
+    };
+    let clean = start(f);
+    let (hook_read, hook_write) = std::io::pipe().unwrap();
+    let _ = inheritable(&hook_read);
+    let dirty = start(f);
+    drop((hook_read, hook_write));
+    say(&format!(
+        "item=7 hooks: session-start document-same={} state-same={}",
+        dirty.0 == clean.0,
+        dirty.1 == clean.1
+    ));
+    assert_eq!(dirty, clean, "the hook with a passed pipe");
+}
+
+/// The hosted run's record, item by item (her answer 2, section 3); the controls assert.
+#[test]
+fn pdoor_record_of_this_runner() {
+    if std::env::var_os(deep_diff_forge_testkit::rerun::MARKER).is_none() {
+        record_entry();
+    }
+    deep_diff_forge_testkit::clean_rerun!(pdoor_record_of_this_runner);
+    let f = Fixture::new("record");
+    let (pipe_read, pipe_write) = std::io::pipe().unwrap();
+    let piped = passed_control(&f, "pipe", &pipe_read);
+    drop((pipe_read, pipe_write));
+    let (sock_one, sock_two) = std::os::unix::net::UnixStream::pair().unwrap();
+    let socketed = passed_control(&f, "socket", &sock_one);
+    drop((sock_one, sock_two));
+    // Item 6: a close-on-exec pipe and no descriptor at all: no restart, no refusal.
+    let (kept_read, kept_write) = std::io::pipe().unwrap();
+    let (cloexec, restarts, _, _, first_started) = product_control(&f, None);
+    drop((kept_read, kept_write));
+    say(&format!(
+        "item=6 kind=close-on-exec-pipe restarts={restarts} first-controller-started-git={first_started} exit={:?}",
+        cloexec.status.code()
+    ));
+    assert_eq!((restarts, first_started), (0, true));
+    let (bare, restarts, _, _, first_started) = product_control(&f, None);
+    say(&format!(
+        "item=6 kind=descriptor-free restarts={restarts} first-controller-started-git={first_started} exit={:?}",
+        bare.status.code()
+    ));
+    assert_eq!((restarts, first_started), (0, true));
+    for (kind, out) in [
+        ("pipe", &piped),
+        ("socket", &socketed),
+        ("close-on-exec-pipe", &cloexec),
+    ] {
+        assert_eq!(out.status.code(), bare.status.code(), "{kind}");
+        assert_eq!(out.stdout, bare.stdout, "{kind}");
+        assert_eq!(out.stderr, bare.stderr, "{kind}");
+    }
+    say("item=6,7 answers identical to the descriptor-free run: yes");
+    record_hooks(&f);
+    if let Err(why) = without_procfs(&f) {
+        say(&format!(
+            "item=8 hidden-procfs control not available: {why}"
+        ));
+    } else {
+        hidden_procfs_answers(&f);
+        say(
+            "item=8 hidden-procfs control ran: child-producing commands refused, child-free ones answered",
+        );
     }
 }
