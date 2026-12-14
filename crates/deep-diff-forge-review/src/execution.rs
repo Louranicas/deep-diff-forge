@@ -530,6 +530,10 @@ const CLAUDE_ENV: [&str; 4] = [
 /// The operator's closed list of further exact names a provider gets (comma or space separated);
 /// each is passed to both providers, whatever it is.
 pub(crate) const PROVIDER_ENV_VARIABLE: &str = "DDF_COUNCIL_PROVIDER_ENV";
+/// The fixed configuration error for the product door's restart marker named in
+/// [`PROVIDER_ENV_VARIABLE`]: the marker reaches no provider, so the operator is not told it was
+/// passed (reviewer L2; Vesper's answer 8 on lane PDOOR, section 3, verbatim).
+pub(crate) const RESERVED_PROVIDER_NAME: &str = "DDF_COUNCIL_PROVIDER_ENV holds DDF_RESTARTED_BY, which is reserved for DDF and cannot be passed to a provider";
 /// The job record of what a provider was started with.
 const PROVIDER_RECORD: &str = "provider-environment.json";
 fn provider_passes(provider: Provider, name: &str, operator: &[String]) -> bool {
@@ -561,7 +565,9 @@ pub(crate) fn operator_provider_names(value: Option<&std::ffi::OsStr>) -> Result
         .split([',', ' ', '\t', '\n'])
         .filter(|name| !name.is_empty())
         .map(|name| {
-            if sandbox::variable_name(name) {
+            if name == deep_diff_forge_core::descriptors::RESTARTED_BY {
+                Err(ReviewFailure(RESERVED_PROVIDER_NAME.to_owned()))
+            } else if sandbox::variable_name(name) {
                 Ok(name.to_owned())
             } else {
                 Err(ReviewFailure(format!(

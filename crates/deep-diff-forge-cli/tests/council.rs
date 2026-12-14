@@ -3957,8 +3957,10 @@ fn a_provider_starts_with_no_descriptor_of_the_controller() {
 
 /// Reviewer L2 (Vesper's answer 3 on lane PDOOR, section 4): a restarted controller holds the
 /// product door's marker `DDF_RESTARTED_BY`; it reaches no provider, in its review or in its
-/// `--version` run, whether the operator's list names it or not (the provider's commands remove
-/// it last, after their overlay). The control: the restart happened (descriptor 9 held).
+/// `--version` run (the provider's commands remove it last, after their overlay). The control:
+/// the restart happened (descriptor 9 held). When the operator's list names the marker, the
+/// review is refused with her fixed configuration error (answer 8, section 3) and no provider
+/// runs.
 #[test]
 fn no_provider_gets_the_restart_marker() {
     for (case, listed) in [("not listed", None), ("listed", Some("DDF_RESTARTED_BY"))] {
@@ -3994,6 +3996,19 @@ fn no_provider_gets_the_restart_marker() {
             outer.env("DDF_COUNCIL_PROVIDER_ENV", listed);
         }
         let review = outer.output().unwrap();
+        if listed.is_some() {
+            let stderr = String::from_utf8_lossy(&review.stderr);
+            assert_eq!(review.status.code(), Some(4), "{case}: {stderr}");
+            assert!(stderr.contains(RESERVED_PROVIDER_NAME), "{case}: {stderr}");
+            assert!(review.stdout.is_empty(), "{case}");
+            for name in ["fds-codex.json", "fds-codex-version.json"] {
+                assert!(
+                    !f.bin.join(name).exists(),
+                    "{case}: {name}: a provider ran after the refusal"
+                );
+            }
+            continue;
+        }
         assert_eq!(
             review.status.code(),
             Some(0),
@@ -4058,6 +4073,46 @@ fn a_provider_environment_name_that_is_not_a_variable_name_is_refused_at_prepare
             "{stderr}"
         );
         assert!(!f.run.exists(), "{bad}");
+    }
+}
+
+/// Vesper's answer 8 on lane PDOOR, section 3: the fixed configuration error, verbatim, for the
+/// product door's restart marker named in the operator's provider list.
+const RESERVED_PROVIDER_NAME: &str = "DDF_COUNCIL_PROVIDER_ENV holds DDF_RESTARTED_BY, which is reserved for DDF and cannot be passed to a provider";
+
+/// Reviewer L2 (Vesper's answer 3 on lane PDOOR, section 4; her text, answer 8 section 3): the
+/// operator's provider list may not name the product door's restart marker: `prepare` refuses
+/// with the fixed error, exit 4, before any run exists, alone or beside another name. The
+/// control: the other name alone is accepted.
+#[test]
+fn the_restart_marker_in_the_provider_list_is_refused_at_prepare() {
+    for (value, refused) in [
+        ("DDF_RESTARTED_BY", true),
+        ("DDF_FAKE_MODE,DDF_RESTARTED_BY", true),
+        ("DDF_FAKE_MODE", false),
+    ] {
+        let Some(f) = Fixture::started() else { return };
+        let result = f
+            .command(
+                &[
+                    "prepare",
+                    f.request.to_str().unwrap(),
+                    f.run.to_str().unwrap(),
+                ],
+                "normal",
+            )
+            .env("DDF_COUNCIL_PROVIDER_ENV", value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if refused {
+            assert_eq!(result.status.code(), Some(4), "{value}: {stderr}");
+            assert!(stderr.contains(RESERVED_PROVIDER_NAME), "{value}: {stderr}");
+            assert!(!f.run.exists(), "{value}");
+        } else {
+            assert_eq!(result.status.code(), Some(0), "{value}: {stderr}");
+            assert!(!stderr.contains("reserved for DDF"), "{value}: {stderr}");
+        }
     }
 }
 
@@ -4474,7 +4529,8 @@ fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) 
 }
 
 /// Lane MACX ruling 2, row C2 (Vesper's exact closure): off Linux each form of the four
-/// restart-eligible families, run again with `DDF_COUNCIL_RESTARTED_BY=not-a-controller`, exits 4
+/// restart-eligible families, run again with the restart marker `DDF_RESTARTED_BY=not-a-controller`
+/// (lane PDOOR folded the council's own marker into the product door's), exits 4
 /// with empty standard output, exactly the one line on standard error and every stand-in log
 /// unchanged, asserted together: a descriptor door that ran before the platform refusal would
 /// answer the marker in its own words. Only on the off-Linux branch: a Linux run never sets the
@@ -4483,8 +4539,7 @@ fn marker_off_linux(f: &Fixture, forms: &[Vec<String>]) {
     for form in forms {
         let args: Vec<&str> = form.iter().map(String::as_str).collect();
         f.clear_records();
-        let (exit, out, marks) =
-            f.marked_with(&args, &[("DDF_COUNCIL_RESTARTED_BY", "not-a-controller")]);
+        let (exit, out, marks) = f.marked_with(&args, &[("DDF_RESTARTED_BY", "not-a-controller")]);
         let started: Vec<String> = f
             .records()
             .iter()
@@ -4505,7 +4560,7 @@ fn marker_off_linux(f: &Fixture, forms: &[Vec<String>]) {
                 format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE),
                 Vec::<String>::new(),
             ),
-            "council {} with DDF_COUNCIL_RESTARTED_BY=not-a-controller off Linux: exit, stdout, \
+            "council {} with DDF_RESTARTED_BY=not-a-controller off Linux: exit, stdout, \
              stderr, the stand-ins started",
             args.join(" ")
         );
