@@ -2667,11 +2667,11 @@ fn self_test() {
     emitln!("self-test ok: core model initialized");
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the doctor door: reports the XDG cache location"
-)]
 fn doctor() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the doctor door: reports the XDG cache location"
+    )]
     let cache_dir = std::env::var("XDG_CACHE_HOME").map_or_else(
         |_| "~/.cache/deep-diff-forge".into(),
         |base| format!("{base}/deep-diff-forge"),
