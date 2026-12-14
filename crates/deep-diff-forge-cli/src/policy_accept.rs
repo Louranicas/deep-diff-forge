@@ -76,14 +76,15 @@ pub(crate) fn run(args: &[String]) {
             true,
         )
     });
-    // Lane CFGHOOK of 0.11.2 (Vesper's answer 4, item 1): the door-wide configuration listing
-    // before the policy record, the commit or the ledger is read.
-    if let Err(refused) = crate::hook_run::door_listed(&dir) {
+    // Lane CFGHOOK of 0.11.2 (Vesper's answers 4 and 5): one discovery, and the door-wide
+    // configuration listing of the repository it found, before the policy record, the commit or
+    // the ledger is read; the plan reads the repository that discovery found and no other.
+    let door = crate::hook_run::door(&dir).unwrap_or_else(|refused| {
         eprintln!("error: policy-accept accepted nothing: {}", refused.words());
         std::process::exit(exit::IO);
-    }
+    });
     let name = crate::flag_value(args, "--policy");
-    let plan = crate::hook_run::policy_accept_plan(&dir, &commit, name.as_deref(), args)
+    let plan = crate::hook_run::policy_accept_plan(&door, &commit, name.as_deref(), args)
         .unwrap_or_else(|(code, why)| refused_as(code, &why, true));
     let safe = |text: &str| deep_diff_forge_core::display_safe(text).into_owned();
     if plan.same {

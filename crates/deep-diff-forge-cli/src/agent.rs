@@ -441,24 +441,30 @@ fn doctor(args: &[String]) {
             eprintln!("error: cannot find the current directory: {e}");
             std::process::exit(exit::IO);
         });
-        // Lane CFGHOOK of 0.11.2 (Vesper's answer 4, item 1): the door-wide configuration
-        // listing before the policy, the ledger or any other repository data is read.
-        if let Err(refused) = crate::hook_run::door_listed(&cwd) {
-            eprintln!(
-                "error: agent doctor --gate checked nothing: {}",
-                refused.words()
-            );
-            std::process::exit(exit::IO);
-        }
-        checks.extend(
-            crate::hook_run::gate(&cwd, args)
-                .into_iter()
-                .map(|c| Check {
-                    name: c.name,
-                    ok: c.ok,
-                    detail: c.detail,
-                }),
-        );
+        // Lane CFGHOOK of 0.11.2 (Vesper's answers 4 and 5): one discovery, and the door-wide
+        // configuration listing of the repository it found, before the policy, the ledger or any
+        // other repository data is read. A discovery Git failed is a place that is not ready
+        // (no link that needs the repository is checked); a timeout, a hold or a listing that
+        // failed checks nothing.
+        let gate = match crate::hook_run::door(&cwd) {
+            Ok(door) => crate::hook_run::gate(&door, args),
+            Err(refused) => {
+                if let Some(reason) = refused.not_ready() {
+                    crate::hook_run::gate_not_ready(&cwd, reason, args)
+                } else {
+                    eprintln!(
+                        "error: agent doctor --gate checked nothing: {}",
+                        refused.words()
+                    );
+                    std::process::exit(exit::IO);
+                }
+            }
+        };
+        checks.extend(gate.into_iter().map(|c| Check {
+            name: c.name,
+            ok: c.ok,
+            detail: c.detail,
+        }));
     }
     let ok = checks.iter().all(|c| c.ok);
     // A chain not ready is decided before the checks are written (F7.h2); surfaces that disagree

@@ -66,7 +66,10 @@ fn program(path: &Path, body: &str) {
 /// refresh rewrites the index and Git emits `post-index-change`), the scratch's own global and
 /// system files, a canary outside, a home and a state directory, and the recording `git`. With
 /// the file `garble` in `bin`, the recording `git` answers the configuration listing with bytes
-/// that are not in Git's form.
+/// that are not in Git's form; with `disc-once`, its next repository discovery answers Git's plain
+/// no-repository message and the later ones are Git's own; with `disc-code`, every discovery answers
+/// `disc-out` and `disc-err` with that status; with `disc-sleep` or `list-sleep`, the discovery or
+/// the listing outlasts its time; with `list-fail`, the listing fails.
 struct Doors {
     root: PathBuf,
     outside: PathBuf,
@@ -124,7 +127,24 @@ impl Doors {
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{calls}'
 printf '%s\n' "${{GIT_CONFIG_PARAMETERS-unset}}" >> '{calls}.parameters'
-case " $* " in *" config --list "*) [ -f '{bin}/garble' ] && {{ printf 'local'; exit 0; }};; esac
+case " $* " in
+*" rev-parse --show-toplevel "*)
+  if [ -f '{bin}/disc-once' ]; then
+    rm -f '{bin}/disc-once'
+    printf 'fatal: not a git repository (or any of the parent directories): .git\n' >&2
+    exit 128
+  fi
+  [ -f '{bin}/disc-sleep' ] && exec sleep 60
+  if [ -f '{bin}/disc-code' ]; then
+    [ -f '{bin}/disc-out' ] && cat '{bin}/disc-out'
+    cat '{bin}/disc-err' >&2
+    exit "$(cat '{bin}/disc-code')"
+  fi;;
+*" config --list "*)
+  [ -f '{bin}/garble' ] && {{ printf 'local'; exit 0; }}
+  [ -f '{bin}/list-sleep' ] && exec sleep 60
+  [ -f '{bin}/list-fail' ] && {{ echo 'fatal: the listing failed' >&2; exit 1; }};;
+esac
 exec '{real}' "$@"
 "#,
             calls = calls.display(),
@@ -221,9 +241,14 @@ exec '{real}' "$@"
     /// The product with `args` from the repository, the recording `git` first on `PATH`.
     fn product(&self, args: &[&str], extra: &[(String, String)]) -> Output {
         self.touch();
+        self.product_in(&self.root, args, extra)
+    }
+
+    /// The product with `args` from `dir`, the recording `git` first on `PATH`.
+    fn product_in(&self, dir: &Path, args: &[&str], extra: &[(String, String)]) -> Output {
         let _ = self.calls();
         Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
-            .current_dir(&self.root)
+            .current_dir(dir)
             .env_clear()
             .env("HOME", &self.home)
             .env("XDG_STATE_HOME", &self.state)
@@ -586,11 +611,12 @@ fn doctor_gate_and_policy_accept_list_the_configuration_before_the_policy() {
     git(&d.root, &["add", "warden.toml"]);
     git(&d.root, &["commit", "-q", "-m", "policy"]);
     let config = std::fs::read(d.root.join(".git/config")).unwrap();
-    let controls: Vec<(&str, Vec<String>)> = doors
+    let controls: Vec<(&str, Vec<String>, String)> = doors
         .iter()
         .map(|(door, args, _)| {
-            let _ = d.product(args, &[]);
-            (*door, d.calls())
+            let out = d.product(args, &[]);
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            (*door, d.calls(), said)
         })
         .collect();
     assert_eq!(d.runs(), 0, "(control) a canary ran with no hook");
@@ -620,13 +646,342 @@ fn doctor_gate_and_policy_accept_list_the_configuration_before_the_policy() {
     }
     std::fs::write(d.root.join(".git/config"), &config).unwrap();
     // the structure with no hook (after the cells: a plant fails on its own assertion)
-    for (door, calls) in &controls {
+    // (the gate reads the policy with Git after its listing; policy-accept, which since the one
+    // discovery of Vesper's answer 5 asks Git nothing more before it, reads the project's ledger
+    // and refuses for it, a project no hook has recorded)
+    for (door, calls, said) in &controls {
         let names: Vec<String> = calls.iter().map(|c| subcommand(c)).collect();
         let listed = calls.iter().position(|call| is_listing(call));
-        assert!(
-            listed.is_some_and(|at| at + 1 < calls.len()),
-            "(control) {door} ran no Git after its listing: {names:?}"
-        );
+        if *door == "agent policy-accept" {
+            assert!(
+                listed.is_some() && said.contains("ledger has no record of the project"),
+                "(control) {door} read no ledger after its listing: {names:?}, {said}"
+            );
+        } else {
+            assert!(
+                listed.is_some_and(|at| at + 1 < calls.len()),
+                "(control) {door} ran no Git after its listing: {names:?}"
+            );
+        }
         one_door_listing(door, calls);
+    }
+}
+
+/// The three doors, each with its arguments and its refusal's words.
+const THREE: [(&str, &[&str], &str); 3] = [
+    (
+        "agent verify-branch",
+        &["agent", "verify-branch", "HEAD~1..HEAD"],
+        "error: verify-branch verified nothing: ",
+    ),
+    (
+        "agent doctor --gate",
+        &["agent", "doctor", "--gate", "--json"],
+        "error: agent doctor --gate checked nothing: ",
+    ),
+    (
+        "agent policy-accept",
+        &["agent", "policy-accept", "--commit", "HEAD"],
+        "error: policy-accept accepted nothing: ",
+    ),
+];
+
+/// Whether a recorded call is the door's repository discovery.
+fn is_discovery(args: &str) -> bool {
+    args.ends_with("rev-parse --show-toplevel --absolute-git-dir --git-common-dir")
+}
+
+/// After a discovery that found no repository or was refused: besides `git version`, the door
+/// started no Git but the discovery (no listing, no second discovery that went on, no command that
+/// reads the range, the ledger's commits, the policy or the commit), and exactly one discovery.
+fn nothing_after_the_discovery(case: &str, door: &str, calls: &[String]) {
+    let names: Vec<String> = calls.iter().map(|call| subcommand(call)).collect();
+    assert!(
+        calls
+            .iter()
+            .all(|call| is_discovery(call) || subcommand(call) == "version"),
+        "{case}: no repository data was read after the failed door discovery: {door} ran {names:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|call| is_discovery(call)).count(),
+        1,
+        "{case}: {door} did not start exactly one discovery: {names:?}"
+    );
+}
+
+/// The `repository` check of `agent doctor --gate --json`: whether it passed, and its words.
+fn repository_check(stdout: &[u8]) -> (bool, String) {
+    let doc: serde_json::Value = serde_json::from_slice(stdout)
+        .unwrap_or_else(|e| panic!("doctor --json: {e}: {}", String::from_utf8_lossy(stdout)));
+    let check = doc["checks"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|c| c["name"] == "repository"))
+        .unwrap_or_else(|| panic!("no repository check: {doc}"));
+    (
+        check["ok"] == true,
+        check["detail"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+/// Vesper's answer 6, section 2 (and answer 5 (a)), the places Git accepts as none: a plain
+/// directory, an empty `.git/` and a repository whose `objects` is gone are `NoRepositoryAccepted`
+/// under the admitted Git: each door starts exactly one discovery and no listing, no later Git,
+/// no read of the range, the ledger, the policy or the commit, and writes nothing; each keeps its
+/// ordinary outside-repository outcome (verify-branch exit 7 with the document's reason,
+/// doctor --gate a failed repository check, policy-accept exit 3), and the three places answer
+/// alike.
+#[test]
+fn a_place_git_accepts_as_no_repository_reads_nothing_at_any_door() {
+    let d = Doors::new("no-repository");
+    let base = d.root.parent().unwrap().to_path_buf();
+    let plain = base.join("plain");
+    let empty = base.join("empty-dot-git");
+    let gone = base.join("objects-gone");
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::create_dir_all(empty.join(".git")).unwrap();
+    std::fs::create_dir(&gone).unwrap();
+    git(&gone, &["init", "-q"]);
+    std::fs::remove_dir_all(gone.join(".git/objects")).unwrap();
+    let mut first: Vec<(Option<i32>, String, String)> = Vec::new();
+    for (case, dir) in [
+        ("a plain directory", &plain),
+        ("an empty .git", &empty),
+        ("a repository without objects", &gone),
+    ] {
+        let said = Command::new("git")
+            .current_dir(dir)
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            said.status.code(),
+            Some(128),
+            "(control) {case}: plain Git found a repository: {}",
+            String::from_utf8_lossy(&said.stdout)
+        );
+        for (at, (door, args, _)) in THREE.into_iter().enumerate() {
+            let out = d.product_in(dir, args, &[]);
+            let calls = d.calls();
+            nothing_after_the_discovery(case, door, &calls);
+            let (stdout, stderr) = (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            );
+            match door {
+                "agent verify-branch" => assert!(
+                    out.status.code() == Some(7) && stdout.contains("is not in a Git repository"),
+                    "{case}: {door} lost its ordinary outcome: exit {:?}, {stdout}{stderr}",
+                    out.status.code()
+                ),
+                "agent doctor --gate" => {
+                    let (ok, words) = repository_check(&out.stdout);
+                    assert!(
+                        !ok && words == "this directory is not in a Git repository",
+                        "{case}: {door} lost its ordinary outcome: {words}"
+                    );
+                }
+                _ => assert!(
+                    out.status.code() == Some(3) && stderr.contains("is not in a Git repository"),
+                    "{case}: {door} lost its ordinary outcome: exit {:?}, {stderr}",
+                    out.status.code()
+                ),
+            }
+            assert!(
+                !dir.join(".git/deep-diff-forge").exists(),
+                "{case}: {door} wrote into the place"
+            );
+            // the three places answer alike, but for the directory's name
+            let shown = dir.display().to_string();
+            let outcome = (
+                out.status.code(),
+                stdout.replace(&shown, "DIR"),
+                stderr.replace(&shown, "DIR"),
+            );
+            match first.get(at) {
+                None => first.push(outcome),
+                Some(plain) => assert_eq!(
+                    &outcome, plain,
+                    "{case}: {door} did not answer as in a plain directory"
+                ),
+            }
+        }
+        assert_eq!(d.runs(), 0, "{case}: a canary ran");
+    }
+}
+
+/// Vesper's answer 6, section 2, the forbidden second discovery: a stand-in whose first
+/// discovery answers Git's plain no-repository message and whose every later discovery is real
+/// Git in a repository with a committed policy and a canary in its configuration. Each door
+/// starts the discovery exactly once and reads nothing of that repository (by the recording
+/// `git` and by its words). The plant that adds a second discovery or fallback fails here.
+#[test]
+fn a_door_never_asks_again_after_its_discovery_found_no_repository() {
+    let d = Doors::new("second-discovery");
+    std::fs::write(d.root.join("warden.toml"), "# CANARY-POLICY\nschema = 1\n").unwrap();
+    git(&d.root, &["add", "warden.toml"]);
+    git(&d.root, &["commit", "-q", "-m", "policy"]);
+    append(
+        &d.root.join(".git/config"),
+        "[ddfcanary]\n\tword = CANARY-CONFIG\n",
+    );
+    for (door, args, _) in THREE {
+        std::fs::write(d.bin.join("disc-once"), "").unwrap();
+        let out = d.product(args, &[]);
+        let calls = d.calls();
+        assert!(
+            !d.bin.join("disc-once").exists(),
+            "(control) {door}: the stand-in's first discovery was not asked"
+        );
+        nothing_after_the_discovery("the stand-in's no-repository answer", door, &calls);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !said.contains("CANARY") && !d.root.join(".git/deep-diff-forge").exists(),
+            "{door}: no repository data was read after the failed door discovery: {said}"
+        );
+    }
+}
+
+/// A stand-in discovery's standard output, standard error and status; `None`: real Git.
+type StandIn<'a> = Option<(&'a [u8], &'a [u8], &'a str)>;
+
+/// Vesper's answers 5 (a) and 6, section 2, the refused discoveries at the doors: a garbage
+/// gitfile (real Git), dubious ownership, an arbitrary exit-128 fatal, the plain message with a
+/// suffix byte, the plain message with a byte on the standard output, and output not in the
+/// discovery's form with a control byte (a stand-in each) are refused: `verify-branch` and
+/// `policy-accept` exit 3 with their words and nothing on the standard output, `doctor --gate`
+/// reports a failed, display-safe repository check and runs no repository-dependent check; and
+/// none starts any Git after its one discovery.
+#[test]
+fn a_refused_discovery_reads_nothing_and_never_reads_as_no_repository() {
+    let d = Doors::new("refused-discovery");
+    let gitfile = d.root.parent().unwrap().join("garbage-gitfile");
+    std::fs::create_dir(&gitfile).unwrap();
+    std::fs::write(gitfile.join(".git"), "garbage\n").unwrap();
+    let stand_ins: [(&str, &[u8], &[u8], &str); 5] = [
+        (
+            "dubious ownership",
+            b"",
+            b"fatal: detected dubious ownership in repository at '/r'\n",
+            "128",
+        ),
+        ("an arbitrary exit-128 fatal", b"", b"fatal: boom\n", "128"),
+        (
+            "the plain message with a suffix byte",
+            b"",
+            b"fatal: not a git repository (or any of the parent directories): .git\nx",
+            "128",
+        ),
+        (
+            "the plain message with a byte on the standard output",
+            b"x",
+            b"fatal: not a git repository (or any of the parent directories): .git\n",
+            "128",
+        ),
+        (
+            "output not in the discovery's form, with a control byte",
+            b"/r\x1b[2J\n",
+            b"",
+            "0",
+        ),
+    ];
+    let mut cases: Vec<(&str, StandIn<'_>)> = vec![("a garbage gitfile", None)];
+    cases.extend(
+        stand_ins
+            .iter()
+            .map(|(case, out, err, code)| (*case, Some((*out, *err, *code)))),
+    );
+    for (case, stand_in) in cases {
+        let dir = match stand_in {
+            None => &gitfile,
+            Some((out, err, code)) => {
+                std::fs::write(d.bin.join("disc-out"), out).unwrap();
+                std::fs::write(d.bin.join("disc-err"), err).unwrap();
+                std::fs::write(d.bin.join("disc-code"), code).unwrap();
+                &d.root
+            }
+        };
+        for (door, args, words) in THREE {
+            let out = d.product_in(dir, args, &[]);
+            let calls = d.calls();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            if door == "agent doctor --gate" {
+                let (ok, detail) = repository_check(&out.stdout);
+                assert!(
+                    !ok && detail.starts_with("Git could not say which repository"),
+                    "{case}: {door} did not report a failed discovery: {detail}"
+                );
+                assert!(
+                    !out.stdout.iter().any(|b| *b < 0x20 && *b != b'\n'),
+                    "{case}: {door} wrote a control byte"
+                );
+            } else {
+                assert!(
+                    out.status.code() == Some(3)
+                        && out.stdout.is_empty()
+                        && said.starts_with(words),
+                    "{case}: {door} did not refuse: exit {:?}, {said}",
+                    out.status.code()
+                );
+            }
+            nothing_after_the_discovery(case, door, &calls);
+            assert!(
+                !dir.join(".git/deep-diff-forge").exists(),
+                "{case}: {door} wrote into the place"
+            );
+        }
+        for file in ["disc-out", "disc-err", "disc-code"] {
+            let _ = std::fs::remove_file(d.bin.join(file));
+        }
+    }
+}
+
+/// Vesper's answer 5 (a) and (b): a discovery that outlasts its time, and a configuration listing
+/// that fails or outlasts its time after a discovery that found the repository, are refused at
+/// every door with exit 3 and its words (`doctor --gate` too: a timeout or a failed listing keeps
+/// its bounded refusal), and no Git reads the range, the ledger, the policy or the commit. The
+/// six runs are side by side, each in its own scratch: two of them wait out the door's bound.
+#[test]
+fn a_late_discovery_or_a_failed_listing_refuses_at_every_door() {
+    let runs: Vec<_> = THREE
+        .into_iter()
+        .flat_map(|door| {
+            [
+                (door, "disc-sleep"),
+                (door, "list-sleep"),
+                (door, "list-fail"),
+            ]
+        })
+        .enumerate()
+        .map(|(n, ((door, args, words), mode))| {
+            std::thread::spawn(move || {
+                let d = Doors::new(&format!("late-{n}"));
+                std::fs::write(d.bin.join(mode), "").unwrap();
+                let out = d.product(args, &[]);
+                let calls = d.calls();
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert!(
+                    out.status.code() == Some(3) && said.starts_with(words),
+                    "{mode}: {door} did not refuse: exit {:?}, {said}",
+                    out.status.code()
+                );
+                let names: Vec<String> = calls.iter().map(|c| subcommand(c)).collect();
+                for consuming in CONSUMING {
+                    assert!(
+                        !names.iter().any(|name| name == consuming),
+                        "{mode}: {door}: `{consuming}` ran: {names:?}"
+                    );
+                }
+            })
+        })
+        .collect();
+    for run in runs {
+        run.join().unwrap();
     }
 }

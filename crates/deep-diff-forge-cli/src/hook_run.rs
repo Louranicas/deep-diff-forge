@@ -532,14 +532,19 @@ pub(crate) fn held_at(dirs: &[PathBuf]) -> Option<Hold> {
     None
 }
 
-/// Why a door that answers from repository data refused at its door-wide listing ([`door_listed`]).
+/// Why a door that answers from repository data refused at its discovery or its door-wide
+/// listing ([`door`]).
 pub(crate) enum DoorRefused {
     /// The version is not admitted, or the listing found a hook definition or was not in Git's
     /// form.
     Hold(Hold),
-    /// The repository could not be identified, or its configuration could not be listed (over
-    /// the listing's budget, out of time, Git failed): Git's words, or the product's.
+    /// The configuration could not be listed (over the listing's budget, out of time, Git
+    /// failed), or the discovery ran out of time: Git's words, or the product's.
     Unlisted(String),
+    /// The discovery failed otherwise (Git refused the place, answered with another error, or in
+    /// a form the door does not take): the words of [`Found::Failed`], `reason` with the
+    /// directory and `words` Git's alone. Vesper's answer 5: not a place with no repository.
+    Undiscovered { reason: String, words: String },
 }
 
 impl DoorRefused {
@@ -553,24 +558,76 @@ impl DoorRefused {
                     words.trim_start_matches("HOLD (this stop is blocked): ")
                 )
             }
-            Self::Unlisted(why) => format!(
+            Self::Unlisted(why) | Self::Undiscovered { words: why, .. } => format!(
                 "the effective Git configuration could not be listed, so a hook it may define cannot be ruled out: {}",
                 deep_diff_forge_core::display_safe(why)
             ),
         }
     }
+
+    /// Where a door may report the refusal as a failed check of a place that is not ready
+    /// (`agent doctor --gate`, Vesper's answer 5 (b)): the discovery's own failure, never a
+    /// timeout, a hold or a listing that failed after the discovery.
+    pub(crate) fn not_ready(&self) -> Option<&str> {
+        match self {
+            Self::Undiscovered { reason, .. } => Some(reason),
+            Self::Hold(_) | Self::Unlisted(_) => None,
+        }
+    }
 }
 
-/// The door-wide listing of an answer-producing repository door that is not a hook (lane CFGHOOK
-/// of 0.11.2, Vesper's answer 4, item 1: `agent verify-branch`): the Git version's admission, the
-/// repository's discovery (`git rev-parse`, in the audited non-event-capable set), then one bounded
-/// effective-configuration listing as every later Git of the door runs it, before any later
-/// repository data is read. Unlike [`held_at`], every failure of the listing refuses: the door has
-/// no later listing that would say it. A directory in no repository lists nothing here: the door's
-/// own reading says so and reads no repository data.
-pub(crate) fn door_listed(dir: &Path) -> Result<(), DoorRefused> {
+/// What one door found at its one discovery (lane CFGHOOK of 0.11.2, Vesper's answers 5 and 6):
+/// the sole identity of the repository for the door's configuration listing and for every later
+/// repository read, answer or write at that door. It is made only by [`door`]: no function the
+/// door calls asks Git again which repository the directory is in.
+pub(crate) struct Door {
+    dir: PathBuf,
+    found: Discovered,
+}
+
+/// The two results of a door's discovery that are not a refusal.
+enum Discovered {
+    /// Git named the repository and its configuration was listed with no hook: where the door
+    /// works, or why it cannot ([`Found::Tree`], [`Found::Unpaired`], [`Found::Failed`]).
+    Repository(Found),
+    /// `deep_diff_forge_patch::RepositoryDiscovery::NoRepositoryAccepted`: no listing, and no
+    /// repository to read, answer from or write to.
+    NoRepositoryAccepted,
+}
+
+impl Door {
+    /// The working tree the door works in, or why there is none, in the words a place that is
+    /// not one has always had at these doors ([`place_of`]). Only a [`Found::Tree`] has a
+    /// [`Place`]: the result for no repository carries nothing to read from.
+    fn place(&self) -> Result<&Place, String> {
+        match &self.found {
+            Discovered::Repository(Found::Tree(place)) => Ok(place),
+            Discovered::Repository(Found::Failed { reason, .. }) => Err(reason.clone()),
+            Discovered::Repository(Found::Unpaired(unpaired)) => Err(unpaired.reason(&self.dir)),
+            Discovered::Repository(
+                Found::NotARepository | Found::AtBoundary { .. } | Found::Gone,
+            )
+            | Discovered::NoRepositoryAccepted => {
+                Err(format!("{} is not in a Git repository", shown(&self.dir)))
+            }
+        }
+    }
+}
+
+/// The one discovery of an answer-producing repository door that is not a hook and its
+/// door-wide listing (lane CFGHOOK of 0.11.2, Vesper's answers 4, 5 and 6: `agent verify-branch`,
+/// `agent doctor --gate`, `agent policy-accept`): the Git version's admission, the repository's
+/// discovery (`git rev-parse`, in the audited non-event-capable set) made once and classified
+/// once ([`deep_diff_forge_patch::repository_discovery`]), then one bounded effective-configuration
+/// listing of the repository that discovery named, as every later Git of the door runs it, before
+/// any later repository data is read. The [`Door`] it returns is what the door's later work reads
+/// its repository from. Unlike [`held_at`], every failure of the discovery or the listing refuses:
+/// the door has no later listing that would say it. Only `NoRepositoryAccepted` lists nothing, and
+/// then the [`Door`] has no place.
+pub(crate) fn door(dir: &Path) -> Result<Door, DoorRefused> {
+    use deep_diff_forge_patch::RepositoryDiscovery;
     let mut options = Deadline::after(HOLD_LOOK_LIMIT).git();
-    // Git's words are read below, so they must be the ones it was written with.
+    // (as before the discovery was classified: the listing runs in the `C` locale too)
     options
         .env
         .push((OsString::from("LC_ALL"), OsString::from("C")));
@@ -580,16 +637,37 @@ pub(crate) fn door_listed(dir: &Path) -> Result<(), DoorRefused> {
             DoorRefused::Hold,
         )
     };
-    let dirs = match repository_dirs(dir, &options) {
-        Ok(dirs) => dirs,
-        Err(GitAcquireError::CommandFailed { stderr, .. }) if stderr.contains(NO_REPOSITORY) => {
-            return Ok(());
+    let dirs = match deep_diff_forge_patch::repository_discovery(dir, &options) {
+        Ok(RepositoryDiscovery::Repository(dirs)) => dirs,
+        Ok(RepositoryDiscovery::NoRepositoryAccepted) => {
+            return Ok(Door {
+                dir: dir.to_path_buf(),
+                found: Discovered::NoRepositoryAccepted,
+            });
         }
-        Err(error) => return Err(refused(&error)),
+        Err(error)
+            if Hold::found_first(&error).is_some()
+                || matches!(error, GitAcquireError::TimedOut { .. }) =>
+        {
+            return Err(refused(&error));
+        }
+        Err(error) => {
+            let words = git_words(&error);
+            return Err(DoorRefused::Undiscovered {
+                reason: format!(
+                    "Git could not say which repository {} is in: {words}",
+                    shown(dir)
+                ),
+                words,
+            });
+        }
     };
     deep_diff_forge_patch::configuration_listed(&dirs, &options)
-        .map(drop)
-        .map_err(|error| refused(&error))
+        .map_err(|error| refused(&error))?;
+    Ok(Door {
+        dir: dir.to_path_buf(),
+        found: Discovered::Repository(placed(dir, dirs)),
+    })
 }
 
 /// Where a hook works: a working tree's top level, and the hooks' own directory under the
@@ -12415,11 +12493,11 @@ fn as_bound(
 /// exists and cannot be read (no commit verifies). The policy name is the one the project's
 /// policy record binds (after its acceptances), else the default one: `verify-branch` is given
 /// none. `HEAD` of the working tree at `dir` decides which acceptances apply, as for a stop there.
-pub(crate) fn accepted_seals(dir: &Path) -> Result<Option<(BTreeSet<String>, String)>, String> {
+pub(crate) fn accepted_seals(door: &Door) -> Result<Option<(BTreeSet<String>, String)>, String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(dir, deadline)?;
+    let place = door.place()?;
     let frontier = crate::ledger::frontier(&place.own).ok();
-    let (projected, name) = as_bound(&place, frontier.as_ref(), deadline);
+    let (projected, name) = as_bound(place, frontier.as_ref(), deadline);
     match &projected.accepted {
         Accepted::None(_) => Ok(None),
         Accepted::Unreadable(why) => Err(format!(
@@ -12703,14 +12781,14 @@ fn judge_reads(program: &Path, path: &Path, deadline: Deadline) -> Result<(), Ac
     reason = "one plan read under one lock, in the order the command shows it"
 )]
 pub(crate) fn policy_accept_plan(
-    dir: &Path,
+    door: &Door,
     commit: &str,
     name: Option<&str>,
     args: &[String],
 ) -> Result<AcceptPlan, AcceptRefused> {
     use deep_diff_forge_core::exit::{INVALID_INPUT, IO};
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(dir, deadline).map_err(|why| (IO, why))?;
+    let place = door.place().map_err(|why| (IO, why))?.clone();
     let deadline = deadline.with_project(&place);
     let held = own_directory(&place.own)
         .and_then(|()| crate::policy_record::lock(&place.own, ACCEPT_LOCK_WAIT))
@@ -13332,52 +13410,71 @@ fn range_line(
 /// own directory, where the project's ledger is (`agent verify-branch`, F11.b). The list Git is
 /// given is written in a scratch directory that is removed again, with the hooks' directory when
 /// this made it.
-pub(crate) fn branch_commits(dir: &Path, range: &str) -> Result<(PathBuf, Vec<String>), String> {
+pub(crate) fn branch_commits(door: &Door, range: &str) -> Result<(PathBuf, Vec<String>), String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(dir, deadline)?;
-    let deadline = deadline.with_project(&place);
+    let place = door.place()?;
+    let deadline = deadline.with_project(place);
     let shown = deep_diff_forge_core::display_safe(range);
     let (from, to) = range
         .split_once("..")
         .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.starts_with('.'))
         .ok_or_else(|| format!("the range {shown} is not A..B"))?;
     let (from, to) = (
-        commit_of(&place, deadline, from)?,
-        commit_of(&place, deadline, to)?,
+        commit_of(place, deadline, from)?,
+        commit_of(place, deadline, to)?,
     );
     let made_own = place.own.symlink_metadata().is_err();
     let ends = (std::slice::from_ref(&to), std::slice::from_ref(&from));
-    let commits = Scratch::new(&place, None)
-        .and_then(|scratch| listed(&place, deadline, &scratch, ends, "branch.list"));
+    let commits = Scratch::new(place, None)
+        .and_then(|scratch| listed(place, deadline, &scratch, ends, "branch.list"));
     if made_own {
         let _ = std::fs::remove_dir(&place.own);
     }
-    Ok((place.own, commits?.into_iter().map(|(id, _)| id).collect()))
+    Ok((
+        place.own.clone(),
+        commits?.into_iter().map(|(id, _)| id).collect(),
+    ))
 }
 
 /// `agent doctor --gate`: every link a judged stop depends on, checked in order in the
 /// repository at `cwd`, each with what was found. A link that cannot be checked because an
 /// earlier one is missing is reported as not ready, never as fine.
-pub(crate) fn gate(cwd: &Path, args: &[String]) -> Vec<GateCheck> {
-    let deadline = Deadline::after(GATE_LIMIT);
-    let place = match find(cwd, deadline) {
-        Found::Tree(place) => Ok(place),
-        Found::NotARepository | Found::AtBoundary { .. } | Found::Gone => {
+///
+/// The repository is the one the door's one discovery found ([`door`]); where it found none,
+/// or Git could not say which ([`DoorRefused::not_ready`]: [`gate_not_ready`]), the links that
+/// need it are not ready and nothing of a repository is read.
+pub(crate) fn gate(door: &Door, args: &[String]) -> Vec<GateCheck> {
+    let place = match &door.found {
+        Discovered::Repository(Found::Tree(place)) => Ok(place),
+        Discovered::Repository(Found::NotARepository | Found::AtBoundary { .. } | Found::Gone)
+        | Discovered::NoRepositoryAccepted => {
             Err("this directory is not in a Git repository".to_owned())
         }
-        Found::Failed { reason, .. } => Err(reason),
-        Found::Unpaired(unpaired) => Err(unpaired.reason(cwd)),
+        Discovered::Repository(Found::Failed { reason, .. }) => Err(reason.clone()),
+        Discovered::Repository(Found::Unpaired(unpaired)) => Err(unpaired.reason(&door.dir)),
     };
+    gate_at(&door.dir, &place, args)
+}
+
+/// `agent doctor --gate` where the door's discovery failed and the failure may be shown as a
+/// place that is not ready (Vesper's answer 5 (b)): the repository link fails with `reason`, and
+/// every link that needs the repository is not ready.
+pub(crate) fn gate_not_ready(cwd: &Path, reason: &str, args: &[String]) -> Vec<GateCheck> {
+    gate_at(cwd, &Err(reason.to_owned()), args)
+}
+
+fn gate_at(cwd: &Path, place: &Result<&Place, String>, args: &[String]) -> Vec<GateCheck> {
+    let deadline = Deadline::after(GATE_LIMIT);
     let mut checks = gate_in(
         cwd,
-        place.as_ref().map_err(String::as_str),
+        place.as_ref().copied().map_err(String::as_str),
         None,
         None,
         args,
         deadline,
     )
     .checks;
-    checks.push(match &place {
+    checks.push(match place {
         Ok(place) => accepted_check(place, args, deadline),
         Err(_) => check(
             "policy_accepted",
