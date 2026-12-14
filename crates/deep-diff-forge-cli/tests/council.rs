@@ -1841,17 +1841,15 @@ fn prepare_refuses_a_git_that_hashes_no_input() {
             "#!/bin/sh\ncase \" $* \" in\n  *\" hash-object \"*\" {form}\"*) exit 0;;\nesac\nexec '{}' \"$@\"\n",
             real.display()
         );
-        let git_path = f.bin.join("git");
-        fs::write(
-            &git_path,
-            if form.is_empty() {
+        // Have a child write this stand-in Git (KI-443).
+        program(
+            &f.bin.join("git"),
+            &if form.is_empty() {
                 format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.display())
             } else {
                 stand_in
             },
-        )
-        .unwrap();
-        fs::set_permissions(&git_path, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         // (a file outside the analysis, changed after the base: its base blob is re-hashed and the
         // snapshot hashed, as in `a_forged_base_object_is_refused_before_any_run_exists`)
         f.commit("y.rs", "pub fn before() {}\n");
