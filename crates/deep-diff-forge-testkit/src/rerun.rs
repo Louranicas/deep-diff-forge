@@ -179,3 +179,47 @@ macro_rules! clean_rerun {
         }
     };
 }
+
+/// The helper's own members (Vesper's answer 0 on lane PDOOR's plan, section 6): loop-proof, its
+/// own malformed marker refused.
+#[cfg(test)]
+mod tests {
+    /// Started only by [`a_rerun_of_another_test_is_refused`], with the marker naming another
+    /// test; run plainly, it re-runs itself and passes.
+    #[test]
+    fn refusal_probe() {
+        crate::clean_rerun!(refusal_probe);
+    }
+
+    /// A marker that names another test is refused: the probe, run with it, panics and its
+    /// harness fails.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: runs this test binary once, with a wrong marker, and waits for it"
+    )]
+    fn a_rerun_of_another_test_is_refused() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["rerun::tests::refusal_probe", "--exact", "--test-threads=1"])
+            .env(super::MARKER, "rerun::tests::some_other_test")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(101) && text.contains("reached the test"),
+            "a re-run of another test was not refused ({:?}):\n{text}",
+            out.status.code()
+        );
+    }
+
+    #[test]
+    fn a_test_s_name_drops_only_the_crate() {
+        assert_eq!(
+            super::test_name("deep_diff_forge::door::tests::x"),
+            "door::tests::x"
+        );
+        assert_eq!(super::test_name("x"), "x");
+    }
+}
