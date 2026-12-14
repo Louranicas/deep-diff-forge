@@ -10,9 +10,11 @@
 //! that disagrees refuses the ledger where it must be whole (`agent verify-branch`). The stop's
 //! decisions are unchanged: they read the recorded outcome, never the digest.
 //!
-//! The invariant every member holds, in Vesper's words: "a ledger digest is emitted only from
-//! the final accepted token corresponding to the same policy, patch, ranker, exit and, when
-//! bound, commit pair recorded for that unit." [`Case::invariant`] checks it on every record.
+//! The invariant every member holds, in Vesper's words: "a ledger digest is emitted only from the
+//! final accepted token corresponding to the same policy, patch, ranker, exit and, when bound,
+//! commit pair recorded for that unit." `Case::invariant` checks the recorded status and digest
+//! against captured runs in the cases that call it. Individual tests assert the expected decisions,
+//! selected run and reader behaviour.
 #![cfg(unix)]
 #![expect(
     clippy::disallowed_methods,
@@ -336,14 +338,13 @@ impl Case {
         std::fs::write(self.ledger(), out).unwrap();
     }
 
-    /// The invariant (Vesper, answer 1): "a ledger digest is emitted only from the final
-    /// accepted token corresponding to the same policy, patch, ranker, exit and, when bound,
-    /// commit pair recorded for that unit." For every record with seals: a digest is there only
-    /// beside `accepted` (else null, with `no_accepted_verdict` for a commit and
-    /// `omitted_for_tree` for a tree); an accepted digest is the SHA-256 of what one run of the
-    /// judge printed, and that document is a verdict whose policy, patch and ranker seals are
-    /// the record's, whose exit is the run's and whose claims, when it has them, name the commit
-    /// and its parent. Returns the accepted digests, in order.
+    /// The invariant (Vesper, answer 1): "a ledger digest is emitted only from the final accepted
+    /// token corresponding to the same policy, patch, ranker, exit and, when bound, commit pair
+    /// recorded for that unit." For the sealed commit and tree records inspected here, check the
+    /// status and verdict digest together. For each accepted digest, find a matching captured
+    /// output and compare its policy, patch and ranker with the record and its stated exit with the
+    /// logged exit. If claims are present, check their head and base against the commit and its
+    /// parent. Return the accepted digests in record order.
     fn invariant(&self) -> Vec<String> {
         let runs = self.asked();
         let printed: Vec<(Vec<u8>, i32)> = (1..=runs)

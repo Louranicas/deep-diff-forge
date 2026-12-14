@@ -78,7 +78,7 @@ pub(crate) enum VerdictDigest<'a> {
     NoAcceptedVerdict,
     /// A tree's: no patch or verdict digest is written (`omitted_for_tree`).
     OmittedForTree,
-    /// A record written before KI-434, with no status: its digest, if any, proves no acceptance.
+    /// A seals object without a status is read as legacy. Its digest alone proves no acceptance.
     LegacyUnqualified(Option<&'a str>),
     /// A status and a digest or unit that disagree, or a status this build does not write.
     Damaged,

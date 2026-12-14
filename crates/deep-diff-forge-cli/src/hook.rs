@@ -1764,7 +1764,8 @@ pub(crate) fn class_of(judged: &Judged, blocks: bool) -> ReasonClass {
 /// UNJUDGED. It is now a failure with no rule, which holds the stop once and then stands; what
 /// is said is why the document is not a verdict, bounded ([`SAID_CHARS`]). A pass or a hold is
 /// never taken from an exit code alone, and `agent doctor --gate` still needs a verdict. The stop
-/// itself asks [`stop_judged_with`], which also gives the accepted document's digest (KI-434).
+/// itself asks [`stop_judged_with`], which also returns a provisional digest on base validation,
+/// subject to the claims check in bound mode (KI-434).
 #[cfg(test)]
 pub(crate) fn stop_judged(
     exit: Option<i32>,
@@ -7752,7 +7753,7 @@ mod tests {
     /// Register KI-434 (Vesper, answers 0 and 1): a verdict digest is made only from the exact
     /// collected output of a document the base verdict validator accepted for its exit and
     /// seals. Positive cases first, so that a reading that makes no digest for anything fails;
-    /// then every parsed JSON value it does not accept, at each exit, and the exits that are no
+    /// then the rejected JSON examples below at the listed exits, and the exits that are no
     /// verdict: none makes one, and S3.21's FAIL of exit 7 stands without one.
     #[test]
     fn a_verdict_digest_is_made_only_from_output_the_base_validator_accepted() {
