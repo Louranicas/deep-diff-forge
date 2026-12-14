@@ -819,8 +819,11 @@ impl Runner<'_> {
     /// The configuration listing ([`LISTING_CONFIG`]) as this runner runs Git, refused where it
     /// defines a hook ([`GitAcquireError::ConfigurationHook`], `after` false) or is not in Git's
     /// form ([`GitAcquireError::ConfigurationUnreadable`]); its bytes otherwise. It can run no
-    /// hook itself ([`able_to_run_a_hook`]).
+    /// hook itself ([`able_to_run_a_hook`]). Like every other start, it has the preflight first:
+    /// a refused environment, then this request's admission (lane CARRY of 0.11.3; Vesper's
+    /// answer 0: "Every Git start owes admission").
     pub(crate) fn hook_free_listing(&self) -> Result<Vec<u8>, GitAcquireError> {
+        self.preflight("git config", true)?;
         self.checked_listing(false)
     }
 
@@ -3220,6 +3223,17 @@ struct CheckIgnore {
     fields: std::sync::mpsc::Receiver<Vec<u8>>,
 }
 
+/// The walk's `check-ignore`: a command that cannot run a hook ([`able_to_run_a_hook`]; pinned by
+/// `git_start_inventory`), so it starts with the preflight alone and no configuration listing.
+const CHECK_IGNORE_ARGS: [&str; 6] = [
+    "check-ignore",
+    "--no-index",
+    "--stdin",
+    "-z",
+    "-v",
+    "--non-matching",
+];
+
 /// The most bytes of one field of a `check-ignore` answer (an ignore file's source, line number,
 /// pattern, or the path asked): more refuses as not looked at.
 const IGNORE_FIELD_MOST: usize = 64 * 1024;
@@ -3231,15 +3245,9 @@ impl CheckIgnore {
     )]
     fn start(runner: &Runner<'_>) -> Result<Self, GitAcquireError> {
         runner.preflight("git check-ignore", true)?;
+        let args: Vec<&OsStr> = CHECK_IGNORE_ARGS.iter().map(OsStr::new).collect();
         let mut child = runner
-            .command(&[
-                OsStr::new("check-ignore"),
-                OsStr::new("--no-index"),
-                OsStr::new("--stdin"),
-                OsStr::new("-z"),
-                OsStr::new("-v"),
-                OsStr::new("--non-matching"),
-            ])?
+            .command(&args)?
             .env("GIT_FLUSH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -7833,5 +7841,514 @@ exit 0
             );
             assert_eq!(calls(dir.path()), (1, 1), "{flag}");
         }
+    }
+}
+
+/// Lane CARRY of 0.11.3, Vesper's answer 0, section 5 ("Standing coverage for future Git
+/// starts") and section 8 (the limited-Git role): the inventory of every place in the patch
+/// crate's product code (`src/`, test-only items left out) that constructs or starts a process,
+/// names the Git program or asks the admission, by the function it is in, pinned row by row. A
+/// new start anywhere (a seventh raw Git start, a raw helper called from a new place) changes a
+/// row or adds one, and the member fails and prints the whole inventory. It is the drift alarm
+/// beside the behavioural members ("a source grep alone is not evidence that the behavioral
+/// controls work"): the start functions are held by `preflight_tests`,
+/// `streamed_listing_tests`, `judge_patch::listing_admission_tests` and lane CFGHOOK's members.
+#[cfg(test)]
+mod git_start_inventory {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// What is looked for: her list ("every remaining `Command::new`, `spawn`, `exec`,
+    /// `run_bounded`, `output_spawned` and direct Git program construction"), with the streamed
+    /// raw helper, the runner's private builder and the admission's two entries.
+    const PATTERNS: [&str; 10] = [
+        "Command::new",
+        ".spawn(",
+        "exec(",
+        "run_bounded",
+        "output_spawned",
+        "listing_spawned",
+        ".command(",
+        "git_program",
+        "require_under",
+        "require_within",
+    ];
+
+    /// `(file under src/, function (or "(item)"), pattern, count, what the row is)`. The start
+    /// API is [`Runner::output_reading`] (every `run`/`output` of a runner) and
+    /// [`Runner::listing_within`] (the streamed reads, [`Runner::index_listing`] among them):
+    /// each has the preflight and, for an event-capable command, the listings before and after.
+    /// The raw helpers are private to this module: [`Runner::command`] (the one construction),
+    /// [`Runner::output_spawned`] and [`Runner::listing_spawned`] (the two spawns).
+    const ROWS: &[(&str, &str, &str, usize, &str)] = &[
+        (
+            "git_acquire.rs",
+            "(item)",
+            "git_program",
+            1,
+            "the option: the Git the caller names",
+        ),
+        (
+            "git_acquire.rs",
+            "default",
+            "git_program",
+            1,
+            "the default program name",
+        ),
+        (
+            "git_acquire.rs",
+            "command",
+            "Command::new",
+            1,
+            "raw builder (private): its callers are the three spawns",
+        ),
+        (
+            "git_acquire.rs",
+            "command",
+            "git_program",
+            1,
+            "raw builder (private)",
+        ),
+        (
+            "git_acquire.rs",
+            "output_reading",
+            "output_spawned",
+            2,
+            "start API: preflight; listings around an event-capable command",
+        ),
+        (
+            "git_acquire.rs",
+            "admitted",
+            "require_under",
+            2,
+            "the admission",
+        ),
+        (
+            "git_acquire.rs",
+            "admitted",
+            "git_program",
+            1,
+            "the admission",
+        ),
+        (
+            "git_acquire.rs",
+            "checked_listing",
+            "output_spawned",
+            1,
+            "`git config --list`: not event-capable (pinned below); after the preflight of `hook_free_listing` or inside the start API",
+        ),
+        (
+            "git_acquire.rs",
+            "output_spawned",
+            "output_spawned",
+            1,
+            "raw spawn (private): its definition",
+        ),
+        (
+            "git_acquire.rs",
+            "output_spawned",
+            ".command(",
+            1,
+            "raw spawn (private)",
+        ),
+        (
+            "git_acquire.rs",
+            "output_spawned",
+            ".spawn(",
+            1,
+            "raw spawn (private)",
+        ),
+        (
+            "git_acquire.rs",
+            "listing_within",
+            "listing_spawned",
+            2,
+            "start API: preflight; listings around an event-capable command",
+        ),
+        (
+            "git_acquire.rs",
+            "listing_spawned",
+            "listing_spawned",
+            1,
+            "raw streamed spawn (private): its definition",
+        ),
+        (
+            "git_acquire.rs",
+            "listing_spawned",
+            ".command(",
+            1,
+            "raw streamed spawn (private)",
+        ),
+        (
+            "git_acquire.rs",
+            "listing_spawned",
+            ".spawn(",
+            1,
+            "raw streamed spawn (private)",
+        ),
+        (
+            "git_acquire.rs",
+            "messages_audited",
+            "require_under",
+            2,
+            "the admission (the audited-messages question)",
+        ),
+        (
+            "git_acquire.rs",
+            "messages_audited",
+            "git_program",
+            1,
+            "the admission (the audited-messages question)",
+        ),
+        (
+            "git_acquire.rs",
+            "start",
+            ".command(",
+            1,
+            "`check-ignore`: not event-capable (pinned below); preflight first",
+        ),
+        (
+            "git_acquire.rs",
+            "start",
+            ".spawn(",
+            1,
+            "`check-ignore`: not event-capable (pinned below); preflight first",
+        ),
+    ];
+
+    /// The end of the first `needle` in `src` at or after `from`.
+    fn find(src: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+        src.get(from..)?
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .map(|at| from + at)
+    }
+
+    fn is_ident(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    /// `source` with every comment and every item or statement under `#[cfg(test)]` or
+    /// `#[cfg(all(test, …))]` blanked (line breaks kept); the contents of string and character
+    /// literals blanked too unless `strings`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one reader in one pass: comments, the literal forms, the test-only items, the brackets"
+    )]
+    fn product(source: &str, strings: bool) -> String {
+        let src = source.as_bytes();
+        let n = src.len();
+        let mut out = src.to_vec();
+        let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+            for byte in &mut out[from..to.min(n)] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+        };
+        let mut i = 0;
+        let mut depth = 0usize;
+        // (where the test-only item began, the depth it is at, whether its body opened)
+        let mut skip: Option<(usize, usize, bool)> = None;
+        while i < n {
+            let rest = &src[i..];
+            let after_ident = i > 0 && is_ident(src[i - 1]);
+            if rest.starts_with(b"//") {
+                let end = find(src, i, b"\n").unwrap_or(n);
+                blank(&mut out, i, end);
+                i = end;
+                continue;
+            }
+            if rest.starts_with(b"/*") {
+                let end = find(src, i + 2, b"*/").map_or(n, |at| at + 2);
+                blank(&mut out, i, end);
+                i = end;
+                continue;
+            }
+            if !after_ident
+                && (rest.starts_with(b"r\"") || rest.starts_with(b"r#") || rest.starts_with(b"br"))
+            {
+                let mut k = i + if src[i] == b'b' { 2 } else { 1 };
+                let hashes = k;
+                while k < n && src[k] == b'#' {
+                    k += 1;
+                }
+                if k < n && src[k] == b'"' && (src[i] == b'r' || src[i + 1] == b'r') {
+                    let mut close = vec![b'"'];
+                    close.extend(std::iter::repeat_n(b'#', k - hashes));
+                    let end = find(src, k + 1, &close).unwrap_or(n);
+                    if !strings {
+                        blank(&mut out, k + 1, end);
+                    }
+                    i = end + close.len();
+                    continue;
+                }
+            }
+            if src[i] == b'"' {
+                let mut j = i + 1;
+                while j < n && src[j] != b'"' {
+                    j += if src[j] == b'\\' { 2 } else { 1 };
+                }
+                if !strings {
+                    blank(&mut out, i + 1, j);
+                }
+                i = j + 1;
+                continue;
+            }
+            if src[i] == b'\'' && i + 2 < n {
+                let end = if src[i + 1] == b'\\' {
+                    find(src, i + 3, b"'")
+                } else {
+                    let width = source[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    (src.get(i + 1 + width) == Some(&b'\'')).then_some(i + 1 + width)
+                };
+                if let Some(end) = end {
+                    if !strings {
+                        blank(&mut out, i + 1, end);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            if skip.is_none()
+                && (rest.starts_with(b"#[cfg(test)]") || rest.starts_with(b"#[cfg(all(test"))
+            {
+                skip = Some((i, depth, false));
+            }
+            match src[i] {
+                b'{' | b'(' | b'[' => {
+                    depth += 1;
+                    if let Some((from, at, false)) = skip
+                        && src[i] == b'{'
+                        && depth == at + 1
+                    {
+                        skip = Some((from, at, true));
+                    }
+                }
+                b'}' | b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if let Some((from, at, true)) = skip
+                        && src[i] == b'}'
+                        && depth == at
+                    {
+                        blank(&mut out, from, i + 1);
+                        skip = None;
+                    }
+                }
+                b';' => {
+                    if let Some((from, at, false)) = skip
+                        && depth == at
+                    {
+                        blank(&mut out, from, i + 1);
+                        skip = None;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        String::from_utf8(out).expect("only whole characters are blanked")
+    }
+
+    /// Each pattern's occurrences in `text` (a [`product`] text, literals blanked), by the
+    /// function it is in: the innermost function whose body holds it, or the function whose
+    /// signature it is in, or `(item)`.
+    fn inventory(text: &str, file: &str, found: &mut BTreeMap<(String, String, String), usize>) {
+        let src = text.as_bytes();
+        let mut depth = 0usize;
+        let mut stack: Vec<(String, usize)> = Vec::new();
+        let mut pending: Option<String> = None;
+        for i in 0..src.len() {
+            let rest = &src[i..];
+            if rest.starts_with(b"fn ") && (i == 0 || !is_ident(src[i - 1])) {
+                let name: String = text[i + 3..]
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                pending = Some(name);
+            }
+            for pattern in PATTERNS {
+                if rest.starts_with(pattern.as_bytes()) {
+                    let owner = pending
+                        .clone()
+                        .or_else(|| stack.last().map(|(name, _)| name.clone()))
+                        .unwrap_or_else(|| "(item)".to_owned());
+                    *found
+                        .entry((file.to_owned(), owner, pattern.to_owned()))
+                        .or_default() += 1;
+                }
+            }
+            match src[i] {
+                b'{' | b'(' | b'[' => {
+                    depth += 1;
+                    if src[i] == b'{'
+                        && let Some(name) = pending.take()
+                    {
+                        stack.push((name, depth));
+                    }
+                }
+                b'}' | b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    while stack.last().is_some_and(|(_, at)| depth < *at) {
+                        stack.pop();
+                    }
+                }
+                b';' => pending = None,
+                _ => {}
+            }
+        }
+    }
+
+    /// Every `.rs` file under `dir`, by its path relative to `root`.
+    fn sources(root: &Path, dir: &Path, all: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                sources(root, &path, all);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                all.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+
+    /// The patch crate's product inventory.
+    fn found() -> BTreeMap<(String, String, String), usize> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        sources(&root, &root, &mut all);
+        let mut found = BTreeMap::new();
+        for (name, source) in &all {
+            inventory(&product(source, false), name, &mut found);
+        }
+        found
+    }
+
+    /// The member: the inventory is the table, row by row.
+    #[test]
+    fn every_git_start_of_the_patch_crate_is_in_the_table() {
+        let found = found();
+        let expected: BTreeMap<(String, String, String), usize> = ROWS
+            .iter()
+            .map(|(file, owner, pattern, count, _)| {
+                (
+                    (
+                        (*file).to_owned(),
+                        (*owner).to_owned(),
+                        (*pattern).to_owned(),
+                    ),
+                    *count,
+                )
+            })
+            .collect();
+        let shown: Vec<String> = found
+            .iter()
+            .map(|((file, owner, pattern), count)| format!("{file}\t{owner}\t{pattern}\t{count}"))
+            .collect();
+        assert!(
+            found == expected,
+            "a Git start, a raw helper's caller or a Git program name of the patch crate is not \
+             in the table (or a row is gone); the inventory found:\n{}",
+            shown.join("\n")
+        );
+    }
+
+    /// The table's two starts outside the start API cannot run a hook, by the rule the listings
+    /// use ([`able_to_run_a_hook`]); a change of either command (or of the rule) that made it
+    /// event-capable fails here.
+    #[test]
+    fn the_starts_outside_the_listing_wrapper_cannot_run_a_hook() {
+        assert!(!able_to_run_a_hook(&CHECK_IGNORE_ARGS), "check-ignore");
+        assert!(
+            !able_to_run_a_hook(&LISTING_CONFIG),
+            "the configuration listing"
+        );
+    }
+
+    /// The reader's own control: a planted start in a function of a scratch text is found under
+    /// that function, one in a comment, a string or a test-only module is not.
+    #[test]
+    fn the_inventory_reads_starts_and_skips_comments_strings_and_tests() {
+        let text = "fn planted(o: &O) {\n    let _ = std::process::Command::new(&o.git_program).spawn();\n}\n\
+                    // Command::new in a comment\n\
+                    fn quoted() { let _ = \"Command::new\"; let _ = r#\"x.spawn()\"#; let _ = '{'; }\n\
+                    #[cfg(test)]\nmod tests {\n    fn t() { Command::new(\"git\").spawn(); }\n}\n\
+                    #[cfg(all(test, unix))]\nfn u() { Command::new(\"git\"); }\n";
+        let mut found = BTreeMap::new();
+        inventory(&product(text, false), "plant.rs", &mut found);
+        let shown: Vec<_> = found
+            .iter()
+            .map(|((_, owner, pattern), count)| format!("{owner} {pattern} {count}"))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "planted .spawn( 1",
+                "planted Command::new 1",
+                "planted git_program 1"
+            ]
+        );
+    }
+
+    /// Section 8: "no product path invokes `LIMITED_GIT_ROLE` yet". In the product code of every
+    /// crate of the workspace (test-only items and comments left out), the role's name is used
+    /// only where it is defined (`deep-diff-forge-core`'s `git.rs`) and where the role is served
+    /// (`deep-diff-forge-cli`'s `limiter.rs`), and its spelling `__ddf-limited-git` is written
+    /// only in its definition: no Runner starts DDF in that role. When lane PIDX's C3 adds the
+    /// caller, Vesper's section 8 names the behavioural members that replace this pin; it is
+    /// not to be deleted silently.
+    #[test]
+    fn no_product_path_starts_the_limited_git_role_yet() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut uses = BTreeMap::new();
+        let mut spelled = Vec::new();
+        let mut names: Vec<_> = std::fs::read_dir(&crates)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        names.sort();
+        for dir in names {
+            let src = dir.join("src");
+            if !src.is_dir() {
+                continue;
+            }
+            let mut all = Vec::new();
+            sources(&crates, &src, &mut all);
+            for (name, source) in &all {
+                let count = product(source, false).matches("LIMITED_GIT_ROLE").count();
+                if count > 0 {
+                    uses.insert(name.clone(), count);
+                }
+                if product(source, true).contains("__ddf-limited-git") {
+                    spelled.push(name.clone());
+                }
+            }
+        }
+        let uses: Vec<String> = uses
+            .iter()
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                "deep-diff-forge-cli/src/limiter.rs 3",
+                "deep-diff-forge-core/src/git.rs 1"
+            ],
+            "the limited-Git role's name in product code"
+        );
+        assert_eq!(
+            spelled,
+            ["deep-diff-forge-core/src/git.rs"],
+            "the limited-Git role's spelling in product code"
+        );
     }
 }
