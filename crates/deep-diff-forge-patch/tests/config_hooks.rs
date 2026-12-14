@@ -2147,3 +2147,62 @@ fn a_completed_command_whose_listing_does_not_complete_gives_no_answer() {
     flag(&r.root, "list-big-at-text");
     unchecked("BUDGET", r.acquire(&options));
 }
+
+// ---- Ruling 9: the line-636 member (the Claude reviewer's report 4, row R1; Vesper's answer 20,
+// section 1(a)), as the reviewer wrote it ----
+/// At the first command that can run a hook, the seam (after the listing before it) sleeps past
+/// the read's deadline. With line 636 of `git_acquire.rs` the command is not started and no
+/// second listing follows; the read is the command's own timeout.
+fn rev_sleep_past_deadline(at: SeamAt, top: &Path, _args: &[&OsStr]) {
+    let outside = top.parent().unwrap().join("outside");
+    if at == SeamAt::BeforeCommand && !outside.join("seam-slept").exists() {
+        std::fs::write(outside.join("seam-slept"), "").unwrap();
+        let mut calls = std::fs::OpenOptions::new()
+            .append(true)
+            .open(outside.join("calls"))
+            .unwrap();
+        std::io::Write::write_all(&mut calls, b"#SEAM past the deadline\n").unwrap();
+        std::thread::sleep(TIMEOUT_LIMIT + std::time::Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn rev_line636_past_the_deadline_no_command_and_no_second_listing() {
+    let (r, options) = timeout_repo("rev-line636");
+    let options = GitAcquireOptions {
+        seam: Some(rev_sleep_past_deadline),
+        ..options
+    };
+    let (got, took) = timed(&r, &options);
+    let all = calls(&r);
+    let at = all
+        .iter()
+        .position(|c| c.starts_with("#SEAM"))
+        .unwrap_or_else(|| panic!("(control) the seam never ran: {all:#?}"));
+    let after = &all[at + 1..];
+    let tails: Vec<String> = after
+        .iter()
+        .map(|c| {
+            c.chars()
+                .rev()
+                .take(140)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect()
+        })
+        .collect();
+    eprintln!(
+        "REV636 took {took:?}; result {:?}; tails of the calls after the seam: {tails:#?}",
+        got.as_ref().map(|_| "an answer")
+    );
+    assert!(
+        matches!(got, Err(GitAcquireError::TimedOut { .. })),
+        "REV636: not the command's own timeout: {:?}",
+        got.as_ref().map(|_| "an answer")
+    );
+    assert!(
+        after.is_empty(),
+        "REV636: a Git call was started past the read's deadline: {after:#?}"
+    );
+}
