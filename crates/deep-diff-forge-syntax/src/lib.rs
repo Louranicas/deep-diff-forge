@@ -16,8 +16,8 @@
 
 /// Wall-clock backstop for one parse (anchor A-04): a floor plus an allowance per KiB of source.
 /// Ordinary Rust parses in linear time, about 0.29 ms per KiB in a release build (a 1.9 MB file in
-/// 0.55 s), so the allowance leaves about seventeen times that at every size: ordinary code gets the
-/// same result whatever the machine's load. The backstop exists for hostile input, where
+/// 0.55 s), so the allowance leaves about seventeen times that at every size: scheduling delays can
+/// still take an ordinary parse past its deadline. The backstop exists for hostile input, where
 /// tree-sitter's error recovery is super-linear (a 455 KiB token soup ran for 125 s; it is now cut
 /// at about 3 s). Counting progress callbacks is no substitute: that input made 19 calls per KiB,
 /// fewer than ordinary code (27.5), because each recovery step is slow. The previous flat 250 ms
@@ -49,8 +49,31 @@ fn parse_within(
     deadline: std::time::Duration,
 ) -> Option<tree_sitter::Tree> {
     let start = std::time::Instant::now();
+    parse_within_clock(parser, source, deadline, &mut || start.elapsed())
+}
+
+/// Use the same size-based deadline as `parse_bounded` and measure elapsed time with the caller's
+/// clock.
+#[cfg(test)]
+fn parse_bounded_clock(
+    parser: &mut tree_sitter::Parser,
+    source: &str,
+    elapsed: &mut dyn FnMut() -> std::time::Duration,
+) -> Option<tree_sitter::Tree> {
+    parse_within_clock(parser, source, backstop_for(source.len()), elapsed)
+}
+
+/// The parse under `deadline`, with `elapsed` read at each of tree-sitter's progress checks
+/// (about every 100 parser operations) and nowhere else. The callback receives no source bytes or
+/// parser state as arguments.
+fn parse_within_clock(
+    parser: &mut tree_sitter::Parser,
+    source: &str,
+    deadline: std::time::Duration,
+    elapsed: &mut dyn FnMut() -> std::time::Duration,
+) -> Option<tree_sitter::Tree> {
     // `checked_sub` is `None` exactly when more than `deadline` has elapsed; `Break` cancels.
-    let mut cancel = |_: &tree_sitter::ParseState| match deadline.checked_sub(start.elapsed()) {
+    let mut cancel = |_: &tree_sitter::ParseState| match deadline.checked_sub(elapsed()) {
         Some(_) => std::ops::ControlFlow::Continue(()),
         None => std::ops::ControlFlow::Break(()),
     };
@@ -69,7 +92,8 @@ mod structural;
 
 pub use analyze::{SemanticAnalysis, SyntaxOptions, analyze, analyze_language, enclosing_symbol};
 pub use highlight::{
-    HighlightClass, HighlightSpan, display_safe_lines, highlight, highlight_to_ansi, to_ansi,
+    HighlightClass, HighlightOutcome, HighlightSpan, display_safe_lines, highlight,
+    highlight_checked, highlight_to_ansi, to_ansi,
 };
 pub use language::{Language, detect_language};
 pub use structural::{

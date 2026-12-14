@@ -21,6 +21,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 - `process::Limits` adds `post_exit_drain`, charged from observation of the child's exit at up to 10 ms per collection poll. Update existing literals that specify every field. `Limits::within(outer, stdout_bytes, stderr_bytes)` reserves the smaller of `outer` and `process::POST_EXIT_DRAIN` (250 ms) for collection and assigns the remainder to `time`. Exhaustive matches on `process::Stopped` must handle `PostExitDrainTimedOut { grace, status }`. `process::Finished` adds `pub input_written: bool`. Update struct literals that supply every field and patterns that destructure every field without `..`. The field is true for empty input or a completed write and false when the write ended with `BrokenPipe`. A completed write does not establish how much the child read. `Limits::within` is a `const fn`. The display text for `Stopped::TimedOut` uses seconds for whole-second limits and whole milliseconds for other limits.
 
+### Changed (`highlight`: a note when a cut parse leaves the text uncoloured)
+
+- **`highlight` now reports a parse timeout on stderr** (KI-425). Colour is on by default when
+  stdout is a terminal. `--color` also enables it through a pipe. `--no-color` wins over either
+  setting and skips parsing. When a progress check cancels the parse, stdout still contains
+  terminal-safe uncoloured text and the command still exits 0. Previously stderr was empty. It now
+  contains one line, `note: syntax highlighting was unavailable (parse time budget exceeded);
+  showing terminal-safe uncoloured text`. The note contains no path or source text. Scripts that
+  treat any stderr output as failure may now reject a successful fallback. Check the exit status for
+  command failure and handle this note separately if colour is required. Other plain-text fallbacks
+  remain silent.
+
 ### Changed (cockpit redraws on large patches)
 
 - **Note rows and context pairs** (KI-428, KI-427). Within a frame the cockpit reuses wrapping
