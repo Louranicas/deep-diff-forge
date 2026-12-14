@@ -133,7 +133,8 @@ esac
 # it (journal_recover, council_analysis) is such a process. A hosted runner hands this script such
 # a descriptor, which reached the fuzzer: so every one this shell holds is closed before cargo
 # fuzz starts, and one line on standard error records how many there were before and after (with
-# their kinds, never a target). Off Linux (no /proc) nothing is counted or closed.
+# their kinds, never a target). Off Linux (no /proc) nothing is counted or closed, nor where the
+# shell has no BASHPID (bash before 4.0, as macOS ships it): the test reads it as empty under set -u.
 inheritable_count=0
 inheritable_kinds=
 count_inheritable() {
@@ -157,7 +158,7 @@ count_inheritable() {
     fi
   done
 }
-if [ -d "/proc/$BASHPID/fd" ]; then
+if [ -n "${BASHPID:-}" ] && [ -d "/proc/$BASHPID/fd" ]; then
   count_inheritable close
   before="$inheritable_count (${inheritable_kinds# })"
   count_inheritable

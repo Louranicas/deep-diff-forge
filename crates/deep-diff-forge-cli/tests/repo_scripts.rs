@@ -451,6 +451,56 @@ fn fuzz_refuses_to_choose_a_corpus_root_itself() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("DDF_FUZZ_CORPUS_ROOT"));
 }
 
+/// Lane GDOOR, ruling 3: where the shell has no `BASHPID` (bash before 4.0, as macOS ships it;
+/// here a real bash whose `BASHPID` is unset by its own `BASH_ENV` start-up file, the script
+/// itself unchanged), the descriptor block does nothing: no unbound-variable error under
+/// `set -u`, no record line, and cargo fuzz runs. On Linux the same run without that file records
+/// its line (the control).
+#[test]
+fn fuzz_skips_the_descriptor_block_where_the_shell_has_no_bashpid() {
+    let s = scratch("fuzz-no-bashpid");
+    tool(&s.0.join("bin/cargo"), "exit 0\n");
+    let start = s.0.join("unset-bashpid.sh");
+    std::fs::write(&start, "unset BASHPID\n").unwrap();
+    let fuzz = |unset: bool| {
+        let mut command = Command::new("bash");
+        command
+            .env("PATH", path_with(&s.0.join("bin")))
+            .env("DDF_FUZZ_CORPUS_ROOT", s.0.join("root"))
+            .env_remove("RUNNER_TEMP")
+            .env_remove("BASH_ENV")
+            .args([
+                &format!("{ROOT}/scripts/fuzz_target.sh"),
+                "patch_parser",
+                "1",
+            ]);
+        if unset {
+            command.env("BASH_ENV", &start);
+        }
+        run(&mut command)
+    };
+    let record = "fuzz_target.sh: inheritable descriptors above 2 before the fuzzer: ";
+    let out = fuzz(true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("unbound variable"),
+        "the block read BASHPID unset: {out:?}"
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !stderr.contains(record),
+        "the block ran without BASHPID: {out:?}"
+    );
+    if cfg!(target_os = "linux") {
+        let out = fuzz(false);
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(record),
+            "the control: the block records its line where BASHPID is set: {out:?}"
+        );
+    }
+}
+
 // --- scripts/campaign_local.sh ------------------------------------------------------------
 
 /// Runs the campaign for 1 s a target with a cargo stand-in that logs each fuzz run's target to
