@@ -6,6 +6,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed behaviour (lane CARRY, KI-468 and KI-461)
+
+- **Changed behaviour (KI-468).** A Git command could finish in time but leave too little time for its required configuration listing. That could block an entire Stop during the submodule check. If less than one second remains when DDF prepares the listing, it now gives that listing up to one second from its own start. A listing that still completes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A hook definition, a malformed listing or an incomplete listing still prevents an answer.
+- **Changed behaviour (KI-461).** On macOS, DDF now refuses Apple Git for Git-backed operations, including direct file comparisons. DDF can still run `git version` to identify Git. With Apple Git selected, `agent check` exits 3, the standard Claude Stop hook blocks when it reaches this refusal, and `deploy doctor` warns on its Git row. Reading a patch with `--stdin-patch` still works. Put an audited non-Apple Git first on the controlled `PATH` used to launch DDF. Normal admission checks still apply.
+
 ### Changed behaviour (KI-432, advice from another admitted ranker)
 
 - When policy admits a ranker other than this binary, `agent check` compares its labels with this binary's labels after judging the unit. The new checks affect advice only. The unit keeps its judged outcome. If the comparison cannot be made, `advice_only` is `null` and `advice_unread` gives the reason. An empty list means the comparison found no additional labels.

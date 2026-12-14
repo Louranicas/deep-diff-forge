@@ -49,17 +49,14 @@ pub enum ByNameStart {
 /// compatibility form (Vesper's answer 3, section 3).
 const BY_NAME_START: ByNameStart = ByNameStart::Refused;
 
-/// The words of the strict policy's refusal, after "its capability probe:" (the lane's words, for
-/// a reader's wording).
-pub const STRICT_REFUSAL: &str = "this system's strict start policy starts no probe Git, because DDF cannot start Git from its held scratch directory here";
+/// Reason reported when the strict policy prevents the capability probe from starting.
+pub const STRICT_REFUSAL: &str = "this system cannot start Git from the held scratch directory under the strict policy, so DDF did not run the probe";
 
 /// The words where the held directory's name did not name it before a start.
-pub const MISMATCH_BEFORE: &str =
-    "its scratch directory's name named another directory before a Git start";
+pub const MISMATCH_BEFORE: &str = "DDF could not confirm the scratch directory’s identity before the next probe command, so it did not start that command";
 
 /// The words where it did not after one: Git's answer is not taken.
-pub const MISMATCH_AFTER: &str =
-    "its scratch directory's name named another directory after a Git start";
+pub const MISMATCH_AFTER: &str = "DDF could not confirm the scratch directory’s identity after the probe command attempt, so it discarded the result";
 
 /// How a probe Git is started ([`this_system`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

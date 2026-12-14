@@ -24,6 +24,7 @@ The release targets, the table and what is not supported are in the README's
 - **macOS minimums** are the ones the v0.5.0 binaries declare (`LC_BUILD_VERSION` minos 11.0 for
   arm64, `LC_VERSION_MIN_MACOSX` 10.12 for x86_64, read 2026-10-31). They are run only on the
   runner's current macOS, not on those versions.
+  - On macOS, DDF refuses Apple Git for Git-backed operations. Git-free commands such as `--stdin-patch` remain available.
   - To use Git-backed DDF commands on macOS under this policy, install an audited non-Apple Git and put its directory first on the controlled `PATH` used to start `deep-diff-forge`; the selected program remains subject to DDF's normal identity, version, configuration and environment admission checks.
 
 ## Runs on record

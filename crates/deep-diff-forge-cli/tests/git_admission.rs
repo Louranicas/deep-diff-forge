@@ -876,13 +876,11 @@ fn apple_system_git_is_refused_on_macos_and_a_non_apple_git_is_admitted() {
     );
 }
 
-/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answer 4: "on macOS, selecting an Apple-family Git makes
-/// every DDF path that would start Git refuse before Git starts"; her build consequence): off
-/// Linux, the stand-in saying Apple's line (with no configuration hook, so a probe would pass) is
-/// refused at every door with the vendor words and the strict policy's, before any Git starts:
-/// no Git call is recorded, the probe's own included; the server's answer is an error with no
-/// result; `deploy doctor` warns. An audited line is answered at every door (the admitted
-/// non-Apple control), and a Git-free command is answered under Apple's line.
+/// Lane CARRY, Q-V2. Off Linux the strict policy refuses the eligible Apple line after
+/// version identification. The stand-in records no probe or repository Git command.
+/// RPC returns an error without a result. MCP returns a tool error. Council may shorten
+/// the refusal. The Git row of `deploy doctor` warns. An audited non-Apple line passes
+/// admission at each tested door. The Git-free patch read still answers.
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn apples_line_is_refused_before_any_git_start_at_every_door() {

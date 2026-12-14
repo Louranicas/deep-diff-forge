@@ -3060,8 +3060,238 @@ fn the_apple_probe_policy_texts_stand_in_their_places() {
     }
     assert!(
         platforms.contains(&format!(
-            "  runner's current macOS, not on those versions.\n  - {PROBE_OPERATOR}\n"
+            "  runner's current macOS, not on those versions.\n  {CARRY_PLATFORMS}\n  - {PROBE_OPERATOR}\n"
         )),
         "supported-platforms.md: the operator sentence under macOS minimums"
+    );
+}
+
+// Lane CARRY of 0.11.3, ruling 3 PART W: the texts of its fix round, each verbatim from its
+// reader (`carry-review/ruling-texts/fix-round/`).
+/// Vesper's answer 7a, section 3: `docs/reference/commands.md`, the listing after a command that can run a hook (KI-468).
+const CARRY_K1: &str = "During patch acquisition, DDF checks the Git configuration again after each command that can run a hook. If the command times out, or if less than one second remains when DDF prepares the check after a command that finished in time, the listing gets up to one second from its own start. Otherwise it uses the rest of the read's time. A listing that finishes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A clear listing preserves the command's result, including a timeout. A hook definition, a malformed listing or a listing that does not complete stops the read without a review. In a Stop, time spent on the listing counts against the shared deadline for looking at trees.";
+/// Her answer 7a, section 3: `SECURITY.md`, the listing after such a command (KI-451, KI-468).
+const CARRY_K2: &str = "Every acquisition command that can run a hook requires a configuration listing after it starts, including when the command times out (KI-451, KI-468). The listing follows the command and uses the same admitted Git, environment, directory and 1 MiB output cap. If the command timed out, DDF gives the listing a separate one-second deadline (`POST_TIMEOUT_LISTING_ALLOWANCE`). If the command ended in time, DDF uses the ordinary read deadline when at least one second remains. With less time left, including when that deadline has just passed, DDF gives that listing up to one second from its own start. Completing before the ordinary deadline consumes no extension. Completing at or after it consumes the top-level acquisition look's one extension, after which that look starts no later Git command that can run a hook. A clear listing keeps the command's own result, including its timeout (for a binary second reading, the documented `unread`). A hook definition (`ConfigurationHook`), a malformed listing (`ConfigurationUnreadable`) or a listing that cannot start or complete within its time and output limits, be read or be waited for (`ConfigurationUnchecked`) refuses the read without an answer. A listing before a command that never started keeps its own error.";
+/// Her answer 7a, section 3: `SECURITY.md`, the first sentence group of the one extension per look.
+const CARRY_K3: &str = "Each top-level acquisition look can consume at most one separate one-second listing extension, whether the command timed out or finished in time. Selecting the one-second deadline does not consume the extension when the listing completes before the ordinary deadline; work may continue and a later listing may select it again. A listing that completes at or after the ordinary deadline consumes it. No later Git command that can run a hook starts in that look, including from another helper read; commands that cannot run a hook remain subject to the ordinary deadline. Related helper reads share an explicit private allowance scope. Failure to read or update that scope refuses later hook-capable work.";
+/// Her answer 7a, section 3: the changed behaviour of KI-468 in `[Unreleased]`.
+const CARRY_K4: &str = "- **Changed behaviour (KI-468).** A Git command could finish in time but leave too little time for its required configuration listing. That could block an entire Stop during the submodule check. If less than one second remains when DDF prepares the listing, it now gives that listing up to one second from its own start. A listing that still completes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A hook definition, a malformed listing or an incomplete listing still prevents an answer.";
+/// Astra's Q-A as her answer 7 settled it: `SECURITY.md`, Apple Git's admission.
+const CARRY_QA: &str = "Only Linux builds with held-directory support can admit an Apple Git version line (`git version X.Y.Z (Apple Git-N)`), and only with an upstream base below 2.54. DDF runs `git version` to identify the build. On other systems the strict policy refuses Apple Git before starting Git in a probe repository or running the requested repository command. On Linux, the probe starts Git through the held directory’s `/proc/self/fd/N` path with `HOME=/dev/null`. If DDF cannot resolve that path to the held directory, the probe refuses. In two fresh repositories outside the allowed roots, a filesystem `post-index-change` hook must run and the same canary defined as a configuration hook must stay silent. DDF rechecks the version line and caches successful evidence for the absolute executable and exact line within the process. This behavioural check cannot rule out a different vendor implementation that the probe does not exercise. The refusal of static `hook.*.command` or `.event` definitions still applies. DDF refuses all other vendor builds.";
+/// Astra's Q-B: the admission module's list item for Apple Git.
+const CARRY_QB: &str = "//! - Apple Git (`git version X.Y.Z (Apple Git-N)`): eligible only on Linux with held-directory\n//!   support and a base below 2.54. Admission requires [`apple_probe`] and an unchanged version\n//!   line. Other systems refuse Apple Git. Every other vendor suffix refuses.";
+/// Astra's Q-C: the opening of `apple_probe`'s documentation.
+const CARRY_QC: &str = "/// Check Apple Git at `exe`. On systems other than Linux the strict policy refuses before\n/// creating a probe repository or starting a probe Git command. The caller may already have\n/// run `git version`. On Linux with held-directory support, the probe uses a new directory\n/// under `parent` and starts Git through the held working directory’s `/proc/self/fd/N` path.";
+/// Astra's Q-D: the changed behaviour of KI-461 in `[Unreleased]`.
+const CARRY_QD: &str = "- **Changed behaviour (KI-461).** On macOS, DDF now refuses Apple Git for Git-backed operations, including direct file comparisons. DDF can still run `git version` to identify Git. With Apple Git selected, `agent check` exits 3, the standard Claude Stop hook blocks when it reaches this refusal, and `deploy doctor` warns on its Git row. Reading a patch with `--stdin-patch` still works. Put an audited non-Apple Git first on the controlled `PATH` used to launch DDF. Normal admission checks still apply.";
+/// Her answer 7: the comment above `STRICT_REFUSAL`.
+const CARRY_PROBE_COMMENT: &str =
+    "/// Reason reported when the strict policy prevents the capability probe from starting.";
+/// Astra's addition as her answer 7 settled it: the platforms reference, before the operator sentence.
+const CARRY_PLATFORMS: &str = "- On macOS, DDF refuses Apple Git for Git-backed operations. Git-free commands such as `--stdin-patch` remain available.";
+/// Astra's three probe strings as her answer 7 settled them: `STRICT_REFUSAL`.
+const CARRY_STRICT: &str = "this system cannot start Git from the held scratch directory under the strict policy, so DDF did not run the probe";
+/// `MISMATCH_BEFORE`.
+const CARRY_BEFORE: &str = "DDF could not confirm the scratch directory’s identity before the next probe command, so it did not start that command";
+/// `MISMATCH_AFTER`.
+const CARRY_AFTER: &str = "DDF could not confirm the scratch directory’s identity after the probe command attempt, so it discarded the result";
+/// Astra's addition: the comment of the off-Linux member of `tests/git_admission.rs`.
+const CARRY_CLI_COMMENT: &str = "/// Lane CARRY, Q-V2. Off Linux the strict policy refuses the eligible Apple line after\n/// version identification. The stand-in records no probe or repository Git command.\n/// RPC returns an error without a result. MCP returns a tool error. Council may shorten\n/// the refusal. The Git row of `deploy doctor` warns. An audited non-Apple line passes\n/// admission at each tested door. The Git-free patch read still answers.";
+
+/// Lane CARRY of 0.11.3, ruling 3 PART W: each text of its fix round byte for byte in its place
+/// (Vesper's answers 7 and 7a; Astra's rows Q-A to Q-D and her three additions). The KI-468 member
+/// sentence of `SECURITY.md` is the lane's amendment of her answer 7's sentence, in its member
+/// names only.
+#[test]
+fn lane_carry_fix_round_texts_stand_in_their_places() {
+    let commands = repo_text("docs/reference/commands.md");
+    let security = repo_text("SECURITY.md");
+    let changelog = repo_text("CHANGELOG.md");
+    let admission = repo_text("crates/deep-diff-forge-core/src/git_admission.rs");
+    let probe = repo_text("crates/deep-diff-forge-core/src/git_admission/probe.rs");
+    let platforms = repo_text("docs/reference/supported-platforms.md");
+    let cli_tests = repo_text("crates/deep-diff-forge-cli/tests/git_admission.rs");
+    let members = "KI-468 is covered by `an_in_time_listing_cut_by_the_reads_deadline_has_the_allowance_once`, `a_definition_at_the_allowance_listing_is_the_answer`, `an_allowance_listing_that_does_not_complete_refuses_with_no_answer`, `an_allowance_listing_not_in_gits_form_is_unreadable`, `a_status_with_more_than_a_second_left_takes_no_allowance`, `a_listing_that_completes_before_the_deadline_consumes_no_extension`, `a_listing_that_completes_past_the_deadline_consumes_the_extension`, `the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing`, `one_look_s_status_and_submodule_walk_share_one_extension` and `a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds`. The control is `out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook`. The Linux surface check is `an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface`.";
+    let placed: [(&str, &str, String); 14] = [
+        (
+            "commands.md",
+            &commands,
+            format!("\n{CARRY_K1} A binary section stays\n"),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!("\n  {CARRY_K2} Members: `"),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!("_by_at_most_the_listing_allowance`. {members}\n"),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!("\n  {CARRY_K3} In a Stop that looks at several trees,"),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!(
+                "sanitized and bounded.\n  {CARRY_QA} The selected Git\n  executable and its truthful version are operator-trusted.\n"
+            ),
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!(
+                "## [Unreleased]\n\n### Changed behaviour (lane CARRY, KI-468 and KI-461)\n\n{CARRY_K4}\n{CARRY_QD}\n\n"
+            ),
+        ),
+        (
+            "git_admission.rs",
+            &admission,
+            format!("\n{CARRY_QB}\n//! - a pre-release"),
+        ),
+        (
+            "git_admission.rs",
+            &admission,
+            format!("\n{CARRY_QC}\n///\n/// 1. in a new repository"),
+        ),
+        (
+            "probe.rs",
+            &probe,
+            format!(
+                "\n{CARRY_PROBE_COMMENT}\npub const STRICT_REFUSAL: &str = \"{CARRY_STRICT}\";\n"
+            ),
+        ),
+        (
+            "probe.rs",
+            &probe,
+            format!("\npub const MISMATCH_BEFORE: &str = \"{CARRY_BEFORE}\";\n"),
+        ),
+        (
+            "probe.rs",
+            &probe,
+            format!("\npub const MISMATCH_AFTER: &str = \"{CARRY_AFTER}\";\n"),
+        ),
+        (
+            "supported-platforms.md",
+            &platforms,
+            format!("\n  {CARRY_PLATFORMS}\n  - To use Git-backed"),
+        ),
+        (
+            "tests/git_admission.rs",
+            &cli_tests,
+            format!("\n{CARRY_CLI_COMMENT}\n#[cfg(not(target_os = \"linux\"))]\n"),
+        ),
+        ("SECURITY.md", &security, CARRY_K2.to_owned()),
+    ];
+    for (file, text, place) in &placed {
+        assert_eq!(
+            text.matches(place.as_str()).count(),
+            1,
+            "{file}: not once in its place: {place}"
+        );
+    }
+    for text in [CARRY_K2, CARRY_K3, CARRY_QA, members] {
+        assert_eq!(
+            security.matches(text).count(),
+            1,
+            "SECURITY.md: not exactly once: {text}"
+        );
+    }
+}
+
+/// Lane CARRY of 0.11.3, ruling 3 PART W: none of the strings its fix-round texts replaced, nor the
+/// earlier forms a reader's later answer superseded, anywhere in the file that held or would have
+/// held it.
+#[test]
+fn lane_carry_fix_round_replaced_strings_are_gone() {
+    let commands = repo_text("docs/reference/commands.md");
+    let security = repo_text("SECURITY.md");
+    let changelog = repo_text("CHANGELOG.md");
+    let admission = repo_text("crates/deep-diff-forge-core/src/git_admission.rs");
+    let probe = repo_text("crates/deep-diff-forge-core/src/git_admission/probe.rs");
+    let cli_tests = repo_text("crates/deep-diff-forge-cli/tests/git_admission.rs");
+    // The superseded strings, each with the file that held it or would have held it, compared
+    // with the file's whitespace joined (a wrapped sentence is found whole).
+    let gone: [(&str, &str, &str); 14] = [
+        (
+            "commands.md",
+            &commands,
+            "DDF gives its required post-command configuration listing a separate one-second allowance, at most once per read",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Every command classed as able to run a hook has its listing after it",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Each acquisition read can start at most one separate post-timeout listing",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Each acquisition read can use at most one separate one-second listing allowance",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "DDF records the in-time allowance by absolute deadline",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "a_read_that_took_the_allowance_starts_no_later_command_that_can_run_a_hook",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "is admitted only after a capability probe, once per process for its absolute executable and exact line",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Every other vendor build is refused.",
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            "it now gives that listing the same one-second allowance used after a timeout, at most once per read",
+        ),
+        (
+            "git_admission.rs",
+            &admission,
+            "with an upstream base below 2.54: admitted",
+        ),
+        (
+            "git_admission.rs",
+            &admission,
+            "Apple's capability probe (Vesper's answer 3, section 1), for the absolute executable",
+        ),
+        (
+            "probe.rs",
+            &probe,
+            "strict start policy starts no probe Git",
+        ),
+        ("probe.rs", &probe, "named another directory"),
+        (
+            "probe.rs",
+            &probe,
+            "could not be proved to identify the held directory",
+        ),
+    ];
+    for (file, text, stale) in gone {
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !joined.contains(stale),
+            "{file}: a superseded string stands: {stale}"
+        );
+    }
+    assert!(
+        !cli_tests.contains("selecting an Apple-family Git makes\n/// every DDF path"),
+        "tests/git_admission.rs: the off-Linux member's superseded comment stands"
     );
 }

@@ -15,9 +15,9 @@
 //!   `d10eef4763c6` from v2.55.0 to v2.56.1);
 //! - a newer minor: refused unless the process was started with `--allow-unaudited-git-minor`
 //!   naming exactly that minor (admitted but unaudited; [`admit_unaudited_minor`]);
-//! - Apple's build (`git version X.Y.Z (Apple Git-N)`) with an upstream base below 2.54: admitted
-//!   after a capability probe, once per process for the absolute executable and the exact line
-//!   ([`apple_probe`]); every other vendor suffix refuses;
+//! - Apple Git (`git version X.Y.Z (Apple Git-N)`): eligible only on Linux with held-directory
+//!   support and a base below 2.54. Admission requires [`apple_probe`] and an unchanged version
+//!   line. Other systems refuse Apple Git. Every other vendor suffix refuses.
 //! - a pre-release, development, malformed, overflowed or control-bearing line: refused.
 //!
 //! The selected executable and its truthful version are operator-trusted: the table protects
@@ -721,8 +721,10 @@ pub const CANARY_COMMAND: &str = ": >ddf-probe-ran";
 /// The file [`CANARY_COMMAND`] makes.
 pub const CANARY_MARK: &str = "ddf-probe-ran";
 
-/// Apple's capability probe (Vesper's answer 3, section 1), for the absolute executable `exe`, in
-/// a new directory made in `parent`:
+/// Check Apple Git at `exe`. On systems other than Linux the strict policy refuses before
+/// creating a probe repository or starting a probe Git command. The caller may already have
+/// run `git version`. On Linux with held-directory support, the probe uses a new directory
+/// under `parent` and starts Git through the held working directory’s `/proc/self/fd/N` path.
 ///
 /// 1. in a new repository, a filesystem `post-index-change` hook running [`CANARY_COMMAND`] runs
 ///    on `git add` (the positive control: the probe can see a hook run);
