@@ -4774,13 +4774,17 @@ fn gdoor_same_answer(
 }
 
 /// `text` with what differs between two fixtures' runs of one command replaced: the fixture's
-/// root, the run's id, commit, tree and output digests (40 or 64 hexadecimal digits in quotes)
-/// and the time a run took.
+/// root (in its resolved form, which the product prints where the scratch directory is reached
+/// through a link, and as made), the run's id, commit, tree and output digests (40 or 64
+/// hexadecimal digits in quotes) and the time a run took.
 fn gdoor_normal(f: &Fixture, text: &[u8]) -> String {
     let manifest = fs::read(f.run.join("manifest.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let mut text = String::from_utf8_lossy(text).replace(f.root.to_str().unwrap(), "<ROOT>");
+    let resolved = fs::canonicalize(&f.root).unwrap();
+    let mut text = String::from_utf8_lossy(text)
+        .replace(resolved.to_str().unwrap(), "<ROOT>")
+        .replace(f.root.to_str().unwrap(), "<ROOT>");
     if let Some(id) = manifest.as_ref().and_then(|m| m["run_id"].as_str()) {
         text = text.replace(id, "<RUN>");
     }
@@ -4831,6 +4835,42 @@ fn council_export_tuicr_gives_no_child_an_inherited_descriptor() {
 #[test]
 fn council_import_tuicr_gives_no_child_an_inherited_descriptor() {
     no_child_holds_an_inherited_descriptor("import-tuicr", &[]);
+}
+
+/// Lane PDOOR (KI-460), keeping lane MACX's order: off Linux the CLI builds no descriptor door, so
+/// a stray `DDF_RESTARTED_BY` meets the platform refusal first: exit 4 with exactly its line, no
+/// output, no run directory, no program started. On Linux the same marker is the door's own
+/// refusal (the member after this one), and this member has nothing to run.
+#[test]
+fn off_linux_a_stray_restart_marker_meets_the_platform_refusal_first() {
+    if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        return;
+    }
+    let f = Fixture::new();
+    f.record();
+    let out = f
+        .command(
+            &[
+                "prepare",
+                f.request.to_str().unwrap(),
+                f.run.to_str().unwrap(),
+            ],
+            "normal",
+        )
+        .env("DDF_RESTARTED_BY", "not-a-controller")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE)
+    );
+    assert!(out.stdout.is_empty(), "a result was printed");
+    assert!(!f.run.exists(), "a run directory off Linux");
+    for (family, log, calls) in f.records() {
+        assert_eq!(calls, Vec::<String>::new(), "{family} ({log}) was started");
+    }
 }
 
 /// Lane GDOOR (KI-457; Vesper's answer 0, section 3 and section 4, item 5): a restart marker in

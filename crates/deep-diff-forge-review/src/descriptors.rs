@@ -173,6 +173,7 @@ mod tests {
     /// (D5); an inheritable pipe and an inheritable file are refused with [`FOUND`], which names
     /// neither their numbers nor the file's path; each fault is [`UNCERTAIN`].
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_door_refuses_an_inheritable_descriptor_with_the_one_line() {
         crate::clean_rerun!(a_door_refuses_an_inheritable_descriptor_with_the_one_line);
         assert!(super::refuse_inheritable().is_ok(), "a clean re-run");

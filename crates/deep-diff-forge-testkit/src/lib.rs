@@ -29,7 +29,7 @@ pub const COUNCIL_STARTS_PROGRAMS: bool = cfg!(target_os = "linux");
 
 /// The standard error of a council command that may start a program, where
 /// [`COUNCIL_STARTS_PROGRAMS`] is false: it refuses before starting one (KI-454, lane MACX).
-pub const COUNCIL_OFF_LINUX_LINE: &str = "error: council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started";
+pub const COUNCIL_OFF_LINUX_LINE: &str = "error: council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started";
 
 /// What a council command's refusal off Linux shows by itself: exit 4, a standard error that is
 /// exactly [`COUNCIL_OFF_LINUX_LINE`] and one line feed, and nothing on standard output. Returns

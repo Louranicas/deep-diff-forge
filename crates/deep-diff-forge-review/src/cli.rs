@@ -431,7 +431,21 @@ mod child_programs_tests {
         let bin = scratch.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         make_stand_ins(&bin);
-        rerun_alone(MEMBER, &bin, &[]);
+        // A caller's re-start marker that cannot name a decimal parent: if anything answered the
+        // marker before the platform refusal, it would answer in its own words and this member
+        // would fall. Since lane PDOOR the marker is the product's one door's (`DDF_RESTARTED_BY`),
+        // the door is the CLI's, before the dispatch, and off Linux it is not built at all; the
+        // dispatch reads no marker (the CLI member
+        // `off_linux_a_stray_restart_marker_meets_the_platform_refusal_first` holds the order
+        // through the binary).
+        rerun_alone(
+            MEMBER,
+            &bin,
+            &[(
+                deep_diff_forge_core::descriptors::RESTARTED_BY,
+                "not-a-controller".into(),
+            )],
+        );
         for name in STAND_INS {
             assert_eq!(
                 calls(&bin, name),

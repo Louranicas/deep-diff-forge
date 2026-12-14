@@ -55,7 +55,7 @@ impl From<serde_json::Error> for ReviewFailure {
 pub(crate) type Result<T> = std::result::Result<T, ReviewFailure>;
 /// The one refusal of a council operation that may start a program, on a system other than Linux
 /// (KI-454, lane MACX: Vesper's answer 0, Q2): the CLI prints it after `error: ` and exits 4.
-pub(crate) const CHILD_PROGRAMS_REFUSAL: &str = "council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started";
+pub(crate) const CHILD_PROGRAMS_REFUSAL: &str = "council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started";
 /// Admit a council operation that may start a program only where `os`, a value of
 /// [`std::env::consts::OS`], is `linux`: every other system refuses, an unmeasured one included
 /// (lane MACX: "not Linux", not "macOS"). Pure; the caller passes the system.
@@ -229,6 +229,11 @@ pub(crate) mod child_programs_testing {
     /// ([`rerun_alone`]), panic unless it passed, and `false`: the caller returns. Use
     /// [`crate::clean_rerun!`].
     pub(crate) fn clean_here(path: &str) -> bool {
+        // Off Linux no door is reached (the council refuses first, KI-454) and there is no `/proc`
+        // to list: the body runs in place, as before lane GDOOR.
+        if !cfg!(target_os = "linux") {
+            return true;
+        }
         let name = path
             .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
             .unwrap_or(path);
@@ -243,6 +248,22 @@ pub(crate) mod child_programs_testing {
             "the clean re-run of {name} failed or did not run ({status:?}):\n{stdout}\n{stderr}"
         );
         false
+    }
+    /// Every descriptor above 2 this process lists, whatever its flags. Off Linux (no `/proc`)
+    /// none: no door reads descriptors there (the council refuses first, KI-454), and a re-run is
+    /// started as before lane GDOOR, closing nothing more.
+    fn listed_above_two() -> Vec<std::os::fd::RawFd> {
+        if !cfg!(target_os = "linux") {
+            return Vec::new();
+        }
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .map(|entry| {
+                let name = entry.unwrap().file_name();
+                name.to_str().unwrap().parse().unwrap()
+            })
+            .filter(|descriptor| *descriptor > 2)
+            .collect()
     }
     /// Run the test `name` (its full path in this binary) again, alone and on one thread, in a
     /// child process with `stand_ins` first on PATH and as `DDF_COUNCIL_PODMAN`, and with `env`;
@@ -301,12 +322,8 @@ pub(crate) mod child_programs_testing {
         // before the spawn (a close action on a closed number is no error) or open one after the
         // listing (close-on-exec: the standard library's way); the re-run's own readings then
         // decide, as the product's do.
-        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
-            let name = entry.unwrap().file_name();
-            let descriptor: std::os::fd::RawFd = name.to_str().unwrap().parse().unwrap();
-            if descriptor > 2 {
-                actions.add_close(descriptor).unwrap();
-            }
+        for descriptor in listed_above_two() {
+            actions.add_close(descriptor).unwrap();
         }
         let program = std::env::current_exe().unwrap();
         let c_string = |bytes: Vec<u8>| CString::new(bytes).unwrap();
@@ -406,7 +423,7 @@ mod child_programs_tests {
     fn only_linux_is_admitted_and_every_other_system_gets_the_one_line() {
         assert_eq!(
             CHILD_PROGRAMS_REFUSAL,
-            "council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started"
+            "council: this operation requires Linux because the council cannot ensure inherited descriptors are closed on this system; no program was started"
         );
         // The CLI prints it after `error: ` (exit 4): the line the tests of the command line expect.
         assert_eq!(
@@ -826,6 +843,7 @@ mod child_programs_tests {
     /// holds when it starts it: beside an inheritable pipe held across the re-run's start, the
     /// re-run's own complete reading finds none.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_clean_rerun_holds_no_inheritable_descriptor() {
         let held = (!child_programs_testing::in_rerun()).then(|| nix::unistd::pipe().unwrap());
         crate::clean_rerun!(a_clean_rerun_holds_no_inheritable_descriptor);
