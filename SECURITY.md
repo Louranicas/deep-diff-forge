@@ -611,6 +611,8 @@ image ID. Reviewers (`codex`, `claude`) are not sandboxed: they run on the host
 with an allow-listed environment (details in
 [`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)).
 
+**Council child programs.** In 0.11.2, every council operation that may start Git, a reviewer, a provider probe, Podman, or tuicr refuses on systems other than Linux before starting any program; council help and `example` remain available. The refusal says that inherited-descriptor closure is verified only on Linux. On Linux, `review`, `gate`, `export-tuicr`, and `import-tuicr` pass through the controller's descriptor door. That door enumerates `/proc/self/fd` and treats a directory-entry or metadata error as absence; this release has not proved that such an error cannot omit a live descriptor. `prepare`, `status`, and `import` start hardened Git outside the door, so Git may inherit a non-close-on-exec controller descriptor. Do not pass secret- or authority-bearing descriptors to a council controller.
+
 The import lock (`decisions.lock`) is new in 0.10.0: an import by 0.9.0 or earlier takes
 none and can append beside a running 0.10.0 import of the same run, guarded only by the
 journal's length check. Do not run imports of one run with different versions at once. A host

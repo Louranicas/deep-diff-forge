@@ -181,6 +181,7 @@ fn job_command(
     provider_env: &[(OsString, OsString)],
     stderr: &Path,
 ) -> Result<Option<Command>> {
+    crate::child_programs_admitted()?;
     if gate {
         let mut command = Command::new(program);
         command.env_remove(crate::cli::RESTARTED_BY);
@@ -357,8 +358,11 @@ fn prompt(
 }
 /// Run one configured provider in one explicit phase; the manifest never contains shell commands.
 /// # Errors
-/// Refuses changed sources, invalid rounds/reports, incomplete blind round or duplicate execution.
+/// Refuses changed sources, invalid rounds/reports, incomplete blind round or duplicate execution;
+/// off Linux, every call (KI-454).
 pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Execution> {
+    // Off Linux, refused before the run directory is read (KI-454, lane MACX).
+    crate::child_programs_admitted()?;
     let canonical = fs::canonicalize(directory)?;
     let directory = canonical.as_path();
     let manifest = load_manifest(directory)?;
@@ -589,6 +593,7 @@ fn record_provider(
     environment: &[(OsString, OsString)],
 ) -> Result<()> {
     use deep_diff_forge_core::process::{Limits, run_bounded};
+    crate::child_programs_admitted()?;
     let mut names = environment
         .iter()
         .map(|(key, _)| key.to_string_lossy().into_owned())
@@ -1373,8 +1378,15 @@ fn refuse_another_image(directory: &Path, image_id: &str) -> Result<()> {
 
 /// Execute a fixed, admitted quality check. Models can request a check but cannot write its receipt.
 /// # Errors
-/// Refuses stale sources, duplicate jobs and malformed mutation coverage results.
+/// Refuses stale sources, duplicate jobs and malformed mutation coverage results; off Linux, every
+/// call (KI-454).
 pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
+    // Off Linux, refused before the run directory is read (KI-454, lane MACX).
+    crate::child_programs_admitted()?;
+    run_admitted_gate(directory, gate)
+}
+/// [`run_gate`] after its platform check.
+fn run_admitted_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
     let canonical = fs::canonicalize(directory)?;
     let directory = canonical.as_path();
     let manifest = load_manifest(directory)?;
@@ -1481,4 +1493,65 @@ pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
         receipts.push(summary);
     }
     Ok(receipts)
+}
+
+#[cfg(test)]
+mod child_programs_tests {
+    use super::{job_command, record_provider};
+    use crate::child_programs_testing::{calls, make_stand_ins, off_linux};
+    use crate::{CHILD_PROGRAMS_REFUSAL, ReviewFailure};
+    use std::fs;
+
+    /// Lane MACX (KI-454; Vesper's answer 0, Q4, doors 1 and 2): off Linux the job command of a
+    /// gate or a provider is not made, and the provider's `--version` run does not start, each
+    /// refused at its own door with the one exact line; the provider stand-in logs no call and
+    /// the job directory stays empty. Control, on Linux without the test seam: the job command
+    /// is made, and the `--version` run starts the stand-in, which logs it.
+    #[test]
+    fn the_job_and_version_doors_refuse_off_linux() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("macx-exec-doors");
+        let bin = scratch.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let provider = bin.join("codex");
+        let provider = provider.to_str().unwrap();
+        let stderr = scratch.path().join("stderr.log");
+        fs::write(&stderr, "").unwrap();
+        let jobdir = scratch.path().join("job");
+        fs::create_dir(&jobdir).unwrap();
+        for gate in [true, false] {
+            match off_linux(|| job_command(provider, gate, &[], &stderr)) {
+                Err(ReviewFailure(words)) => {
+                    assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "job command (gate {gate})");
+                }
+                Ok(made) => panic!("job command (gate {gate}) made off Linux: {made:?}"),
+            }
+        }
+        match off_linux(|| record_provider(&jobdir, provider, scratch.path(), &[])) {
+            Err(ReviewFailure(words)) => {
+                assert_eq!(
+                    words, CHILD_PROGRAMS_REFUSAL,
+                    "the provider's --version run"
+                );
+            }
+            Ok(()) => panic!("the provider's --version run was recorded off Linux"),
+        }
+        assert_eq!(
+            calls(&bin, "codex"),
+            Vec::<String>::new(),
+            "the provider stand-in was called off Linux"
+        );
+        assert!(
+            fs::read_dir(&jobdir).unwrap().next().is_none(),
+            "the job directory was written off Linux"
+        );
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            assert!(matches!(
+                job_command(provider, true, &[], &stderr),
+                Ok(Some(_))
+            ));
+            record_provider(&jobdir, provider, scratch.path(), &[]).unwrap();
+            assert_eq!(calls(&bin, "codex"), ["--version"], "control");
+        }
+    }
 }

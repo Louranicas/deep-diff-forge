@@ -92,6 +92,35 @@ impl Fixture {
             _scratch: scratch,
         }
     }
+    /// A fixture for a member whose council starts programs (KI-454, lane MACX). On Linux the
+    /// fixture. Off Linux it calls `prepare` of the fixture's request, the call such a member makes
+    /// first or before its own, requires the council's refusal ([`refusal_mismatches`], and no run
+    /// directory made), records a mismatch for the report when the fixture drops, and gives `None`:
+    /// the member ends there.
+    fn started() -> Option<Self> {
+        let f = Self::new();
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return Some(f);
+        }
+        f.refuses_prepare();
+        None
+    }
+    /// [`Fixture::started`]'s check off Linux.
+    fn refuses_prepare(&self) {
+        let out = self.call(
+            &[
+                "prepare",
+                self.request.to_str().unwrap(),
+                self.run.to_str().unwrap(),
+            ],
+            "normal",
+        );
+        let mut wrong = refusal_mismatches(self, &out, &[]);
+        if fs::symlink_metadata(&self.run).is_ok() {
+            wrong.push("a run directory was made".to_owned());
+        }
+        record_off_linux(&wrong, &out, "prepare");
+    }
     /// The controller process. Providers still see `DDF_FAKE_MODE`; sandboxed gates never do.
     fn command(&self, args: &[&str], mode: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
@@ -245,14 +274,16 @@ impl Fixture {
     }
 }
 
-/// KI-342: off Linux the controller refuses every gate with this sentence, before Podman is asked
-/// anything but `image inspect` and before any container starts (`judge_platform` in the review
-/// crate's `sandbox.rs`).
-const OFF_LINUX_REFUSAL: &str = "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on";
+/// KI-454 (lane MACX): off Linux every council command that may start a program, `gate`
+/// included, refuses with this one line on standard error, exit 4, before any program starts
+/// (`CHILD_PROGRAMS_REFUSAL` in the review crate's `lib.rs`). Before lane MACX a gate there asked
+/// the runtime `image inspect` and was then refused by KI-342's sentence (`judge_platform` in
+/// `sandbox.rs`), which the CLI no longer reaches.
+const OFF_LINUX_REFUSAL: &str = deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE;
 
 thread_local! {
-    /// Each gate member's mismatch with the refusal off Linux, reported whole at the end of the
-    /// test (see [`Fixture`]'s `Drop`), so one run shows every member.
+    /// Each member's mismatch with the refusal off Linux, reported whole at the end of the test
+    /// (see [`Fixture`]'s `Drop`), so one run shows every member.
     static OFF_LINUX_MISMATCHES: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// While a [`Members`] guard is held, dropping a fixture does not report: a test with a fixture
@@ -260,13 +291,13 @@ thread_local! {
     static MEMBERS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Report the gate members that did not end in the refusal off Linux. Never on Linux, where none
-/// is recorded.
+/// Report the members that did not end in the council's refusal off Linux. Never on Linux, where
+/// none is recorded.
 fn report_off_linux_mismatches() {
     let mismatches = OFF_LINUX_MISMATCHES.take();
     assert!(
         mismatches.is_empty() || std::thread::panicking(),
-        "{} gate member(s) did not end in the refusal of every gate off Linux (KI-342):\n{}",
+        "{} member(s) did not end in the council's refusal off Linux (KI-454):\n{}",
         mismatches.len(),
         mismatches.join("\n")
     );
@@ -280,8 +311,8 @@ impl Drop for Fixture {
     }
 }
 
-/// Held by a test with a fixture per member: its gate members off Linux are reported together
-/// when it drops.
+/// Held by a test with a fixture per member: its members off Linux are reported together when it
+/// drops.
 struct Members;
 fn members() -> Members {
     MEMBERS_HELD.set(MEMBERS_HELD.get() + 1);
@@ -304,80 +335,102 @@ fn runtime_calls(f: &Fixture) -> std::io::Result<Vec<String>> {
     }
 }
 
-/// The calls logged before a gate call, for [`gate_ran`]'s count (lane MAC2, ruling 2 row 4).
+/// The calls logged before a gate call, for [`gate_ran`]'s comparison (lane MAC2, ruling 2 row 4).
 fn calls_before(f: &Fixture) -> Vec<String> {
     runtime_calls(f).unwrap_or_else(|error| panic!("the runtime's call log: {:?}", error.kind()))
 }
 
-/// What the refusal of every gate off Linux (KI-342) requires of one gate call whose fixture
-/// completed preparation and image lookup, each with its evidence read (ruling 2, row 4: an
-/// unreadable piece of evidence is a mismatch, never an empty one): exit 4; a line of stderr that
-/// is exactly `error: ` and the sentence; a jobs directory that can be read, every entry of it too,
-/// with no gate or sandbox job; and, since `before` (the log before the call), exactly one call of
-/// the runtime, `image inspect`. Returns the mismatches.
+/// What the council's refusal off Linux (KI-454, lane MACX) requires of one council call (each
+/// piece of evidence read: an unreadable one is a mismatch, never an empty one; lane MAC2, ruling
+/// 2 row 4): exit 4, a standard error that is exactly the line and nothing on standard output
+/// (`council_off_linux_mismatches` of the testkit); where the run directory exists, a jobs
+/// directory that can be read, every entry of it too, with no gate or sandbox job; since `before`
+/// (the runtime's call log before the call) no call of the runtime; and no record of a provider
+/// stand-in (its environment or descriptors). Returns the mismatches.
 fn refusal_mismatches(f: &Fixture, out: &Output, before: &[String]) -> Vec<String> {
-    let mut wrong = Vec::new();
-    if out.status.code() != Some(4) {
-        wrong.push(format!("exit {:?}, expected Some(4)", out.status.code()));
-    }
-    let line = format!("error: {OFF_LINUX_REFUSAL}");
-    if !String::from_utf8_lossy(&out.stderr)
-        .lines()
-        .any(|seen| seen == line)
-    {
-        wrong.push("no stderr line is the complete diagnostic".to_owned());
-    }
-    match fs::read_dir(f.run.join("jobs")) {
-        Err(error) => wrong.push(format!(
-            "the jobs directory could not be read: {:?}",
-            error.kind()
-        )),
-        Ok(entries) => {
-            for entry in entries {
-                match entry {
-                    Err(error) => wrong.push(format!(
-                        "an entry of the jobs directory could not be read: {:?}",
-                        error.kind()
-                    )),
-                    Ok(entry) => {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if name.starts_with("gate-") || name.starts_with("sandbox-") {
-                            wrong.push(format!("a job was made: {name}"));
+    let mut wrong = deep_diff_forge_testkit::council_off_linux_mismatches(
+        out.status.code(),
+        &out.stdout,
+        &out.stderr,
+    );
+    let run = match fs::symlink_metadata(&f.run) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            wrong.push(format!(
+                "the run directory could not be looked at: {:?}",
+                error.kind()
+            ));
+            false
+        }
+    };
+    if run {
+        match fs::read_dir(f.run.join("jobs")) {
+            Err(error) => wrong.push(format!(
+                "the jobs directory could not be read: {:?}",
+                error.kind()
+            )),
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Err(error) => wrong.push(format!(
+                            "an entry of the jobs directory could not be read: {:?}",
+                            error.kind()
+                        )),
+                        Ok(entry) => {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name.starts_with("gate-") || name.starts_with("sandbox-") {
+                                wrong.push(format!("a job was made: {name}"));
+                            }
                         }
                     }
                 }
             }
         }
     }
-    match fs::read_to_string(f.bin.join("runtime-calls.log")) {
+    match runtime_calls(f) {
         Err(error) => wrong.push(format!(
             "the runtime's call log could not be read: {:?}",
             error.kind()
         )),
-        Ok(log) => {
-            let calls = log.lines().collect::<Vec<_>>();
+        Ok(calls) => {
             if calls.len() < before.len() || calls[..before.len()] != *before {
                 wrong.push("the runtime's call log changed before this call".to_owned());
-            } else if calls[before.len()..] != [r#"["image", "inspect"]"#] {
+            } else if calls.len() > before.len() {
                 wrong.push(format!(
-                    "the runtime was asked {:?}, expected one image inspect",
+                    "the runtime was asked {:?}, expected nothing",
                     &calls[before.len()..]
                 ));
             }
         }
     }
+    for record in PROVIDER_RECORDS {
+        match fs::symlink_metadata(f.bin.join(record)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => wrong.push(format!(
+                "a provider record could not be looked at: {record}: {:?}",
+                error.kind()
+            )),
+            Ok(_) => wrong.push(format!("a provider stand-in ran: {record}")),
+        }
+    }
     wrong
 }
 
-/// A gate member's output. On Linux: true, and the member goes on to its own expectations,
-/// unchanged. Off Linux (KI-342) the platform's true expectation is the refusal of every gate
-/// ([`refusal_mismatches`], `before` the runtime's call log before the call); a mismatch is
-/// recorded for the report at the end of the test, and false ends the member there.
-fn gate_ran(f: &Fixture, out: &Output, before: &[String], member: &str) -> bool {
-    if cfg!(target_os = "linux") {
-        return true;
-    }
-    let wrong = refusal_mismatches(f, out, before);
+/// What the stand-in providers write when they run (`FAKE`): the environment of a review, the
+/// descriptors of a review and of a `--version` run.
+const PROVIDER_RECORDS: [&str; 6] = [
+    "env-codex.json",
+    "env-claude.json",
+    "fds-codex.json",
+    "fds-claude.json",
+    "fds-codex-version.json",
+    "fds-claude-version.json",
+];
+
+/// Record `wrong`, the mismatches of one call's `out` with the council's refusal off Linux, for the
+/// report at the end of the test (`member` names the call).
+fn record_off_linux(wrong: &[String], out: &Output, member: &str) {
     if !wrong.is_empty() {
         OFF_LINUX_MISMATCHES.with_borrow_mut(|list| {
             list.push(format!(
@@ -388,12 +441,25 @@ fn gate_ran(f: &Fixture, out: &Output, before: &[String], member: &str) -> bool 
             ));
         });
     }
+}
+
+/// A gate member's output. On Linux: true, and the member goes on to its own expectations,
+/// unchanged. Off Linux the platform's true expectation is the council's refusal
+/// ([`refusal_mismatches`], `before` the runtime's call log before the call): KI-342's from lane
+/// MAC2, KI-454's since lane MACX; a mismatch is recorded for the report at the end of the test,
+/// and false ends the member there. (Since lane MACX a member that needs a prepared run ends off
+/// Linux at [`Fixture::started`], before its gate call.)
+fn gate_ran(f: &Fixture, out: &Output, before: &[String], member: &str) -> bool {
+    if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        return true;
+    }
+    record_off_linux(&refusal_mismatches(f, out, before), out, member);
     false
 }
 
 /// A gate member: `ran!(&f, f.gate("tests"), "member", return)` is the gate's output on Linux;
-/// off Linux it checks the refusal of every gate ([`gate_ran`], against the runtime's call log
-/// read before the gate call) and ends the member with the given words (`return`, `continue`, or
+/// off Linux it checks the council's refusal ([`gate_ran`], against the runtime's call log read
+/// before the gate call) and ends the member with the given words (`return`, `continue`, or
 /// `break 'label`).
 macro_rules! ran {
     ($f:expr, $out:expr, $member:expr, $($end:tt)+) => {{
@@ -406,51 +472,69 @@ macro_rules! ran {
     }};
 }
 
-/// Lane MAC2 (ruling 2, row 4): the refusal check of every gate off Linux fails without its
-/// evidence, on every system (it is used off Linux only). Control: exit 4, the complete line,
-/// a readable empty jobs directory, one `image inspect` since `before`: no mismatch. Each member
-/// takes one piece away or changes it and must be named by its own words.
+/// Lane MAC2 (ruling 2, row 4), with lane MACX's evidence (KI-454): the check of the council's
+/// refusal off Linux fails without its evidence, on every system (it is used off Linux only).
+/// Control: exit 4, the one line on standard error, nothing on standard output, a readable empty
+/// jobs directory, a runtime call log unchanged since `before` (and none at all), no provider
+/// record: no mismatch. Each member takes one piece away or changes it and must be named by its
+/// own words.
 #[test]
 fn the_refusal_check_needs_its_evidence() {
     use std::os::unix::process::ExitStatusExt as _;
     let f = Fixture::new();
     let jobs = f.run.join("jobs");
     let log = f.bin.join("runtime-calls.log");
-    let inspect = "[\"image\", \"inspect\"]\n";
-    let refused = |code: i32, stderr: &str| Output {
+    let inspect = "[\"image\", \"inspect\"]";
+    let out = |code: i32, stdout: &str, stderr: &str| Output {
         status: std::process::ExitStatus::from_raw(code << 8),
-        stdout: Vec::new(),
+        stdout: stdout.as_bytes().to_vec(),
         stderr: stderr.as_bytes().to_vec(),
     };
-    let line = format!("error: {OFF_LINUX_REFUSAL}\n");
-    let reset = || {
-        fs::create_dir_all(&jobs).unwrap();
-        fs::write(&log, inspect).unwrap();
-    };
-    reset();
+    let line = format!("{OFF_LINUX_REFUSAL}\n");
+    let refused = |code: i32, stderr: &str| out(code, "", stderr);
+    fs::create_dir_all(&jobs).unwrap();
     assert_eq!(
         refusal_mismatches(&f, &refused(4, &line), &[]),
         Vec::<String>::new(),
-        "(control)"
+        "(control, no call log)"
+    );
+    fs::write(&log, format!("{inspect}\n")).unwrap();
+    let before = vec![inspect.to_owned()];
+    assert_eq!(
+        refusal_mismatches(&f, &refused(4, &line), &before),
+        Vec::<String>::new(),
+        "(control, a call before)"
     );
     let words = |out: &Output, before: &[String]| refusal_mismatches(&f, out, before).join("; ");
-    assert!(words(&refused(0, &line), &[]).contains("expected Some(4)"));
-    let appended = format!("error: {OFF_LINUX_REFUSAL} and more\n");
-    assert!(words(&refused(4, &appended), &[]).contains("complete diagnostic"));
-    fs::write(&log, format!("{inspect}{inspect}")).unwrap();
-    assert!(words(&refused(4, &line), &[]).contains("expected one image inspect"));
-    fs::write(&log, "[\"info\", \"--format\"]\n").unwrap();
-    assert!(words(&refused(4, &line), &[]).contains("expected one image inspect"));
-    fs::remove_file(&log).unwrap();
-    assert!(words(&refused(4, &line), &[]).contains("call log could not be read"));
-    reset();
+    assert!(words(&refused(0, &line), &before).contains("expected Some(4)"));
+    let appended = format!("{OFF_LINUX_REFUSAL} and more\n");
+    assert!(words(&refused(4, &appended), &before).contains("not the one line"));
+    let two = format!("note: something\n{OFF_LINUX_REFUSAL}\n");
+    assert!(words(&refused(4, &two), &before).contains("not the one line"));
+    assert!(words(&out(4, "{}", &line), &before).contains("standard output is not empty"));
+    assert!(words(&refused(4, &line), &[]).contains("the runtime was asked"));
     let other = vec!["[\"rm\", \"--force\"]".to_owned()];
     assert!(words(&refused(4, &line), &other).contains("changed before this call"));
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("call log could not be read"));
+    fs::remove_dir(&log).unwrap();
+    fs::write(f.bin.join("fds-codex-version.json"), "{}").unwrap();
+    assert!(
+        words(&refused(4, &line), &[]).contains("a provider stand-in ran: fds-codex-version.json")
+    );
+    fs::remove_file(f.bin.join("fds-codex-version.json")).unwrap();
     fs::create_dir(jobs.join("gate-tests")).unwrap();
     assert!(words(&refused(4, &line), &[]).contains("a job was made: gate-tests"));
     fs::remove_dir(jobs.join("gate-tests")).unwrap();
     fs::remove_dir(&jobs).unwrap();
     assert!(words(&refused(4, &line), &[]).contains("jobs directory could not be read"));
+    fs::remove_dir(&f.run).unwrap();
+    assert_eq!(
+        refusal_mismatches(&f, &refused(4, &line), &[]),
+        Vec::<String>::new(),
+        "(control, no run directory)"
+    );
 }
 
 /// The stand-in provider. It records the descriptors it holds: from `/proc/self/fd` (Linux), or,
@@ -502,7 +586,7 @@ else:
 ";
 #[test]
 fn two_providers_are_blind_then_cross_review_and_quality_remains_required() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     assert_eq!(
         f.review("correctness-codex", "challenge", "normal")
@@ -557,7 +641,7 @@ fn exit_zero_with_malformed_stale_or_error_output_never_qualifies() {
         ("correctness-codex", "stale"),
         ("security-claude", "denied"),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         let r = f.review(reviewer, "independent", mode);
         assert_eq!(r.status.code(), Some(7));
@@ -568,7 +652,7 @@ fn exit_zero_with_malformed_stale_or_error_output_never_qualifies() {
 }
 #[test]
 fn changed_candidate_manifest_or_accepted_report_cannot_reuse_results() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     assert!(
         f.review("correctness-codex", "independent", "normal")
@@ -580,7 +664,7 @@ fn changed_candidate_manifest_or_accepted_report_cannot_reuse_results() {
     report["summary"] = "tampered".into();
     fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
     assert_eq!(f.status().status.code(), Some(4));
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     fs::write(f.repository.join("x.rs"), "fn changed() {}\n").unwrap();
     assert_eq!(f.status().status.code(), Some(7));
@@ -590,7 +674,7 @@ fn changed_candidate_manifest_or_accepted_report_cannot_reuse_results() {
             .code(),
         Some(4)
     );
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     fs::write(f.repository.join("x.rs"), "fn unrelated() {}\n").unwrap();
     assert_eq!(
         f.call(
@@ -608,7 +692,7 @@ fn changed_candidate_manifest_or_accepted_report_cannot_reuse_results() {
 }
 #[test]
 fn timeouts_are_recorded_and_unexecuted_requests_are_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     assert_eq!(
         f.call(
@@ -646,7 +730,7 @@ fn timeouts_are_recorded_and_unexecuted_requests_are_refused() {
 }
 #[test]
 fn subtree_and_symlink_source_capture_are_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let mut request: Request = serde_json::from_slice(&fs::read(&f.request).unwrap()).unwrap();
     let sub = f.repository.join("sub");
     fs::create_dir(&sub).unwrap();
@@ -665,7 +749,7 @@ fn subtree_and_symlink_source_capture_are_refused() {
         .code(),
         Some(4)
     );
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     fs::remove_file(f.repository.join("x.rs")).unwrap();
     std::os::unix::fs::symlink(f.root.join("decision.md"), f.repository.join("x.rs")).unwrap();
     assert_eq!(
@@ -685,7 +769,7 @@ fn subtree_and_symlink_source_capture_are_refused() {
 
 #[test]
 fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let output = f.review("correctness-codex", "independent", "output_limit");
     assert_eq!(output.status.code(), Some(7));
@@ -945,7 +1029,7 @@ fn empty_mutation_fuzz_or_test_runs_are_inconclusive_even_at_exit_zero() {
         // Two maximal candidate captions: an overflowing sum is unmeasured, not a panic or a wrap.
         ("tests", "overflow"),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.long_budget();
         f.prepare();
         f.install_gate(mode);
@@ -966,7 +1050,7 @@ fn empty_mutation_fuzz_or_test_runs_are_inconclusive_even_at_exit_zero() {
 fn a_mutation_base_scopes_mutation_to_a_sealed_diff_and_a_changed_diff_is_refused() {
     let _members = members();
     for tamper in [false, true] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         let head = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&f.repository)
@@ -1047,7 +1131,7 @@ fn prepare_with_mutation_base(f: &Fixture, setup: impl Fn(&Fixture)) -> Output {
 #[test]
 fn a_relative_run_directory_seals_the_snapshot_it_names() {
     for planted in [false, true] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.commit("y.rs", "fn old() {}\n");
         let head = git(&f, &["rev-parse", "HEAD"]);
         let mut spec: serde_json::Value =
@@ -1088,7 +1172,7 @@ fn a_relative_run_directory_seals_the_snapshot_it_names() {
 
 #[test]
 fn index_flags_attributes_and_untracked_files_cannot_shrink_the_mutation_scope() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("hidden.rs", "pub fn hidden() {}\n");
     f.commit("binary.rs", "pub fn binary() {}\n");
     f.commit(
@@ -1162,6 +1246,11 @@ fn analysis_admission_binds_the_review_id_and_refuses_unusable_analyses() {
         spec["reviewers"] =
             serde_json::to_value(deep_diff_forge_review::cli::example().reviewers).unwrap();
     }
+    if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        // Off Linux the member is the council's refusal of `prepare` (KI-454, lane MACX).
+        assert!(Fixture::started().is_none());
+        return;
+    }
     let prepare = |edit: &Edit| -> (Fixture, Output) {
         let f = Fixture::new();
         let path = f.root.join("analysis.json");
@@ -1233,14 +1322,15 @@ fn analysis_admission_binds_the_review_id_and_refuses_unusable_analyses() {
 const ORACLE_LIB: &str =
     "pub fn shipped() -> u32 {\n    1\n}\npub fn hidden() -> u32 {\n    2\n}\n";
 
-fn oracle_fixture(mode: &str) -> Fixture {
-    let f = Fixture::new();
+/// Off Linux `None`, after [`Fixture::started`]'s check (KI-454).
+fn oracle_fixture(mode: &str) -> Option<Fixture> {
+    let f = Fixture::started()?;
     f.commit("src/lib.rs", ORACLE_LIB);
     f.commit("src/hidden.txt", "pub fn hidden() -> u32 {\n    3\n}\n");
     f.long_budget();
     f.prepare();
     f.install_gate(mode);
-    f
+    Some(f)
 }
 
 fn oracle_witness(f: &Fixture) -> serde_json::Value {
@@ -1260,7 +1350,9 @@ fn exclusions_other_than_cfg_test_are_refused_without_building() {
     for mode in ["exempt", "exempt_txt"] {
         // The strict listing still names `hidden`: something other than `#[cfg(test)]` or a bare
         // `#[test]` hid it, so no build can clear it (council r16).
-        let f = oracle_fixture(mode);
+        let Some(f) = oracle_fixture(mode) else {
+            return;
+        };
         let result = ran!(&f, f.gate("mutation"), mode, continue);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
@@ -1286,7 +1378,9 @@ fn exclusions_other_than_cfg_test_are_refused_without_building() {
 
 #[test]
 fn allow_listed_test_code_passes() {
-    let f = oracle_fixture("hidden_test");
+    let Some(f) = oracle_fixture("hidden_test") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "hidden_test", return);
     assert_eq!(
         result.status.code(),
@@ -1305,7 +1399,9 @@ fn allow_listed_code_compiled_into_shipped_units_is_refused() {
     // A shadowed `#[test]`, a build script setting cfg(test), or either only in release.
     let _members = members();
     for (mode, configuration) in [("shadowed", "gate"), ("release_ships", "release")] {
-        let f = oracle_fixture(mode);
+        let Some(f) = oracle_fixture(mode) else {
+            return;
+        };
         let result = ran!(&f, f.gate("mutation"), mode, continue);
         assert_eq!(
             result.status.code(),
@@ -1328,7 +1424,9 @@ fn allow_listed_code_compiled_into_shipped_units_is_refused() {
 
 #[test]
 fn a_non_test_unit_that_stops_building_counts_as_shipping() {
-    let f = oracle_fixture("neutral_fails");
+    let Some(f) = oracle_fixture("neutral_fails") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "neutral_fails", return);
     assert_eq!(result.status.code(), Some(4));
     assert_eq!(oracle_witness(&f)["state"], "refused");
@@ -1337,7 +1435,9 @@ fn a_non_test_unit_that_stops_building_counts_as_shipping() {
 #[test]
 fn a_test_harness_that_stops_building_is_still_test_code() {
     // A neutralised test-only `const fn` used in a test constant breaks only the harness.
-    let f = oracle_fixture("harness_fails");
+    let Some(f) = oracle_fixture("harness_fails") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "harness_fails", return);
     assert_eq!(
         result.status.code(),
@@ -1350,7 +1450,9 @@ fn a_test_harness_that_stops_building_is_still_test_code() {
 
 #[test]
 fn a_build_that_does_not_reproduce_is_inconclusive_and_refused() {
-    let f = oracle_fixture("unreproducible");
+    let Some(f) = oracle_fixture("unreproducible") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "unreproducible", return);
     assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
@@ -1362,7 +1464,9 @@ fn a_build_that_does_not_reproduce_is_inconclusive_and_refused() {
 #[test]
 fn a_build_that_restores_a_neutralised_file_is_inconclusive() {
     // Unchanged MIR proves nothing if the build put the original body back (council r17).
-    let f = oracle_fixture("restores");
+    let Some(f) = oracle_fixture("restores") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "restores", return);
     assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
@@ -1379,7 +1483,9 @@ fn a_build_that_restores_a_neutralised_file_is_inconclusive() {
 #[test]
 fn the_mutation_job_emits_mir_like_the_oracle() {
     // The flag the oracle needs is in both jobs' environment, so it tells a build script nothing.
-    let f = oracle_fixture("hidden_test");
+    let Some(f) = oracle_fixture("hidden_test") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "hidden_test", return);
     assert_eq!(result.status.code(), Some(0));
     for job in ["sandbox-exemption-oracle", "gate-mutation"] {
@@ -1395,7 +1501,9 @@ fn the_mutation_job_emits_mir_like_the_oracle() {
 #[test]
 fn drift_on_a_passing_comparison_is_inconclusive() {
     // History that leaves the neutralised builds looking unchanged would otherwise pass (council r19).
-    let f = oracle_fixture("drift_on_pass");
+    let Some(f) = oracle_fixture("drift_on_pass") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "drift_on_pass", return);
     assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
@@ -1410,7 +1518,9 @@ fn drift_on_a_passing_comparison_is_inconclusive() {
 #[test]
 fn a_registry_unit_that_reads_the_tree_is_refused() {
     // A non-path package compiling a snapshot file is out of the neutralisation's reach (council r19).
-    let f = oracle_fixture("foreign_reads_tree");
+    let Some(f) = oracle_fixture("foreign_reads_tree") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "foreign_reads_tree", return);
     assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
@@ -1439,7 +1549,9 @@ fn dep_info_is_an_allow_list_and_missing_evidence_is_inconclusive() {
         ("empty_dep_info", "inconclusive", "names no input"),
         ("missing_generated", "inconclusive", "no longer exists"),
     ] {
-        let f = oracle_fixture(mode);
+        let Some(f) = oracle_fixture(mode) else {
+            return;
+        };
         let result = ran!(&f, f.gate("mutation"), mode, continue);
         assert_eq!(result.status.code(), Some(4), "{mode}");
         let witness = oracle_witness(&f);
@@ -1453,7 +1565,7 @@ fn dep_info_is_an_allow_list_and_missing_evidence_is_inconclusive() {
 fn a_complete_witness_with_a_zero_exit_passes() {
     // The positive control for the forged-witness refusals above.
     let witness = r#"{"state":"passed","hidden_functions":1,"refused":[],"reasons":[],"shipping_configurations":[],"control":{"mir_changed":true,"configurations":{"gate":{"function":"f"},"release":{"function":"f"}}},"reproducible":true,"configurations":{"gate":"built","release":"built"}}"#;
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.long_budget();
     f.prepare();
     f.install_gate("valid");
@@ -1479,7 +1591,9 @@ fn a_complete_witness_with_a_zero_exit_passes() {
 fn a_path_dependency_outside_the_workspace_is_observed() {
     // `cargo metadata --no-deps` lists members only; a `#[path]` include in a non-member path
     // dependency still ships the code (council r18).
-    let f = oracle_fixture("path_dep_ships");
+    let Some(f) = oracle_fixture("path_dep_ships") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "path_dep_ships", return);
     assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
@@ -1489,7 +1603,9 @@ fn a_path_dependency_outside_the_workspace_is_observed() {
 
 #[test]
 fn a_build_script_setting_cfg_test_is_refused_from_cargos_report() {
-    let f = oracle_fixture("build_script_cfg");
+    let Some(f) = oracle_fixture("build_script_cfg") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "build_script_cfg", return);
     assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
@@ -1506,7 +1622,9 @@ fn a_build_script_setting_cfg_test_is_refused_from_cargos_report() {
 fn incremental_history_does_not_read_as_shipped_test_code() {
     // Council r18's false refusal: after the control's edit was restored, incremental reuse moved
     // unchanged code's MIR. Each build starts without incremental state.
-    let f = oracle_fixture("incremental_history");
+    let Some(f) = oracle_fixture("incremental_history") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "incremental_history", return);
     assert_eq!(
         result.status.code(),
@@ -1524,7 +1642,9 @@ fn incremental_history_does_not_read_as_shipped_test_code() {
 
 #[test]
 fn a_comparison_that_drifted_is_inconclusive_not_a_refusal_of_test_code() {
-    let f = oracle_fixture("drifts");
+    let Some(f) = oracle_fixture("drifts") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "drifts", return);
     assert_eq!(result.status.code(), Some(4));
     let witness = oracle_witness(&f);
@@ -1538,7 +1658,9 @@ fn a_comparison_that_drifted_is_inconclusive_not_a_refusal_of_test_code() {
 
 #[test]
 fn a_comparison_the_positive_control_cannot_move_is_inconclusive_and_refused() {
-    let f = oracle_fixture("mir_blind");
+    let Some(f) = oracle_fixture("mir_blind") else {
+        return;
+    };
     let result = ran!(&f, f.gate("mutation"), "mir_blind", return);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(4), "{stderr}");
@@ -1612,7 +1734,7 @@ fn the_controller_checks_the_oracle_witness_as_well_as_its_exit() {
             0,
         ),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.long_budget();
         f.prepare();
         f.install_gate("valid");
@@ -1648,7 +1770,7 @@ fn git(f: &Fixture, args: &[&str]) -> String {
 
 #[test]
 fn replacement_refs_cannot_substitute_a_base_blob() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("swapped.rs", "pub fn original() {}\n");
     let result = prepare_with_mutation_base(&f, |f| {
         fs::write(f.repository.join("swapped.rs"), "pub fn changed() {}\n").unwrap();
@@ -1668,7 +1790,7 @@ fn replacement_refs_cannot_substitute_a_base_blob() {
 
 #[test]
 fn a_forged_base_object_is_refused_before_any_run_exists() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("forged.rs", "pub fn real() {}\n");
     let result = prepare_with_mutation_base(&f, |f| {
         // The candidate changes the file, so its base blob must be read; then the base blob's
@@ -1703,7 +1825,7 @@ fn a_forged_base_object_is_refused_before_any_run_exists() {
 
 #[test]
 fn a_binary_base_file_turned_into_rust_is_in_scope() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     // The base holds a non-UTF-8 blob at the path the candidate turns into Rust.
     fs::write(f.repository.join("module.rs"), [0xff, b'\n']).unwrap();
     git(&f, &["add", "module.rs"]);
@@ -1740,7 +1862,7 @@ fn a_binary_base_file_turned_into_rust_is_in_scope() {
 
 #[test]
 fn a_submodule_replaced_by_a_file_diffs_against_empty() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     // A gitlink in the base tree: its ID names a commit, not a blob.
     let head = git(&f, &["rev-parse", "HEAD"]);
     git(
@@ -1789,7 +1911,7 @@ fn path_characters_that_could_confuse_a_diff_parser_are_refused() {
         ("plain space.rs", true),
         ("plain-name.rs", false),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         let result = prepare_with_mutation_base(&f, |f| {
             fs::write(f.repository.join(name), "pub fn named() {}\n").unwrap();
         });
@@ -1815,7 +1937,7 @@ fn path_characters_that_could_confuse_a_diff_parser_are_refused() {
 #[test]
 fn a_changed_binary_file_needs_no_header_safe_name() {
     // A changed non-UTF-8 file is out of scope and gets no header (council r15).
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("assets/My Logo.png", "old");
     let result = prepare_with_mutation_base(&f, |f| {
         fs::write(
@@ -1837,7 +1959,7 @@ fn only_changed_files_need_header_safe_names() {
     // An unchanged file with a space in its name gets no header, so it cannot block the diff scope
     // (council r13); a control character still breaks the line-oriented hashing of every path.
     for (name, refused) in [("docs/Design Notes.md", false), ("tab\tname.md", true)] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.commit(name, "unchanged\n");
         let result = prepare_with_mutation_base(&f, |f| {
             fs::write(f.repository.join("changed.rs"), "pub fn changed() {}\n").unwrap();
@@ -1853,7 +1975,7 @@ fn only_changed_files_need_header_safe_names() {
 
 #[test]
 fn a_symlink_replaced_by_a_file_with_its_target_bytes_is_in_scope() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     // A symlink's blob holds its target; a regular file with those bytes hashes the same.
     std::os::unix::fs::symlink("target.rs", f.repository.join("link.rs")).unwrap();
     git(&f, &["add", "link.rs"]);
@@ -1887,7 +2009,7 @@ fn a_symlink_replaced_by_a_file_with_its_target_bytes_is_in_scope() {
 
 #[test]
 fn binary_files_are_out_of_scope_and_control_characters_in_paths_are_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let result = prepare_with_mutation_base(&f, |f| {
         fs::write(f.repository.join("asset.bin"), [0xff, 0xfe, b'\n']).unwrap();
         fs::write(f.repository.join("text.rs"), "pub fn text() {}\n").unwrap();
@@ -1904,7 +2026,7 @@ fn binary_files_are_out_of_scope_and_control_characters_in_paths_are_refused() {
         "{sealed}"
     );
     // A name with a newline could forge a header line; it is refused, not escaped.
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let result = prepare_with_mutation_base(&f, |f| {
         fs::write(
             f.repository.join("evil\n@@ -1,1 +1,1 @@.rs"),
@@ -1924,7 +2046,7 @@ fn binary_files_are_out_of_scope_and_control_characters_in_paths_are_refused() {
 
 #[test]
 fn a_mutation_base_that_is_not_an_ancestor_of_head_is_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let result = prepare_with_mutation_base(&f, |f| {
         // Rewrite history so the recorded base is no longer an ancestor of HEAD.
         assert!(
@@ -1958,7 +2080,7 @@ fn a_mutation_base_that_is_not_an_ancestor_of_head_is_refused() {
 
 #[test]
 fn mutation_jobs_own_a_build_cache_and_cannot_contaminate_normal_tests() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.long_budget();
     f.prepare();
     f.install_gate("valid");
@@ -2037,7 +2159,7 @@ fn mutation_jobs_own_a_build_cache_and_cannot_contaminate_normal_tests() {
 
 #[test]
 fn qualification_cannot_restore_pass_over_a_refusal_marker() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     // The marker comes from qualifying a finished job; one timed out on a loaded host gets none.
     f.long_budget();
     f.prepare();
@@ -2074,7 +2196,7 @@ fn qualification_cannot_restore_pass_over_a_refusal_marker() {
 
 #[test]
 fn ignored_candidate_files_are_refused_at_prepare() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     assert!(
         Command::new("git")
             .args(["rm", "-q", "--cached", "x.rs"])
@@ -2104,7 +2226,7 @@ fn ignored_candidate_files_are_refused_at_prepare() {
 
 #[test]
 fn gates_run_on_the_sealed_snapshot_and_refuse_a_tampered_one() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     fs::write(f.run.join("source/x.rs"), "fn forged() {}\n").unwrap();
@@ -2120,7 +2242,7 @@ fn gates_run_on_the_sealed_snapshot_and_refuse_a_tampered_one() {
     // Refused at admission: not even the vendoring job got a slot.
     assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
 
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let result = ran!(&f, f.gate("tests"), "sealed snapshot", return);
@@ -2158,7 +2280,7 @@ fn gates_run_on_the_sealed_snapshot_and_refuse_a_tampered_one() {
 
 #[test]
 fn antipattern_gate_runs_the_controllers_pinned_checker() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let planted = f.repository.join("scripts/security");
     fs::create_dir_all(&planted).unwrap();
     fs::write(
@@ -2216,7 +2338,7 @@ fn antipattern_gate_runs_the_controllers_pinned_checker() {
 #[test]
 fn gates_refuse_without_a_sandbox() {
     for image in [None, Some("absent-image")] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
         let mut command = f.command(
@@ -2244,7 +2366,7 @@ fn gates_refuse_without_a_sandbox() {
 #[test]
 fn an_empty_runtime_or_image_is_refused_as_configuration() {
     for (runtime, image) in [(Some(" \t "), "fake-gate"), (None, "")] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
         // A runtime that records being asked anything (`image inspect` included, which the
@@ -2287,7 +2409,7 @@ fn an_empty_runtime_or_image_is_refused_as_configuration() {
 
 #[test]
 fn relative_run_paths_resolve_before_provider_working_directory_changes() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let result = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .args([
@@ -2331,7 +2453,7 @@ fn candidate_toolchain_configuration_is_refused_before_any_job_slot() {
         "rust-toolchain",
         "fuzz/.cargo/config.toml",
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.commit(
             planted,
             "[build]\nrustc-wrapper = \"/work/src/wrapper\"\n[toolchain]\npath = \"/work/evil\"\n",
@@ -2362,7 +2484,7 @@ fn sealed_paths_under_the_fuzz_artifact_mountpoint_are_refused_before_any_job_sl
         // Deleted but inventoried: the controller would create the mountpoint over the deletion.
         ("fuzz/artifacts", true),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.commit(planted, "pub fn sealed() {}\n");
         if deleted {
             f.commit("fuzz/keep.rs", "pub fn kept() {}\n");
@@ -2388,7 +2510,7 @@ fn sealed_paths_under_the_fuzz_artifact_mountpoint_are_refused_before_any_job_sl
 
 #[test]
 fn deleted_toolchain_configuration_selects_nothing_and_is_not_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit(
         ".cargo/config.toml",
         "[build]\nrustc-wrapper = \"/work/wrapper\"\n",
@@ -2416,7 +2538,7 @@ fn vendoring_output_is_sealed_and_planted_links_or_fifos_are_never_mounted() {
         // Empty directories count against the entry budget, like files.
         "vendor_dirs",
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         // The refusal must come from the seal, not the clock: a vendoring job that times out is
         // refused as `timed_out` with no `qualification-error.txt`. At load 60 the other modes
         // passed 2 s, and creating 100,001 directories inside the job took 45 s, so `install_gate`
@@ -2466,7 +2588,7 @@ fn vendoring_output_is_sealed_and_planted_links_or_fifos_are_never_mounted() {
     }
 
     // A sealed copy changed after vendoring is re-measured and refused before the next gate's slot.
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let result = ran!(&f, f.gate("tests"), "sealed copy changed", return);
@@ -2486,7 +2608,7 @@ fn vendoring_output_is_sealed_and_planted_links_or_fifos_are_never_mounted() {
 fn a_fifo_or_symlinked_directory_mutation_witness_is_refused_without_hanging() {
     let _members = members();
     for mode in ["fifo", "symlinked_dir"] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.long_budget();
         f.prepare();
         f.install_gate(mode);
@@ -2515,7 +2637,7 @@ fn a_fifo_or_symlinked_directory_mutation_witness_is_refused_without_hanging() {
 fn a_container_that_is_not_provably_removed_never_qualifies() {
     let _members = members();
     for runtime in ["linger:gate-tests", "hang_exists:gate-tests"] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
         let result = ran!(&f, f.gate_with("tests", runtime), runtime, continue);
@@ -2544,7 +2666,7 @@ fn a_container_that_is_not_provably_removed_never_qualifies() {
         assert_eq!(f.status().status.code(), Some(7), "{runtime}");
     }
     // The vendoring job is held to the same rule: nothing it left is sealed or mounted.
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let result = ran!(
@@ -2561,7 +2683,7 @@ fn a_container_that_is_not_provably_removed_never_qualifies() {
 #[test]
 fn an_unresolvable_or_hanging_image_lookup_is_refused_before_any_job_slot() {
     for runtime in ["bad_id", "hang_inspect"] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
         let start = Instant::now();
@@ -2579,7 +2701,7 @@ fn an_unresolvable_or_hanging_image_lookup_is_refused_before_any_job_slot() {
 
 #[test]
 fn a_control_command_descendant_is_killed_when_the_runtime_exits() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let start = Instant::now();
@@ -2613,7 +2735,7 @@ fn a_control_command_descendant_is_killed_when_the_runtime_exits() {
 
 #[test]
 fn gates_launch_the_resolved_image_id_with_read_only_inputs_and_bounded_resources() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let result = ran!(&f, f.gate("tests"), "tests", return);
@@ -2679,7 +2801,7 @@ fn gates_launch_the_resolved_image_id_with_read_only_inputs_and_bounded_resource
 
 #[test]
 fn fuzz_jobs_get_a_scratch_artifact_mount_over_the_read_only_source() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.commit("fuzz/Cargo.toml", "[package]\nname = \"fixture-fuzz\"\n");
     f.prepare();
     f.install_gate("valid");
@@ -2702,7 +2824,7 @@ fn fuzz_jobs_get_a_scratch_artifact_mount_over_the_read_only_source() {
 
 #[test]
 fn a_changed_workspace_or_held_lock_is_refused_before_any_job_slot() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     fs::write(f.repository.join("x.rs"), "fn changed() {}\n").unwrap();
@@ -2718,7 +2840,7 @@ fn a_changed_workspace_or_held_lock_is_refused_before_any_job_slot() {
     assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
     assert!(!f.run.join("controller.lock").exists());
 
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     fs::write(f.run.join("controller.lock"), "another controller\n").unwrap();
@@ -2735,7 +2857,7 @@ fn a_changed_workspace_or_held_lock_is_refused_before_any_job_slot() {
 
 #[test]
 fn container_names_carry_a_per_invocation_nonce() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let manifest: serde_json::Value =
@@ -2773,7 +2895,7 @@ fn container_names_carry_a_per_invocation_nonce() {
 /// no-op survived diff mutation (wave 3, review/cli.rs `import`).
 #[test]
 fn a_manual_import_is_stored_unverified_and_a_foreign_report_is_refused() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(f.run.join("manifest.json")).unwrap()).unwrap();
@@ -2827,7 +2949,7 @@ fn a_manual_import_is_stored_unverified_and_a_foreign_report_is_refused() {
 /// each result); `prepare` keeps the manifest's own.
 #[test]
 fn every_council_result_names_its_schema() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let schema_of = |out: &Output| -> serde_json::Value {
         assert!(
             out.status.code().is_some_and(|c| c == 0 || c == 7),
@@ -2881,7 +3003,7 @@ fn every_council_result_names_its_schema() {
 
 #[test]
 fn prepare_accepts_a_bare_relative_run_directory_against_dot() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let output = f
         .command(&["prepare", "request.json", "bare-run"], "normal")
         .current_dir(&f.root)
@@ -2897,7 +3019,7 @@ fn prepare_accepts_a_bare_relative_run_directory_against_dot() {
 
 #[test]
 fn manual_import_refuses_a_slot_with_an_existing_qualification() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(f.run.join("manifest.json")).unwrap()).unwrap();
@@ -2937,7 +3059,7 @@ fn manual_import_refuses_a_slot_with_an_existing_qualification() {
 
 #[test]
 fn council_errors_are_terminal_safe_and_bounded() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let mut request: serde_json::Value =
         serde_json::from_slice(&fs::read(&f.request).unwrap()).unwrap();
     request["profile"] = format!("\u{1b}[31m{}", "x".repeat(1000)).into();
@@ -2962,7 +3084,7 @@ fn council_errors_are_terminal_safe_and_bounded() {
 /// in `PATH` records the value of every call, then runs the real Git.
 #[test]
 fn council_git_calls_never_read_the_system_attributes_file() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     let log = f.root.join("git-calls.log");
     let real = String::from_utf8(
         Command::new("sh")
@@ -3030,7 +3152,7 @@ fn council_git_calls_never_read_the_system_attributes_file() {
 /// `environment`. The real container's own environment is compared in `council_sandbox.rs`.
 #[test]
 fn the_gate_container_environment_is_the_recorded_list() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let result = ran!(&f, f.gate("tests"), "tests", return);
@@ -3095,7 +3217,7 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
             "declared environment (`Config.Env` of `podman image inspect`)",
         ),
     ] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         f.prepare();
         f.install_gate("valid");
         let before = calls_before(&f);
@@ -3114,7 +3236,7 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
             "{mode}"
         );
     }
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let result = ran!(&f, f.gate("tests"), "measured rootless", return);
@@ -3140,7 +3262,7 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
 /// or in the runtime's words, refuse the gate before any job slot.
 #[test]
 fn a_remote_podman_selector_refuses_the_gate_before_a_slot() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let remote = format!("{} --remote", f.bin.join("podman").display());
@@ -3176,7 +3298,7 @@ fn a_remote_podman_selector_refuses_the_gate_before_a_slot() {
 /// directory is never run; the council finds programs in absolute entries only.
 #[test]
 fn a_relative_path_entry_is_never_searched() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let planted = f.root.join("cwd");
     fs::create_dir(&planted).unwrap();
@@ -3446,7 +3568,7 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         "SDKROOT",
         "__CF_USER_TEXT_ENCODING",
     ];
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let canaries = [
         ("UNRELATED_HOST_VAR", "cn022-unrelated-canary"),
@@ -3647,7 +3769,7 @@ fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
         "OPENAI_X",
         "ANTHROPIC_X",
     ];
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let seen = |id: &str, program: &str| {
         let review = f
@@ -3709,7 +3831,7 @@ fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
 /// the caller's environment is refused with words that say to unset it.
 #[test]
 fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let inner = f.command(
@@ -3769,7 +3891,7 @@ fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
 /// program started that way reads the canary.
 #[test]
 fn a_provider_starts_with_no_descriptor_of_the_controller() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let canary = f.root.join("fd-canary");
     fs::write(&canary, "cn-r2-fd-canary").unwrap();
@@ -3836,7 +3958,7 @@ fn a_provider_starts_with_no_descriptor_of_the_controller() {
 /// which environment names it had: the environment is not what failed.
 #[test]
 fn a_malformed_answer_gets_no_environment_remedy() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     let malformed = f.review("security-claude", "independent", "malformed");
     let stderr = String::from_utf8_lossy(&malformed.stderr);
@@ -3854,7 +3976,7 @@ fn a_malformed_answer_gets_no_environment_remedy() {
 #[test]
 fn a_provider_environment_name_that_is_not_a_variable_name_is_refused_at_prepare() {
     for bad in ["AWS_*", "GOOGLE_APPLICATION-CREDENTIALS", "1X"] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         let result = f
             .command(
                 &[
@@ -3883,7 +4005,7 @@ fn a_provider_environment_name_that_is_not_a_variable_name_is_refused_at_prepare
 #[test]
 fn a_run_path_with_a_colon_or_comma_is_refused_at_prepare() {
     for name in ["run:x", "run,x"] {
-        let f = Fixture::new();
+        let Some(f) = Fixture::started() else { return };
         let run = f.root.join(name);
         let result = f.call(
             &[
@@ -3909,7 +4031,7 @@ fn a_run_path_with_a_colon_or_comma_is_refused_at_prepare() {
 /// Lane CN round 2, row 12: a receipt the image check cannot read is named in the refusal.
 #[test]
 fn an_unreadable_receipt_is_named_by_the_image_check() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let result = ran!(&f, f.gate("tests"), "tests", return);
@@ -3928,7 +4050,7 @@ fn an_unreadable_receipt_is_named_by_the_image_check() {
 
 #[test]
 fn every_gate_of_one_run_uses_one_image() {
-    let f = Fixture::new();
+    let Some(f) = Fixture::started() else { return };
     f.prepare();
     f.install_gate("valid");
     let result = ran!(&f, f.gate("format"), "format", return);
@@ -3960,7 +4082,9 @@ fn every_gate_of_one_run_uses_one_image() {
 /// and left the slot without a qualification).
 #[test]
 fn an_oracle_container_that_is_not_proved_gone_is_not_read() {
-    let f = oracle_fixture("hidden_test");
+    let Some(f) = oracle_fixture("hidden_test") else {
+        return;
+    };
     for attempt in 0..2 {
         let result = ran!(
             &f,
@@ -3990,4 +4114,381 @@ fn an_oracle_container_that_is_not_proved_gone_is_not_read() {
     .unwrap();
     assert_eq!(qualification["outcome"], "failed");
     assert!(!f.run.join("jobs/gate-mutation").exists());
+}
+
+// ---- KI-454 (lane MACX): the seven command families start no program off Linux ----
+
+/// The stand-ins of the five door families (Vesper's answer 0, Q10, members 2 to 4 and 7), by
+/// the log each writes: Git; provider execution; provider `--version`; the runtime; tuicr.
+const RECORDED_LOGS: [(&str, &str); 7] = [
+    ("Git", "git"),
+    ("provider execution", "codex"),
+    ("provider execution", "claude"),
+    ("provider --version", "codex-version"),
+    ("provider --version", "claude-version"),
+    ("the runtime (Podman)", "podman"),
+    ("tuicr", "tuicr"),
+];
+
+/// A recording stand-in: it appends its arguments to `calls-NAME.log` (`--version` to
+/// `calls-NAME-version.log`), and, if descriptor 9 is open in it, writes its process id and name
+/// there (the inherited pipe's recorder: it writes only if the child received the descriptor);
+/// then it runs the program it stands in for.
+const RECORDER: &str = "#!/bin/sh
+log='@DIR@/calls-@NAME@.log'
+case \"$1\" in --version) log='@DIR@/calls-@NAME@-version.log' ;; esac
+printf '%s\\n' \"$*\" >> \"$log\"
+if (true >&9) 2>/dev/null; then printf '%s @NAME@\\n' \"$$\" >&9; fi
+exec '@REAL@' \"$@\"
+";
+
+/// Runs the controller with descriptor 9 the write end of a pipe (inheritable: a shell
+/// redirection), whose reader copies what any holder writes into `$1`; the controller's exit
+/// status goes to `$2`.
+const WITH_PIPE_ON_9: &str = "mark=$1; st=$2; shift 2
+exec 3>&1
+{ \"$@\" 9>&1 1>&3 3>&-; echo $? > \"$st\"; } | cat > \"$mark\"";
+
+/// A tuicr that answers nothing: enough for its call to be recorded.
+const QUIET_TUICR: &str = "#!/bin/sh\nexit 0\n";
+
+/// The first `git` on `PATH` outside `bin`: the program the Git recorder runs.
+fn real_git(bin: &std::path::Path) -> PathBuf {
+    std::env::var("PATH")
+        .unwrap()
+        .split(':')
+        .map(|entry| std::path::Path::new(entry).join("git"))
+        .find(|git| git.is_absolute() && !git.starts_with(bin) && git.is_file())
+        .expect("a git on PATH")
+}
+
+impl Fixture {
+    /// Put a recorder in front of `git`, `codex`, `claude`, the runtime and `tuicr`.
+    fn record(&self) {
+        let real = |name: &str| self.bin.join(format!("{name}.real"));
+        for name in ["codex", "claude", "podman"] {
+            fs::rename(self.bin.join(name), real(name)).unwrap();
+        }
+        fs::write(real("tuicr"), QUIET_TUICR).unwrap();
+        fs::set_permissions(real("tuicr"), fs::Permissions::from_mode(0o700)).unwrap();
+        let git = real_git(&self.bin);
+        for name in ["git", "codex", "claude", "podman", "tuicr"] {
+            let target = if name == "git" {
+                git.clone()
+            } else {
+                real(name)
+            };
+            let text = RECORDER
+                .replace("@DIR@", self.bin.to_str().unwrap())
+                .replace("@NAME@", name)
+                .replace("@REAL@", target.to_str().unwrap());
+            fs::write(self.bin.join(name), text).unwrap();
+            fs::set_permissions(self.bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    /// Empty every recorder's log.
+    fn clear_records(&self) {
+        for (_, log) in RECORDED_LOGS {
+            let _ = fs::remove_file(self.bin.join(format!("calls-{log}.log")));
+        }
+    }
+    /// Each recorder's calls since [`Fixture::clear_records`].
+    fn records(&self) -> Vec<(&'static str, &'static str, Vec<String>)> {
+        RECORDED_LOGS
+            .iter()
+            .map(|(family, log)| {
+                let calls = match fs::read_to_string(self.bin.join(format!("calls-{log}.log"))) {
+                    Ok(text) => text.lines().map(str::to_owned).collect(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => panic!("calls-{log}.log could not be read: {:?}", error.kind()),
+                };
+                (*family, *log, calls)
+            })
+            .collect()
+    }
+    /// `council ARGS` with the inherited pipe on descriptor 9: its output (exit status from the
+    /// status file) and what reached the pipe (one `PID NAME` line per child that held it).
+    fn marked(&self, args: &[&str]) -> (Option<i32>, Output, Vec<String>) {
+        let mark = self.root.join("pipe-9.txt");
+        let status = self.root.join("pipe-9.status");
+        let _ = fs::remove_file(&status);
+        let inner = self.command(args, "normal");
+        let mut sh = Command::new("/bin/sh");
+        sh.arg("-c")
+            .arg(WITH_PIPE_ON_9)
+            .arg("sh")
+            .arg(&mark)
+            .arg(&status)
+            .arg(inner.get_program())
+            .args(inner.get_args())
+            .stdin(Stdio::null());
+        for (name, value) in inner.get_envs() {
+            match value {
+                Some(value) => sh.env(name, value),
+                None => sh.env_remove(name),
+            };
+        }
+        let out = sh.output().unwrap();
+        let code = fs::read_to_string(&status)
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
+        let marks = fs::read_to_string(&mark)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        (code, out, marks)
+    }
+}
+
+/// The calls of one command family that Vesper's member 2 names, with `f.run` (prepared on Linux,
+/// absent off Linux): each refused form, the dry and executing ones included.
+fn family_forms(f: &Fixture, family: &str) -> Vec<Vec<String>> {
+    let run = f.run.to_str().unwrap().to_owned();
+    let session = f.root.join("session.json").to_str().unwrap().to_owned();
+    let report = f.root.join("manual.json").to_str().unwrap().to_owned();
+    let words = |list: &[&str]| {
+        list.iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    match family {
+        "prepare" => vec![words(&["prepare", f.request.to_str().unwrap(), &run])],
+        "status" => vec![words(&["status", &run])],
+        "review" => vec![
+            words(&["review", &run, "correctness-codex", "independent"]),
+            words(&[
+                "review",
+                &run,
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ]),
+        ],
+        "gate" => vec![
+            words(&["gate", &run, "tests"]),
+            words(&["gate", &run, "tests", "--execute"]),
+        ],
+        "import" => vec![words(&["import", &run, &report])],
+        "export-tuicr" => vec![
+            words(&["export-tuicr", &run, "--session", &session]),
+            words(&["export-tuicr", &run, "--session", &session, "--execute"]),
+        ],
+        "import-tuicr" => vec![
+            words(&["import-tuicr", &run, "--session", &session]),
+            words(&["import-tuicr", &run, "--session", &session, "--execute"]),
+        ],
+        other => panic!("no family {other}"),
+    }
+}
+
+/// On Linux, the inputs a family's calls read: the prepared run (all but `prepare`), a manual
+/// report for `import`, a tuicr session for the tuicr families.
+fn family_inputs(f: &Fixture, family: &str) {
+    if family == "prepare" {
+        return;
+    }
+    f.prepare();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.run.join("manifest.json")).unwrap()).unwrap();
+    let report = serde_json::json!({
+        "run_id": manifest["run_id"],
+        "reviewer_id": manifest["request"]["reviewers"][0]["id"],
+        "round": "independent",
+        "verdict": "no_blockers",
+        "summary": "Manual review of the captured scope",
+        "findings": [],
+        "responses": [],
+    });
+    fs::write(
+        f.root.join("manual.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&f.repository)
+        .output()
+        .unwrap();
+    let session = serde_json::json!({
+        "id": "00000000-0000-4000-8000-000000000001", "version": "1.3",
+        "repo_path": f.repository, "branch_name": null,
+        "base_commit": String::from_utf8(head.stdout).unwrap().trim(),
+        "diff_source": "working_tree", "commit_range": null, "pr_session_key": null,
+        "created_at": "2026-10-25T00:00:00Z", "updated_at": "2026-10-25T00:00:00Z",
+        "review_comments": [],
+        "files": {"x.rs": {"path": "x.rs", "reviewed": false, "status": "modified",
+            "file_comments": [], "line_comments": {}, "reviewed_hunks": [], "content_hash": 0}},
+        "session_notes": null
+    });
+    fs::write(
+        f.root.join("session.json"),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Vesper's answer 0, Q10, members 2, 3, 4 and 7, for one command family. Off Linux each form
+/// exits 4 with exactly the one line on standard error, prints nothing, makes no run directory,
+/// leaves each of the five door families' logs empty (each its own assertion) and nothing reaches
+/// the inherited pipe. On Linux (the green control) each form runs as before: `LINUX` names, per
+/// form, its exit code, the logs that are not empty and the names on the pipe.
+fn starts_no_program_off_linux(family: &str, linux: &[(i32, &[&str], &[&str])]) {
+    let f = Fixture::new();
+    f.record();
+    if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        family_inputs(&f, family);
+    }
+    let forms = family_forms(&f, family);
+    assert_eq!(
+        forms.len(),
+        linux.len(),
+        "{family}: one expectation per form"
+    );
+    for (form, (code, logs, pipe)) in forms.iter().zip(linux) {
+        let args: Vec<&str> = form.iter().map(String::as_str).collect();
+        f.clear_records();
+        let (exit, out, marks) = f.marked(&args);
+        let records = f.records();
+        let place = format!("council {}", args.join(" "));
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            let used: Vec<&str> = records
+                .iter()
+                .filter(|(_, _, calls)| !calls.is_empty())
+                .map(|(_, log, _)| *log)
+                .collect();
+            let names: Vec<&str> = marks
+                .iter()
+                .map(|line| line.split_once(' ').map_or("?", |(_, name)| name))
+                .collect();
+            let mut names_once = names.clone();
+            names_once.dedup();
+            assert_eq!(
+                (exit, used.as_slice(), names_once.as_slice()),
+                (Some(*code), *logs, *pipe),
+                "(Linux control) {place}: exit, logs that are not empty, names on the pipe; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            continue;
+        }
+        assert_eq!(exit, Some(4), "{place}: exit off Linux");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE),
+            "{place}: standard error off Linux"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{place}: a result document off Linux: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(!f.run.exists(), "{place}: a run directory off Linux");
+        for (door, log, calls) in &records {
+            assert_eq!(
+                calls,
+                &Vec::<String>::new(),
+                "{place}: {door} was started off Linux ({log})"
+            );
+        }
+        assert_eq!(
+            marks,
+            Vec::<String>::new(),
+            "{place}: a child received the inherited pipe off Linux (PID NAME)"
+        );
+    }
+}
+
+#[test]
+fn council_prepare_starts_no_program_off_linux() {
+    starts_no_program_off_linux("prepare", &[(0, &["git"], &["git"])]);
+}
+#[test]
+fn council_status_starts_no_program_off_linux() {
+    starts_no_program_off_linux("status", &[(7, &["git"], &["git"])]);
+}
+#[test]
+fn council_review_starts_no_program_off_linux() {
+    starts_no_program_off_linux(
+        "review",
+        &[(4, &[], &[]), (7, &["git", "codex", "codex-version"], &[])],
+    );
+}
+#[test]
+fn council_gate_starts_no_program_off_linux() {
+    starts_no_program_off_linux("gate", &[(4, &[], &[]), (4, &["git", "podman"], &[])]);
+}
+#[test]
+fn council_import_starts_no_program_off_linux() {
+    starts_no_program_off_linux("import", &[(0, &["git"], &["git"])]);
+}
+#[test]
+fn council_export_tuicr_starts_no_program_off_linux() {
+    starts_no_program_off_linux("export-tuicr", &[(0, &[], &[]), (4, &["tuicr"], &[])]);
+}
+#[test]
+fn council_import_tuicr_starts_no_program_off_linux() {
+    starts_no_program_off_linux("import-tuicr", &[(0, &[], &[]), (0, &[], &[])]);
+}
+
+/// Vesper's answer 0, Q10, member 6: `help`, `--help`, `-h`, every command's `--help` and
+/// `example` answer on every system (exit 0, a document on standard output, nothing on standard
+/// error) and start no program: each recorder's log is empty and nothing reaches the inherited
+/// pipe.
+#[test]
+fn council_help_and_example_answer_everywhere_and_start_no_program() {
+    let f = Fixture::new();
+    f.record();
+    let run = "/nonexistent/ddf-macx/run";
+    let session = "/nonexistent/ddf-macx/session.json";
+    let forms: &[&[&str]] = &[
+        &["help"],
+        &["--help"],
+        &["-h"],
+        &["prepare", "--help"],
+        &["status", run, "-h"],
+        &[
+            "review",
+            run,
+            "correctness-codex",
+            "independent",
+            "--execute",
+            "--help",
+        ],
+        &["gate", "-h"],
+        &["import", "--help"],
+        &["export-tuicr", run, "--session", session, "-h"],
+        &["import-tuicr", "--help"],
+        &["example"],
+    ];
+    for args in forms {
+        f.clear_records();
+        let (exit, out, marks) = f.marked(args);
+        let place = format!("council {}", args.join(" "));
+        assert_eq!(
+            exit,
+            Some(0),
+            "{place}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "{place}: standard error not empty");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let expected = if args == &["example"] {
+            "\"reviewers\""
+        } else {
+            "council [--allow-unaudited-git-minor"
+        };
+        assert!(text.contains(expected), "{place}: {text}");
+        for (door, log, calls) in f.records() {
+            assert_eq!(
+                calls,
+                Vec::<String>::new(),
+                "{place}: {door} was started ({log})"
+            );
+        }
+        assert_eq!(
+            marks,
+            Vec::<String>::new(),
+            "{place}: the inherited pipe was written"
+        );
+    }
 }

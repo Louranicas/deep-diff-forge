@@ -2790,3 +2790,127 @@ fn the_threat_table_is_held_word_for_word() {
         }
     }
 }
+
+/// Lane MACX (KI-454), Vesper's answer 0, Q9: her four shipped texts, byte for byte.
+const MACX_SECURITY: &str = r"**Council child programs.** In 0.11.2, every council operation that may start Git, a reviewer, a provider probe, Podman, or tuicr refuses on systems other than Linux before starting any program; council help and `example` remain available. The refusal says that inherited-descriptor closure is verified only on Linux. On Linux, `review`, `gate`, `export-tuicr`, and `import-tuicr` pass through the controller's descriptor door. That door enumerates `/proc/self/fd` and treats a directory-entry or metadata error as absence; this release has not proved that such an error cannot omit a live descriptor. `prepare`, `status`, and `import` start hardened Git outside the door, so Git may inherit a non-close-on-exec controller descriptor. Do not pass secret- or authority-bearing descriptors to a council controller.";
+const MACX_RELEASE_NOTE: &str = r"On systems other than Linux, `council prepare`, `status`, `review`, `gate`, `import`, `export-tuicr`, and `import-tuicr` now refuse before starting any program; help and `example` remain available. This fail-closed restriction closes KI-454, in which concurrent same-number `/dev/fd` lookup on macOS could make the controller omit its sole live inherited descriptor and pass that descriptor to a provider. Linux remains admitted with the descriptor limits stated in SECURITY.md.";
+const MACX_COMMAND_REFERENCE: &str = r"Council help and `council example` are available on Linux and macOS. The other council subcommands may start a program and are supported only on Linux in 0.11.2. On another system they exit 4 before starting Git, a reviewer, a provider probe, Podman, or tuicr: `council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started`.";
+const MACX_ROW_60: &str = r"On Linux, `council review`, `gate`, `export-tuicr`, and `import-tuicr` inspect inherited controller descriptors and restart the controller with close actions for those the inspection returns before entering their child-program paths. `prepare`, `status`, and `import` start hardened Git outside that door and may pass it a non-close-on-exec controller descriptor. On systems other than Linux, every council operation that may start a program refuses before doing so.";
+
+/// Lane MACX (KI-454), Vesper's answer 0, Q10, member 8: the exact diagnostic, the platform table
+/// (the council's commands other than `example` are the seven the texts name), the SECURITY
+/// limit, the release-note change and the row-60 replacement, each once in its document.
+#[test]
+fn macx_council_child_program_texts_are_shipped_and_the_categorical_claims_are_not() {
+    let line = deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE;
+    let diagnostic = line.strip_prefix("error: ").unwrap();
+    assert!(
+        MACX_COMMAND_REFERENCE.contains(&format!("`{diagnostic}`")),
+        "the command reference does not quote the exact diagnostic"
+    );
+    // (the binary prints it: the members of `tests/council.rs` run every family)
+    for (document, text, name) in [
+        ("SECURITY.md", MACX_SECURITY, "the SECURITY limit"),
+        (
+            "docs/release-notes/0.11.2.md",
+            MACX_RELEASE_NOTE,
+            "the release-note change",
+        ),
+        (
+            "docs/reference/commands.md",
+            MACX_COMMAND_REFERENCE,
+            "the command reference (platform table)",
+        ),
+        (
+            "docs/release-notes/0.11.2.md",
+            MACX_ROW_60,
+            "the row-60 replacement",
+        ),
+    ] {
+        assert_eq!(
+            repo_text(document).matches(text).count(),
+            1,
+            "{name}: not once in {document}"
+        );
+    }
+    let row_60 = repo_text("docs/release-notes/0.11.2.md")
+        .lines()
+        .find(|row| row.starts_with("| 60 | "))
+        .map(str::to_owned)
+        .unwrap();
+    assert!(
+        row_60.starts_with(&format!("| 60 | {MACX_ROW_60} |")),
+        "row 60's change is not the replacement: {row_60}"
+    );
+    // The platform table: `council --help`'s commands, `example` aside, are the seven the texts
+    // name as refused off Linux.
+    let (code, help, _) = run(&["council", "--help"], "");
+    assert_eq!(code, 0, "council --help");
+    let listed: Vec<&str> = help
+        .trim_end()
+        .split(" | ")
+        .map(|form| {
+            form.split(' ')
+                .find(|word| {
+                    !word.is_empty()
+                        && !word.starts_with(['[', '<'])
+                        && !word.ends_with(']')
+                        && *word != "council"
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let seven = [
+        "prepare",
+        "status",
+        "review",
+        "gate",
+        "import",
+        "export-tuicr",
+        "import-tuicr",
+    ];
+    let mut refused: Vec<&str> = listed
+        .iter()
+        .copied()
+        .filter(|name| *name != "example")
+        .collect();
+    refused.sort_unstable();
+    let mut named = seven.to_vec();
+    named.sort_unstable();
+    assert_eq!(refused, named, "the platform table: help lists {listed:?}");
+    assert!(listed.contains(&"example"), "help lists {listed:?}");
+    for name in seven {
+        assert!(
+            MACX_RELEASE_NOTE.contains(&format!("`{name}`"))
+                || MACX_RELEASE_NOTE.contains(&format!("`council {name}`")),
+            "the release-note change does not name {name}"
+        );
+    }
+}
+
+/// Lane MACX (KI-454), Vesper's answer 0, Q9 and Q10, member 8: neither categorical descriptor
+/// sentence is retained in a shipped document ("Do not retain ... for Linux until F closes").
+#[test]
+fn macx_neither_categorical_descriptor_sentence_is_retained() {
+    for (claim, words) in [
+        (
+            "categorical sentence 1",
+            "no program the council starts inherits a controller descriptor",
+        ),
+        ("categorical sentence 2", "descriptors 0, 1 and 2 only"),
+    ] {
+        for document in [
+            "SECURITY.md",
+            "README.md",
+            "docs/release-notes/0.11.2.md",
+            "docs/reference/commands.md",
+            "docs/REVIEW_COUNCIL.md",
+            "docs/advisories/DDF-2026-013.md",
+        ] {
+            assert!(
+                !repo_text(document).contains(words),
+                "{claim} is retained in {document}: {words:?}"
+            );
+        }
+    }
+}

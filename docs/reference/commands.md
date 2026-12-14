@@ -236,8 +236,7 @@ settings that change what Git writes are in
 deep-diff-forge council [--allow-unaudited-git-minor MAJOR.MINOR] {example|prepare|review|gate|status|import|export-tuicr|import-tuicr}
 ```
 
-The eight gates run on Linux only: off Linux `council gate` refuses every gate before a container
-starts (exit 4); the commands that start no gate are not affected. See
+Council help and `council example` are available on Linux and macOS. The other council subcommands may start a program and are supported only on Linux in 0.11.2. On another system they exit 4 before starting Git, a reviewer, a provider probe, Podman, or tuicr: `council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started`. See
 [Review council and evidence gates](quality-gates.md#review-council-and-evidence-gates).
 
 ---

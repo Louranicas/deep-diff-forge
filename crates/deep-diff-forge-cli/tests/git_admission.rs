@@ -338,6 +338,25 @@ exec '{real}' "$@"
             self.calls(),
         ));
         let (code, said) = self.council(options);
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            // Off Linux the council refuses before any program starts (KI-454, lane MACX): its
+            // refusal and no Git call are its expectation there, and it is no door to compare.
+            assert_eq!(
+                (code, said.as_str()),
+                (
+                    Some(4),
+                    format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE).as_str()
+                ),
+                "the council off Linux"
+            );
+            let calls = self.calls();
+            assert_eq!(
+                calls,
+                Vec::<String>::new(),
+                "the council off Linux started Git"
+            );
+            return out;
+        }
         out.push((
             "the council",
             // (the council's own inputs are not a real council's: past its Git it refuses them)

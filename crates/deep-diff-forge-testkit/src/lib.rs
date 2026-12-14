@@ -19,6 +19,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the review council may start a program on the system the tests run on: Linux only
+/// (KI-454, lane MACX). Elsewhere every council operation that may start Git, a reviewer, a
+/// provider probe, Podman or tuicr refuses before starting one. The tests' own knowledge, kept
+/// apart from the product's check, so a change to that check is seen by the tests.
+pub const COUNCIL_STARTS_PROGRAMS: bool = cfg!(target_os = "linux");
+
+/// The standard error of a council command that may start a program, where
+/// [`COUNCIL_STARTS_PROGRAMS`] is false: it refuses before starting one (KI-454, lane MACX).
+pub const COUNCIL_OFF_LINUX_LINE: &str = "error: council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started";
+
+/// What a council command's refusal off Linux shows by itself: exit 4, a standard error that is
+/// exactly [`COUNCIL_OFF_LINUX_LINE`] and one line feed, and nothing on standard output. Returns
+/// the mismatches, empty when it shows all three; that no program started is each test's own
+/// evidence (its stand-ins' logs).
+#[must_use]
+pub fn council_off_linux_mismatches(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if code != Some(4) {
+        wrong.push(format!("exit {code:?}, expected Some(4)"));
+    }
+    if stderr != format!("{COUNCIL_OFF_LINUX_LINE}\n").as_bytes() {
+        wrong.push(format!(
+            "standard error is not the one line: {:?}",
+            String::from_utf8_lossy(stderr)
+        ));
+    }
+    if !stdout.is_empty() {
+        wrong.push(format!(
+            "standard output is not empty: {:?}",
+            String::from_utf8_lossy(stdout)
+        ));
+    }
+    wrong
+}
+
 /// A fresh, owner-private (0700) directory that is removed, contents and all, when dropped.
 ///
 /// Name it after the test (`Scratch::new("eval-fifo")`); the directory is

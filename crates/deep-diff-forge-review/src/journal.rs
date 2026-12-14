@@ -1367,12 +1367,14 @@ fn ledger_temporaries(directory: &Path, session_id: &str, execute: bool) -> Resu
 /// `base_commit` is not the run's sealed HEAD; dispositions on files whose reviewed bytes differ from
 /// the sealed snapshot; reviewed marks without, or with a changed, tuicr content hash; unsafe
 /// session content; a malformed, rewritten, truncated or oversized journal; events that would take
-/// the journal past its 64 MiB cap; and a held import lock.
+/// the journal past its 64 MiB cap; a held import lock; and, off Linux, every call (KI-454).
 pub fn import_tuicr(
     directory: &Path,
     session_path: &Path,
     options: ImportOptions,
 ) -> Result<TuicrImport> {
+    // Off Linux, refused before the run directory is read (KI-454, lane MACX).
+    crate::child_programs_admitted()?;
     let directory = fs::canonicalize(directory)?;
     let manifest = load_manifest(&directory)?;
     let sealed = sealed(&directory, &manifest)?;
@@ -1770,12 +1772,31 @@ mod tests {
         format!("{seq:020}.json")
     }
     impl Run {
-        fn new() -> Self {
+        /// A prepared run. Off Linux `None`, after the council's Git and `prepare` are seen to
+        /// refuse with the one line (KI-454, lane MACX); the member ends there.
+        fn new() -> Option<Self> {
             let scratch = Scratch::new("recovery");
             let root = scratch.path().to_owned();
             let repository = root.join("repo");
             fs::create_dir(&repository).unwrap();
             fs::write(repository.join("x.rs"), SOURCE).unwrap();
+            if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+                let git = storage::git_bytes(&repository, &["init", "-q"], 1 << 20);
+                assert!(
+                    matches!(&git, Err(ReviewFailure(words)) if words == crate::CHILD_PROGRAMS_REFUSAL),
+                    "the council's Git off Linux: {git:?}"
+                );
+                let mut request = crate::cli::example();
+                request.repository = repository.display().to_string();
+                let run = root.join("run");
+                let prepared = crate::prepare(request, &run);
+                assert!(
+                    matches!(&prepared, Err(ReviewFailure(words)) if words == crate::CHILD_PROGRAMS_REFUSAL),
+                    "prepare off Linux: {prepared:?}"
+                );
+                assert!(!run.exists(), "prepare off Linux made its run directory");
+                return None;
+            }
             let git = |args: &[&str]| storage::git_bytes(&repository, args, 1 << 20).unwrap();
             git(&["init", "-q"]);
             git(&["add", "x.rs"]);
@@ -1813,12 +1834,12 @@ mod tests {
             request.decision_file = decision.display().to_string();
             let run = root.join("run");
             crate::prepare(request, &run).unwrap();
-            Self {
+            Some(Self {
                 _scratch: scratch,
                 root,
                 dir: run,
                 repository,
-            }
+            })
         }
         /// Import a session whose review-level comments are `ids`.
         fn import(&self, ids: &[&str], execute: bool) -> Result<TuicrImport> {
@@ -1900,7 +1921,7 @@ mod tests {
             ("journal-sync", true),
             ("link", true),
         ] {
-            let r = Run::new();
+            let Some(r) = Run::new() else { return };
             r.import(&["h-1"], true).unwrap();
             let before = r.journal();
             let failed = failing(step, || r.import(&["h-1", "h-2"], true));
@@ -2008,7 +2029,7 @@ mod tests {
             ("empty checkpoint", empty, 0),
         ];
         for (name, plant, planned) in cases {
-            let r = Run::new();
+            let Some(r) = Run::new() else { return };
             r.import(&["h-1"], true).unwrap();
             plant(&r);
             let state = (r.journal(), r.checkpoints());
@@ -2031,7 +2052,7 @@ mod tests {
             r.cuts_are_detected();
         }
         // The torn bytes are kept beside the journal, named for their sequence.
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         let line = r.journal();
         torn(&r);
@@ -2049,7 +2070,7 @@ mod tests {
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(fs::read(&kept[0]).unwrap(), line[..line.len() / 2]);
         // The replaced checkpoint holds what an import writes.
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         r.import(&["h-1", "h-2"], true).unwrap();
         let path = r.dir.join(CHECKPOINT_DIR).join(cp(1));
@@ -2063,7 +2084,7 @@ mod tests {
     /// checkpoint with malformed content other than none.
     #[test]
     fn a_torn_committed_record_and_a_malformed_checkpoint_stay_refused() {
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         r.import(&["h-1", "h-2"], true).unwrap();
         let good = r.journal();
@@ -2146,7 +2167,7 @@ mod tests {
     /// journal), is never appended through.
     #[test]
     fn a_symlinked_journal_is_never_appended_through() {
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         let target = r.root.join("elsewhere.jsonl");
         std::os::unix::fs::symlink(&target, r.dir.join(JOURNAL_FILE)).unwrap();
         let refused = r.import(&["h-1"], true).map(|i| i.events.len());
@@ -2166,7 +2187,7 @@ mod tests {
     /// it was, and the next import writes it and says so.
     #[test]
     fn a_failed_directory_sync_after_the_link_is_reported_as_decided() {
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         let failed = failing("dir-sync", || r.import(&["h-1", "h-2"], true)).map(|i| i.events);
         assert!(
@@ -2195,7 +2216,7 @@ mod tests {
     /// them. The plant is the old announcement on standard error: the list stays empty.
     #[test]
     fn repairs_are_returned_not_printed() {
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         tear(&r);
         let cut = |i: &TuicrImport| {
@@ -2220,7 +2241,7 @@ mod tests {
     /// changes nothing, also with --execute.
     #[test]
     fn a_refused_import_repairs_nothing() {
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         tear(&r);
         let state = (r.journal(), r.checkpoints());
@@ -2246,7 +2267,7 @@ mod tests {
     /// G-S313-2d: the I/O error of an incomplete import is its source, not only its text.
     #[test]
     fn an_incomplete_import_keeps_its_io_cause_as_source() {
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         for (step, ids) in [
             ("journal-sync", &["h-1", "h-2"][..]),
@@ -2267,7 +2288,7 @@ mod tests {
     /// jobs and reports); one with a running process's number is kept, and the import names it.
     #[test]
     fn temporaries_left_in_the_ledger_and_jobs_are_removed_or_reported() {
-        let r = Run::new();
+        let Some(r) = Run::new() else { return };
         let dir = fs::canonicalize(&r.dir).unwrap();
         let ledger = dir
             .join(LEDGER_DIR)

@@ -35,6 +35,11 @@ fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
         return Ok((HELP.into(), exit::COUNCIL_COMPLETED));
     }
     let command = args.first().map_or("help", String::as_str);
+    // Off Linux every command that may start a program refuses here, whole, before any argument
+    // is read and before any program starts (KI-454, lane MACX); help and `example` start none.
+    if CHILD_PROGRAM_COMMANDS.contains(&command) {
+        crate::child_programs_admitted()?;
+    }
     if matches!(command, "review" | "gate" | "export-tuicr" | "import-tuicr")
         && let Some(code) = start_without_inherited_descriptors()?
     {
@@ -95,9 +100,13 @@ fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
 /// The variable a re-started controller carries: the process id of the controller that started it.
 /// No program the council starts is given it (lane CN closing, row 6).
 pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
-/// A command that starts other programs (a provider and its `--version` run, Podman, tuicr) runs
-/// in a controller that holds no descriptor but 0, 1 and 2 (lane CN round 2, row 1), so none of
-/// them is started with one. The descriptors a controller opens itself are close-on-exec (Rust's
+/// The descriptor door of `review`, `gate`, `export-tuicr` and `import-tuicr`, reached on Linux
+/// only: on another system the dispatch has refused them (KI-454, lane MACX). Its limit, in
+/// Vesper's words (lane MACX, answer 0, Q5): On Linux, `council review`, `gate`, `export-tuicr`,
+/// and `import-tuicr` enumerate `/proc/self/fd` and restart the controller with close actions for
+/// descriptors whose directory entry and metadata lookup both succeed. A directory-entry or
+/// metadata error is treated as absence; this release has not proved that such an error cannot
+/// omit a live descriptor on Linux. The descriptors a controller opens itself are close-on-exec (Rust's
 /// standard library opens each so); the ones it was started with may not be, and would reach every
 /// program it starts. Closing or marking one in place needs a descriptor made from a number, which
 /// is `unsafe`, forbidden in this workspace. So a controller that holds any re-starts itself
@@ -199,6 +208,18 @@ fn spawn_failure(error: nix::errno::Errno) -> ReviewFailure {
         "council: could not re-start the controller without its inherited descriptors: {error}"
     ))
 }
+/// The council's subcommands that may start a program (Git, a reviewer, a provider probe, Podman
+/// or tuicr), refused whole off Linux, dry runs and malformed invocations included (KI-454, lane
+/// MACX: Vesper's answer 0, Q3). `help` and `example` start none.
+const CHILD_PROGRAM_COMMANDS: [&str; 7] = [
+    "prepare",
+    "status",
+    "review",
+    "gate",
+    "import",
+    "export-tuicr",
+    "import-tuicr",
+];
 const HELP: &str = "council [--allow-unaudited-git-minor MAJOR.MINOR] example | prepare <request.json> <new-run-dir> | status <run-dir> | review <run-dir> <reviewer-id> <independent|challenge> --execute | gate <run-dir> <format|check|clippy|pedantic|tests|antipatterns|fuzz|mutation> --execute | import <run-dir> <report.json> | export-tuicr <run-dir> --session <tuicr-session.json> [--allow-review-level] [--execute] | import-tuicr <run-dir> --session <tuicr-session.json> [--execute]\n";
 /// The schema of a council result that had none: `deep-diff-forge.council-<command>.v1`, for
 /// `review`, `gate`, `status` and `import`. Before, those results did not say which shape they
@@ -434,5 +455,116 @@ pub fn example() -> Request {
         fuzz_targets: vec!["council_report".into()],
         timeout_seconds: 600,
         fuzz_seconds: 30,
+    }
+}
+
+#[cfg(test)]
+mod child_programs_tests {
+    use super::{HELP, dispatch};
+    use crate::child_programs_testing::{
+        STAND_INS, calls, is_rerun_of, make_stand_ins, off_linux, rerun_alone,
+    };
+    use crate::{CHILD_PROGRAMS_REFUSAL, ReviewFailure};
+    const MEMBER: &str =
+        "cli::child_programs_tests::each_child_program_command_is_refused_whole_off_linux";
+
+    /// Lane MACX (KI-454; Vesper's answer 0, members 2 and 6 at the dispatch): off Linux the
+    /// dispatch refuses each of the seven commands that may start a program (`prepare`, `status`,
+    /// `review`, `gate`, `import`, `export-tuicr`, `import-tuicr`) with the one exact line before
+    /// it reads an argument: a well-formed call, a dry run and a malformed call alike. `help`,
+    /// `--help`, `-h` and `example` still answer. The calls run in a child process of their own,
+    /// alone, with the five stand-ins first on PATH and as `DDF_COUNCIL_PODMAN`: none of them
+    /// logs a call. On Linux through the test seam (as if on macOS); on macOS as it is.
+    #[test]
+    fn each_child_program_command_is_refused_whole_off_linux() {
+        if is_rerun_of(MEMBER) {
+            dispatch_calls();
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let scratch = deep_diff_forge_testkit::Scratch::new("macx-dispatch");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        rerun_alone(MEMBER, &bin, &[]);
+        for name in STAND_INS {
+            assert_eq!(
+                calls(&bin, name),
+                Vec::<String>::new(),
+                "the stand-in {name} was called"
+            );
+        }
+    }
+
+    /// In the re-run: every form of the seven commands is refused; help and `example` answer.
+    fn dispatch_calls() {
+        let run = "/nonexistent/ddf-macx/run";
+        let session = "/nonexistent/ddf-macx/session.json";
+        let refused: &[&[&str]] = &[
+            &["prepare", "/nonexistent/ddf-macx/request.json", run],
+            &["prepare"],
+            &["status", run],
+            &["status"],
+            &[
+                "review",
+                run,
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            &["review", run, "correctness-codex", "independent"],
+            &["review"],
+            &["gate", run, "tests", "--execute"],
+            &["gate", run, "tests"],
+            &["gate"],
+            &["import", run, "/nonexistent/ddf-macx/report.json"],
+            &["import"],
+            &["export-tuicr", run, "--session", session, "--execute"],
+            &["export-tuicr", run, "--session", session],
+            &["export-tuicr"],
+            &["import-tuicr", run, "--session", session, "--execute"],
+            &["import-tuicr", run, "--session", session],
+            &["import-tuicr", "--session"],
+        ];
+        for args in refused {
+            let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+            match off_linux(|| dispatch(&args)) {
+                Err(ReviewFailure(words)) => {
+                    assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "{args:?}");
+                }
+                Ok(answer) => panic!("{args:?} answered off Linux: {answer:?}"),
+            }
+        }
+        let help: &[&[&str]] = &[
+            &[],
+            &["help"],
+            &["--help"],
+            &["-h"],
+            &["prepare", "--help"],
+            &["status", run, "-h"],
+            &[
+                "review",
+                run,
+                "correctness-codex",
+                "independent",
+                "--execute",
+                "--help",
+            ],
+            &["gate", "-h"],
+            &["import", "--help"],
+            &["export-tuicr", run, "--session", session, "-h"],
+            &["import-tuicr", "--help"],
+        ];
+        for args in help {
+            let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+            match off_linux(|| dispatch(&args)) {
+                Ok((answer, 0)) => assert_eq!(answer, HELP, "{args:?}"),
+                other => panic!("{args:?} off Linux: {other:?}"),
+            }
+        }
+        match off_linux(|| dispatch(&["example".to_owned()])) {
+            Ok((answer, 0)) => assert!(answer.contains("\"reviewers\""), "{answer}"),
+            other => panic!("example off Linux: {other:?}"),
+        }
     }
 }

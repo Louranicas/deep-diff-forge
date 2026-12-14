@@ -268,12 +268,15 @@ pub(crate) fn git_bytes(repository: &Path, args: &[&str], cap: u64) -> Result<Ve
     git_input(repository, args, &[], cap)
 }
 /// The hardened Git command for `repository` (anchor A-02): the shared set from
-/// `deep_diff_forge_core::git`, applied identically by Git acquisition.
+/// `deep_diff_forge_core::git`, applied identically by Git acquisition. Off Linux refused, so no
+/// caller receives a Git command there (KI-454, lane MACX); every council Git child, the
+/// admission's `git version` and the configuration listings included, is made after this.
 #[expect(
     clippy::disallowed_methods,
     reason = "the council-storage git door, hardened by core::git"
 )]
-fn git_command(repository: &Path) -> Command {
+fn git_command(repository: &Path) -> Result<Command> {
+    crate::child_programs_admitted()?;
     let mut command = Command::new("git");
     command
         .env_remove(crate::cli::RESTARTED_BY)
@@ -283,7 +286,7 @@ fn git_command(repository: &Path) -> Command {
     for name in deep_diff_forge_core::git::ENV_REMOVED {
         command.env_remove(name);
     }
-    command
+    Ok(command)
 }
 /// How long one council Git command may run: Git acquisition's limit
 /// (`deep_diff_forge_patch::GitAcquireOptions`). Before, `council status`, `prepare` and `import`
@@ -323,7 +326,6 @@ fn git_input_or_hold(
     input: &[u8],
     cap: u64,
 ) -> Result<Result<Vec<u8>>> {
-    admitted()?;
     refuse_configuration_hooks(repository, false)?;
     let done = git_input_unlisted(repository, args, input, cap);
     if deep_diff_forge_core::git::able_to_run_a_hook(args) {
@@ -382,18 +384,19 @@ fn git_input_unlisted(repository: &Path, args: &[&str], input: &[u8], cap: u64) 
         stdout_bytes: cap,
         stderr_bytes: 0,
     };
-    let done =
-        run_bounded(git_command(repository).args(args), input, limits).map_err(
-            |stop| match stop {
-                Stopped::OutputLimit { .. } => {
-                    ReviewFailure("Git output acquisition budget exceeded".into())
-                }
-                Stopped::Spawn(e) | Stopped::Io(e) => ReviewFailure::from(e),
-                timed_out @ Stopped::TimedOut { .. } => {
-                    ReviewFailure(format!("Git acquisition command stopped: {timed_out}"))
-                }
-            },
-        )?;
+    let mut command = git_command(repository)?;
+    // The admission of the Git this command runs (lane CFGHOOK), after the door's own check and
+    // before the first council Git child, the configuration listing.
+    admitted()?;
+    let done = run_bounded(command.args(args), input, limits).map_err(|stop| match stop {
+        Stopped::OutputLimit { .. } => {
+            ReviewFailure("Git output acquisition budget exceeded".into())
+        }
+        Stopped::Spawn(e) | Stopped::Io(e) => ReviewFailure::from(e),
+        timed_out @ Stopped::TimedOut { .. } => {
+            ReviewFailure(format!("Git acquisition command stopped: {timed_out}"))
+        }
+    })?;
     require(done.status.success(), "Git acquisition command failed")?;
     Ok(done.stdout)
 }
@@ -424,8 +427,11 @@ pub(crate) const MUTATION_WITNESS: &str = "work/mutation-results/mutants.out/out
 /// Fingerprint tracked and non-ignored untracked workspace files, including mode and HEAD.
 /// Scope excludes ignored build output and external dependencies; it is not a hermetic build identity.
 /// # Errors
-/// Rejects non-Git workspaces, symlinks, non-UTF-8 names and sources above 64 MiB.
+/// Rejects non-Git workspaces, symlinks, non-UTF-8 names and sources above 64 MiB; off Linux,
+/// every call (KI-454).
 pub fn source_fingerprint(repository: &Path) -> Result<String> {
+    // Off Linux, refused before anything is read (KI-454, lane MACX).
+    crate::child_programs_admitted()?;
     fingerprint_tree(repository, &inventory(repository)?)
 }
 pub(crate) fn inventory(repository: &Path) -> Result<Inventory> {
@@ -740,8 +746,11 @@ fn mountable_run_path(directory: &Path) -> Result<()> {
 }
 /// Capture a validated analysis, decision and caller-selected context into a new private run.
 /// # Errors
-/// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs.
+/// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs;
+/// off Linux, every call (KI-454).
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
+    // Off Linux, refused before the request is read (KI-454, lane MACX).
+    crate::child_programs_admitted()?;
     validate_request(&request)?;
     crate::execution::operator_names()?; // the operator's names (KI-022), before any run
     let repository = fs::canonicalize(&request.repository)?;
@@ -1156,6 +1165,15 @@ mod tests {
         fs::write(repository.join("a.txt"), "a\n").unwrap();
         git(&["add", "a.txt"]);
         let blob = |path: &str| git_bytes_or_hold(&repository, &["cat-file", "blob", path], 1024);
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            // Off Linux the council's Git door refuses before a program starts (KI-454, lane MACX).
+            let refused = blob(":a.txt");
+            assert!(
+                matches!(&refused, Err(ReviewFailure(words)) if words == crate::CHILD_PROGRAMS_REFUSAL),
+                "a council Git read off Linux: {refused:?}"
+            );
+            return;
+        }
         // (controls) the blob is read; a blob that is not there is the inner error
         assert_eq!(blob(":a.txt").unwrap().unwrap(), b"a\n");
         assert!(
@@ -1212,12 +1230,38 @@ mod tests {
         }
     }
 
+    /// Lane MACX (KI-454; Vesper's answer 0, Q1 and Q4, door 5): off Linux no caller receives a
+    /// council Git command, and a council Git read is refused before the admission's `git version`
+    /// and the configuration listing, each with the one exact line. On Linux, without the test
+    /// seam, the command is made. (That no Git starts is measured with a stand-in Git in
+    /// `child_programs_tests` of the crate root and the CLI's members.)
+    #[test]
+    fn the_git_door_refuses_off_linux() {
+        use crate::child_programs_testing::off_linux;
+        match off_linux(|| git_command(Path::new("/"))) {
+            Err(ReviewFailure(words)) => {
+                assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "the Git command");
+            }
+            Ok(made) => panic!("a Git command was made off Linux: {made:?}"),
+        }
+        match off_linux(|| git_bytes(Path::new("/"), &["rev-parse", "HEAD"], 1024)) {
+            Err(ReviewFailure(words)) => {
+                assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "a Git read");
+            }
+            Ok(bytes) => panic!("Git answered off Linux: {bytes:?}"),
+        }
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            assert!(git_command(Path::new("/")).is_ok(), "control");
+        }
+    }
+
     /// Anchor A-02: council storage strips every inherited variable that would point Git at
     /// another repository. Before, an inherited `GIT_DIR` made `rev-parse HEAD` name another
     /// repository while `--show-toplevel` still passed the top-level check.
     #[test]
     fn git_runs_with_the_shared_hardening_and_no_inherited_locations() {
-        let command = git_command(Path::new("/"));
+        // The command as built on Linux; off Linux the door refuses (KI-454, `child_programs`).
+        let command = crate::as_if_on("linux", || git_command(Path::new("/"))).unwrap();
         let removed: Vec<_> = command
             .get_envs()
             .filter(|(_, value)| value.is_none())

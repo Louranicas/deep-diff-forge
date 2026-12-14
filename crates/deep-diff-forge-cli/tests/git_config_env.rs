@@ -394,7 +394,26 @@ fn inherited_launchers(
     ));
     got.push(("command line", format!("{:?}", p.cli(extra)), p.calls()));
     got.push(("doctor", format!("{:?}", p.doctor(extra)), p.calls()));
-    got.push(("council", format!("{:?}", p.council(extra)), p.calls()));
+    let council = p.council(extra);
+    let calls = p.calls();
+    if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+        got.push(("council", format!("{council:?}"), calls));
+    } else {
+        // Off Linux the council refuses before any program starts (KI-454, lane MACX): its
+        // refusal and no Git call are its expectation there, and it is no launcher to compare.
+        assert_eq!(
+            council,
+            (
+                Some(4),
+                format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE)
+            ),
+            "the council off Linux"
+        );
+        assert!(
+            calls.is_empty(),
+            "the council off Linux started Git: {calls:?}"
+        );
+    }
     got
 }
 

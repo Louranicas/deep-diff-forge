@@ -808,6 +808,7 @@ fn tuicr_binary() -> Result<PathBuf> {
 )]
 fn tuicr(binary: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Stopped, run_bounded};
+    crate::child_programs_admitted()?;
     let mut command = Command::new(binary);
     command
         .args(args)
@@ -1068,12 +1069,14 @@ fn execute(
 /// # Errors
 /// Refuses unadmitted or tampered reports, forge or unknown sessions, a different repository,
 /// unverifiable anchors (unless downgraded), sessions tuicr does not store or has open, tuicr
-/// failures and interrupted earlier exports.
+/// failures and interrupted earlier exports; off Linux, every call (KI-454).
 pub fn export_tuicr(
     directory: &Path,
     session_path: &Path,
     options: ExportOptions,
 ) -> Result<TuicrExport> {
+    // Off Linux, refused before the run directory is read (KI-454, lane MACX).
+    crate::child_programs_admitted()?;
     let directory = fs::canonicalize(directory)?;
     let manifest = load_manifest(&directory)?;
     let (admitted, skipped_reports) = admitted_reports(&directory, &manifest)?;
@@ -1237,5 +1240,39 @@ mod tests {
             revision(&session("something_new", None)),
             Err(TuicrExportError::UnsupportedSession(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod child_programs_tests {
+    use super::{TuicrExportError, tuicr};
+    use crate::child_programs_testing::{calls, make_stand_ins, off_linux};
+    use crate::{CHILD_PROGRAMS_REFUSAL, ReviewFailure};
+
+    /// Lane MACX (KI-454; Vesper's answer 0, Q4, door 4): off Linux tuicr is not started, refused
+    /// at its door with the one exact line; the tuicr stand-in logs no call. Control, on Linux
+    /// without the test seam: the same call starts the stand-in, which logs it.
+    #[test]
+    fn the_tuicr_door_refuses_off_linux() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("macx-tuicr-door");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let binary = bin.join("tuicr");
+        match off_linux(|| tuicr(&binary, scratch.path(), &["--version"], b"")) {
+            Err(TuicrExportError::Run(ReviewFailure(words))) => {
+                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "tuicr");
+            }
+            other => panic!("tuicr off Linux: {other:?}"),
+        }
+        assert_eq!(
+            calls(&bin, "tuicr"),
+            Vec::<String>::new(),
+            "the tuicr stand-in was called off Linux"
+        );
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            tuicr(&binary, scratch.path(), &["--version"], b"").unwrap();
+            assert_eq!(calls(&bin, "tuicr"), ["--version"], "control");
+        }
     }
 }

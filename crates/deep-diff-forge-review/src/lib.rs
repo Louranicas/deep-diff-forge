@@ -44,6 +44,47 @@ impl From<serde_json::Error> for ReviewFailure {
     }
 }
 pub(crate) type Result<T> = std::result::Result<T, ReviewFailure>;
+/// The one refusal of a council operation that may start a program, on a system other than Linux
+/// (KI-454, lane MACX: Vesper's answer 0, Q2): the CLI prints it after `error: ` and exits 4.
+pub(crate) const CHILD_PROGRAMS_REFUSAL: &str = "council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started";
+/// Admit a council operation that may start a program only where `os`, a value of
+/// [`std::env::consts::OS`], is `linux`: every other system refuses, an unmeasured one included
+/// (lane MACX: "not Linux", not "macOS"). Pure; the caller passes the system.
+pub(crate) fn admit_child_programs(os: &str) -> Result<()> {
+    require(os == "linux", CHILD_PROGRAMS_REFUSAL)
+}
+/// [`admit_child_programs`] for the system this controller runs on: the guard of the council's
+/// dispatch, of its published entry points that read a run directory, and of each of its five
+/// program doors (the provider's or gate's job command, the provider's `--version` run, the
+/// container runtime, tuicr and Git).
+pub(crate) fn child_programs_admitted() -> Result<()> {
+    admit_child_programs(host_os())
+}
+/// The system this controller runs on. A test of this crate may name another for its own thread
+/// ([`as_if_on`]); a build that is not a test has no such seam.
+fn host_os() -> &'static str {
+    #[cfg(test)]
+    if let Some(os) = TEST_OS.get() {
+        return os;
+    }
+    std::env::consts::OS
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_OS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+/// Run `f` on this thread as if the controller ran on `os` (tests only).
+#[cfg(test)]
+pub(crate) fn as_if_on<T>(os: &'static str, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<&'static str>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_OS.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_OS.replace(Some(os)));
+    f()
+}
 pub(crate) fn require(ok: bool, message: impl Into<String>) -> Result<()> {
     if ok {
         Ok(())
@@ -91,6 +132,333 @@ pub(crate) fn identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// What the tests of the platform check share (KI-454, lane MACX): stand-in programs that log
+/// each call, and a test run again alone in a child process.
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: makes stand-in programs, reads PATH and re-runs one test of this binary"
+)]
+pub(crate) mod child_programs_testing {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    /// The five program families a council door starts.
+    pub(crate) const STAND_INS: [&str; 5] = ["git", "codex", "podman", "tuicr", "claude"];
+    /// The variable that marks a test's re-run in a child process: its value is the test's name.
+    const RERUN: &str = "DDF_MACX_RERUN";
+    /// Run `f` as off Linux: on Linux through the test seam (as if on macOS), elsewhere as it is.
+    pub(crate) fn off_linux<T>(f: impl FnOnce() -> T) -> T {
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            crate::as_if_on("macos", f)
+        } else {
+            f()
+        }
+    }
+    /// The test-side `git`, outside `dir`, that a `git` stand-in hands each call on to.
+    fn real_git() -> PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("git"))
+            .find(|path| path.is_file())
+            .expect("a git on PATH")
+    }
+    /// Make in `dir` one stand-in per family of [`STAND_INS`]; each appends its arguments to
+    /// `<dir>/<name>.log` on every call, and `git` then runs the real Git. Written by a child
+    /// process, so this process never holds a stand-in open for writing (no ETXTBSY).
+    pub(crate) fn make_stand_ins(dir: &Path) {
+        let quoted = |path: &Path| {
+            let text = path.to_str().unwrap();
+            assert!(!text.contains('\''), "{text}");
+            format!("'{text}'")
+        };
+        for name in STAND_INS {
+            let then = if name == "git" {
+                format!("exec {} \"$@\"", quoted(&real_git()))
+            } else {
+                "exit 0".to_owned()
+            };
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n{then}\n",
+                quoted(&dir.join(format!("{name}.log")))
+            );
+            let made = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+                    "sh",
+                ])
+                .arg(dir.join(name))
+                .arg(script)
+                .status()
+                .unwrap();
+            assert!(made.success(), "{name}");
+        }
+    }
+    /// The calls the stand-in `name` in `dir` logged; none when it was never called.
+    pub(crate) fn calls(dir: &Path, name: &str) -> Vec<String> {
+        match std::fs::read_to_string(dir.join(format!("{name}.log"))) {
+            Ok(log) => log.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("{name}.log: {error}"),
+        }
+    }
+    /// Whether this process is the re-run of the test `name` ([`rerun_alone`]).
+    pub(crate) fn is_rerun_of(name: &str) -> bool {
+        std::env::var_os(RERUN).is_some_and(|value| value == name)
+    }
+    /// Run the test `name` (its full path in this binary) again, alone and on one thread, in a
+    /// child process with `stand_ins` first on PATH and as `DDF_COUNCIL_PODMAN`, and with `env`;
+    /// panic unless it passed and printed `MACX-RERUN-DONE` (at the end of a line: the harness
+    /// prints the test's name before it). One thread, so the child holds no
+    /// descriptor another test opened.
+    pub(crate) fn rerun_alone(name: &str, stand_ins: &Path, env: &[(&str, OsString)]) {
+        use deep_diff_forge_core::process::{Limits, run_bounded};
+        let mut path = OsString::from(stand_ins);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(RERUN, name)
+            .env("PATH", path)
+            .env("DDF_COUNCIL_PODMAN", stand_ins.join("podman"))
+            .envs(env.iter().map(|(key, value)| (key, value)));
+        let limits = Limits {
+            time: std::time::Duration::from_secs(120),
+            stdout_bytes: 1 << 20,
+            stderr_bytes: 1 << 20,
+        };
+        let done = run_bounded(&mut command, b"", limits).unwrap();
+        let stdout = String::from_utf8_lossy(&done.stdout);
+        assert!(
+            done.status.success() && stdout.lines().any(|line| line.ends_with("MACX-RERUN-DONE")),
+            "the re-run of {name} failed or did not run: {}\n{stdout}\n{}",
+            done.status,
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+}
+
+/// Lane MACX (KI-454; Vesper's answer 0, member 1): the platform check, pure, with the system
+/// passed in.
+#[cfg(test)]
+mod child_programs_tests {
+    use super::*;
+    /// Linux admits; every other value refuses with the one exact line, an unmeasured Unix and a
+    /// near spelling of `linux` included; the CLI exits 4 on it (the CLI members in
+    /// `crates/deep-diff-forge-cli/tests/council.rs`). The test seam takes the system's place.
+    #[test]
+    fn only_linux_is_admitted_and_every_other_system_gets_the_one_line() {
+        assert_eq!(
+            CHILD_PROGRAMS_REFUSAL,
+            "council: this operation is unavailable on this system because inherited-descriptor closure is verified only on Linux; no program was started"
+        );
+        // The CLI prints it after `error: ` (exit 4): the line the tests of the command line expect.
+        assert_eq!(
+            format!("error: {CHILD_PROGRAMS_REFUSAL}"),
+            deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE
+        );
+        assert!(admit_child_programs("linux").is_ok(), "Linux was refused");
+        for other in [
+            "macos",
+            "ios",
+            "freebsd",
+            "openbsd",
+            "netbsd",
+            "dragonfly",
+            "illumos",
+            "solaris",
+            "android",
+            "windows",
+            "",
+            "Linux",
+            "linux ",
+        ] {
+            match admit_child_programs(other) {
+                Ok(()) => panic!("{other:?} was admitted"),
+                Err(ReviewFailure(words)) => {
+                    assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "{other:?}");
+                }
+            }
+        }
+        assert!(as_if_on("freebsd", child_programs_admitted).is_err());
+        assert!(as_if_on("linux", child_programs_admitted).is_ok());
+        assert_eq!(
+            child_programs_admitted().is_ok(),
+            deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS,
+            "this system's answer"
+        );
+    }
+
+    /// The published entry points of member 5, and the Linux control.
+    const ENTRIES: [&str; 6] = [
+        "run_reviewer",
+        "run_gate",
+        "export_tuicr",
+        "import_tuicr",
+        "prepare",
+        "source_fingerprint",
+    ];
+    const ENTRY_MEMBER: &str = "child_programs_tests::every_published_entry_point_refuses_off_linux_before_a_program_starts";
+
+    /// Lane MACX (KI-454; Vesper's answer 0, member 5): called directly, each published entry
+    /// point (`run_reviewer`, `run_gate`, `export_tuicr`, `import_tuicr`, `prepare`,
+    /// `source_fingerprint`) refuses off Linux with the one exact line, and none of the five
+    /// stand-ins (Git, the two providers, Podman, tuicr: first on PATH and as
+    /// `DDF_COUNCIL_PODMAN`) logs a call; each entry point runs in a child process of its own,
+    /// with stand-ins of its own. On Linux it runs through the test seam, as if on macOS; on
+    /// macOS as it is. Control, on Linux: `source_fingerprint` and `prepare` without the seam
+    /// start the stand-in Git, whose log then holds the calls.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables and makes a scratch repository with the real Git"
+    )]
+    fn every_published_entry_point_refuses_off_linux_before_a_program_starts() {
+        use child_programs_testing::{STAND_INS, calls, is_rerun_of, make_stand_ins, rerun_alone};
+        if is_rerun_of(ENTRY_MEMBER) {
+            let entry = std::env::var("DDF_MACX_ENTRY").unwrap();
+            let dir = std::path::PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            entry_point_call(&entry, &dir);
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let mut entries: Vec<&str> = ENTRIES.to_vec();
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            entries.push("control");
+        }
+        for entry in entries {
+            let scratch = deep_diff_forge_testkit::Scratch::new("macx-entry");
+            let bin = scratch.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            make_stand_ins(&bin);
+            let repository = scratch.path().join("repo");
+            std::fs::create_dir(&repository).unwrap();
+            std::fs::write(repository.join("x.rs"), "fn b() {}\n").unwrap();
+            for args in [
+                &["init", "-q"][..],
+                &["add", "x.rs"],
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
+            ] {
+                // The real Git: the stand-ins' directory is not on this process's PATH.
+                let made = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repository)
+                    .status()
+                    .unwrap();
+                assert!(made.success(), "{args:?}");
+            }
+            rerun_alone(
+                ENTRY_MEMBER,
+                &bin,
+                &[
+                    ("DDF_MACX_ENTRY", entry.into()),
+                    ("DDF_MACX_DIR", scratch.path().into()),
+                ],
+            );
+            if entry == "control" {
+                assert!(
+                    !calls(&bin, "git").is_empty(),
+                    "control: the stand-in Git logged no call"
+                );
+                continue;
+            }
+            for name in STAND_INS {
+                assert_eq!(
+                    calls(&bin, name),
+                    Vec::<String>::new(),
+                    "{entry}: the stand-in {name} was called"
+                );
+            }
+            assert!(
+                !scratch.path().join("run").exists(),
+                "{entry}: a run was made"
+            );
+        }
+    }
+
+    /// In the re-run: call `entry` with the scratch `dir` (its `repo`, and a `run` that does not
+    /// exist) and require the one exact line; `control` calls without the seam and requires an
+    /// answer.
+    fn entry_point_call(entry: &str, dir: &std::path::Path) {
+        use child_programs_testing::off_linux;
+        let repository = dir.join("repo");
+        let run = dir.join("run");
+        let session = dir.join("session.json");
+        let request = || {
+            let analysis = dir.join("analysis.json");
+            std::fs::write(
+                &analysis,
+                include_str!("../../../fixtures/council/analysis.json"),
+            )
+            .unwrap();
+            let decision = dir.join("decision.md");
+            std::fs::write(&decision, "Assess the captured API boundary.\n").unwrap();
+            let mut request = cli::example();
+            request.profile = Profile::Roster;
+            request.reviewers.truncate(2);
+            request.repository = repository.display().to_string();
+            request.analysis_file = analysis.display().to_string();
+            request.decision_file = decision.display().to_string();
+            request
+        };
+        let refused = |words: &str| {
+            assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "{entry}");
+        };
+        match entry {
+            "run_reviewer" => {
+                match off_linux(|| run_reviewer(&run, "correctness-codex", Round::Independent)) {
+                    Err(ReviewFailure(words)) => refused(&words),
+                    Ok(done) => panic!("{entry} answered: {done:?}"),
+                }
+            }
+            "run_gate" => match off_linux(|| run_gate(&run, Gate::Tests)) {
+                Err(ReviewFailure(words)) => refused(&words),
+                Ok(done) => panic!("{entry} answered: {done:?}"),
+            },
+            "export_tuicr" => {
+                match off_linux(|| export_tuicr(&run, &session, ExportOptions::default())) {
+                    Err(TuicrExportError::Run(ReviewFailure(words))) => refused(&words),
+                    other => panic!("{entry}: {other:?}"),
+                }
+            }
+            "import_tuicr" => {
+                match off_linux(|| import_tuicr(&run, &session, ImportOptions { execute: true })) {
+                    Err(TuicrImportError::Session(TuicrExportError::Run(ReviewFailure(words)))) => {
+                        refused(&words);
+                    }
+                    other => panic!("{entry}: {other:?}"),
+                }
+            }
+            "prepare" => {
+                let request = request();
+                match off_linux(|| prepare(request, &run)) {
+                    Err(ReviewFailure(words)) => refused(&words),
+                    Ok(done) => panic!("{entry} answered: {done:?}"),
+                }
+            }
+            "source_fingerprint" => match off_linux(|| source_fingerprint(&repository)) {
+                Err(ReviewFailure(words)) => refused(&words),
+                Ok(done) => panic!("{entry} answered: {done}"),
+            },
+            "control" => {
+                source_fingerprint(&repository).unwrap();
+                prepare(request(), &run).unwrap();
+            }
+            other => panic!("no entry point {other}"),
+        }
+    }
 }
 
 #[cfg(test)]

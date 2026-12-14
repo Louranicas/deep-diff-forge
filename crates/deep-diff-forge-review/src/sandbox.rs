@@ -122,12 +122,13 @@ impl Sandbox {
         clippy::disallowed_methods,
         reason = "the gate-sandbox door: spawns the container runtime"
     )]
-    fn command(&self) -> Command {
+    fn command(&self) -> Result<Command> {
+        crate::child_programs_admitted()?;
         let mut command = Command::new(&self.runtime[0]);
         command
             .args(&self.runtime[1..])
             .env_remove(crate::cli::RESTARTED_BY);
-        command
+        Ok(command)
     }
     /// Run one runtime control command under [`CONTROL_DEADLINE`]; `None` means it did not finish.
     #[expect(
@@ -136,7 +137,7 @@ impl Sandbox {
     )]
     fn control(&self, args: &[&str]) -> Result<Option<(ExitStatus, Vec<u8>)>> {
         let mut child = self
-            .command()
+            .command()?
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1142,6 +1143,14 @@ mod tests {
     /// bound, and output inside the bound reaches the caller whole.
     #[test]
     fn control_output_is_kept_whole_up_to_64_kib_and_no_further() {
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            // Off Linux the runtime door refuses before a program starts (KI-454, lane MACX).
+            assert!(
+                matches!(printing(0).control(&[]), Err(crate::ReviewFailure(words)) if words == crate::CHILD_PROGRAMS_REFUSAL),
+                "a control command off Linux"
+            );
+            return;
+        }
         let (status, bytes) = printing(60_000).control(&[]).unwrap().unwrap();
         assert!(status.success(), "{status:?}");
         assert_eq!(bytes.len(), 60_000);
@@ -1673,6 +1682,14 @@ mod tests {
         for bad in ["", "1X", "HTTP*", "A-B", "A B", "A=B"] {
             assert!(!variable_name(bad), "{bad}");
         }
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            // Off Linux the runtime door refuses before a program starts (KI-454, lane MACX).
+            assert!(
+                matches!(printing(0).image(), Err(crate::ReviewFailure(words)) if words == crate::CHILD_PROGRAMS_REFUSAL),
+                "the image inspection off Linux"
+            );
+            return;
+        }
         let inspect = |out: &str| {
             Sandbox {
                 runtime: vec![
@@ -1701,5 +1718,57 @@ mod tests {
         assert!(inspect(&format!("sha256:{id}")).contains("declared environment"));
         assert!(inspect(&format!("sha256:{id} [not json")).contains("could not be read"));
         assert!(inspect("not-an-id []").contains("did not resolve to an image ID"));
+    }
+}
+
+#[cfg(test)]
+mod child_programs_tests {
+    use super::Sandbox;
+    use crate::child_programs_testing::{calls, make_stand_ins, off_linux};
+    use crate::{CHILD_PROGRAMS_REFUSAL, ReviewFailure};
+
+    /// Lane MACX (KI-454; Vesper's answer 0, Q4, door 3): off Linux the container runtime is not
+    /// started, for a control command or the image inspection, each refused at the runtime's door
+    /// with the one exact line; the runtime stand-in logs no call. Control, on Linux without the
+    /// test seam: the same control command starts the stand-in, which logs it.
+    #[test]
+    fn the_runtime_door_refuses_off_linux() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("macx-runtime-door");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let sandbox = Sandbox {
+            runtime: vec![bin.join("podman").to_str().unwrap().to_owned()],
+            image: "fake-gate".into(),
+        };
+        match off_linux(|| sandbox.control(&["image", "inspect", "fake-gate"])) {
+            Err(ReviewFailure(words)) => {
+                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "a control command");
+            }
+            Ok(answer) => panic!("the runtime answered off Linux: {answer:?}"),
+        }
+        match off_linux(|| sandbox.image()) {
+            Err(ReviewFailure(words)) => {
+                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "the image inspection");
+            }
+            Ok(image) => panic!("the image was inspected off Linux: {}", image.id),
+        }
+        assert_eq!(
+            calls(&bin, "podman"),
+            Vec::<String>::new(),
+            "the runtime stand-in was called off Linux"
+        );
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            let answer = sandbox.control(&["image", "inspect", "fake-gate"]).unwrap();
+            assert!(
+                answer.is_some_and(|(status, _)| status.success()),
+                "control"
+            );
+            assert_eq!(
+                calls(&bin, "podman"),
+                ["image inspect fake-gate"],
+                "control"
+            );
+        }
     }
 }

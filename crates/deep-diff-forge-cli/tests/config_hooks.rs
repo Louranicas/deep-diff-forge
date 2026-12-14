@@ -427,6 +427,11 @@ fn a_configuration_hook_is_refused_at_every_server_and_command_line_door() {
         "this member needs Git 2.55 or later (configuration hooks with the event switch); found {version:?}"
     );
     let control = (p.review_change(&[]), p.mcp(&[]), p.cli(&[]), p.council(&[]));
+    // Off Linux the council refuses before any program starts (KI-454, lane MACX), here and below.
+    let council_off_linux = (
+        Some(4),
+        format!("{}\n", deep_diff_forge_testkit::COUNCIL_OFF_LINUX_LINE),
+    );
     assert!(
         control.0.iter().all(Result::is_ok),
         "(control) rpc: {:?}",
@@ -443,7 +448,11 @@ fn a_configuration_hook_is_refused_at_every_server_and_command_line_door() {
         control.2
     );
     assert!(
-        control.3.1.contains("expected shared-service analysis.v1"),
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            control.3.1.contains("expected shared-service analysis.v1")
+        } else {
+            control.3 == council_off_linux
+        },
         "(control) the council did not get past its Git: {:?}",
         control.3
     );
@@ -495,8 +504,12 @@ fn a_configuration_hook_is_refused_at_every_server_and_command_line_door() {
     // (the council bounds an error's middle: `[N bytes omitted]`; its head and its tail are the
     // fixed words')
     assert!(
-        said.starts_with(&format!("error: {}", &words[..60]))
-            && said.trim_end().ends_with(&words[words.len() - 60..]),
+        if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            said.starts_with(&format!("error: {}", &words[..60]))
+                && said.trim_end().ends_with(&words[words.len() - 60..])
+        } else {
+            (code, said.clone()) == council_off_linux
+        },
         "the council ({code:?}): {said}"
     );
     assert_eq!(
@@ -535,6 +548,14 @@ fn every_door_lists_first_and_around_every_command_that_can_run_a_hook() {
         }),
     ];
     for (door, calls) in &doors {
+        if *door == "the council" && !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            // Off Linux the council refuses before any program starts (KI-454, lane MACX).
+            assert!(
+                calls.is_empty(),
+                "the council off Linux started Git: {calls:?}"
+            );
+            continue;
+        }
         let names: Vec<String> = calls.iter().map(|call| subcommand(&call.args)).collect();
         assert!(
             names.iter().any(|name| name == "config"),

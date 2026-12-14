@@ -547,6 +547,15 @@ mod tests {
         let first = git(&["rev-parse", "HEAD"]);
         git(&["checkout", "-q", "--orphan", "other"]);
         git(&["commit", "-q", "-m", "unrelated"]);
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            // Off Linux the council's Git door refuses before a program starts (KI-454, lane MACX).
+            let refused = require_base(&repository, &first);
+            assert!(
+                matches!(&refused, Err(ReviewFailure(words)) if words == crate::CHILD_PROGRAMS_REFUSAL),
+                "the base check off Linux: {refused:?}"
+            );
+            return;
+        }
         // (control) a base that is not an ancestor keeps its own words, and an ancestor passes
         let unrelated = require_base(&repository, &first);
         assert!(
