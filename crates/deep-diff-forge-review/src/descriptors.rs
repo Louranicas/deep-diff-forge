@@ -12,8 +12,7 @@ pub(crate) const FOUND: &str = "council: an inheritable descriptor was found out
 /// The one line a child-program door gets when the reading is uncertain (Vesper's answer 2 on
 /// lane GDOOR, section 3, Astra's A-M3). The CLI's own first reading has its own line
 /// (`cli::ENTRY_UNCERTAIN`).
-pub(crate) const UNCERTAIN: &str =
-    "council: inherited descriptors could not be checked; the requested child was not started";
+pub(crate) const UNCERTAIN: &str = "council: inherited descriptors could not be checked completely; the requested child was not started";
 
 /// The inheritable descriptors above 2 this process holds now: one complete reading
 /// (`deep_diff_forge_core::descriptors::inheritable`) by the rule of `mode`: the CLI door's two
@@ -160,7 +159,7 @@ mod tests {
         );
         assert_eq!(
             UNCERTAIN,
-            "council: inherited descriptors could not be checked; the requested child was not started"
+            "council: inherited descriptors could not be checked completely; the requested child was not started"
         );
         for words in [FOUND, UNCERTAIN] {
             assert!(!words.bytes().any(|b| b.is_ascii_digit()), "{words}");

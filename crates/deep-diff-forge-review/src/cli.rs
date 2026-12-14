@@ -181,7 +181,7 @@ fn door_reading() -> Result<Vec<std::os::fd::RawFd>> {
 /// The CLI door's uncertainty refusal, its first reading's and the restarted controller's: a
 /// separate constant from the per-child line (Vesper's answer 2 on lane GDOOR, section 3).
 const ENTRY_UNCERTAIN: &str =
-    "council: inherited descriptors could not be checked; no program was started";
+    "council: inherited descriptors could not be checked completely; no program was started";
 /// The re-started controller's check: `starter`, the marker's value, is exactly the decimal of
 /// its parent's process id, and its own complete reading finds no inheritable descriptor above 2.
 /// It never re-starts. The check proves only that its exact decimal value names the current
@@ -201,7 +201,7 @@ fn restarted(starter: &std::ffi::OsStr) -> Result<()> {
 }
 /// The restarted controller's refusal when its own complete reading finds an inheritable
 /// descriptor above 2 (Vesper's answer 2 on lane GDOOR, section 3, Astra's A-M3).
-const STAYED_OPEN: &str = "council: the restarted controller found an inheritable descriptor outside standard input, output and error; no council job was started";
+const STAYED_OPEN: &str = "council: the restarted controller found an inheritable descriptor outside standard input, output and error and refused the command";
 fn spawn_failure(error: impl std::fmt::Display) -> ReviewFailure {
     ReviewFailure(format!(
         "council: controller restart or supervision failed: {error}"
