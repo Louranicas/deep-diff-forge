@@ -1,24 +1,31 @@
-//! Lane TESTS-3 (register KI-443): no test of this workspace writes a program in its own process.
+//! KI-443. A tripwire for possible in-process writes of stand-in programs.
 //!
-//! A test that writes a file and then starts it, or hands it to code that starts it, can see the
-//! start fail with "Text file busy" (ETXTBSY, os error 26): while the file is open for writing in
-//! the test process, another test thread may fork, and that child holds a copy of the writable
-//! descriptor until its own `exec`. Lane GATE-3's gate saw it once, in the patch crate's
-//! `each_way_out_of_the_streamed_listing`. The tests write every program through a child process
-//! (`sh -c 'printf … > "$2" && chmod 755 "$2"'`, or `cat >` from a pipe, as `made_program` and
-//! `write_program` do), so no descriptor open for writing exists in the test process.
+//! If another test thread forks while a program file is open for writing,
+//! the child can inherit the writable descriptor. Starting the program can
+//! then fail with ETXTBSY, as seen in GATE-3's streamed-listing test.
+//! The repaired helpers wait for a child to write the executable and set
+//! its mode. The test process may write to a pipe, but it does not open
+//! the executable for writing.
 //!
-//! The member below reads the Rust source text of `crates/` and `fuzz/`. It is a tripwire, not a
-//! proof. It sees two shapes, in code only (comments, strings and character literals are blanked
-//! first): (1) a call of `fs::write` whose arguments hold an interpreter line (`#!/`); (2) a call
-//! of `set_permissions` or `chmod` with an octal literal that has an execute bit, whose first
-//! argument is spelled as the first argument of an `fs::write` or `File::create` earlier in the
-//! same `fn` item, unless that write's content is one plain literal without `#!` (a file under
-//! review, such as an executable `run.sh` holding `echo hi`, not a program). It does not see: a
-//! program written through a helper in one function and made executable in another; a mode from
-//! a variable; `fs::copy` of a program (the copy keeps the mode); a write over an existing program
-//! whose text has no `#!` in the call itself; the same path under two spellings; `OpenOptions`
-//! with a mode. A green run says only that none of the shapes it knows was found.
+//! This scan covers Rust source under `crates/` and `fuzz/`, including
+//! production code. It looks for `fs::write(` and `File::create(` in masked
+//! source and checks the original argument text for the exact marker `#!/`.
+//! It also looks for a later `set_permissions(` or `chmod(` with the same
+//! normalized first argument and an apparent execute bit in an octal digit
+//! run. It looks back to the last recognized `fn ` marker. This second rule
+//! skips a write if its second argument masks to whitespace and the original
+//! argument contains no `#!`.
+//!
+//! A script under review that is never started can trigger the marker rule,
+//! even without an execute bit. So can a comment inside the arguments.
+//! Matching path spellings can refer to different files. Review each match.
+//! Each `NOT_STARTED` entry must identify exactly one reviewed marker finding.
+//!
+//! A rewrite using `#! /bin/sh` with a space and no mode call can go unseen.
+//! Other blind spots include aliases, different spellings of one path, split
+//! helpers, variable or underscored modes, `fs::copy` and `OpenOptions`.
+//! A pass means the controls passed and no unexempted match remained in
+//! the scanned files. The scan cannot establish which files are executed.
 
 use std::path::{Path, PathBuf};
 
@@ -26,15 +33,52 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Writes that hold an interpreter line and are not programs: (file, first argument, why).
-/// An entry that no longer matches anything fails the member.
-const NOT_STARTED: [(&str, &str, &str); 1] = [(
-    "crates/deep-diff-forge-cli/tests/repo_scripts.rs",
-    "staged",
-    "a staging file: `install`, a child process, makes the program from it (lane TESTS-2, row 6)",
-)];
+/// The rule a finding comes from, independent of its diagnostic words.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Rule {
+    /// `fs::write(` or `File::create(` whose original argument text holds `#!/`.
+    Marker,
+    /// An execute-mode `set_permissions(` or `chmod(` of a path written earlier in the same `fn`.
+    Mode,
+}
 
-/// Every `.rs` file under `dir`, in name order; links, `target` and hidden directories are skipped.
+impl Rule {
+    fn what(self) -> &'static str {
+        match self {
+            Rule::Marker => {
+                "has #!/ in the original argument text of a possible write or create call"
+            }
+            Rule::Mode => "matches an earlier write or create and a possible execute-mode call",
+        }
+    }
+}
+
+/// One match: its line, the name of the `fn` it follows, its first argument's spelling, its rule.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Finding {
+    line: usize,
+    function: String,
+    path: String,
+    rule: Rule,
+}
+
+/// A reviewed marker finding that is not a program: (file, function, first argument, why).
+struct Reviewed {
+    file: &'static str,
+    function: &'static str,
+    path: &'static str,
+    why: &'static str,
+}
+
+/// Reviewed staging write in `repo_scripts::tool`. Require exactly one matching marker finding.
+const NOT_STARTED: [Reviewed; 1] = [Reviewed {
+    file: "crates/deep-diff-forge-cli/tests/repo_scripts.rs",
+    function: "tool",
+    path: "staged",
+    why: "a staging file: `install`, a child process, makes the program from it (lane TESTS-2, row 6)",
+}];
+
+/// Collect regular .rs files depth first, sorting each directory and skipping links, target and hidden directories.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
@@ -59,7 +103,7 @@ fn is_ident(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Where the literal or comment that starts at `i` ends (exclusive), or `None` if none starts.
+/// Return the exclusive end of a recognized comment or quoted form at byte i, if any.
 fn skipped_from(text: &str, i: usize) -> Option<usize> {
     let b = text.as_bytes();
     let rest = &b[i..];
@@ -122,8 +166,7 @@ fn skipped_from(text: &str, i: usize) -> Option<usize> {
     None
 }
 
-/// `text` with every comment and every string, byte string, raw string and character literal
-/// replaced by spaces (line ends kept), so a call is found only in code and the offsets agree.
+/// Mask recognized comments and quoted forms with spaces, preserving byte offsets and LF bytes.
 fn code_of(text: &str) -> Vec<u8> {
     let mut code = text.as_bytes().to_vec();
     let mut i = 0;
@@ -143,13 +186,13 @@ fn code_of(text: &str) -> Vec<u8> {
     code
 }
 
-/// A call found in code: where its name starts and its arguments' byte ranges.
+/// A textual match with its start offset and apparent argument ranges.
 struct Call {
     at: usize,
     args: Vec<(usize, usize)>,
 }
 
-/// Every call of `name` (ending in `(`) in `code` that is not part of a longer name or a `fn` item.
+/// Find literal marker matches, skipping ASCII identifier continuations and apparent fn declarations. Split arguments by bracket depth.
 fn calls(code: &[u8], name: &str) -> Vec<Call> {
     let name = name.as_bytes();
     let mut found = Vec::new();
@@ -183,13 +226,13 @@ fn calls(code: &[u8], name: &str) -> Vec<Call> {
     found
 }
 
-/// The argument's text with spaces removed and a leading `&` dropped.
+/// Remove whitespace and all leading ampersands from the argument spelling.
 fn spelled(text: &str, (from, to): (usize, usize)) -> String {
     let joined: String = text[from..to].split_whitespace().collect();
     joined.trim_start_matches('&').to_owned()
 }
 
-/// Whether `code` holds an octal literal (`0o…`) with an execute bit.
+/// Check the initial uninterrupted octal digits after a recognized 0o prefix for an execute bit.
 fn has_execute_bit(code: &[u8]) -> bool {
     (0..code.len()).any(|i| {
         code[i..].starts_with(b"0o")
@@ -202,12 +245,20 @@ fn has_execute_bit(code: &[u8]) -> bool {
     })
 }
 
-/// What the member finds in one file's `text`: (line, first argument, what).
-fn findings(text: &str) -> Vec<(usize, String, &'static str)> {
+/// What the member finds in one file's `text`, in line order.
+fn findings(text: &str) -> Vec<Finding> {
     let code = code_of(text);
     let line = |at: usize| 1 + text[..at].matches('\n').count();
     let items: Vec<usize> = calls(&code, "fn ").iter().map(|c| c.at).collect();
-    let item_of = |at: usize| items.iter().copied().filter(|i| *i < at).max().unwrap_or(0);
+    let item_of = |at: usize| items.iter().copied().filter(|i| *i < at).max();
+    let function = |at: usize| {
+        item_of(at).map_or_else(String::new, |item| {
+            let name = &code[item + 3..];
+            let name = &name[name.iter().take_while(|c| c.is_ascii_whitespace()).count()..];
+            String::from_utf8_lossy(&name[..name.iter().take_while(|c| is_ident(**c)).count()])
+                .into_owned()
+        })
+    };
     let mut writes = calls(&code, "fs::write(");
     writes.extend(calls(&code, "File::create("));
     let mut found = Vec::new();
@@ -215,8 +266,12 @@ fn findings(text: &str) -> Vec<(usize, String, &'static str)> {
         if let (Some(first), Some(last)) = (w.args.first(), w.args.last())
             && text[first.0..last.1].contains("#!/")
         {
-            let what = "is written with an interpreter line in the test's own process";
-            found.push((line(w.at), spelled(text, *first), what));
+            found.push(Finding {
+                line: line(w.at),
+                function: function(w.at),
+                path: spelled(text, *first),
+                rule: Rule::Marker,
+            });
         }
     }
     for name in ["set_permissions(", "chmod("] {
@@ -233,18 +288,60 @@ fn findings(text: &str) -> Vec<(usize, String, &'static str)> {
                     code[content.0..content.1].trim_ascii().is_empty()
                         && !text[content.0..content.1].contains("#!")
                 });
-                (item_of(m.at)..m.at).contains(&w.at)
+                (item_of(m.at).unwrap_or(0)..m.at).contains(&w.at)
                     && w.args.first().is_some_and(|p| spelled(text, *p) == path)
                     && !plain
             });
             if program {
-                let what = "is written and made executable in the test's own process";
-                found.push((line(m.at), path, what));
+                found.push(Finding {
+                    line: line(m.at),
+                    function: function(m.at),
+                    path,
+                    rule: Rule::Mode,
+                });
             }
         }
     }
     found.sort();
     found
+}
+
+/// Split the findings of `files` (relative path, findings) by `reviewed`: a finding is exempted
+/// only by the marker rule at an entry's file, function and first argument, and each entry must
+/// exempt exactly one. Returns the unexempted findings and the entries whose count is not one.
+fn judged(files: &[(String, Vec<Finding>)], reviewed: &[Reviewed]) -> (Vec<String>, Vec<String>) {
+    let mut counts = vec![0_usize; reviewed.len()];
+    let mut unexempted = Vec::new();
+    for (rel, found) in files {
+        for f in found {
+            let entry = reviewed.iter().position(|r| {
+                *rel == r.file
+                    && r.function == f.function
+                    && r.path == f.path
+                    && f.rule == Rule::Marker
+            });
+            match entry {
+                Some(k) => counts[k] += 1,
+                None => {
+                    unexempted.push(format!("{rel}:{}: `{}` {}", f.line, f.path, f.rule.what()));
+                }
+            }
+        }
+    }
+    let miscounted = reviewed
+        .iter()
+        .zip(counts)
+        .filter(|(_, count)| *count != 1)
+        .map(|(r, count)| {
+            format!(
+                "expected one reviewed staging write in {file} for {path}, found {count} ({why})",
+                file = r.file,
+                path = r.path,
+                why = r.why
+            )
+        })
+        .collect();
+    (unexempted, miscounted)
 }
 
 /// The control: the shapes the member must see, and some it must not.
@@ -293,23 +390,46 @@ fn made_executable_elsewhere(q: &Path) {
 }
 "##;
 
-/// KI-443's member: no file of `crates/` or `fuzz/` holds a shape of a program written in the
-/// test's own process (the module comment says what it sees and what it does not).
+/// The reviewed staging write of `NOT_STARTED`, as a control text: alone it is exempted.
+const STAGING: &str = r##"
+fn tool(path: &Path, body: &str) {
+    let staged = PathBuf::from(staged);
+    std::fs::write(&staged, format!("#!/bin/sh\n{body}")).unwrap();
+}
+"##;
+
+/// A second write named `staged`, in another function: an ordinary finding.
+const STAGED_ELSEWHERE: &str = r##"
+fn other(body: &str) {
+    std::fs::write(&staged, format!("#!/bin/sh\n{body}")).unwrap();
+}
+"##;
+
+/// A mode change on `staged` beside the reviewed write: an ordinary finding.
+const STAGED_MODE: &str = r##"
+fn tool(path: &Path, body: &str) {
+    let staged = PathBuf::from(staged);
+    std::fs::write(&staged, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+"##;
+
+/// Check the positive and negative samples, then report unexempted source matches.
 #[test]
-fn no_test_writes_a_program_in_its_own_process() {
-    let seen: Vec<(usize, String)> = findings(SEEN)
+fn stand_in_program_patterns_have_no_unreviewed_matches() {
+    let seen: Vec<(usize, String, Rule)> = findings(SEEN)
         .into_iter()
-        .map(|(line, path, _)| (line, path))
+        .map(|f| (f.line, f.path, f.rule))
         .collect();
     let want = [
-        (4, "stub"),
-        (5, "stub"),
-        (8, "f.bin.join(\"podman\")"),
-        (15, "p"),
+        (4, "stub", Rule::Marker),
+        (5, "stub", Rule::Mode),
+        (8, "f.bin.join(\"podman\")", Rule::Marker),
+        (15, "p", Rule::Mode),
     ];
     assert_eq!(
         seen,
-        want.map(|(line, path)| (line, path.to_owned())),
+        want.map(|(line, path, rule)| (line, path.to_owned(), rule)),
         "(control) the shapes the member must see"
     );
     let not_seen = findings(NOT_SEEN);
@@ -318,44 +438,62 @@ fn no_test_writes_a_program_in_its_own_process() {
         "(control) a comment, strings, a child-written program, files under review, a directory, \
          a write and a mode in two functions: {not_seen:?}"
     );
+    let reviewed = NOT_STARTED[0].file.to_owned();
+    let sample = |text: &str| vec![(reviewed.clone(), findings(text))];
+    assert_eq!(
+        judged(&sample(STAGING), &NOT_STARTED),
+        (Vec::new(), Vec::new()),
+        "(control) the reviewed staging write alone is exempted"
+    );
+    let (unexempted, miscounted) = judged(
+        &sample(&format!("{STAGING}{STAGED_ELSEWHERE}")),
+        &NOT_STARTED,
+    );
+    assert!(
+        unexempted.len() == 1
+            && unexempted[0].contains(":8: `staged` has #!/")
+            && miscounted.is_empty(),
+        "(control) a second write named `staged` in another function must be an unexempted \
+         finding: {unexempted:?} {miscounted:?}"
+    );
+    let (unexempted, miscounted) = judged(&sample(STAGED_MODE), &NOT_STARTED);
+    assert!(
+        unexempted.len() == 1
+            && unexempted[0].contains(":5: `staged` matches an earlier write")
+            && miscounted.is_empty(),
+        "(control) a mode change on `staged` beside the reviewed write must be an unexempted \
+         finding: {unexempted:?} {miscounted:?}"
+    );
     let root = workspace();
     let mut files = Vec::new();
     rust_files(&root.join("crates"), &mut files);
     rust_files(&root.join("fuzz"), &mut files);
     assert!(
         files.len() > 100,
-        "(control) only {} sources read",
+        "(control) only {} Rust source paths collected",
         files.len()
     );
-    let mut used = [false; NOT_STARTED.len()];
-    let mut found = Vec::new();
-    for file in &files {
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{rel}: {e}"));
-        for (line, path, what) in findings(&text) {
-            match NOT_STARTED
-                .iter()
-                .position(|(f, p, _)| *f == rel && *p == path)
-            {
-                Some(k) => used[k] = true,
-                None => found.push(format!("{rel}:{line}: `{path}` {what}")),
-            }
-        }
-    }
+    let read: Vec<(String, Vec<Finding>)> = files
+        .iter()
+        .map(|file| {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            let found = findings(&text);
+            (rel, found)
+        })
+        .collect();
+    let (unexempted, miscounted) = judged(&read, &NOT_STARTED);
     assert!(
-        found.is_empty(),
-        "a test writes a program in its own process; write it through a child process, as \
-         `made_program` and `write_program` do (ETXTBSY, KI-443):\n{}",
-        found.join("\n")
+        unexempted.is_empty(),
+        "Review possible in-process program writes (ETXTBSY, KI-443). For stand-ins, use a child \
+ writer such as `made_program` or `write_program`. If the file is never started, verify its \
+ use before adding a reasoned `NOT_STARTED` entry for that single marker finding. Mode \
+ findings require separate review.\n{}",
+        unexempted.join("\n")
     );
-    for ((file, path, why), used) in NOT_STARTED.iter().zip(used) {
-        assert!(
-            used,
-            "an entry of NOT_STARTED matches nothing: {file} `{path}` ({why})"
-        );
-    }
+    assert!(miscounted.is_empty(), "{}", miscounted.join("\n"));
 }
