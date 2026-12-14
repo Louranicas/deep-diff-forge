@@ -618,11 +618,10 @@ fn is_record(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|ext| ext == "json")
 }
 
-/// Register KI-432, lane INPUT (Vesper's answer 0, Q4: a pin, no product change): a tuicr whose
-/// `review add` exits 0 having read none of the comment it was given is refused, and no export
-/// ledger record is written for it. One that prints nothing is refused by its output; one that
-/// prints a well-formed comment is refused because the session, read again, does not hold it.
-/// The fake that reads its input exports the same notes (the control).
+/// KI-432 (Q4). Neither non-reading fake updates the session. Empty output
+/// fails output validation. A parseable comment that names the requested draft but is absent
+/// from the session fails the session re-read. In both cases the export command must exit 4
+/// without a completion record. The normal fake creates the notes and a record.
 #[test]
 fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
     for (mode, refusal) in [
@@ -658,7 +657,7 @@ fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
                     .unwrap()
                     .iter()
                     .all(|n| n["status"] == "created"),
-                "(control) a tuicr that reads its input did not take the notes: {result}"
+                "(control) expected every returned note status to be created: {result}"
             );
             assert!(
                 f.ledger_files().iter().any(|name| is_record(name)),
@@ -680,7 +679,7 @@ fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
         );
         assert!(
             stderr(&out).contains(refusal),
-            "{mode}: a tuicr that read no input was not refused by {refusal:?}: {}",
+            "{mode}: expected tuicr refusal containing {refusal:?}: {}",
             stderr(&out)
         );
     }

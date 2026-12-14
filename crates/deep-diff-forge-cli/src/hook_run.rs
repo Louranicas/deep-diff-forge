@@ -14339,19 +14339,19 @@ impl From<String> for CheckFailed {
 const RANKER_CLOSED_EARLY: &str =
     "the admitted ranker closed its input before deep-diff-forge could write the whole patch";
 
-/// What `agent check` says when the admitted ranker's rank document does not name the patch it was
-/// given: its `input_sha256` is missing, malformed or another patch's (Q2 of the same answer).
+/// A parsed rank.v0 document lacks the exact lowercase digest string for this patch.
+/// This check precedes validation of the ranked entries.
 const RANKER_OTHER_PATCH: &str = "the admitted ranker's rank document is not for this patch";
 
-/// The clause that follows a finished ranker's failure, or its early close, when it wrote standard
-/// error: what it wrote is never repeated (Q3 of the same answer).
+/// Append only to the unsuccessful-exit or incomplete-write reason when
+/// the finished run returned nonempty stderr. Never repeat its contents.
 const RANKER_STDERR_NOT_REPEATED: &str = "; the admitted ranker also wrote standard error, which is not repeated because it may quote the patch";
 
-/// The labels this binary raises on `patch` that the ranker `ranker` does not, by path: what
-/// is advice only, not judged by the ranker the policy admits (F3.f, N-06). The ranker is run as
-/// the judge is (`--stdin-patch --rank --json`), under the same bounds; one that runs out of
-/// time, fails, closes its input early, prints no rank document or a rank document for another
-/// patch gives the reason, never an empty list.
+/// Return this binary's (path, label) pairs absent from the other admitted
+/// ranker's output. Run it with `--stdin-patch --rank --json` under the judge's
+/// bounds. Check a finished run's status, pipe write, JSON and schema, input
+/// digest, then ranked entries in that order. An error leaves advice unknown.
+/// An empty difference is a successful comparison.
 #[expect(
     clippy::disallowed_methods,
     reason = "the admitted-ranker door: agent check runs the ranker the policy admits, under the judge's bounds"

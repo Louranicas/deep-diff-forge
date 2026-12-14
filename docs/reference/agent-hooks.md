@@ -1025,14 +1025,18 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   admits, …, not this binary"). The check then runs that ranker on the unit's patch (`--stdin-patch
   --rank --json`, under the judge's bounds: the time left, at most 30 seconds, and its output
   caps) and lists in `advice_only` each label this binary raises that it does not ("advice
-  only, not judged by the pinned ranker: LABEL in PATH"). A ranker that runs out of time,
-  exits other than 0, closes its input before the whole patch is written to it, prints no rank
-  document or prints a rank document for another patch leaves `advice_only` null and says why in
-  `advice_unread`: what is advice only is then not known, which is never an empty list (from
-  0.11.3, lane INPUT: the early close and the other patch). What the ranker writes on its standard
-  error is never repeated, as it may quote the patch: when a ranker that exited other than 0 or
-  closed its input early wrote some, its reason is followed only by "; the admitted ranker also
-  wrote standard error, which is not repeated because it may quote the patch".
+  only, not judged by the pinned ranker: LABEL in PATH"). If the comparison cannot be made,
+  `advice_only` is `null` and `advice_unread` says why. An empty list means the comparison found no
+  additional labels. Neither result changes the unit's judgement. A stopped run, including a
+  timeout, gives no ranking. For a finished run the check reports an unsuccessful exit first. Since
+  0.11.3, after exit 0 it checks for an incomplete write before parsing the output. Invalid JSON or
+  a different schema gives “the admitted ranker printed no rank document”. For
+  `deep-diff-forge.rank.v0`, a missing `input_sha256` or any value other than the lowercase
+  hexadecimal SHA-256 of the unit patch bytes gives “the admitted ranker's rank document is not for
+  this patch”. The check then reads the ranked paths and signals. It never repeats the ranker's
+  standard error. If the finished run returned nonempty standard error, only the unsuccessful-exit
+  and incomplete-write reasons get the suffix “; the admitted ranker also wrote standard error,
+  which is not repeated because it may quote the patch”.
   Advice from another admitted ranker is used only when its rank document's `input_sha256` names
   the exact unit patch. An observed early pipe close also makes the advice unknown. Complete
   delivery to a pipe is not proof that the ranker read or used the patch; the policy's executable

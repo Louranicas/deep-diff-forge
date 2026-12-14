@@ -1808,7 +1808,7 @@ fn a_forged_base_object_is_refused_before_any_run_exists() {
 }
 
 /// Register KI-432, lane INPUT (Vesper's answer 0, Q4: a pin, no product change): `prepare`
-/// hands Git bytes on its standard input twice, an object to re-hash (`--stdin`) and the snapshot's
+/// uses two forms of Git standard input, an object to re-hash (`--stdin`) and the snapshot's
 /// paths (`--stdin-paths`). A Git that exits 0 reading none of them and printing nothing is
 /// refused by what its output must be, an object's own ID and one ID per path, before any run
 /// exists. The stand-in Git ahead of the real one on `PATH` does so for one form; a stand-in that
@@ -1860,7 +1860,7 @@ fn prepare_refuses_a_git_that_hashes_no_input() {
         }
         assert!(
             said.contains(refusal),
-            "a Git that hashed no input ({form}) was not refused by {refusal:?}: {said}"
+            "expected Git refusal containing {refusal:?} for {form}: {said}"
         );
         assert_eq!(result.status.code(), Some(4), "{form}: {said}");
         assert!(!f.run.exists(), "{form}: a run exists after the refusal");

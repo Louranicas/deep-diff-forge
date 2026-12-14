@@ -6,29 +6,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
-### Changed behaviour (lane INPUT, KI-432: the admitted ranker's advice needs its patch)
+### Changed behaviour (KI-432, advice from another admitted ranker)
 
-<!-- wording for Astra (lane INPUT): this entry is the implementer's draft -->
-
-- **An admitted ranker's advice is used only for the patch it was given.** `agent check` runs the
-  ranker the policy admits on the unit's patch for its `advice_only` list. Until now a ranker that
-  exited 0 and printed a valid `rank.v0` document gave advice whether or not it had been written the
-  whole patch and whatever patch its document named. Now its rank document's `input_sha256` must be
-  the SHA-256 of the exact unit patch; when it is missing, malformed or another value,
-  `advice_only` is null and `advice_unread` says "the admitted ranker's rank document is not for
-  this patch". A ranker that predates the field, or prints it for other input, now gives no advice.
-- **A ranker that closes its input early gives no advice.** When the ranker exits 0 after its
-  input pipe was closed before deep-diff-forge wrote the whole patch, `advice_only` is null and
-  `advice_unread` says "the admitted ranker closed its input before deep-diff-forge could write the
-  whole patch". A ranker that exits other than 0 is still reported by its exit ("the admitted
-  ranker exited N"). Complete delivery to a pipe does not prove the ranker read or used the patch:
-  a patch that fits in the pipe's buffer is written whole even when the ranker reads none of it.
-- **That the ranker wrote standard error is said; what it wrote is not.** When a finished ranker
-  that failed or closed its input early wrote standard error, `advice_unread` now ends with "; the
-  admitted ranker also wrote standard error, which is not repeated because it may quote the
-  patch". Its standard error is still never repeated.
-- The documentation of `deep_diff_forge_core::process::Finished::input_written` now says what
-  `true` does not prove.
+- When policy admits a ranker other than this binary, `agent check` compares its labels with this binary's labels after judging the unit. The new checks affect advice only. The unit keeps its judged outcome. If the comparison cannot be made, `advice_only` is `null` and `advice_unread` gives the reason. An empty list means the comparison found no additional labels.
+- Previously the comparison could use a ranking even if the patch write was incomplete or the document lacked a matching digest. A failed exit still takes precedence. After exit 0, if the pipe closed before the write completed, the reason begins “the admitted ranker closed its input before deep-diff-forge could write the whole patch”.
+- After a complete write and exit 0, a parsed `deep-diff-forge.rank.v0` document must carry `input_sha256` as the lowercase hexadecimal SHA-256 of the exact unit patch bytes. A missing or unequal value gives “the admitted ranker's rank document is not for this patch”. Older or custom rankers that omit this field can no longer supply the comparison. A matching digest and a complete write do not prove the ranker read or used the patch. A small patch can fit in the pipe even if the ranker reads nothing.
+- Only the unsuccessful-exit and incomplete-write reasons gain the suffix “; the admitted ranker also wrote standard error, which is not repeated because it may quote the patch”, and only when the finished run returned nonempty standard error. The check never repeats that stream.
+- The API documentation for `deep_diff_forge_core::process::Finished::input_written` now explains the limits of a completed pipe write.
 
 ### Fixed (KI-424, collecting a judge's output after exit)
 

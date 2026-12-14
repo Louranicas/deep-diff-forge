@@ -1294,26 +1294,23 @@ fn a_ranker_that_hangs_fails_or_is_unreadable_leaves_the_advice_unknown() {
     }
 }
 
-/// What `agent check` says of an admitted ranker that exited 0 with its input closed early
-/// (register KI-432; Vesper, answer 0 of lane INPUT, Q1).
+/// Expected reason for a successful exit with an incomplete patch write.
 const CLOSED_EARLY: &str =
     "the admitted ranker closed its input before deep-diff-forge could write the whole patch";
 
-/// What it says of a rank document whose input seal is not the patch's (Q2 of the same answer).
+/// A parsed rank.v0 document lacks the exact lowercase digest string for this patch.
+/// This check precedes validation of the ranked entries.
 const OTHER_PATCH: &str = "the admitted ranker's rank document is not for this patch";
 
-/// The clause after a finished ranker's failure or early close when it wrote standard error
-/// (Q3 of the same answer).
+/// Append only to the unsuccessful-exit or incomplete-write reason when
+/// the finished run returned nonempty stderr. Never repeat its contents.
 const STDERR_CLAUSE: &str = "; the admitted ranker also wrote standard error, which is not repeated because it may quote the patch";
 
-/// Bytes of the change [`beyond_the_pipe`] adds: 4 MiB, four times the largest default pipe
-/// capacity there is (Linux's 16 pages are 1 MiB on a kernel with 64 KiB pages, and 1 MiB is
-/// also the most an unprivileged process may raise a pipe to by default; nothing here raises
-/// one). A ranker that exits without reading leaves most of it unwritten on every platform.
+/// Size of the added file, 4 MiB. The early-close cases assume the resulting
+/// patch exceeds the test host's pipe capacity. The fixture does not resize it.
 const BEYOND_THE_PIPE: usize = 4 * 1024 * 1024;
 
-/// Add to the change in `root` an untracked text file of [`BEYOND_THE_PIPE`] bytes, so the
-/// unit's patch cannot fit in the ranker's input pipe.
+/// Add an untracked text file of [`BEYOND_THE_PIPE`] bytes to the unit.
 fn beyond_the_pipe(root: &Path) {
     let line = format!("{}\n", "x".repeat(63));
     std::fs::write(
@@ -1335,9 +1332,9 @@ fn advice_unit(home: &Path, root: &Path, judge: &Path, dir: &Path) -> Value {
     doc["units"][0].clone()
 }
 
-/// KI-432 (Q1): an admitted ranker that exits 0 without reading a patch larger than any pipe,
-/// printing the document a reader of that patch prints, leaves the advice unknown with words that
-/// do not say how much it read; the same document from a ranker that reads the patch is advice.
+/// KI-432 (Q1). Both stand-ins print the same correctly sealed ranking.
+/// With this large patch the non-reader should leave the write incomplete
+/// and the advice unknown. The reader should yield the expected label.
 #[test]
 fn a_successful_ranker_that_closes_early_leaves_advice_unknown() {
     let (reads, unread) = (format!("cat >/dev/null\n{}", no_label()), no_label());
@@ -1352,28 +1349,28 @@ fn a_successful_ranker_that_closes_early_leaves_advice_unknown() {
         if closed {
             assert_eq!(
                 unit["advice_unread"], CLOSED_EARLY,
-                "a ranker that closed its input early gave advice: {unit}"
+                "expected the incomplete-write reason after exit 0: {unit}"
             );
             assert_eq!(unit["advice_only"], Value::Null, "{unit}");
         } else {
             assert_eq!(
                 unit["advice_only"],
                 json!([{"path": "a.rs", "label": "check_suppressed"}]),
-                "(control) a ranker that read the patch gave no advice: {unit}"
+                "(control) expected check_suppressed on a.rs after a complete read: {unit}"
             );
         }
     }
 }
 
-/// KI-432 (Q2): a rank document is advice only for the patch its `input_sha256` names: another
-/// patch's digest, none, or this patch's digest in capitals leaves the advice unknown.
+/// KI-432 (Q2). Expect the digest reason and null advice for a different
+/// 64-hex value, a missing field and this fixture's uppercased digest.
 #[test]
 fn a_rank_document_for_another_patch_is_not_advice() {
     let other = format!("'{}'", "a".repeat(64));
     let capitals = r#""$(sed -n '$p' "$(dirname "$0")/../judge.patches" | tr a-f A-F)""#;
     let missing = r#"printf '%s\n' '{"schema":"deep-diff-forge.rank.v0","ranked":[{"path":"a.rs","signals":[]}]}'"#;
     for (case, then) in [
-        ("another patch's digest", rank_line("", &other)),
+        ("different 64-hex value", rank_line("", &other)),
         ("no digest", missing.to_owned()),
         ("this patch's digest in capitals", rank_line("", capitals)),
     ] {
@@ -1384,14 +1381,14 @@ fn a_rank_document_for_another_patch_is_not_advice() {
         let unit = advice_unit(&home, &root, &judge_path, &dir);
         assert_eq!(
             unit["advice_unread"], OTHER_PATCH,
-            "{case}: a rank document not for this patch gave advice: {unit}"
+            "{case}: expected the patch-digest reason: {unit}"
         );
         assert_eq!(unit["advice_only"], Value::Null, "{case}: {unit}");
     }
 }
 
-/// KI-432 (Q1): a ranker that fails without reading a patch larger than any pipe is said to have
-/// exited as it did: its status comes before the early close.
+/// KI-432 (Q1). The non-reader exits 3 on the large fixture. Its exit
+/// status must take precedence over any incomplete write.
 #[test]
 fn a_failing_ranker_that_closes_early_keeps_its_exit() {
     let scratch = Scratch::new("agent-check-ranker-fails-early");
@@ -1402,15 +1399,14 @@ fn a_failing_ranker_that_closes_early_keeps_its_exit() {
     let unit = advice_unit(&home, &root, &judge_path, &dir);
     assert_eq!(
         unit["advice_unread"], "the admitted ranker exited 3",
-        "a failing ranker's status was not said: {unit}"
+        "expected exit 3 to take precedence over an incomplete write: {unit}"
     );
     assert_eq!(unit["advice_only"], Value::Null, "{unit}");
 }
 
-/// KI-432 (Q3): what an admitted ranker writes on its standard error appears nowhere in what
-/// `agent check` prints, as text or JSON: it may quote the patch. A finished ranker that failed or
-/// closed its input early and wrote some is followed by one fixed clause; a ranker that succeeded,
-/// printed no rank document or was stopped is not.
+/// KI-432 (Q3). Look for the sentinel, patch-like line and raw ESC and BEL
+/// in both output streams in text and JSON modes. Check the reason in JSON.
+/// Only exit 3 and the incomplete write should carry the stderr clause here.
 #[test]
 fn ranker_stderr_is_not_repeated() {
     const SENTINEL: &str = "INPUT-SENTINEL-5d2c";
