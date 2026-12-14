@@ -211,12 +211,9 @@ exec '{real}' "$@"
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        // (a child that refuses before it reads its input may have closed it: the write's failure
+        // is not the test's; what the child said and its exit are)
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
         child.wait_with_output().unwrap()
     }
 
