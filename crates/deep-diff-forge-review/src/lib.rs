@@ -215,6 +215,16 @@ pub(crate) mod child_programs_testing {
     /// prints the test's name before it). One thread, so the child holds no
     /// descriptor another test opened.
     pub(crate) fn rerun_alone(name: &str, stand_ins: &Path, env: &[(&str, OsString)]) {
+        let (done, words) = rerun_outcome(name, stand_ins, env);
+        assert!(done, "{words}");
+    }
+    /// [`rerun_alone`]'s run, returned: whether it ran to its end, and what it printed, for a
+    /// member that asserts on its stand-ins' logs first.
+    pub(crate) fn rerun_outcome(
+        name: &str,
+        stand_ins: &Path,
+        env: &[(&str, OsString)],
+    ) -> (bool, String) {
         use deep_diff_forge_core::process::{Limits, run_bounded};
         let mut path = OsString::from(stand_ins);
         path.push(":");
@@ -233,12 +243,14 @@ pub(crate) mod child_programs_testing {
         };
         let done = run_bounded(&mut command, b"", limits).unwrap();
         let stdout = String::from_utf8_lossy(&done.stdout);
-        assert!(
+        (
             done.status.success() && stdout.lines().any(|line| line.ends_with("MACX-RERUN-DONE")),
-            "the re-run of {name} failed or did not run: {}\n{stdout}\n{}",
-            done.status,
-            String::from_utf8_lossy(&done.stderr)
-        );
+            format!(
+                "the re-run of {name} failed or did not run: {}\n{stdout}\n{}",
+                done.status,
+                String::from_utf8_lossy(&done.stderr)
+            ),
+        )
     }
 }
 

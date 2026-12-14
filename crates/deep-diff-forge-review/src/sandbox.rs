@@ -1741,23 +1741,25 @@ mod child_programs_tests {
             runtime: vec![bin.join("podman").to_str().unwrap().to_owned()],
             image: "fake-gate".into(),
         };
-        match off_linux(|| sandbox.control(&["image", "inspect", "fake-gate"])) {
-            Err(ReviewFailure(words)) => {
-                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "a control command");
-            }
-            Ok(answer) => panic!("the runtime answered off Linux: {answer:?}"),
-        }
-        match off_linux(|| sandbox.image()) {
-            Err(ReviewFailure(words)) => {
-                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "the image inspection");
-            }
-            Ok(image) => panic!("the image was inspected off Linux: {}", image.id),
-        }
+        let image = off_linux(|| sandbox.image());
+        let control = off_linux(|| sandbox.control(&["image", "inspect", "fake-gate"]));
         assert_eq!(
             calls(&bin, "podman"),
             Vec::<String>::new(),
             "the runtime stand-in was called off Linux"
         );
+        match control {
+            Err(ReviewFailure(words)) => {
+                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "a control command");
+            }
+            Ok(answer) => panic!("the runtime answered off Linux: {answer:?}"),
+        }
+        match image {
+            Err(ReviewFailure(words)) => {
+                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "the image inspection");
+            }
+            Ok(image) => panic!("the image was inspected off Linux: {}", image.id),
+        }
         if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
             let answer = sandbox.control(&["image", "inspect", "fake-gate"]).unwrap();
             assert!(

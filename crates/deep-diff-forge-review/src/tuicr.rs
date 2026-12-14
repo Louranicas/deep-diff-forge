@@ -1259,17 +1259,18 @@ mod child_programs_tests {
         std::fs::create_dir(&bin).unwrap();
         make_stand_ins(&bin);
         let binary = bin.join("tuicr");
-        match off_linux(|| tuicr(&binary, scratch.path(), &["--version"], b"")) {
-            Err(TuicrExportError::Run(ReviewFailure(words))) => {
-                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "tuicr");
-            }
-            other => panic!("tuicr off Linux: {other:?}"),
-        }
+        let answer = off_linux(|| tuicr(&binary, scratch.path(), &["--version"], b""));
         assert_eq!(
             calls(&bin, "tuicr"),
             Vec::<String>::new(),
             "the tuicr stand-in was called off Linux"
         );
+        match answer {
+            Err(TuicrExportError::Run(ReviewFailure(words))) => {
+                assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "tuicr");
+            }
+            other => panic!("tuicr off Linux: {other:?}"),
+        }
         if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
             tuicr(&binary, scratch.path(), &["--version"], b"").unwrap();
             assert_eq!(calls(&bin, "tuicr"), ["--version"], "control");

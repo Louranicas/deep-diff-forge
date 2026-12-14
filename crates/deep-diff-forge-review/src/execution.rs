@@ -1519,15 +1519,22 @@ mod child_programs_tests {
         fs::write(&stderr, "").unwrap();
         let jobdir = scratch.path().join("job");
         fs::create_dir(&jobdir).unwrap();
-        for gate in [true, false] {
-            match off_linux(|| job_command(provider, gate, &[], &stderr)) {
+        let jobs = [true, false].map(|gate| off_linux(|| job_command(provider, gate, &[], &stderr)));
+        let version = off_linux(|| record_provider(&jobdir, provider, scratch.path(), &[]));
+        assert_eq!(
+            calls(&bin, "codex"),
+            Vec::<String>::new(),
+            "the provider stand-in was called off Linux"
+        );
+        for (made, gate) in jobs.into_iter().zip([true, false]) {
+            match made {
                 Err(ReviewFailure(words)) => {
                     assert_eq!(words, CHILD_PROGRAMS_REFUSAL, "job command (gate {gate})");
                 }
                 Ok(made) => panic!("job command (gate {gate}) made off Linux: {made:?}"),
             }
         }
-        match off_linux(|| record_provider(&jobdir, provider, scratch.path(), &[])) {
+        match version {
             Err(ReviewFailure(words)) => {
                 assert_eq!(
                     words, CHILD_PROGRAMS_REFUSAL,
@@ -1536,11 +1543,6 @@ mod child_programs_tests {
             }
             Ok(()) => panic!("the provider's --version run was recorded off Linux"),
         }
-        assert_eq!(
-            calls(&bin, "codex"),
-            Vec::<String>::new(),
-            "the provider stand-in was called off Linux"
-        );
         assert!(
             fs::read_dir(&jobdir).unwrap().next().is_none(),
             "the job directory was written off Linux"

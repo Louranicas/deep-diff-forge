@@ -428,10 +428,8 @@ pub(crate) const MUTATION_WITNESS: &str = "work/mutation-results/mutants.out/out
 /// Scope excludes ignored build output and external dependencies; it is not a hermetic build identity.
 /// # Errors
 /// Rejects non-Git workspaces, symlinks, non-UTF-8 names and sources above 64 MiB; off Linux,
-/// every call (KI-454).
+/// every call, at its first Git (KI-454).
 pub fn source_fingerprint(repository: &Path) -> Result<String> {
-    // Off Linux, refused before anything is read (KI-454, lane MACX).
-    crate::child_programs_admitted()?;
     fingerprint_tree(repository, &inventory(repository)?)
 }
 pub(crate) fn inventory(repository: &Path) -> Result<Inventory> {
@@ -747,10 +745,8 @@ fn mountable_run_path(directory: &Path) -> Result<()> {
 /// Capture a validated analysis, decision and caller-selected context into a new private run.
 /// # Errors
 /// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs;
-/// off Linux, every call (KI-454).
+/// off Linux, every call with a usable request, at its first Git (KI-454).
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
-    // Off Linux, refused before the request is read (KI-454, lane MACX).
-    crate::child_programs_admitted()?;
     validate_request(&request)?;
     crate::execution::operator_names()?; // the operator's names (KI-022), before any run
     let repository = fs::canonicalize(&request.repository)?;
@@ -1247,17 +1243,17 @@ mod tests {
                 // (the control: Git starts; its answer outside a repository does not matter)
                 let _ = git_bytes(&repository, &["rev-parse", "HEAD"], 1024);
             } else {
-                match off_linux(|| git_command(&repository)) {
-                    Err(ReviewFailure(words)) => {
-                        assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "the Git command");
-                    }
-                    Ok(made) => panic!("a Git command was made off Linux: {made:?}"),
-                }
                 match off_linux(|| git_bytes(&repository, &["rev-parse", "HEAD"], 1024)) {
                     Err(ReviewFailure(words)) => {
                         assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "a Git read");
                     }
                     Ok(bytes) => panic!("Git answered off Linux: {bytes:?}"),
+                }
+                match off_linux(|| git_command(&repository)) {
+                    Err(ReviewFailure(words)) => {
+                        assert_eq!(words, crate::CHILD_PROGRAMS_REFUSAL, "the Git command");
+                    }
+                    Ok(made) => panic!("a Git command was made off Linux: {made:?}"),
                 }
             }
             println!("MACX-RERUN-DONE");
@@ -1270,12 +1266,13 @@ mod tests {
         let repository = scratch.join("repo");
         fs::create_dir(&repository).unwrap();
         let dir = ("DDF_MACX_DIR", repository.clone().into_os_string());
-        rerun_alone(MEMBER, &bin, std::slice::from_ref(&dir));
+        let rerun = crate::child_programs_testing::rerun_outcome(MEMBER, &bin, std::slice::from_ref(&dir));
         assert_eq!(
             calls(&bin, "git"),
             Vec::<String>::new(),
             "the stand-in Git was started off Linux"
         );
+        assert!(rerun.0, "{}", rerun.1);
         if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
             assert!(git_command(&repository).is_ok(), "(control) the Git command");
             rerun_alone(MEMBER, &bin, &[dir, ("DDF_MACX_CONTROL", "1".into())]);
