@@ -496,10 +496,7 @@ fn version_output(
     reason = "the admission's Git door: `git version` and the capability probe, both bounded"
 )]
 fn launcher(program: impl AsRef<OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
-    // The door's restart marker is no program's (lane PDOOR, KI-460).
-    command.env_remove(crate::descriptors::RESTARTED_BY);
-    command
+    std::process::Command::new(program)
 }
 
 /// The admission's descriptor refusal when a reading finds a descriptor above 2 that is open across
@@ -593,6 +590,10 @@ fn bounded(
         stdout_bytes: 4096,
         stderr_bytes: 0,
     };
+    // The door's restart marker is no program's (lane PDOOR, KI-460): removed last, after every
+    // overlay and the fixed Git environment, immediately before the start (Vesper's answer 3 on
+    // lane PDOOR, reviewer N1).
+    command.env_remove(crate::descriptors::RESTARTED_BY);
     // The launcher's start: the last reading immediately before `git version` or the probe.
     descriptors_checked()?;
     match run_bounded(command, &[], limits) {
@@ -1255,6 +1256,103 @@ mod descriptor_boundary_tests {
         refused_with(require(&stub, &[]), DESCRIPTOR_FOUND, "a real pipe");
         assert!(!called.exists());
         drop((read, write));
+    }
+
+    /// The variable that tells [`the_marker_half`] where its recorder is.
+    const MARKER_HALF_DIR: &str = "DDF_PDOOR_N1_DIR";
+
+    /// The half of [`no_admission_git_gets_the_restart_marker`]: run with [`MARKER_HALF_DIR`] set
+    /// (and the marker in its own environment), it asks the admission for the recorder with the
+    /// marker in the caller's overlay, then runs Apple's capability probe with it; run by the
+    /// harness alone it does nothing. Its descriptor readings answer clean through the seam: the
+    /// member is about the environment.
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test: reads where its recorder is")]
+    fn the_marker_half() {
+        let Some(dir) = std::env::var_os(MARKER_HALF_DIR) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let stub = dir.join("git");
+        descriptor_testing::answer(&[None; 64]);
+        let overlay = [(
+            OsString::from(crate::descriptors::RESTARTED_BY),
+            OsString::from("1"),
+        )];
+        let _ = require(stub.as_os_str(), &overlay);
+        let probe = dir.join("probe");
+        std::fs::create_dir(&probe).unwrap();
+        let _ = super::apple_probe(&stub, &probe);
+    }
+
+    /// Reviewer N1 (Vesper's answer 3 on lane PDOOR, section 4): the restart marker reaches no
+    /// Git the admission starts, whether the caller's overlay names it or this process inherited
+    /// it: a recorder that answers as Apple's Git records `${DDF_RESTARTED_BY-unset}` for its
+    /// `git version` and for each command of the capability probe.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: runs this test binary's half once with the marker inherited"
+    )]
+    fn no_admission_git_gets_the_restart_marker() {
+        let dir = scratch("marker");
+        let log = dir.join("calls");
+        let real = std::process::Command::new("/bin/sh")
+            .args(["-c", "command -v git"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\t%s\\n' \"${{{marker}-unset}}\" \"$*\" >> '{log}'\ncase \" $* \" in *' version '*) echo 'git version 2.39.5 (Apple Git-154)'; exit 0;; esac\nexec '{real}' \"$@\"\n",
+            marker = crate::descriptors::RESTARTED_BY,
+            log = log.display(),
+            real = real.trim()
+        );
+        let made = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+                "sh",
+            ])
+            .arg(dir.join("git"))
+            .arg(script)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "git_admission::descriptor_boundary_tests::the_marker_half",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(MARKER_HALF_DIR, &*dir)
+            .env(crate::descriptors::RESTARTED_BY, "inherited")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the half: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<(&str, &str)> = calls
+            .lines()
+            .map(|line| line.split_once('\t').unwrap())
+            .collect();
+        assert!(
+            lines.iter().any(|(_, args)| args.ends_with(" version")),
+            "(control) `git version` ran: {calls}"
+        );
+        assert!(
+            lines.iter().any(|(_, args)| args.contains("init")),
+            "(control) the probe ran: {calls}"
+        );
+        for (marker, args) in &lines {
+            assert_eq!(*marker, "unset", "the marker reached `git {args}`");
+        }
     }
 
     /// A fresh directory beside this test binary (core has no dependency on the testkit),

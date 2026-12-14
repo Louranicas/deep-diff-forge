@@ -416,13 +416,20 @@ pub fn reserve(name: &'static str) {
     }
 }
 
-/// The variables reserved by [`reserve`]: a launcher removes each from the program it starts.
+/// The variables a launcher removes from the program it starts: [`RESTARTED_BY`] always (the
+/// product's one marker is reserved whether or not a caller called [`reserve`]: Vesper's answer 3
+/// on lane PDOOR, reviewer N1), then those reserved by [`reserve`].
 #[must_use]
 pub fn reserved() -> Vec<&'static str> {
-    RESERVED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    let mut names = vec![RESTARTED_BY];
+    names.extend(
+        RESERVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|name| **name != RESTARTED_BY),
+    );
+    names
 }
 
 /// How a program [`restart_ended`] started ended: its exit code, or the signal that ended it.
