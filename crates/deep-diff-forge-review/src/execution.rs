@@ -192,6 +192,10 @@ fn job_command(
     if let Some(path) = crate::program(program) {
         let mut command = Command::new(path);
         command.env_clear().envs(provider_env.iter().cloned());
+        // The product door's restart marker reaches no provider, even one the operator listed it
+        // for: removed last, after the provider's overlay (Vesper's answer 3 on lane PDOOR,
+        // reviewer L2).
+        command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
         return Ok(Some(command));
     }
     let mut log = OpenOptions::new().append(true).open(stderr)?;
@@ -615,7 +619,9 @@ fn record_provider(
                 .arg("--version")
                 .current_dir(cwd)
                 .env_clear()
-                .envs(environment.iter().cloned());
+                .envs(environment.iter().cloned())
+                // As the job's command: the marker removed last (reviewer L2).
+                .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
             let limits = Limits {
                 time: Duration::from_secs(10),
                 stdout_bytes: 4096,

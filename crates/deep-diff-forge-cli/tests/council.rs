@@ -557,7 +557,7 @@ def fds(tag):
     else:return
     try:nine=os.read(9,64).decode()
     except OSError as e:nine='errno %d'%e.errno
-    with open(os.path.join(here,'fds-'+os.path.basename(sys.argv[0])+tag+'.json'),'w') as f:json.dump({'fds':seen,'fd9':nine},f)
+    with open(os.path.join(here,'fds-'+os.path.basename(sys.argv[0])+tag+'.json'),'w') as f:json.dump({'fds':seen,'fd9':nine,'marker':os.environ.get('DDF_RESTARTED_BY','unset')},f)
 fds('-version' if sys.argv[1:]==['--version'] else '')
 if sys.argv[1:]==['--version']:print('fake-provider 9.9.9');sys.exit(0)
 with open(os.path.join(here,'env-'+os.path.basename(sys.argv[0])+'.json'),'w') as seen:json.dump(dict(os.environ),seen)
@@ -3950,6 +3950,66 @@ fn a_provider_starts_with_no_descriptor_of_the_controller() {
             assert!(
                 ["0", "1", "2"].contains(&fd.as_str()) || target.is_null(),
                 "{name}: descriptor {fd} -> {target} reached the provider"
+            );
+        }
+    }
+}
+
+/// Reviewer L2 (Vesper's answer 3 on lane PDOOR, section 4): a restarted controller holds the
+/// product door's marker `DDF_RESTARTED_BY`; it reaches no provider, in its review or in its
+/// `--version` run, whether the operator's list names it or not (the provider's commands remove
+/// it last, after their overlay). The control: the restart happened (descriptor 9 held).
+#[test]
+fn no_provider_gets_the_restart_marker() {
+    for (case, listed) in [("not listed", None), ("listed", Some("DDF_RESTARTED_BY"))] {
+        // A fresh run per case: a job's directory is made once.
+        let Some(f) = Fixture::started() else { return };
+        f.prepare();
+        let canary = f.root.join("fd-canary-l2");
+        fs::write(&canary, "pdoor-l2").unwrap();
+        let inner = f.command(
+            &[
+                "review",
+                f.run.to_str().unwrap(),
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            "normal",
+        );
+        let mut outer = Command::new("/bin/sh");
+        outer
+            .arg("-c")
+            .arg("exec 9<\"$0\"; exec \"$@\"")
+            .arg(&canary)
+            .arg(inner.get_program())
+            .args(inner.get_args());
+        for (key, value) in inner.get_envs() {
+            match value {
+                Some(value) => outer.env(key, value),
+                None => outer.env_remove(key),
+            };
+        }
+        if let Some(listed) = listed {
+            outer.env("DDF_COUNCIL_PROVIDER_ENV", listed);
+        }
+        let review = outer.output().unwrap();
+        assert_eq!(
+            review.status.code(),
+            Some(0),
+            "{case}: {}",
+            String::from_utf8_lossy(&review.stderr)
+        );
+        for name in ["fds-codex.json", "fds-codex-version.json"] {
+            let seen: serde_json::Value =
+                serde_json::from_slice(&fs::read(f.bin.join(name)).unwrap()).unwrap();
+            assert_eq!(
+                seen["fd9"], "errno 9",
+                "{case}: {name}: (control) the restarted controller closed descriptor 9"
+            );
+            assert_eq!(
+                seen["marker"], "unset",
+                "{case}: {name}: the marker reached the provider"
             );
         }
     }
