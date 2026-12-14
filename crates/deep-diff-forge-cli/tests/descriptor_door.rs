@@ -8,11 +8,13 @@
 //! - A command run with an inheritable descriptor above 2 restarts once: its answer, standard
 //!   error and exit code are those of a run without one; every Git it starts holds no descriptor
 //!   of the caller's and no marker, and runs one process further from the caller.
-//! - The per-surface matrix (her answer 0, sections 3, 8 and 10): the five ways of stopping of her
-//!   S1 (a terminal's group signal, a TERM to the first controller alone, a client's hook timeout,
-//!   a signal the restarted controller ends by, and `daemon stop`) leave nothing a run without a
-//!   restart does not leave; the daemon runs in its restarted controller and answers concurrent
-//!   requests; a restarted hook answers and records as a clean one; `rpc` and `mcp` frame their
+//! - The per-surface matrix (her answer 0, sections 3, 8 and 10): for four ways of stopping of her
+//!   S1 (a terminal's group signal, a TERM to the first controller alone, a client's kill of its
+//!   hook, a signal the restarted controller ends by), a comparison of a run with a restart against
+//!   a run without one, kept as regression evidence only (her answer 5: it "cannot replace the
+//!   absolute no-survivor assertion"; whether a stopped command's Git outlives it is register
+//!   KI-465, open, and these members do not decide it); the daemon runs in its restarted controller
+//!   and answers concurrent requests, and `daemon stop` ends both controllers; a restarted hook answers and records as a clean one; `rpc` and `mcp` frame their
 //!   answers identically; with `/proc` hidden every child-producing command refuses and the
 //!   child-free controls answer (run where `bwrap` can make that sandbox).
 //! - The hosted run's record (her answer 2, section 3): lines prefixed `PDOOR-RECORD`.
@@ -504,12 +506,15 @@ fn stopped(
     left
 }
 
-/// Her stop rule (ruling 0, section 2.3), for one way of stopping: the run with a held descriptor
-/// ends as the run without one did (the same signal); its restarted controller is gone within
-/// [`GONE_WITHIN`]; and its Git is left alive only where the run without a restart left its own
-/// Git alive (the existing behaviour: a Git in a process group of its own finishes on its own when
-/// its caller is killed, `deep_diff_forge_core::process`).
-fn the_restart_leaves_nothing_new(
+/// A comparison of one way of stopping with and without a restart, kept as regression evidence
+/// (ruling 5, A0; Vesper's answer 5: a base/current equivalence "may remain as regression
+/// evidence, but cannot replace the absolute no-survivor assertion"): the run with a held
+/// descriptor ends as the run without one did (the same signal); its restarted controller is gone
+/// within [`GONE_WITHIN`]; and its Git is left alive only where the run without a restart left its
+/// own Git alive. It does not assert that no Git outlives the stop: register KI-465 (a stopped
+/// command's Git and its descendants can outlive it, in both runs) is open. Each run's observation
+/// is recorded as a `PDOOR-OBSERVED` line.
+fn compared_with_a_run_without_a_restart(
     name: &str,
     args: &[&str],
     input: impl Fn(&Fixture) -> String,
@@ -545,14 +550,14 @@ fn stop_input(f: &Fixture) -> String {
     .to_string()
 }
 
-/// S1, a signal from the terminal: SIGINT to the foreground process group ends the restart and
-/// its controller as it ends a run without one.
+/// S1, a signal from the terminal (SIGINT to the foreground process group), with and without a
+/// restart: regression evidence only, see [`compared_with_a_run_without_a_restart`].
 #[test]
-fn a_terminal_group_signal_ends_the_restart_with_its_controller() {
+fn a_terminal_group_signal_compared_with_a_run_without_a_restart() {
     deep_diff_forge_testkit::clean_rerun!(
-        a_terminal_group_signal_ends_the_restart_with_its_controller
+        a_terminal_group_signal_compared_with_a_run_without_a_restart
     );
-    the_restart_leaves_nothing_new(
+    compared_with_a_run_without_a_restart(
         "s1-terminal",
         &["--git-working-tree"],
         |_| String::new(),
@@ -561,11 +566,12 @@ fn a_terminal_group_signal_ends_the_restart_with_its_controller() {
     );
 }
 
-/// S1, a TERM to the first controller alone: its restarted controller gets its `pdeathsig`.
+/// S1, a TERM to the first controller alone (its restarted controller gets its `pdeathsig`), with
+/// and without a restart: regression evidence only, see [`compared_with_a_run_without_a_restart`].
 #[test]
-fn a_parent_only_term_ends_the_restarted_controller() {
-    deep_diff_forge_testkit::clean_rerun!(a_parent_only_term_ends_the_restarted_controller);
-    the_restart_leaves_nothing_new(
+fn a_parent_only_term_compared_with_a_run_without_a_restart() {
+    deep_diff_forge_testkit::clean_rerun!(a_parent_only_term_compared_with_a_run_without_a_restart);
+    compared_with_a_run_without_a_restart(
         "s1-term",
         &["--git-working-tree"],
         |_| String::new(),
@@ -574,12 +580,13 @@ fn a_parent_only_term_ends_the_restarted_controller() {
     );
 }
 
-/// S1, a client's hook timeout: the client kills the hook it started (SIGKILL, which no handler
-/// sees): the restarted hook ends by its `pdeathsig`.
+/// S1, a client's kill of the hook it started (SIGKILL, which no handler sees; the restarted hook
+/// ends by its `pdeathsig`), with and without a restart: regression evidence only, see
+/// [`compared_with_a_run_without_a_restart`].
 #[test]
-fn the_client_s_hook_timeout_ends_the_restarted_hook() {
-    deep_diff_forge_testkit::clean_rerun!(the_client_s_hook_timeout_ends_the_restarted_hook);
-    the_restart_leaves_nothing_new(
+fn a_client_s_hook_kill_compared_with_a_run_without_a_restart() {
+    deep_diff_forge_testkit::clean_rerun!(a_client_s_hook_kill_compared_with_a_run_without_a_restart);
+    compared_with_a_run_without_a_restart(
         "s1-hook",
         &["agent", "hook", "stop", "--client", "claude"],
         stop_input,
@@ -588,14 +595,15 @@ fn the_client_s_hook_timeout_ends_the_restarted_hook() {
     );
 }
 
-/// S1, a signal the restarted controller ends by (option (ii)): the first controller raises the
-/// same signal, so its caller sees the end a run without a restart shows when that run gets it.
+/// S1, a signal the restarted controller ends by (option (ii): the first controller raises the
+/// same signal), with and without a restart: regression evidence only, see
+/// [`compared_with_a_run_without_a_restart`].
 #[test]
-fn a_signal_the_restarted_controller_ends_by_is_the_caller_s() {
+fn a_signal_the_restarted_controller_ends_by_compared_with_a_run_without_a_restart() {
     deep_diff_forge_testkit::clean_rerun!(
-        a_signal_the_restarted_controller_ends_by_is_the_caller_s
+        a_signal_the_restarted_controller_ends_by_compared_with_a_run_without_a_restart
     );
-    the_restart_leaves_nothing_new(
+    compared_with_a_run_without_a_restart(
         "s1-child",
         &["--git-working-tree"],
         |_| String::new(),
@@ -691,11 +699,13 @@ fn ask_daemon(socket: &Path, request: &serde_json::Value) -> serde_json::Value {
 /// starts nothing but the restarted controller, which holds the lock and the listener and reports
 /// its own process id; repeated and concurrent requests that start Git answer (the library
 /// boundaries read in the concurrent mode beside the daemon's threads); `daemon stop` ends both
-/// controllers with the restarted one's exit code and leaves no child.
+/// controllers with the restarted one's exit code, and each Git the answered requests started has
+/// ended (they had finished; a Git a stop interrupts is register KI-465, which this member does
+/// not decide).
 #[test]
-fn the_daemon_runs_in_its_restarted_controller_and_stops_whole() {
+fn the_daemon_runs_in_its_restarted_controller_and_daemon_stop_ends_both() {
     deep_diff_forge_testkit::clean_rerun!(
-        the_daemon_runs_in_its_restarted_controller_and_stops_whole
+        the_daemon_runs_in_its_restarted_controller_and_daemon_stop_ends_both
     );
     let f = Fixture::new("daemon");
     let socket = f.base.join("d").join("d.sock");
@@ -776,7 +786,10 @@ fn the_daemon_runs_in_its_restarted_controller_and_stops_whole() {
     );
     for call in &calls {
         let git: u32 = call[5].parse().unwrap();
-        assert!(until(GONE_WITHIN, || gone(git)), "a Git survived: {call:?}");
+        assert!(
+            until(GONE_WITHIN, || gone(git)),
+            "a finished request's Git is still there: {call:?}"
+        );
     }
 }
 
