@@ -86,6 +86,23 @@ fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// A program at `path` with the text `body`, written and made executable by a child process: a
+/// file this process had open for writing can still be busy when another test thread forks
+/// (ETXTBSY). The same as `made_program` of the library's own tests (`src/judge_patch.rs`).
+fn made_program(path: &Path, body: &str) {
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            body,
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the program was not made");
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "door: a stub Git that hit ETXTBSY is retried after a short pause"
@@ -611,8 +628,7 @@ fn output_over_budget_is_refused() {
 fn a_stalled_git_is_stopped_at_the_time_limit() {
     let fx = fixture("stall");
     let stub = fx.root.join("stalled-git");
-    std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    chmod(&stub, 0o755);
+    made_program(&stub, "#!/bin/sh\nexec sleep 30\n");
     let opts = GitAcquireOptions {
         git_program: stub.into_os_string(),
         time_limit: std::time::Duration::from_millis(300),
@@ -645,8 +661,7 @@ fn a_stalled_git_is_stopped_at_the_time_limit() {
 fn a_surviving_child_cannot_stretch_the_time_limit() {
     let fx = fixture("orphan");
     let stub = fx.root.join("forking-git");
-    std::fs::write(&stub, "#!/bin/sh\nsleep 20 &\nexec sleep 20\n").unwrap();
-    chmod(&stub, 0o755);
+    made_program(&stub, "#!/bin/sh\nsleep 20 &\nexec sleep 20\n");
     let opts = GitAcquireOptions {
         git_program: stub.into_os_string(),
         time_limit: std::time::Duration::from_millis(300),
@@ -1074,24 +1089,20 @@ fn protected_config_keeps_its_filters_and_runs_nothing_else() {
     let ran = |what: &str| cfg.join(format!("ran-{what}"));
     let script = |what: &str| {
         let path = cfg.join(format!("{what}.sh"));
-        std::fs::write(
+        made_program(
             &path,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran(what).display()),
-        )
-        .unwrap();
-        chmod(&path, 0o755);
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran(what).display()),
+        );
         path.display().to_string()
     };
     let clean = cfg.join("clean.sh");
-    std::fs::write(
+    made_program(
         &clean,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nexec tr a-z A-Z\n",
             ran("filter").display()
         ),
-    )
-    .unwrap();
-    chmod(&clean, 0o755);
+    );
     let filter = format!(
         "[filter \"keep\"]\n\tclean = {}\n\trequired = true\n",
         clean.display()
@@ -1410,8 +1421,7 @@ fn git_version_reports_the_version_and_is_bounded() {
     );
 
     let stub = fx.root.join("stalled-git");
-    std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    chmod(&stub, 0o755);
+    made_program(&stub, "#!/bin/sh\nexec sleep 30\n");
     let stalled = GitAcquireOptions {
         git_program: stub.into_os_string(),
         time_limit: std::time::Duration::from_millis(300),
@@ -1553,8 +1563,7 @@ fn diff_files_refuses_any_git_answer_but_silence_or_a_clean_patch() {
     std::fs::write(&new, "b\n").unwrap();
     let diff_with = |name: &str, script: &str| {
         let stub = fx.root.join(name);
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
-        chmod(&stub, 0o755);
+        made_program(&stub, &format!("#!/bin/sh\n{script}\n"));
         let opts = GitAcquireOptions {
             git_program: stub.into_os_string(),
             ..options(false)

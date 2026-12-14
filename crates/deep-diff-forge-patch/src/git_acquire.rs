@@ -4253,12 +4253,27 @@ mod runner_tests {
         stub(name, &format!("head -c {bytes} /dev/zero | tr '\\0' x\n"))
     }
 
-    /// A stand-in Git that runs the shell `script` and ignores its arguments.
+    /// A stand-in Git that runs the shell `script` and ignores its arguments, written and made
+    /// executable by a child process: a file this process had open for writing can still be busy
+    /// when another test thread forks (ETXTBSY).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process"
+    )]
     fn stub(name: &str, script: &str) -> (Scratch, GitAcquireOptions) {
         let dir = Scratch::new(&format!("runner-{name}"));
         let stub = dir.join("git");
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                script,
+            ])
+            .arg(&stub)
+            .status()
+            .unwrap();
+        assert!(made.success(), "the stand-in Git was not made");
         let options = GitAcquireOptions {
             git_program: stub.into_os_string(),
             time_limit: std::time::Duration::from_secs(30),
@@ -6302,12 +6317,27 @@ mod index_listing_tests {
         assert_eq!(entry_types(&top, counted - 1, None), None, "past the bound");
     }
 
-    /// A stand-in Git running `script` (its arguments ignored).
+    /// A stand-in Git running `script` (its arguments ignored), written and made executable by a
+    /// child process: a file this process had open for writing can still be busy when another
+    /// test thread forks (ETXTBSY).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process"
+    )]
     fn stub(name: &str, script: &str) -> (Scratch, GitAcquireOptions) {
         let dir = Scratch::new(&format!("listing-{name}"));
         let stub = dir.join("git");
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                script,
+            ])
+            .arg(&stub)
+            .status()
+            .unwrap();
+        assert!(made.success(), "the stand-in Git was not made");
         let options = GitAcquireOptions {
             git_program: stub.into_os_string(),
             time_limit: std::time::Duration::from_secs(30),
