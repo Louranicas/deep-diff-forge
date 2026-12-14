@@ -124,8 +124,10 @@ enum Said {
 /// `bin/calls` and acts on flag files in `bin`: `hang-text` (the second reading hangs),
 /// `hook-at-hang` (a definition is written into the repository's own configuration before it
 /// hangs), at a completed second reading `unrun-at-text` (the stand-in makes itself unrunnable,
-/// mode 000), `list-hang-at-text` and `list-big-at-text` (the next listing hangs, or writes two
-/// million bytes).
+/// mode 000), `list-hang-at-text`, `list-big-at-text` and `list-fail-at-text` (the next listing
+/// hangs, writes two million bytes, or exits 1); with `near-end` (lane POSTL of 0.11.2, KI-468)
+/// it keeps the wall-clock time of its first call in `bin/t0`, and a second reading sleeps until
+/// 0.6 s before that time and the seconds in `bin/limit` before it runs (GNU `date +%N`: Linux).
 struct Stand {
     root: PathBuf,
     allowed: PathBuf,
@@ -163,16 +165,24 @@ impl Stand {
             r#"#!/bin/sh
 o='{bin}'
 printf '%s\n' "$*" >> "$o/calls"
+if [ -f "$o/near-end" ] && [ ! -f "$o/t0" ]; then '{date}' +%s.%N > "$o/t0"; fi
 case " $* " in
   *" version "*) exec '{real}' "$@";;
   *" --list "*"--show-scope"*)
     if [ -f "$o/list-hang" ]; then echo $$ >> "$o/pids"; exec '{sleep}' 600; fi
     if [ -f "$o/list-big" ]; then exec '{head}' -c 2000000 /dev/zero; fi
+    if [ -f "$o/list-fail" ]; then exit 1; fi
     exec '{real}' "$@";;
   *" --no-index "*) ;;
   *" --text "*)
     if [ -f "$o/list-hang-at-text" ]; then : > "$o/list-hang"; fi
     if [ -f "$o/list-big-at-text" ]; then : > "$o/list-big"; fi
+    if [ -f "$o/list-fail-at-text" ]; then : > "$o/list-fail"; fi
+    if [ -f "$o/near-end" ]; then
+      read t0 < "$o/t0"; read limit < "$o/limit"
+      left=$('{awk}' -v t0="$t0" -v l="$limit" -v now="$('{date}' +%s.%N)" 'BEGIN {{ d = t0 + l - 0.6 - now; if (d < 0) d = 0; print d }}')
+      '{sleep}' "$left"
+    fi
     if [ -f "$o/unrun-at-text" ]; then '{chmod}' 000 "$o/git"; fi
     if [ -f "$o/hang-text" ]; then
       if [ -f "$o/hook-at-hang" ]; then printf '[hook "evil"]\n\tcommand = true\n\tevent = post-index-change\n' >> "$PWD/.git/config"; fi
@@ -187,6 +197,8 @@ exec '{real}' "$@"
             sleep = program_path("sleep"),
             head = program_path("head"),
             chmod = program_path("chmod"),
+            date = program_path("date"),
+            awk = program_path("awk"),
         );
         program(&bin.join("git"), &script);
         Self {
@@ -507,4 +519,108 @@ fn a_completed_second_reading_whose_listing_does_not_complete_gives_no_answer_at
             }
         }
     }
+}
+
+/// The time limit of `surface`'s read (this file's first paragraph).
+const fn limit_of(surface: Surface) -> u64 {
+    match surface {
+        Surface::OneShot => 120,
+        Surface::Rpc | Surface::Daemon | Surface::Mcp => 30,
+    }
+}
+
+/// KI-468 (lane POSTL of 0.11.2; Vesper's answer 6, section 3, member 3), at the four
+/// surfaces, each at its own limit: the second reading of `b.bin` completes about 0.6 s before
+/// the read's deadline (the stand-in sleeps until then, timed from its first call), so the
+/// listing after it, with less than a second of the read left, has the one-second allowance from
+/// its own start; that listing cannot be started, writes more than 1 MiB, hangs or exits 1: each
+/// surface refuses with `ConfigurationUnchecked`'s words and gives no answer, and `c.bin` is not
+/// read again. The hanging row answers past the read's deadline by more than 0.2 s (the
+/// allowance, not the read's deadline, ended it) and leaves no process. Plants 3 and 6b of the
+/// lane turn rows red.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface()
+ {
+    let started = std::time::Instant::now();
+    let rows = std::thread::scope(|scope| {
+        let running: Vec<_> = [
+            ("launch", "unrun-at-text"),
+            ("budget", "list-big-at-text"),
+            ("time", "list-hang-at-text"),
+            ("wait", "list-fail-at-text"),
+        ]
+        .into_iter()
+        .map(|(row, flag)| {
+            scope.spawn(move || {
+                let said: Vec<_> = std::thread::scope(|inner| {
+                    let each: Vec<_> = SURFACES
+                        .iter()
+                        .map(|surface| {
+                            let surface = *surface;
+                            inner.spawn(move || {
+                                let stand = Stand::new(&format!("ki468-{row}-{surface:?}"));
+                                stand.flag(flag);
+                                stand.flag("near-end");
+                                std::fs::write(
+                                    stand.bin.join("limit"),
+                                    limit_of(surface).to_string(),
+                                )
+                                .unwrap();
+                                let said = stand.ask(surface);
+                                let ended = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_secs_f64();
+                                let t0: f64 = std::fs::read_to_string(stand.bin.join("t0"))
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .parse()
+                                    .unwrap_or_else(|e| panic!("(control) {row}, {surface:?}: no first call recorded: {e}"));
+                                (surface, said, ended - t0, stand)
+                            })
+                        })
+                        .collect();
+                    each.into_iter().map(|run| run.join().unwrap()).collect()
+                });
+                (row, said)
+            })
+        })
+        .collect();
+        running
+            .into_iter()
+            .map(|run| run.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    eprintln!("KI468 SURFACES: {:?} side by side", started.elapsed());
+    let mut wrong = Vec::new();
+    for (row, said) in &rows {
+        for (surface, said, since, stand) in said {
+            eprintln!("KI468 {row}, {surface:?}: answered {since:.3} s after the first call");
+            if let Some(why) = refused_with(*surface, said, CONFIGURATION_UNCHECKED) {
+                wrong.push(format!("{row}, {why}"));
+            }
+            assert_eq!(
+                stand.second_readings(),
+                1,
+                "KI468 {row}, {surface:?}: a later binary was read again"
+            );
+            if *row == "time" {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "test: a limit of seconds as a float"
+                )]
+                let limit = limit_of(*surface) as f64;
+                assert!(
+                    *since > limit + 0.2,
+                    "KI468 time, {surface:?}: answered {since:.3} s after the first call, not past the read's deadline ({limit} s) by the allowance"
+                );
+                stand.none_left(&format!("{row}, {surface:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "KI468: not ConfigurationUnchecked's refusal alone at {wrong:#?}"
+    );
 }

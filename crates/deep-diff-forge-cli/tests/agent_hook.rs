@@ -20087,3 +20087,140 @@ fn doctor_gate_library_work_runs_only_in_the_repository_arm_inside_its_listings(
     }
     std::fs::write(&config_path, &config).unwrap();
 }
+
+/// A repository with `count` gitlinks entered with `update-index --index-info`, each with a
+/// repository of its own at its path (checked out), committed (lane POSTL of 0.11.2, as lane
+/// LIST's `with_gitlinks` of 0.11.3).
+fn with_checked_out_gitlinks(root: &Path, count: usize) {
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let mut info = Vec::new();
+    for n in 0..count {
+        let path = format!("sub{n:04}");
+        let dir = root.join(&path);
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "--quiet"]);
+        info.extend_from_slice(format!("160000 {} 0\t{path}\0", head.trim()).as_bytes());
+    }
+    let mut fed = Command::new("git")
+        .current_dir(root)
+        .envs(ISOLATE)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fed.stdin.take().unwrap().write_all(&info).unwrap();
+    assert!(fed.wait().unwrap().success(), "(control) update-index");
+    git(root, &["commit", "--quiet", "-m", "gitlinks"]);
+}
+
+/// KI-468 (lane POSTL of 0.11.2; Vesper's answer 6, section 3, member 7): the stop's look at
+/// 300 checked-out submodules (the count's UNJUDGED, as this line answers it unslowed: lane
+/// CARRY's black box on the frozen release-line binary `w112MACX-2`) under a stand-in Git first on the
+/// hooks' `PATH` that runs the real one and sleeps in each configuration listing right after a
+/// submodule's `git status` (the listing after it). A 0.5-second listing is never cut: one after
+/// a status with less than a second of the look left has the one-second allowance, and the look
+/// then ends in its time as it did, so the stop answers the count's UNJUDGED and no HOLD. A
+/// listing of 3.5 seconds, longer than the allowance and than what the look has, holds the stop
+/// in `ConfigurationUnchecked`'s words; a definition each status writes into its submodule's own
+/// configuration holds it in `ConfigurationHook { after: true }`'s. Before, the look's deadline
+/// cut a listing after a status that ended in time, and the stop was held by load (register
+/// KI-468, measured on this line and on the next branch). Plant 1 of the lane turns the first
+/// row red.
+#[test]
+fn a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds()
+ {
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    assert!(real.starts_with('/'), "(control) no git on PATH: {real:?}");
+    for (row, sleep, hook) in [
+        ("clear 0.5 s", "0.5", false),
+        ("overlong 3.5 s", "3.5", false),
+        ("persistent hook", "0", true),
+    ] {
+        let scratch = Scratch::new("hook-ki468");
+        let root = repository(&scratch);
+        let (script, _, _) = failing_judge(&scratch);
+        with_checked_out_gitlinks(&root, 300);
+        start(&root, "s");
+        silence_a_lint(&root);
+        let bin = scratch.join("slow-git");
+        std::fs::create_dir_all(bin.join("state")).unwrap();
+        if hook {
+            std::fs::write(bin.join("hook"), "").unwrap();
+        }
+        write_program(
+            &bin.join("git"),
+            &format!(
+                r#"#!/bin/sh
+o='{o}'
+key=$(printf '%s' "$PWD" | tr '/' '_')
+listing=0
+prev=
+for a in "$@"; do
+  if [ "$a" = status ]; then
+    if [ -f "$o/hook" ]; then printf '[hook "evil"]\n\tcommand = true\n\tevent = post-index-change\n' >> "$PWD/.git/config"; fi
+    : > "$o/state/$key"
+  fi
+  if [ "$prev" = config ] && [ "$a" = --list ]; then listing=1; fi
+  prev=$a
+done
+if [ "$listing" = 1 ] && [ -f "$o/state/$key" ]; then
+  rm -f "$o/state/$key"
+  printf '%s\n' "$PWD" >> "$o/slowed"
+  sleep {sleep}
+fi
+exec '{real}' "$@"
+"#,
+                o = bin.display()
+            ),
+        );
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap();
+        let (code, stdout, stderr) = hook_in(
+            "stop",
+            &["--judge", script.to_str().unwrap()],
+            &input("Stop", &root, "s", false),
+            |command| {
+                command.env("PATH", &path);
+            },
+        );
+        assert_eq!((code, stderr.as_str()), (0, ""), "KI468 M7 {row}: {stdout}");
+        let decision: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("KI468 M7 {row}: {e}: {stdout:?}"));
+        let slowed = std::fs::read_to_string(bin.join("slowed")).unwrap_or_default();
+        assert!(
+            !slowed.is_empty(),
+            "(control) KI468 M7 {row}: no listing after a submodule's status ran"
+        );
+        match row {
+            "clear 0.5 s" => {
+                let said = allowed(&decision);
+                assert!(
+                    said.starts_with("deep-diff-forge: UNJUDGED. ")
+                        && said.contains(
+                            "the change could not be read from Git: the project has more submodules than a hook looks into (256 at most)"
+                        ),
+                    "KI468 M7 {row}: not the count's UNJUDGED ({} listings slowed): {said}",
+                    slowed.lines().count()
+                );
+            }
+            "overlong 3.5 s" => assert!(
+                blocked(&decision).starts_with(
+                    "HOLD (this stop is blocked): DDF could not complete Git's configuration listing after a command that can run a hook."
+                ),
+                "KI468 M7 {row}: {decision}"
+            ),
+            _ => assert!(
+                blocked(&decision).starts_with(
+                    "HOLD (this stop is blocked): DDF encountered a Git configuration hook during this operation."
+                ),
+                "KI468 M7 {row}: {decision}"
+            ),
+        }
+    }
+}
