@@ -153,20 +153,20 @@ deep-diff-forge eval [--corpus DIR] [--json]
 deep-diff-forge findings verify --findings FILE [--require-all] [--require-findings] [--require-files] [--require-hunks]
 deep-diff-forge semantic <path> [--json]
 deep-diff-forge highlight <path> [--color|--no-color]
-deep-diff-forge council <example|prepare|review|gate|status|import|export-tuicr|import-tuicr>
+deep-diff-forge council [--allow-unaudited-git-minor MAJOR.MINOR] <example|prepare|review|gate|status|import|export-tuicr|import-tuicr>
 deep-diff-forge analyze <patch-file> <base-directory> <candidate-directory>
 deep-diff-forge structural <old> <new> [--json]
 deep-diff-forge review [--probe [--cols N] [--rows N]] [--side] [--palette | --cmd NAME] [--findings FILE]
-deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]
+deep-diff-forge daemon {path|start [--allow-unaudited-git-minor MAJOR.MINOR] [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]
 deep-diff-forge learn {status|record --stdin} [--json]
 deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [<--stdin-patch output flags but --allow-empty>]
 deep-diff-forge --stdin-patch [--json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side | --outline | --hunks [--address A]... [--path P]...] [--max-bytes N] [--cursor C] [--require-files] [--require-hunks] [--allow-empty]
-deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--repo PATH] [--acquisition-json | <--stdin-patch output flags>]
+deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--allow-unaudited-git-minor MAJOR.MINOR] [--repo PATH] [--acquisition-json | <--stdin-patch output flags>]
 deep-diff-forge agent {setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json] | doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json] | check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json] | verify-branch BASE..HEAD [--json] | policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe] | hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]}
 # internal, started by the stop hook itself: agent hook seal-rankers [--ranker-dir DIR]
 #   prints one JSON list of {"path", "sha256"} or {"path", "refused"} for the candidate rankers
-deep-diff-forge mcp [--allow-repo PATH]...
-deep-diff-forge rpc [--allow-repo PATH]...
+deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...
+deep-diff-forge rpc [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...
 deep-diff-forge envelope -- <command> [args…]
 deep-diff-forge schema [result|exit-codes|signals|diagnostics]
 deep-diff-forge explain {<code> [--family engine|council] | signal <label> [--audience agent|person]} [--json]
@@ -331,7 +331,7 @@ Planned: `session/opened`, `session/progress`, `diff/fileUpdated`,
 
 ## MCP Tools (shipped)
 
-`deep-diff-forge mcp [--allow-repo PATH]...` serves **9 read-only MCP tools**
+`deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...` serves **9 read-only MCP tools**
 over stdio, one JSON-RPC message per line (`crates/deep-diff-forge-cli/src/mcp.rs`).
 
 - **Modern clients** (specification `2026-07-28`) send

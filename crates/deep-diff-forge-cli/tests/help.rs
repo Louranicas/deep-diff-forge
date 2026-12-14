@@ -85,7 +85,11 @@ fn council_help_anywhere_does_not_read_a_run_path() {
     ] {
         let (code, stdout, stderr) = run(args);
         assert_eq!(code, 0, "{args:?}: {stderr}");
-        assert!(stdout.contains("council example"), "{args:?}: {stdout}");
+        // (the synopsis names the start-up option first: lane CFGHOOK, ruling 6, B6)
+        assert!(
+            stdout.contains("council [--allow-unaudited-git-minor MAJOR.MINOR] example | prepare"),
+            "{args:?}: {stdout}"
+        );
     }
 }
 

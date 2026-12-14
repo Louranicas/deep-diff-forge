@@ -732,7 +732,7 @@ const CURRENT_MATURITY: deep_diff_forge_core::MaturityLevel =
 
 /// `daemon {path|start|health|status|metrics|stop} [--socket PATH]`: drive the optional
 /// UDS JSON-RPC review daemon.
-const DAEMON_USAGE: &str = "deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]";
+const DAEMON_USAGE: &str = "deep-diff-forge daemon {path|start [--allow-unaudited-git-minor MAJOR.MINOR] [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]";
 
 fn daemon_cmd(opts: &[String]) {
     use deep_diff_forge_daemon::SocketLocation;
@@ -2345,7 +2345,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "council",
-        "deep-diff-forge council <example|prepare|review|gate|status|import|export-tuicr|import-tuicr>",
+        "deep-diff-forge council [--allow-unaudited-git-minor MAJOR.MINOR] <example|prepare|review|gate|status|import|export-tuicr|import-tuicr>",
         "Run the review council; `council help` has the full usage.",
     ),
     (
@@ -2385,7 +2385,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "--git-working-tree",
-        "deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--repo PATH] [--acquisition-json | <--stdin-patch output flags>]",
+        "deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--allow-unaudited-git-minor MAJOR.MINOR] [--repo PATH] [--acquisition-json | <--stdin-patch output flags>]",
         "Review a change Git returns, sealed over the exact bytes.",
     ),
     (
@@ -2395,12 +2395,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "mcp",
-        "deep-diff-forge mcp [--allow-repo PATH]...",
+        "deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...",
         "Serve the read-only MCP tools over stdio; --allow-repo lets review_change read those repositories.",
     ),
     (
         "rpc",
-        "deep-diff-forge rpc [--allow-repo PATH]...",
+        "deep-diff-forge rpc [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...",
         "Speak the daemon's JSON-RPC over stdio, with no daemon; --allow-repo lets review.change read those repositories.",
     ),
     (
@@ -2589,7 +2589,10 @@ fn engine_allowing_or_exit(roots: &[std::path::PathBuf]) -> deep_diff_forge_daem
 
 /// `rpc`: the daemon's JSON-RPC over stdio, in-process.
 fn run_rpc(args: &[String]) {
-    let roots = allowed_repos_or_exit(args, "deep-diff-forge rpc [--allow-repo PATH]...");
+    let roots = allowed_repos_or_exit(
+        args,
+        "deep-diff-forge rpc [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...",
+    );
     deep_diff_forge_core::git_admission::note_roots(&roots);
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     let served = if roots.is_empty() {
@@ -2609,7 +2612,10 @@ fn run_rpc(args: &[String]) {
 
 /// `mcp`: serve the read-only MCP tools over stdio until stdin closes.
 fn run_mcp(args: &[String]) {
-    let roots = allowed_repos_or_exit(args, "deep-diff-forge mcp [--allow-repo PATH]...");
+    let roots = allowed_repos_or_exit(
+        args,
+        "deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...",
+    );
     deep_diff_forge_core::git_admission::note_roots(&roots);
     // Hold every root now, so a typo fails at start rather than at the first call, and a root
     // removed, renamed or replaced while the server runs is refused, not read again (KI-027).
