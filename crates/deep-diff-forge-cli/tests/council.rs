@@ -3881,7 +3881,7 @@ fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
     let stderr = String::from_utf8_lossy(&stray.stderr);
     assert_eq!(stray.status.code(), Some(4), "{stderr}");
     assert!(
-        stderr.contains("DDF_RESTARTED_BY is set in the caller's environment"),
+        stderr.contains("council: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started"),
         "{stderr}"
     );
 }
@@ -4870,7 +4870,7 @@ fn a_restart_marker_naming_no_waiting_parent_is_refused_before_any_program() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(4), "{marker}: {stderr}");
         assert!(
-            stderr.contains("DDF_RESTARTED_BY is set in the caller's environment"),
+            stderr.contains("council: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started"),
             "{marker}: {stderr}"
         );
         assert!(out.stdout.is_empty(), "{marker}: a result was printed");

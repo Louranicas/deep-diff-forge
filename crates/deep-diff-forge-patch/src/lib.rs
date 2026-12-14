@@ -15,6 +15,8 @@
 //! the exact patch block it describes ([`StructuredDiff`]); the patch bytes
 //! stay the authoritative artifact.
 //!
+//! See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.
+//!
 //! # Trust boundary
 //!
 //! Patch input is untrusted. Parsing is panic-free on malformed input, returns

@@ -4539,13 +4539,13 @@ pub(crate) fn prepared(program: &Path, started: Started) -> Result<std::process:
 }
 
 /// The middle of the preparer's refusal when its reading finds a descriptor above 2 that is open
-/// across `exec`: PLACEHOLDER words, the reader's to give (Vesper's answer 0 on lane PDOOR's plan,
-/// section 5, gives the subject and the noun: `hooks: …; no judge was started`, `agent: …; no
-/// program was started`).
+/// across `exec` (Vesper's answer 2 on lane PDOOR's door, section 1 (a), verbatim; the subject and
+/// the noun are her answer 0, section 5: `hooks: …; no judge was started`, `agent: …; no program
+/// was started`).
 pub(crate) const PREPARER_FOUND: &str =
     "this process holds an inherited descriptor outside standard input, output and error";
-/// The middle when that reading does not complete: PLACEHOLDER words, the reader's to give.
-pub(crate) const PREPARER_UNCHECKED: &str = "inherited descriptors could not be checked";
+/// The middle when that reading does not complete (her answer 2, section 1 (a) and (d), verbatim).
+pub(crate) const PREPARER_UNCHECKED: &str = "inherited descriptors could not be checked completely";
 
 impl Started {
     /// The refusal's subject and noun.
@@ -21553,6 +21553,30 @@ mod preparer_tests {
     use deep_diff_forge_testkit::Scratch;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    /// Vesper's four lines (her answer 2 on lane PDOOR's door, section 1 (a)), verbatim: each
+    /// subject and noun with each middle.
+    #[test]
+    fn the_preparer_lines_are_hers() {
+        assert_eq!(
+            Started::Judge.refusal(PREPARER_FOUND),
+            "hooks: this process holds an inherited descriptor outside standard input, output and error; no judge was started"
+        );
+        assert_eq!(
+            Started::Judge.refusal(PREPARER_UNCHECKED),
+            "hooks: inherited descriptors could not be checked completely; no judge was started"
+        );
+        for started in [Started::Ranker, Started::SealHelper] {
+            assert_eq!(
+                started.refusal(PREPARER_FOUND),
+                "agent: this process holds an inherited descriptor outside standard input, output and error; no program was started"
+            );
+            assert_eq!(
+                started.refusal(PREPARER_UNCHECKED),
+                "agent: inherited descriptors could not be checked completely; no program was started"
+            );
+        }
+    }
 
     /// A program that notes each start in `called` and exits 0.
     #[expect(

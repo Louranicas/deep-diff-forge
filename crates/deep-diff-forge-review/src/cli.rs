@@ -149,9 +149,10 @@ pub fn door_refusal_words(refusal: &DoorRefusal) -> String {
 /// The restarted controller's refusal when its own complete reading finds an inheritable
 /// descriptor above 2 (lane GDOOR; the words are the lane's, put to Vesper with the review).
 const STAYED_OPEN: &str = "council: an inherited descriptor outside standard input, output and error stayed open after the controller restarted itself; no program was started";
-/// The refusal of a restart marker that names no waiting controller: lane GDOOR's sentence with
-/// the product-wide marker's name in it (lane PDOOR; words pending the reader).
-const STRAY_MARKER: &str = "council: DDF_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller deep-diff-forge re-started itself): unset it";
+/// The refusal of a restart marker that names no waiting controller (lane PDOOR; Vesper's answer
+/// 2 on the lane's door, section 1 (c), verbatim: her line C4's shape with the council's prefix;
+/// the council's exit 4 is kept).
+const STRAY_MARKER: &str = "council: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started";
 /// The council's subcommands that may start a program (Git, a reviewer, a provider probe, Podman
 /// or tuicr), refused whole off Linux, dry runs and malformed invocations included (KI-454, lane
 /// MACX: Vesper's answer 0, Q3). `help` and `example` start none.

@@ -2933,13 +2933,12 @@ const GDOOR_ADVISORY: &str = r"**Linux council Git children (KI-457).** In 0.11.
 /// direct-library limit, in `SECURITY.md` directly after [`GDOOR_LIBRARY_LIMIT`] and in the shared
 /// crate's descriptor module.
 const GDOOR_SNAPSHOT_LIMIT: &str = r"At a direct library child boundary, DDF takes one bounded descriptor snapshot while an embedding process may have other threads. A descriptor number listed by that snapshot and then lost with `ENOENT` while its metadata is opened or read is treated as closed; every other incomplete or malformed record refuses. Another thread can close, reuse or create a descriptor after it was observed and before the program starts, so embedders that require an atomic boundary must serialize descriptor mutation with child creation.";
-/// The SECURITY paragraph as placed: [`GDOOR_SECURITY`] with [`GDOOR_SNAPSHOT_LIMIT`] directly
-/// after [`GDOOR_LIBRARY_LIMIT`].
+/// The SECURITY paragraph as placed: [`GDOOR_SECURITY`]. Its snapshot limit
+/// ([`GDOOR_SNAPSHOT_LIMIT`]) stood directly after [`GDOOR_LIBRARY_LIMIT`] until lane PDOOR moved
+/// it, once, to follow the D8 sentence in the paragraph "Patch and agent child descriptors."
+/// ([`pdoor_security_as_placed`]; Vesper's answer 2 on lane PDOOR's door, section 2, and ruling 2).
 fn gdoor_security_as_placed() -> String {
-    GDOOR_SECURITY.replace(
-        GDOOR_LIBRARY_LIMIT,
-        &format!("{GDOOR_LIBRARY_LIMIT} {GDOOR_SNAPSHOT_LIMIT}"),
-    )
+    GDOOR_SECURITY.to_owned()
 }
 const GDOOR_LIBRARY_LIMIT: &str = r"Direct review-library calls make a fail-closed descriptor reading immediately before each child-program boundary, but the library does not stop another thread in the embedding process from creating or clearing close-on-exec on a descriptor after that reading. A multithreaded embedder must serialize inheritable-descriptor creation across the call or invoke the council CLI, whose pre-dispatch restart and second reading provide the supported containment boundary.";
 const GDOOR_DOOR_COMMENT: &str = r"On Linux, before argument parsing or any program start, the child-producing council commands completely read the process's descriptor table. A first controller with an inheritable descriptor above 2 restarts once with close actions for every such descriptor and waits; the restarted controller never restarts and refuses unless its own complete reading finds none. Every reading error or bound is a refusal. This CLI proof relies on the pre-dispatch process being single-threaded and creating or closing no inheritable descriptor between the reading and `posix_spawn`; members pin that interval and the restarted check. It does not claim an atomic boundary for direct calls to the review library.";
@@ -2973,8 +2972,8 @@ fn gdoor_council_descriptor_door_texts_are_shipped_once() {
     let advisory = GDOOR_ADVISORY.replace(repair, &format!("{repair} {GDOOR_LIBRARY_LIMIT}"));
     assert_ne!(advisory, GDOOR_ADVISORY, "the advisory's repair sentence");
     let security = gdoor_security_as_placed();
-    assert_ne!(
-        security, GDOOR_SECURITY,
+    assert!(
+        security.contains(GDOOR_LIBRARY_LIMIT),
         "the SECURITY paragraph's library limit"
     );
     for (document, text, name) in [
@@ -3061,10 +3060,10 @@ fn gdoor_council_descriptor_door_texts_are_shipped_once() {
 fn gdoor_the_snapshot_limit_is_placed_once() {
     assert_eq!(
         repo_text("SECURITY.md")
-            .matches(&format!("{GDOOR_LIBRARY_LIMIT} {GDOOR_SNAPSHOT_LIMIT}"))
+            .matches(&format!("{PDOOR_D8} {GDOOR_SNAPSHOT_LIMIT}"))
             .count(),
         1,
-        "the snapshot limit directly after the library limit in SECURITY.md"
+        "the snapshot limit directly after the D8 sentence in SECURITY.md (lane PDOOR)"
     );
     assert_eq!(
         repo_text("SECURITY.md")
@@ -3120,5 +3119,132 @@ fn gdoor_the_former_descriptor_texts_are_gone() {
         }
         let door = comment_words(&repo_text("crates/deep-diff-forge-review/src/cli.rs"));
         assert!(!door.contains(words), "cli.rs retains {words:?}");
+    }
+}
+
+// Lane PDOOR (KI-460): Vesper's texts and places (her answer 2 on the lane's door, section 2;
+// ruling 2). The documents are the held copies; each constant of the door is held against them by
+// its literal in `src/door.rs`.
+const PDOOR_EXIT_3_LEAD_IN: &str = r"On Linux, a child-producing command may transparently restart once to close inherited descriptors. If it cannot establish the required complete, clean descriptor reading, it writes exactly one of the following lines to standard error, writes nothing to standard output and exits 3 (`check_environment`):";
+const PDOOR_HOOK_LEAD_IN: &str = r"On Linux, an agent hook may transparently restart once before it reads its event or changes hook state. If it cannot establish the required complete, clean descriptor reading, it retains exit 0 and returns the event-appropriate did-not-run or UNJUDGED document with exactly one of these fixed reasons:";
+const PDOOR_HOOK_BOUNDARY: &str = r"These reasons contain no descriptor number, target, identity, raw operating-system error or caller-controlled marker value.";
+const PDOOR_SECURITY: &str = r"**Patch and agent child descriptors.** On Linux, every child-producing one-shot, RPC, MCP, daemon and agent command passes through the inherited-descriptor door before its first Git or judge program. The first controller restarts once with close actions when needed, and the restarted controller refuses unless a second complete reading finds no inheritable descriptor above 2. Direct patch and judge library calls refuse on a found descriptor or uncertain reading and retain the multithreaded look-to-spawn limit stated for direct review-library calls. RPC and MCP use standard input and output for their protocol; the daemon creates its listener and lock after the door and keeps them close-on-exec.";
+const PDOOR_D8: &str = r"On Linux, every child-producing command requires a complete bounded reading of `/proc/self/fd` and its descriptor metadata before any Git, judge or helper program starts; if procfs is absent, hidden, malformed, changes incompatibly during the reading or cannot be read, DDF starts no program and exits with `check_environment`. Proved child-free commands do not require procfs.";
+const PDOOR_LIBRARY_POINTER: &str = r"See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.";
+const PDOOR_DOOR_LINES: [&str; 4] = [
+    r"deep-diff-forge: an inherited descriptor outside standard input, output and error remained open after the one permitted restart; no program was started",
+    r"deep-diff-forge: inherited descriptors could not be checked completely; no program was started",
+    r"deep-diff-forge: the command could not restart without its inherited descriptors; no program was started",
+    r"deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started",
+];
+const PDOOR_HOOK_REASONS: [&str; 4] = [
+    r"an inherited descriptor outside standard input, output and error remained open after the hook's one permitted restart",
+    r"inherited descriptors could not be checked completely",
+    r"the hook could not restart without its inherited descriptors",
+    r"DDF_RESTARTED_BY does not name this hook's waiting controller; unset it",
+];
+/// The SECURITY paragraph "Patch and agent child descriptors." as placed: her paragraph, the D8
+/// sentence, then the direct-library snapshot limit (moved there from the council's paragraph).
+fn pdoor_security_as_placed() -> String {
+    format!("{PDOOR_SECURITY} {PDOOR_D8} {GDOOR_SNAPSHOT_LIMIT}")
+}
+
+/// `items` as the numbered list of code spans the documents carry, each line after `indent`.
+fn pdoor_list(items: &[&str], indent: &str) -> String {
+    use std::fmt::Write as _;
+    items
+        .iter()
+        .enumerate()
+        .fold(String::new(), |mut list, (n, item)| {
+            let _ = writeln!(list, "{indent}{}. `{item}`", n + 1);
+            list
+        })
+}
+
+/// The door's four lines C1 to C4 beside exit 3, under her lead-in, as one exact list; each is
+/// the literal of its constant in the door.
+#[test]
+fn pdoor_the_door_lines_are_placed_beside_exit_3() {
+    let block = format!(
+        "| 101 | Internal error (a panic). Report it as a bug. | `report_bug` |\n\n{PDOOR_EXIT_3_LEAD_IN}\n\n{}\n",
+        pdoor_list(&PDOOR_DOOR_LINES, "")
+    );
+    assert_eq!(
+        repo_text("docs/reference/output-and-exit-codes.md")
+            .matches(&block)
+            .count(),
+        1,
+        "the lead-in and the four lines beside the exit codes"
+    );
+    let door = repo_text("crates/deep-diff-forge-cli/src/door.rs");
+    for line in PDOOR_DOOR_LINES {
+        assert_eq!(door.matches(&format!("\"{line}\"")).count(), 1, "{line}");
+    }
+}
+
+/// The hooks' four reasons H1 to H4 under her lead-in, then her boundary sentence; each is the
+/// literal of its constant in the door.
+#[test]
+fn pdoor_the_hook_reasons_are_placed() {
+    let block = format!(
+        "  {PDOOR_HOOK_LEAD_IN}\n\n{}\n  {PDOOR_HOOK_BOUNDARY}\n",
+        pdoor_list(&PDOOR_HOOK_REASONS, "  ")
+    );
+    assert_eq!(
+        repo_text("docs/reference/agent-hooks.md")
+            .matches(&block)
+            .count(),
+        1,
+        "the lead-in, the four reasons and the boundary sentence"
+    );
+    let door = repo_text("crates/deep-diff-forge-cli/src/door.rs");
+    for reason in PDOOR_HOOK_REASONS {
+        assert_eq!(
+            door.matches(&format!("\"{reason}\"")).count(),
+            1,
+            "{reason}"
+        );
+    }
+}
+
+/// Her paragraph, then D8, then the snapshot limit, once in SECURITY.md, as its own paragraph
+/// directly after the council's.
+#[test]
+fn pdoor_the_security_paragraph_is_placed() {
+    let security = repo_text("SECURITY.md");
+    let placed = pdoor_security_as_placed();
+    assert_eq!(
+        security.matches(&format!("\n\n{placed}\n\n")).count(),
+        1,
+        "the paragraph"
+    );
+    assert_eq!(
+        security
+            .matches(&format!("{GDOOR_SECURITY}\n\n{placed}"))
+            .count(),
+        1,
+        "directly after the council's paragraph"
+    );
+    for text in [PDOOR_SECURITY, PDOOR_D8] {
+        assert_eq!(security.matches(text).count(), 1, "{text}");
+    }
+}
+
+/// Her pointer, once in the patch crate's documentation of Git acquisition and once at each of
+/// the two public core-admission entries that read the descriptors (`require`,
+/// `require_within`); the full paragraph is in none of them.
+#[test]
+fn pdoor_the_library_pointer_is_placed() {
+    for (file, count) in [
+        ("crates/deep-diff-forge-patch/src/lib.rs", 1),
+        ("crates/deep-diff-forge-core/src/git_admission.rs", 2),
+    ] {
+        let words = comment_words(&repo_text(file));
+        assert_eq!(
+            words.matches(PDOOR_LIBRARY_POINTER).count(),
+            count,
+            "{file}"
+        );
+        assert_eq!(words.matches(PDOOR_SECURITY).count(), 0, "{file}");
     }
 }

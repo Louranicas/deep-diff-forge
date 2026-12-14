@@ -503,11 +503,12 @@ fn launcher(program: impl AsRef<OsStr>) -> std::process::Command {
 }
 
 /// The admission's descriptor refusal when a reading finds a descriptor above 2 that is open across
-/// `exec` (lane PDOOR, KI-460). PLACEHOLDER words, the reader's to give.
+/// `exec` (lane PDOOR, KI-460; Vesper's answer 2 on the lane's door, section 1 (b), verbatim).
 pub const DESCRIPTOR_FOUND: &str = "git admission: this process holds an inherited descriptor outside standard input, output and error; no Git was started";
-/// The admission's refusal when that reading does not complete. PLACEHOLDER words, the reader's.
+/// The admission's refusal when that reading does not complete (her answer 2, section 1 (b) and
+/// (d), verbatim).
 pub const DESCRIPTORS_UNCHECKED: &str =
-    "git admission: inherited descriptors could not be checked; no Git was started";
+    "git admission: inherited descriptors could not be checked completely; no Git was started";
 
 /// The admission's descriptor reading (lane PDOOR, KI-460; Vesper's answer 0 on its plan,
 /// section 9), at every [`require`] and [`require_within`] call and again in [`bounded`],
@@ -618,6 +619,8 @@ fn bounded(
 /// Admission for a Git command the launcher is about to start: `program` with the extra
 /// environment `env`, decided once per request ([`begin_request`]).
 ///
+/// See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.
+///
 /// # Errors
 /// [`NotAdmitted`]: the refusal, or why `git version` could not be read.
 pub fn require(program: &OsStr, env: &[(OsString, OsString)]) -> Result<Admitted, NotAdmitted> {
@@ -626,6 +629,8 @@ pub fn require(program: &OsStr, env: &[(OsString, OsString)]) -> Result<Admitted
 
 /// [`require`] for a caller with `time` left: `git version` is stopped at the shorter of `time`
 /// and its own bound (the capability probe keeps its own bound per command).
+///
+/// See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.
 ///
 /// # Errors
 /// [`NotAdmitted`]: the refusal, or why `git version` could not be read.
@@ -1097,6 +1102,19 @@ mod descriptor_boundary_tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    /// Vesper's two lines (her answer 2 on lane PDOOR's door, section 1 (b)), verbatim.
+    #[test]
+    fn the_admission_lines_are_hers() {
+        assert_eq!(
+            DESCRIPTOR_FOUND,
+            "git admission: this process holds an inherited descriptor outside standard input, output and error; no Git was started"
+        );
+        assert_eq!(
+            DESCRIPTORS_UNCHECKED,
+            "git admission: inherited descriptors could not be checked completely; no Git was started"
+        );
+    }
 
     /// A stand-in Git in a fresh directory (a fresh program: no decision of this request is kept
     /// for it) that answers `git version` as an admitted upstream Git and notes each call.

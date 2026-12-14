@@ -1101,6 +1101,16 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   cannot be read, an orphan branch, a patch that cannot be made. A stop then says UNJUDGED
   with the reason, a start says that stops will not be judged, and advice says each reason
   once in a session, not after every tool call.
+
+  On Linux, an agent hook may transparently restart once before it reads its event or changes hook state. If it cannot establish the required complete, clean descriptor reading, it retains exit 0 and returns the event-appropriate did-not-run or UNJUDGED document with exactly one of these fixed reasons:
+
+  1. `an inherited descriptor outside standard input, output and error remained open after the hook's one permitted restart`
+  2. `inherited descriptors could not be checked completely`
+  3. `the hook could not restart without its inherited descriptors`
+  4. `DDF_RESTARTED_BY does not name this hook's waiting controller; unset it`
+
+  These reasons contain no descriptor number, target, identity, raw operating-system error or caller-controlled marker value.
+
 - **One deadline for each hook.** Everything a stop does (Git, hashing the rankers, every
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left, never a limit of

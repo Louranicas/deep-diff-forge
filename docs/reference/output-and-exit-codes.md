@@ -138,6 +138,13 @@ another), `mode_changed` (only the mode changed, such as the executable bit), `b
 | 7 | Input contract refused. A contract the caller asked for, or the check the command exists to make, did not hold; stderr names the reason class in one line `refused: <text> (<tag>)` (see [Refusal reasons (exit 7)](#refusal-reasons-exit-7)). Gates should pass both `--require-files` and `--require-hunks`. | `change_input` |
 | 101 | Internal error (a panic). Report it as a bug. | `report_bug` |
 
+On Linux, a child-producing command may transparently restart once to close inherited descriptors. If it cannot establish the required complete, clean descriptor reading, it writes exactly one of the following lines to standard error, writes nothing to standard output and exits 3 (`check_environment`):
+
+1. `deep-diff-forge: an inherited descriptor outside standard input, output and error remained open after the one permitted restart; no program was started`
+2. `deep-diff-forge: inherited descriptors could not be checked completely; no program was started`
+3. `deep-diff-forge: the command could not restart without its inherited descriptors; no program was started`
+4. `deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started`
+
 Exit 6 on the terminal's side is a terminal that fails once a command uses it: the cockpit
 that could not take or run the terminal it was given (`error: review requires an interactive
 terminal: …`), or `agent policy-accept` that could not read the typed digest. A command that

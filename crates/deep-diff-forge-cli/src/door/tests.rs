@@ -201,6 +201,16 @@ fn each_refusal_has_its_fixed_line_and_reason() {
     }
 }
 
+/// The council's words for a stray marker: Vesper's line (her answer 2 on lane PDOOR's door,
+/// section 1 (c)), verbatim: her line C4's shape with the council's prefix.
+#[test]
+fn the_council_s_marker_line_is_hers() {
+    assert_eq!(
+        Refusal::Marker.council(),
+        "council: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started"
+    );
+}
+
 /// The restarted controller trusts the marker only when it is exactly the decimal process id of
 /// its live waiting parent (every other value refuses before any reading); with the right value
 /// it is admitted on a clean table, refused on a table that holds an inheritable pipe (no number
