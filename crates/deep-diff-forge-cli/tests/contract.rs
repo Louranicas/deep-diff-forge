@@ -2816,8 +2816,10 @@ fn macx_council_child_program_texts_are_shipped_and_the_categorical_claims_are_n
         "the command reference does not quote the exact diagnostic"
     );
     // (the binary prints it: the members of `tests/council.rs` run every family)
+    assert!(MACX_SECURITY.contains(GDOOR_LIBRARY_LIMIT));
+    let security = gdoor_security_as_placed();
     for (document, text, name) in [
-        ("SECURITY.md", MACX_SECURITY, "the SECURITY limit"),
+        ("SECURITY.md", security.as_str(), "the SECURITY limit"),
         (
             "docs/release-notes/0.11.2.md",
             MACX_RELEASE_NOTE,
@@ -2927,6 +2929,18 @@ const GDOOR_SECURITY: &str = r"**Council child programs.** In 0.11.2, every coun
 const GDOOR_RELEASE_NOTE: &str = r"On Linux, `council prepare`, `status` and `import` now enter the same inherited-descriptor door as `review`, `gate`, `export-tuicr` and `import-tuicr`. If the caller supplies a descriptor above 2 that is open across `exec`, the controller restarts once with a close action for it; ordinary output and exit status then come from the restarted controller. Every child-producing council command refuses before a program starts if the descriptor reading is unavailable, malformed or over its bounds, if restart fails, or if the restarted controller still finds an inheritable descriptor. A direct review-library call refuses rather than restarts when its pre-child reading finds one or is uncertain. This closes KI-457's measured Linux path, inherited from 0.11.1, in which `prepare`, `status` and `import` passed an inherited controller descriptor to Git. The multithreaded-library limit is stated in SECURITY.md.";
 const GDOOR_ROW_60: &str = r"On Linux, all seven child-producing council CLI commands completely check inherited descriptors before their first program, restart once with close actions when needed, and require the restarted controller's second complete check to find none. Direct review-library calls refuse before a child when their check finds an inheritable descriptor or is uncertain; their multithreaded look-to-spawn limit is stated in SECURITY.md. On systems other than Linux, every council operation that may start a program refuses before doing so.";
 const GDOOR_ADVISORY: &str = r"**Linux council Git children (KI-457).** In 0.11.1 and the 0.11.2 candidate before lane GDOOR, `council prepare`, `status` and `import` started Git outside the inherited-descriptor door. When their controller held a non-close-on-exec descriptor, those commands passed it to Git; an identity-bound pipe recorder reproduced the inheritance on every Linux control. DDF 0.11.2 repairs this path by putting all seven child-producing council CLI commands through a fail-closed `/proc` descriptor reading, one restart with close actions when needed, and a second complete reading in the restarted controller. Direct library calls refuse on a found descriptor or an uncertain reading and retain the multithreaded look-to-spawn limit stated in SECURITY.md. KI-457 is inherited from 0.11.1; it was not introduced by MACX.";
+/// Lane GDOOR, ruling 1 (Vesper's answer 1 on lane PDOOR's question, section 1): her exact
+/// direct-library limit, in `SECURITY.md` directly after [`GDOOR_LIBRARY_LIMIT`] and in the shared
+/// crate's descriptor module.
+const GDOOR_SNAPSHOT_LIMIT: &str = r"At a direct library child boundary, DDF takes one bounded descriptor snapshot while an embedding process may have other threads. A descriptor number listed by that snapshot and then lost with `ENOENT` while its metadata is opened or read is treated as closed; every other incomplete or malformed record refuses. Another thread can close, reuse or create a descriptor after it was observed and before the program starts, so embedders that require an atomic boundary must serialize descriptor mutation with child creation.";
+/// The SECURITY paragraph as placed: [`GDOOR_SECURITY`] with [`GDOOR_SNAPSHOT_LIMIT`] directly
+/// after [`GDOOR_LIBRARY_LIMIT`].
+fn gdoor_security_as_placed() -> String {
+    GDOOR_SECURITY.replace(
+        GDOOR_LIBRARY_LIMIT,
+        &format!("{GDOOR_LIBRARY_LIMIT} {GDOOR_SNAPSHOT_LIMIT}"),
+    )
+}
 const GDOOR_LIBRARY_LIMIT: &str = r"Direct review-library calls make a fail-closed descriptor reading immediately before each child-program boundary, but the library does not stop another thread in the embedding process from creating or clearing close-on-exec on a descriptor after that reading. A multithreaded embedder must serialize inheritable-descriptor creation across the call or invoke the council CLI, whose pre-dispatch restart and second reading provide the supported containment boundary.";
 const GDOOR_DOOR_COMMENT: &str = r"On Linux, before argument parsing or any program start, the child-producing council commands completely read the process's descriptor table. A first controller with an inheritable descriptor above 2 restarts once with close actions for every such descriptor and waits; the restarted controller never restarts and refuses unless its own complete reading finds none. Every reading error or bound is a refusal. This CLI proof relies on the pre-dispatch process being single-threaded and creating or closing no inheritable descriptor between the reading and `posix_spawn`; members pin that interval and the restarted check. It does not claim an atomic boundary for direct calls to the review library.";
 const GDOOR_FOUND: &str = r"council: a direct library call holds an inherited descriptor outside standard input, output and error; no program was started";
@@ -2958,8 +2972,13 @@ fn gdoor_council_descriptor_door_texts_are_shipped_once() {
     let repair = "DDF 0.11.2 repairs this path by putting all seven child-producing council CLI commands through a fail-closed `/proc` descriptor reading, one restart with close actions when needed, and a second complete reading in the restarted controller.";
     let advisory = GDOOR_ADVISORY.replace(repair, &format!("{repair} {GDOOR_LIBRARY_LIMIT}"));
     assert_ne!(advisory, GDOOR_ADVISORY, "the advisory's repair sentence");
+    let security = gdoor_security_as_placed();
+    assert_ne!(
+        security, GDOOR_SECURITY,
+        "the SECURITY paragraph's library limit"
+    );
     for (document, text, name) in [
-        ("SECURITY.md", GDOOR_SECURITY, "the SECURITY paragraph"),
+        ("SECURITY.md", security.as_str(), "the SECURITY paragraph"),
         (
             "SECURITY.md",
             GDOOR_LIBRARY_LIMIT,
@@ -3030,6 +3049,44 @@ fn gdoor_council_descriptor_door_texts_are_shipped_once() {
                 .count(),
             doors,
             "the process doors of {file}"
+        );
+    }
+}
+
+/// Lane GDOOR, ruling 1 (Vesper's answer 1 on lane PDOOR's question, section 1): her
+/// direct-library snapshot limit once in `SECURITY.md`, directly after the two-sentence library
+/// limit (the paragraph as placed is checked above), and once in the shared descriptor module's
+/// documentation; not in the release notes or the advisory (placed there only by a ruling).
+#[test]
+fn gdoor_the_snapshot_limit_is_placed_once() {
+    assert_eq!(
+        repo_text("SECURITY.md")
+            .matches(&format!("{GDOOR_LIBRARY_LIMIT} {GDOOR_SNAPSHOT_LIMIT}"))
+            .count(),
+        1,
+        "the snapshot limit directly after the library limit in SECURITY.md"
+    );
+    assert_eq!(
+        repo_text("SECURITY.md")
+            .matches(GDOOR_SNAPSHOT_LIMIT)
+            .count(),
+        1,
+        "the snapshot limit once in SECURITY.md"
+    );
+    let shared = comment_words(&repo_text("crates/deep-diff-forge-core/src/descriptors.rs"));
+    assert_eq!(
+        shared.matches(GDOOR_SNAPSHOT_LIMIT).count(),
+        1,
+        "the snapshot limit in the shared descriptor module"
+    );
+    for (document, name) in [
+        ("docs/release-notes/0.11.2.md", "the release notes"),
+        ("docs/advisories/DDF-2026-013.md", "the advisory"),
+    ] {
+        assert_eq!(
+            repo_text(document).matches(GDOOR_SNAPSHOT_LIMIT).count(),
+            0,
+            "the snapshot limit is placed in {name} only by a ruling"
         );
     }
 }

@@ -3,6 +3,8 @@ use super::{
 };
 use crate::hook::Event;
 #[cfg(target_os = "linux")]
+use deep_diff_forge_core::descriptors::Mode;
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 
 fn words(line: &str) -> Vec<String> {
@@ -230,7 +232,23 @@ fn the_restarted_check_trusts_only_the_waiting_parent_and_a_clean_table() {
             "the marker {wrong:?}"
         );
     }
+    testing::modes();
     assert_eq!(super::restarted(OsStr::new(&parent)), Ok(()), "the parent");
+    assert_eq!(
+        testing::modes(),
+        [Mode::EntryStrict],
+        "the restarted controller's reading is the strict one"
+    );
+    assert_eq!(
+        super::decide(),
+        Ok(None),
+        "a clean first controller goes on"
+    );
+    assert_eq!(
+        testing::modes(),
+        [Mode::EntryStrict],
+        "the first controller's reading is the strict one"
+    );
     let (cloexec_read, cloexec_write) = std::io::pipe().unwrap();
     let file = std::fs::File::open("/dev/null").unwrap();
     assert_eq!(

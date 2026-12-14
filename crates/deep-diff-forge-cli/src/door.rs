@@ -271,14 +271,22 @@ fn decide() -> Result<Option<deep_diff_forge_core::descriptors::Ended>, Refusal>
 }
 
 /// One complete reading of this process's table: the inheritable descriptors above 2, or
-/// [`Refusal::Unchecked`].
+/// [`Refusal::Unchecked`]. Strict ([`Mode::EntryStrict`]): no other thread of this process
+/// exists at the door, so a listed descriptor whose record is lost refuses too (Vesper's answer 1
+/// on lane PDOOR's question, section 1).
+///
+/// [`Mode::EntryStrict`]: deep_diff_forge_core::descriptors::Mode::EntryStrict
 #[cfg(target_os = "linux")]
 fn reading() -> Result<Vec<std::os::fd::RawFd>, Refusal> {
+    let mode = deep_diff_forge_core::descriptors::Mode::EntryStrict;
     #[cfg(test)]
-    if let Some(fault) = testing::fault() {
-        return Err(fault);
+    {
+        testing::read_in(mode);
+        if let Some(fault) = testing::fault() {
+            return Err(fault);
+        }
     }
-    deep_diff_forge_core::descriptors::inheritable().map_err(|_| Refusal::Unchecked)
+    deep_diff_forge_core::descriptors::inheritable(mode).map_err(|_| Refusal::Unchecked)
 }
 
 /// Restart this program, the same arguments and environment with [`RESTARTED_BY`] naming this
@@ -337,9 +345,20 @@ fn restarted(starter: &std::ffi::OsStr) -> Result<(), Refusal> {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::Refusal;
+    use deep_diff_forge_core::descriptors::Mode;
     use std::cell::RefCell;
     thread_local! {
         static FAULT: RefCell<Option<Refusal>> = const { RefCell::new(None) };
+        static MODES: RefCell<Vec<Mode>> = const { RefCell::new(Vec::new()) };
+    }
+    /// A reading on this thread is made in `mode`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn read_in(mode: Mode) {
+        MODES.with_borrow_mut(|modes| modes.push(mode));
+    }
+    /// The modes of this thread's readings since the last call, in order, taken.
+    pub(crate) fn modes() -> Vec<Mode> {
+        MODES.take()
     }
     /// The fault this thread's next reading answers with, taken: one reading only.
     pub(super) fn fault() -> Option<Refusal> {

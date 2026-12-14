@@ -830,7 +830,9 @@ mod child_programs_tests {
         let held = (!child_programs_testing::in_rerun()).then(|| nix::unistd::pipe().unwrap());
         crate::clean_rerun!(a_clean_rerun_holds_no_inheritable_descriptor);
         assert_eq!(
-            deep_diff_forge_core::descriptors::inheritable(),
+            deep_diff_forge_core::descriptors::inheritable(
+                deep_diff_forge_core::descriptors::Mode::EntryStrict
+            ),
             Ok(vec![]),
             "the re-run holds an inheritable descriptor"
         );
