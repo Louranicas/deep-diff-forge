@@ -386,6 +386,13 @@ pub fn restart(
 /// The seams of this module's own tests: a fault the next reading on this thread is given, and a
 /// step run between [`restart`]'s plan and its spawn (Vesper's answer 0, section 4, item 6).
 #[cfg(test)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "off Linux only the reading's own seams are used: its members read /proc"
+    )
+)]
 mod testing {
     use super::Uncertain;
     use std::cell::{Cell, RefCell};
@@ -472,7 +479,7 @@ mod testing {
 }
 
 /// Every kind of [`Uncertain`].
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 const EVERY: [Uncertain; 6] = [
     Uncertain::Directory,
     Uncertain::Entry,
@@ -483,6 +490,7 @@ const EVERY: [Uncertain; 6] = [
 ];
 
 /// Lane GDOOR (KI-457; Vesper's answer 0, section 4, items 1 and 6, and section 2, D4 and D5):
-/// the reading's rules on given tables (pure), and on this process's own in a clean re-run.
-#[cfg(test)]
+/// the reading's rules on given tables (pure), and on this process's own in a clean re-run. Linux
+/// only: the reading is of Linux's `/proc` (off Linux it is refused, as `Directory`).
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

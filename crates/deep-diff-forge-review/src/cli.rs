@@ -552,8 +552,9 @@ mod child_programs_tests {
 }
 
 /// Lane GDOOR (KI-457; Vesper's answer 0, section 3 and section 4, item 5): the council's
-/// restarted check and the door's decision, in a clean re-run of each member.
-#[cfg(test)]
+/// restarted check and the door's decision, in a clean re-run of each member. Linux only: the
+/// door is reached on Linux only (KI-454) and its reading is of `/proc`.
+#[cfg(all(test, target_os = "linux"))]
 mod door_tests {
     use super::{restarted, start_without_inherited_descriptors};
     use crate::ReviewFailure;
