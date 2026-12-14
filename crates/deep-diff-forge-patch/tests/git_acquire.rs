@@ -86,45 +86,24 @@ fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "door: a stub Git that hit ETXTBSY is retried after a short pause"
-)]
-fn pause_for_busy_stub() {
-    std::thread::sleep(std::time::Duration::from_millis(10));
-}
-
-/// `acquire_git` with a freshly written stub Git. A sibling test thread that forks while the
-/// stub is still open for writing holds a writable descriptor until its own `exec`, so running
-/// the stub can briefly fail with ETXTBSY; that is a test-harness race, not Git behaviour, so
-/// the spawn is retried.
-fn acquire_stub(
-    root: &Path,
-    selection: &GitSelection,
-    options: &GitAcquireOptions,
-) -> Result<GitAcquisition, GitAcquireError> {
-    for _ in 0..100 {
-        match acquire_git(root, selection, options) {
-            Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                pause_for_busy_stub();
-            }
-            other => return other,
-        }
-    }
-    acquire_git(root, selection, options)
-}
-
-/// `git_version` with a freshly written stub Git, retried on ETXTBSY as [`acquire_stub`] is.
-fn git_version_stub(root: &Path, options: &GitAcquireOptions) -> Result<String, GitAcquireError> {
-    for _ in 0..100 {
-        match git_version(root, options) {
-            Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                pause_for_busy_stub();
-            }
-            other => return other,
-        }
-    }
-    git_version(root, options)
+/// A program at `path` with the text `body`, written and made executable by a child process: a
+/// file this process had open for writing can still be busy when another test thread forks
+/// (ETXTBSY). The same as `made_program` of the library's own tests (`src/judge_patch.rs`).
+fn made_program(path: &Path, body: &str) {
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            body,
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "child failed to write or chmod the program"
+    );
 }
 
 /// Base commit plus a dirty working tree covering every required case.
@@ -611,15 +590,14 @@ fn output_over_budget_is_refused() {
 fn a_stalled_git_is_stopped_at_the_time_limit() {
     let fx = fixture("stall");
     let stub = fx.root.join("stalled-git");
-    std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    chmod(&stub, 0o755);
+    made_program(&stub, "#!/bin/sh\nexec sleep 30\n");
     let opts = GitAcquireOptions {
         git_program: stub.into_os_string(),
         time_limit: std::time::Duration::from_millis(300),
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &opts);
+    let result = acquire_git(&fx.root, &GitSelection::WorkingTree, &opts);
     let took = started.elapsed();
     assert!(
         matches!(
@@ -645,15 +623,14 @@ fn a_stalled_git_is_stopped_at_the_time_limit() {
 fn a_surviving_child_cannot_stretch_the_time_limit() {
     let fx = fixture("orphan");
     let stub = fx.root.join("forking-git");
-    std::fs::write(&stub, "#!/bin/sh\nsleep 20 &\nexec sleep 20\n").unwrap();
-    chmod(&stub, 0o755);
+    made_program(&stub, "#!/bin/sh\nsleep 20 &\nexec sleep 20\n");
     let opts = GitAcquireOptions {
         git_program: stub.into_os_string(),
         time_limit: std::time::Duration::from_millis(300),
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &opts);
+    let result = acquire_git(&fx.root, &GitSelection::WorkingTree, &opts);
     assert!(
         matches!(result, Err(GitAcquireError::TimedOut { .. })),
         "{result:?}"
@@ -1074,24 +1051,20 @@ fn protected_config_keeps_its_filters_and_runs_nothing_else() {
     let ran = |what: &str| cfg.join(format!("ran-{what}"));
     let script = |what: &str| {
         let path = cfg.join(format!("{what}.sh"));
-        std::fs::write(
+        made_program(
             &path,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran(what).display()),
-        )
-        .unwrap();
-        chmod(&path, 0o755);
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran(what).display()),
+        );
         path.display().to_string()
     };
     let clean = cfg.join("clean.sh");
-    std::fs::write(
+    made_program(
         &clean,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nexec tr a-z A-Z\n",
             ran("filter").display()
         ),
-    )
-    .unwrap();
-    chmod(&clean, 0o755);
+    );
     let filter = format!(
         "[filter \"keep\"]\n\tclean = {}\n\trequired = true\n",
         clean.display()
@@ -1410,15 +1383,14 @@ fn git_version_reports_the_version_and_is_bounded() {
     );
 
     let stub = fx.root.join("stalled-git");
-    std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    chmod(&stub, 0o755);
+    made_program(&stub, "#!/bin/sh\nexec sleep 30\n");
     let stalled = GitAcquireOptions {
         git_program: stub.into_os_string(),
         time_limit: std::time::Duration::from_millis(300),
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = git_version_stub(&fx.root, &stalled);
+    let result = git_version(&fx.root, &stalled);
     assert!(
         matches!(
             result,
@@ -1553,20 +1525,11 @@ fn diff_files_refuses_any_git_answer_but_silence_or_a_clean_patch() {
     std::fs::write(&new, "b\n").unwrap();
     let diff_with = |name: &str, script: &str| {
         let stub = fx.root.join(name);
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
-        chmod(&stub, 0o755);
+        made_program(&stub, &format!("#!/bin/sh\n{script}\n"));
         let opts = GitAcquireOptions {
             git_program: stub.into_os_string(),
             ..options(false)
         };
-        for _ in 0..100 {
-            match diff_files(&old, &new, &opts) {
-                Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                    pause_for_busy_stub();
-                }
-                other => return other,
-            }
-        }
         diff_files(&old, &new, &opts)
     };
     assert_eq!(
@@ -1652,7 +1615,7 @@ fn a_git_helper_that_outlives_git_cannot_stretch_the_acquisition() {
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &opts);
+    let result = acquire_git(&fx.root, &GitSelection::WorkingTree, &opts);
     let took = started.elapsed();
     assert!(
         took < std::time::Duration::from_secs(4),
@@ -2415,18 +2378,7 @@ fn what_the_look_at_nested_git_directories_lets_through_is_answered_as_before() 
             time_limit: std::time::Duration::from_secs(2),
             ..options(true)
         };
-        let mut answer = None;
-        for _ in 0..100 {
-            let (got, took) = within_untracked(&r, &top.join("root"), &opts);
-            if let Err(GitAcquireError::Spawn { detail, .. }) = &got
-                && detail.contains("os error 26")
-            {
-                continue;
-            }
-            answer = Some((got, took));
-            break;
-        }
-        let (answer, took) = answer.unwrap();
+        let (answer, took) = within_untracked(&r, &top.join("root"), &opts);
         assert!(
             matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
             "{form}: {:?}",

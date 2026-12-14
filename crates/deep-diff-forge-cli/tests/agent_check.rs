@@ -2667,15 +2667,10 @@ fn a_check_whose_session_cannot_be_resolved_answers_before_the_scratch() {
     let (_, root) = repository(&scratch);
     let log = scratch.join("judge-runs");
     let judge_path = scratch.join("judge");
-    std::fs::write(
+    write_program(
         &judge_path,
-        format!("#!/bin/sh\necho run >> '{}'\nexit 1\n", log.display()),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&judge_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        &format!("#!/bin/sh\necho run >> '{}'\nexit 1\n", log.display()),
+    );
     install_with(&root, &judge_path, None);
     silence_a_lint(&root);
     let (code, _, _) = hook(

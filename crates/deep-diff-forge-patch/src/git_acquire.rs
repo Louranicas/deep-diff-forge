@@ -4240,25 +4240,33 @@ mod runner_tests {
     use deep_diff_forge_testkit::Scratch;
     use std::os::unix::fs::PermissionsExt as _;
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "door: a stub Git that hit ETXTBSY is retried after a short pause"
-    )]
-    fn pause_for_busy_stub() {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-
     /// A stand-in Git that ignores its arguments and prints exactly `bytes` bytes.
     fn printing(name: &str, bytes: usize) -> (Scratch, GitAcquireOptions) {
         stub(name, &format!("head -c {bytes} /dev/zero | tr '\\0' x\n"))
     }
 
-    /// A stand-in Git that runs the shell `script` and ignores its arguments.
+    /// Have a child write a stand-in Git that runs the supplied shell script. This keeps the executable's writable descriptor out of the test process (KI-443).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process"
+    )]
     fn stub(name: &str, script: &str) -> (Scratch, GitAcquireOptions) {
         let dir = Scratch::new(&format!("runner-{name}"));
         let stub = dir.join("git");
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                script,
+            ])
+            .arg(&stub)
+            .status()
+            .unwrap();
+        assert!(
+            made.success(),
+            "child failed to write or chmod the stand-in Git"
+        );
         let options = GitAcquireOptions {
             git_program: stub.into_os_string(),
             time_limit: std::time::Duration::from_secs(30),
@@ -5630,18 +5638,7 @@ mod runner_tests {
             deadline: deadline_after(options.time_limit),
             config_env: Vec::new(),
         };
-        // A sibling test that forks while the stub is still open for writing can make the
-        // first exec fail with ETXTBSY; retry that harness race (see tests/git_acquire.rs).
-        let mut kept = runner.run("stub", &[], &[0], 100);
-        for _ in 0..100 {
-            match &kept {
-                Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                    pause_for_busy_stub();
-                    kept = runner.run("stub", &[], &[0], 100);
-                }
-                _ => break,
-            }
-        }
+        let kept = runner.run("stub", &[], &[0], 100);
         assert_eq!(kept.unwrap().len(), 100);
         assert_eq!(
             runner.run("stub", &[], &[0], usize::MAX).unwrap().len(),
@@ -5668,16 +5665,7 @@ mod runner_tests {
             deadline: deadline_after(options.time_limit),
             config_env: Vec::new(),
         };
-        let mut failed = runner.run("stub", &[], &[0], 100);
-        for _ in 0..100 {
-            match &failed {
-                Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
-                    pause_for_busy_stub();
-                    failed = runner.run("stub", &[], &[0], 100);
-                }
-                _ => break,
-            }
-        }
+        let failed = runner.run("stub", &[], &[0], 100);
         let Err(GitAcquireError::CommandFailed {
             command: "stub",
             code: Some(128),
@@ -5707,18 +5695,7 @@ mod runner_tests {
                 deadline: deadline_after(options.time_limit),
                 config_env,
             };
-            let mut seen = runner.run("stub", &[], &[0], 100);
-            for _ in 0..100 {
-                match &seen {
-                    Err(GitAcquireError::Spawn { detail, .. })
-                        if detail.contains("os error 26") =>
-                    {
-                        pause_for_busy_stub();
-                        seen = runner.run("stub", &[], &[0], 100);
-                    }
-                    _ => break,
-                }
-            }
+            let seen = runner.run("stub", &[], &[0], 100);
             assert_eq!(
                 String::from_utf8_lossy(&seen.unwrap()),
                 "1",
@@ -6302,12 +6279,28 @@ mod index_listing_tests {
         assert_eq!(entry_types(&top, counted - 1, None), None, "past the bound");
     }
 
-    /// A stand-in Git running `script` (its arguments ignored).
+    /// Have a child write a stand-in Git that runs the supplied shell script. This keeps the executable's writable descriptor out of the test process (KI-443).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process"
+    )]
     fn stub(name: &str, script: &str) -> (Scratch, GitAcquireOptions) {
         let dir = Scratch::new(&format!("listing-{name}"));
         let stub = dir.join("git");
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                script,
+            ])
+            .arg(&stub)
+            .status()
+            .unwrap();
+        assert!(
+            made.success(),
+            "child failed to write or chmod the stand-in Git"
+        );
         let options = GitAcquireOptions {
             git_program: stub.into_os_string(),
             time_limit: std::time::Duration::from_secs(30),
@@ -6336,11 +6329,7 @@ mod index_listing_tests {
             config_env: Vec::new(),
         };
         let started = std::time::Instant::now();
-        // (a stand-in Git written just now can be busy for a moment: ETXTBSY)
-        let mut done = runner.index_listing_within(Gitlinks::new(kept_most), record_most);
-        if matches!(&done, Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("busy")) {
-            done = runner.index_listing_within(Gitlinks::new(kept_most), record_most);
-        }
+        let done = runner.index_listing_within(Gitlinks::new(kept_most), record_most);
         (
             done.map(|inner| inner.map(|kept| kept.paths().collect())),
             started.elapsed(),
