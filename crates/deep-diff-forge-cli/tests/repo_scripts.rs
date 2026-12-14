@@ -269,6 +269,29 @@ fn diff_mutation_derives_the_timeout_from_the_baseline() {
     );
 }
 
+/// Lane PDOOR, ruling 6: cargo mutants 27.1.0's own jobserver pipe reaches every test binary as
+/// inheritable descriptors that the script's clean start cannot close (cargo mutants makes them
+/// after it), and the libraries refuse a child start while one is held: every shard's unmutated
+/// baseline failed in run 49355013795. The script turns it off.
+#[test]
+fn diff_mutation_runs_cargo_mutants_without_its_jobserver() {
+    let s = scratch("mutation-jobserver");
+    let (repo, path) = mutation_repo(&s);
+    commit(&repo, "crates/x/src/lib.rs", "fn a() -> i32 { 1 }\n");
+    diff_mutation(&repo, &path, &s.0.join("out"));
+    let log = std::fs::read_to_string(s.0.join("cargo.log")).unwrap();
+    let args: Vec<&str> = log
+        .lines()
+        .find(|line| line.starts_with("mutants --no-config --in-diff "))
+        .expect("cargo mutants was not run")
+        .split_whitespace()
+        .collect();
+    assert!(
+        args.windows(2).any(|pair| pair == ["--jobserver", "false"]),
+        "cargo mutants' jobserver descriptors reach the test binaries: {args:?}"
+    );
+}
+
 #[test]
 fn diff_mutation_gives_the_same_answer_from_a_subdirectory() {
     let s = scratch("mutation-subdir");
