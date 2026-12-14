@@ -59,7 +59,7 @@ Aligned with `crates/deep-diff-forge-core/src/exit.rs` (`EXIT_CODES`):
 | --- | --- | --- | --- |
 | `0` | `success` | Success. | `proceed` |
 | `2` | `usage` | CLI usage / argument error (unknown command/option, conflicting modes, withdrawn `chain`/`cluster`/`loom`, daemon socket path longer than the system's `sun_path` holds with its NUL: 107 bytes on Linux, 103 on macOS). | `fix_invocation` |
-| `3` | `io` | I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, or writing output. | `check_environment` |
+| `3` | `io` | I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, writing output, or a refused Linux descriptor check at engine startup. | `check_environment` |
 | `4` | `invalid_input` | Invalid input: a patch or analysis input that fails to parse or validate, `--stdin-patch` input in which Git finds no patch (`no_patch_in_input`, unless `--allow-empty`), input over the 64 MiB byte budget, an invalid receipt, a named path that is not a regular file, or a refused Git acquisition or file pair. | `change_input` |
 | `6` | `daemon_or_terminal` | Daemon / interactive-terminal failure (for example `review` without a TTY, `daemon status` with no daemon, or a failing `deploy doctor` check). | `check_environment` |
 | `7` | `input_contract_refused` | Input contract or gate verdict refused. `stderr` names the reason class in `refused: <text> (<tag>)` (see [Exit-7 Reason-Class Registry](#exit-7-reason-class-registry-refusals)). | `change_input` (refined per class) |

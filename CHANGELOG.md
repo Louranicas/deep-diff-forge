@@ -34,6 +34,8 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
 
 ### Security
 
+- **Linux council Git children (KI-457).** `council prepare`, `status` and `import` join the other four child-producing council commands in checking inherited descriptors before Git starts.
+- **Linux child processes (KI-460).** One shared CLI startup check covers Git, judges, helpers and council programs. An inheritable descriptor above 2 can cause one restart from an identity-bound DDF executable. A failed startup check or inability to bind and launch that executable refuses the operation. See R81 and K15 in the [release notes](docs/release-notes/0.11.2.md) for exit codes, costs and direct-library limits.
 - **The look at a repository's Git directory takes up to 1,000,000 entries**
 - **A working-tree `review_change` reads the index as a stream**
 - **Every index entry Git reads as a submodule is looked at before a working-tree read**

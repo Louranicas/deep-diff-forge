@@ -125,9 +125,8 @@ fn main() {
         return;
     }
     refuse_arguments_to_bare_commands(command, rest.first());
-    // The inherited-descriptor door (lane PDOOR, KI-460): before any command runs, every command
-    // that may start a program reads this process's descriptors and restarts or refuses (on
-    // Linux: off Linux there is no door).
+    // On Linux, check commands that may start a child before dispatch.
+    // Continue here, restart once if needed, or refuse on the command's surface.
     #[cfg(any(target_os = "linux", test))]
     door::pass(&args);
     match command {

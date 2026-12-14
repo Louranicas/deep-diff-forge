@@ -2929,7 +2929,8 @@ fn macx_neither_categorical_descriptor_sentence_is_retained() {
 const GDOOR_SECURITY: &str = r"**Council child programs.** In 0.11.2, every council operation that may start Git, a reviewer, a provider probe, Podman or tuicr refuses on systems other than Linux before starting any program; council help and `example` remain available. On Linux, all seven child-producing council commands pass through the descriptor door before their first program. The controller lists `/proc/thread-self/fd` and reads the `flags` field in `/proc/thread-self/fdinfo` for each listed descriptor above 2. A listing, entry, open, read, parse or limit error at this check stops the command. If the initial check finds any such descriptors open across `exec`, the controller restarts once with a close action for each. The restarted controller must complete the same check and find no inheritable descriptor above 2 before it can proceed. On Linux, a descriptor-closing restart executes the same file that backs DDF's live code through a held, identity-checked descriptor; it does not re-execute a loader, use `argv[0]` as an executable path or search a program name. The restart proof compares at most 64 MiB of non-writable ELF load bytes and checks a five-second elapsed-time bound after each comparison chunk; excess or an incomplete comparison refuses the restart. With an explicit dynamic loader (including invocations with `--library-path`, `--preload` or `--argv0`), an emulator or an instrumentation wrapper, `/proc/thread-self/exe` may identify a different file from the one backing DDF's live code. If `/proc/thread-self/exe` is not the same file-backed object as the mapping that contains DDF's live code, or that identity cannot be proved, a required restart fails closed before a replacement process starts. Direct review-library calls check descriptors before each child-program operation. Another thread can change the descriptor table between the check and the launch, so a multithreaded embedder must serialize descriptor changes with child creation or invoke the council CLI, which checks before dispatch and checks again if it restarts. Do not pass secret- or authority-bearing descriptors to a council controller or direct library call.";
 const GDOOR_RELEASE_NOTE: &str = r"On Linux, `council prepare`, `status` and `import` now enter the same inherited-descriptor door as `review`, `gate`, `export-tuicr` and `import-tuicr`. If the initial check finds inheritable descriptors above 2, the controller restarts once with a close action for each. Before the restart, DDF binds the replacement to the file backing its live code; inability to prove or launch that file refuses the council operation. The restarted controller supplies the ordinary output and exit status. The council refuses before starting Git, a reviewer, a provider probe, Podman or tuicr if either controller check cannot complete within its limits, the restart cannot be launched or the restarted controller still finds an inheritable descriptor above 2. A direct review-library call refuses the pending child launch if its check finds such a descriptor or returns an uncertain result. It does not restart the embedding process. This closes KI-457's measured Linux path, inherited from 0.11.1, in which `prepare`, `status` and `import` passed an inherited controller descriptor to Git. The multithreaded-library limit is stated in SECURITY.md.";
 const GDOOR_ROW_60: &str = r"On Linux, all seven child-producing council CLI commands check for inheritable descriptors above 2. If the first check finds any, the controller restarts once with a close action for each. The replacement is launched only from an identity-bound DDF executable; inability to prove or launch it refuses the command. The restarted controller must complete a second check and find no inheritable descriptor above 2. Direct review-library calls refuse a child launch if their check finds such a descriptor or is uncertain. See SECURITY.md for the limits of this check in a multithreaded process. On systems other than Linux, every council operation that may start a program refuses before doing so.";
-const GDOOR_ADVISORY: &str = r"**Linux council Git children (KI-457).** In 0.11.1 and the 0.11.2 candidate before lane GDOOR, `council prepare`, `status` and `import` started Git outside the inherited-descriptor door. When their controller held a non-close-on-exec descriptor, those commands passed it to Git; an identity-bound pipe recorder reproduced the inheritance on every Linux control. DDF 0.11.2 repairs this path by putting all seven child-producing council CLI commands through a fail-closed `/proc` descriptor reading, one restart with close actions when needed, and a second complete reading in the restarted controller. Direct library calls refuse the pending child launch if the check finds an inheritable descriptor above 2 or returns an uncertain result. SECURITY.md describes what other threads can change between the check and the launch. KI-457 is inherited from 0.11.1; it was not introduced by MACX.";
+/// Lane PDOOR, ruling 5: the library clause in Astra's words.
+const GDOOR_ADVISORY: &str = r"**Linux council Git children (KI-457).** In 0.11.1 and the 0.11.2 candidate before lane GDOOR, `council prepare`, `status` and `import` started Git outside the inherited-descriptor door. When their controller held a non-close-on-exec descriptor, those commands passed it to Git; an identity-bound pipe recorder reproduced the inheritance on every Linux control. DDF 0.11.2 repairs this path by putting all seven child-producing council CLI commands through a fail-closed `/proc` descriptor reading, one restart with close actions when needed, and a second complete reading in the restarted controller. Direct library calls refuse the pending launch on a detected inheritable descriptor above 2 or an uncertain reading. SECURITY.md describes what other threads can change between the check and the launch. KI-457 is inherited from 0.11.1; it was not introduced by MACX.";
 /// Lane GDOOR, ruling 1 (Vesper's answer 1 on lane PDOOR's question, section 1): her exact
 /// direct-library limit, in `SECURITY.md` directly after [`GDOOR_LIBRARY_LIMIT`] and in the shared
 /// crate's descriptor module.
@@ -2938,8 +2939,21 @@ const GDOOR_SNAPSHOT_LIMIT: &str = r"At a direct library child boundary, DDF tak
 /// ([`GDOOR_SNAPSHOT_LIMIT`]) stood directly after [`GDOOR_LIBRARY_LIMIT`] until lane PDOOR moved
 /// it, once, to follow the D8 sentence in the paragraph "Patch and agent child descriptors."
 /// ([`pdoor_security_as_placed`]; Vesper's answer 2 on lane PDOOR's door, section 2, and ruling 2).
+/// Lane PDOOR's ruling 5 replaces its five door sentences with Astra's fold
+/// ([`PDOOR_COUNCIL_FOLD`]; Vesper's answer 7, section 4).
 fn gdoor_security_as_placed() -> String {
-    GDOOR_SECURITY.to_owned()
+    let start = GDOOR_SECURITY
+        .find(
+            "On Linux, all seven child-producing council commands pass through the descriptor door",
+        )
+        .unwrap();
+    let last = "find no inheritable descriptor above 2 before it can proceed.";
+    let end = GDOOR_SECURITY.find(last).unwrap() + last.len();
+    format!(
+        "{}{PDOOR_COUNCIL_FOLD}{}",
+        &GDOOR_SECURITY[..start],
+        &GDOOR_SECURITY[end..]
+    )
 }
 const GDOOR_LIBRARY_LIMIT: &str = r"Direct review-library calls check descriptors before each child-program operation. Another thread can change the descriptor table between the check and the launch, so a multithreaded embedder must serialize descriptor changes with child creation or invoke the council CLI, which checks before dispatch and checks again if it restarts.";
 const GDOOR_DOOR_COMMENT: &str = r"On Linux, after startup-option and help handling, before subcommand-specific processing or any council program start, the child-producing council commands completely read the process's descriptor table. A first controller with an inheritable descriptor above 2 restarts once with close actions for every such descriptor and waits; the restarted controller never restarts and refuses unless its own complete reading finds none. Every reading error or bound is a refusal. This CLI proof relies on the pre-dispatch process being single-threaded and creating or closing no inheritable descriptor between the reading and `posix_spawn`; members pin that interval and the restarted check. It does not claim an atomic boundary for direct calls to the review library.";
@@ -2954,9 +2968,11 @@ const GDOOR_RESTARTED: &str = r"council: the restarted controller found an inher
 const GDOOR_WRAPPER: &str = r"council: controller restart or supervision failed: {error}";
 /// Lane GDOOR, ruling 1, W10: Astra's A-M1 paragraphs as Vesper's answer 2 amended them (the
 /// `/proc/thread-self` paths, her Linux 3.17 sentence, the CLI's line, her five-second sentence).
+/// Lane PDOOR, ruling 5: its second paragraph is Vesper's answer 8, section 3 (the marker is the
+/// product door's `DDF_RESTARTED_BY`).
 const GDOOR_COMMANDS_LINUX: &str = r"On Linux, the seven commands above require readable procfs, including `/proc/thread-self/fd` and `/proc/thread-self/fdinfo`. This interface requires Linux 3.17 or later; an older, hidden or incompatible procfs fails closed for child-producing council commands. A sandbox that hides these directories cannot run them. If the controller cannot complete its initial descriptor check, the command exits 4 with empty standard output and prints `error: council: inherited descriptors could not be checked completely; no program was started` on standard error. Each descriptor reading has a five-second wall-time limit; exceeding it is an uncertain-reading refusal, including under host load.
 
-If the first check finds descriptors above 2 that would remain open across `exec`, the controller restarts once with a close action for each. The restarted controller checks again and refuses if it cannot complete the check or still finds such a descriptor. Leave `DDF_COUNCIL_RESTARTED_BY` unset. Council help and `council example` do not require this check.";
+If the first check finds descriptors above 2 that would remain open across `exec`, the controller restarts once with a close action for each. The restarted controller checks again and refuses if it cannot complete the check or still finds such a descriptor. Leave `DDF_RESTARTED_BY` unset. Council help and `council example` do not require this check.";
 /// Lane GDOOR, ruling 1, Part L (Vesper's answers 3a and 3b on lane PDOOR): the restart's
 /// unproven-executable words (F14), its stated limit in `SECURITY.md` (F11, in [`GDOOR_SECURITY`])
 /// and the command reference's pointer sentence (ruling 2, H1: Vesper's answer 3, section 1; F15
@@ -2965,12 +2981,16 @@ const GDOOR_EXECUTABLE_UNPROVEN: &str =
     r"the executable to restart could not be bound to the running DDF image";
 const GDOOR_COMMANDS_POINTER: &str = r"See [SECURITY.md](../../SECURITY.md) under “Council child programs” for how DDF binds the executable used for a restart and when an explicit-loader, emulator or instrumentation-wrapper invocation is refused.";
 /// Lane GDOOR, ruling 1, W11 and W12: Astra's A-L1 texts as Vesper's answer 2 accepted them.
-const GDOOR_GUIDE_RESTART: &str = r"On Linux, `prepare`, `status`, `review`, `gate`, `import`, `export-tuicr` and `import-tuicr` can restart the controller to close inheritable descriptors above 2. The waiting controller returns the restarted controller's exit code. If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. This is a signal result, outside the council's exit codes.";
-const GDOOR_GUIDE_EXIT_4: &str = r"Exit 4 covers malformed input, stale admission, an existing artifact, a protocol or I/O failure, an unsupported platform, or a failed controller descriptor check or restart.";
-const GDOOR_P39: &str = r"- **P39.** (CN) If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. Treat 128+N as a signal result.";
-const GDOOR_CHANGES_SIGNAL: &str = r"- If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. Leave `DDF_COUNCIL_RESTARTED_BY` unset. A value that does not name the parent causes a refusal.";
-const GDOOR_R59_CLAUSE: &str =
-    r"a `DDF_COUNCIL_RESTARTED_BY` value that does not name the parent is refused";
+/// Lane PDOOR, ruling 5: Astra's REVIEW_COUNCIL paragraph replaces the restart sentences.
+const GDOOR_GUIDE_RESTART: &str = r"On Linux, `prepare`, `status`, `review`, `gate`, `import`, `export-tuicr` and `import-tuicr` share the CLI's one permitted restart. The waiting process returns the restarted process's ordinary exit code. If the restarted process dies from a signal, the waiting process raises the same signal on itself. It exits with 128 plus the signal number only if it survives that signal.";
+/// Lane PDOOR, ruling 5: the exit-4 list gains "a refused Linux startup check".
+const GDOOR_GUIDE_EXIT_4: &str = r"Exit 4 covers malformed input, stale admission, an existing artifact, a protocol or I/O failure, an unsupported platform, a refused Linux startup check, or a failed controller descriptor check or restart.";
+/// Lane PDOOR, ruling 5: Astra's P39.
+const GDOOR_P39: &str = r"- **P39.** (CN, PDOOR) If a signal ends the restarted process, the waiting process raises the same signal on itself. If it survives, it exits with 128 plus the signal number. Distinguish signal termination from a normal council exit.";
+/// Lane PDOOR, ruling 5: Astra's bullet.
+const GDOOR_CHANGES_SIGNAL: &str = r"- On Linux the council shares the CLI's reserved `DDF_RESTARTED_BY` marker. Leave it unset. A marker that does not name the parent causes exit 4. If the restarted process dies from a signal, the waiting process raises that signal on itself and falls back to exit 128 plus the signal number if it survives.";
+/// Lane PDOOR, ruling 5: Astra's R59, whole.
+const GDOOR_R59_CLAUSE: &str = r"- **R59.** `export-tuicr` skips a report whose model text or model name holds `[DDF-COUNCIL ` or `[ddf:` (KI-024). Such a report is not exported. On Linux, leave `DDF_RESTARTED_BY` unset for all seven council commands in R79. A value that does not match the parent's decimal process ID causes a startup refusal (exit 4).";
 
 /// Lane GDOOR, ruling 1: the value of the string constant `name` in `code`.
 fn const_value<'a>(code: &'a str, name: &str) -> &'a str {
@@ -3069,7 +3089,9 @@ fn gdoor_ruling_1_texts_are_shipped_once() {
         "crates/deep-diff-forge-core/src/descriptors/image.rs",
         "crates/deep-diff-forge-review/src/cli.rs",
     ] {
-        let text = repo_text(document);
+        // Vesper's answer-4 paragraph (lane PDOOR, ruling 5) names `/proc/self/exe` once, as what
+        // DDF does not re-execute: that negation aside.
+        let text = repo_text(document).replace(PDOOR_SECURITY, "");
         for words in [
             "map_files",
             "mount id",
@@ -3257,10 +3279,10 @@ fn gdoor_council_descriptor_door_texts_are_shipped_once() {
 fn gdoor_the_snapshot_limit_is_placed_once() {
     assert_eq!(
         repo_text("SECURITY.md")
-            .matches(&format!("{PDOOR_D8} {GDOOR_SNAPSHOT_LIMIT}"))
+            .matches(&format!("{PDOOR_SECURITY} {GDOOR_SNAPSHOT_LIMIT}"))
             .count(),
         1,
-        "the snapshot limit directly after the D8 sentence in SECURITY.md (lane PDOOR)"
+        "the snapshot limit directly after Vesper's answer-4 paragraph in SECURITY.md (lane PDOOR)"
     );
     assert_eq!(
         repo_text("SECURITY.md")
@@ -3324,12 +3346,18 @@ fn gdoor_the_former_descriptor_texts_are_gone() {
 // Lane PDOOR (KI-460): Vesper's texts and places (her answer 2 on the lane's door, section 2;
 // ruling 2). The documents are the held copies; each constant of the door is held against them by
 // its literal in `src/door.rs`.
-const PDOOR_EXIT_3_LEAD_IN: &str = r"On Linux, a child-producing command may transparently restart once to close inherited descriptors. If it cannot establish the required complete, clean descriptor reading, it writes exactly one of the following lines to standard error, writes nothing to standard output and exits 3 (`check_environment`):";
-const PDOOR_HOOK_LEAD_IN: &str = r"On Linux, an agent hook may transparently restart once before it reads its event or changes hook state. If it cannot establish the required complete, clean descriptor reading, it retains exit 0 and returns the event-appropriate did-not-run or UNJUDGED document with exactly one of these fixed reasons:";
+const PDOOR_EXIT_3_LEAD_IN: &str = r"On Linux, a command that may start a child can restart once to close inheritable descriptors above 2. If the entry check refuses an engine command, including `rpc`, `mcp`, `daemon start` or `agent check`, the CLI exits 3 (`check_environment`). C1, C2, C4 and a C3 produced before a replacement process launches leave standard output empty. A C3 produced after DDF loses supervision of a launched replacement may follow output already written by that process. Council commands use their own diagnostics and exit 4. Agent hooks return an event document on standard output and exit 0. These rules apply at startup, before command dispatch consumes protocol or event input.";
+const PDOOR_HOOK_LEAD_IN: &str = r"On Linux, if the initial check finds an inheritable descriptor above 2, the hook can restart once to close it before reading the event or changing hook state. Leave `DDF_RESTARTED_BY` unset. If the startup check refuses the hook, the hook exits 0 and returns a did-not-run document for SessionStart or PostToolUse, or an UNJUDGED document for Stop, with one of these reasons:";
 const PDOOR_HOOK_BOUNDARY: &str = r"These reasons contain no descriptor number, target, identity, raw operating-system error or caller-controlled marker value.";
-const PDOOR_SECURITY: &str = r"**Patch and agent child descriptors.** On Linux, every child-producing one-shot, RPC, MCP, daemon and agent command passes through the inherited-descriptor door before its first Git or judge program. The first controller restarts once with close actions when needed, and the restarted controller refuses unless a second complete reading finds no inheritable descriptor above 2. Direct patch and judge library calls refuse on a found descriptor or uncertain reading and retain the multithreaded look-to-spawn limit stated for direct review-library calls. RPC and MCP use standard input and output for their protocol; the daemon creates its listener and lock after the door and keeps them close-on-exec.";
+/// Ruling 5: Vesper's final paragraph (her answer 4), then the snapshot limit, then her pointer
+/// (answer 7, section 1: [`PDOOR_RESTART_POINTER`]). It replaces her answer-2 paragraph and D8.
+const PDOOR_SECURITY: &str = r"**Patch and agent child descriptors.** On Linux, before dispatching a command that may start a child, DDF lists `/proc/thread-self/fd` and checks the `flags` field of each listed descriptor above 2 in `/proc/thread-self/fdinfo`. This interface requires Linux 3.17 or later; an older, hidden, non-procfs or incompatible procfs fails closed for child-producing commands. A descriptor with close-on-exec clear is inheritable. If the first check finds any, DDF binds the replacement to the file that backs its live DDF code and restarts once through a held, identity-checked descriptor with a close action for each inherited descriptor. Failure to prove or launch that executable refuses the command; DDF does not re-execute `/proc/self/exe` or search a program name. The restarted process checks its parent marker and must complete the descriptor check again with no inheritable descriptor above 2. An incomplete, malformed or over-budget startup reading refuses the command. Engine commands exit 3, council commands exit 4 and agent hooks return a did-not-run or UNJUDGED document with exit 0. Commands classified as child-free skip this check. RPC and MCP retain standard input and output. The daemon creates its listener and lock after the check. Direct library calls do not restart the host process. At a checked child launch, a detected inheritable descriptor above 2 or an uncertain reading prevents that launch.";
+/// Superseded by Vesper's answer-4 paragraph (ruling 5): in no document.
 const PDOOR_D8: &str = r"On Linux, every child-producing command requires a complete bounded reading of `/proc/self/fd` and its descriptor metadata before any Git, judge or helper program starts; if procfs is absent, hidden, malformed, changes incompatibly during the reading or cannot be read, DDF starts no program and exits with `check_environment`. Proved child-free commands do not require procfs.";
 const PDOOR_LIBRARY_POINTER: &str = r"See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.";
+const PDOOR_RESTART_POINTER: &str = r"On Linux, a restart required by the startup descriptor door uses the executable-binding and fail-closed identity proof stated under “Council child programs,” including its 64 MiB/five-second comparison ceiling and its explicit-loader, emulator and instrumentation-wrapper limit. Patch and agent child paths do not define or perform a second restart.";
+/// Ruling 5: Astra's council fold in the council's SECURITY paragraph (Vesper's answer 7, section 4).
+const PDOOR_COUNCIL_FOLD: &str = r"On Linux the seven council commands that may start programs use the same startup check as other child-producing commands. There is no second council restart. A refusal at council startup leaves standard output empty and exits 4.";
 const PDOOR_DOOR_LINES: [&str; 4] = [
     r"deep-diff-forge: the restarted process found an inheritable descriptor outside standard input, output and error and refused the command",
     r"deep-diff-forge: inherited descriptors could not be checked completely; command dispatch refused",
@@ -3342,10 +3370,11 @@ const PDOOR_HOOK_REASONS: [&str; 4] = [
     r"the hook could not complete restart or supervision",
     r"DDF_RESTARTED_BY does not name this hook's waiting controller; unset it",
 ];
-/// The SECURITY paragraph "Patch and agent child descriptors." as placed: her paragraph, the D8
-/// sentence, then the direct-library snapshot limit (moved there from the council's paragraph).
+/// The SECURITY paragraph "Patch and agent child descriptors." as placed (ruling 5): her answer-4
+/// paragraph, the direct-library snapshot limit (moved there from the council's paragraph), then
+/// her answer-7 pointer.
 fn pdoor_security_as_placed() -> String {
-    format!("{PDOOR_SECURITY} {PDOOR_D8} {GDOOR_SNAPSHOT_LIMIT}")
+    format!("{PDOOR_SECURITY} {GDOOR_SNAPSHOT_LIMIT} {PDOOR_RESTART_POINTER}")
 }
 
 /// `items` as the numbered list of code spans the documents carry, each line after `indent`.
@@ -3406,7 +3435,7 @@ fn pdoor_the_hook_reasons_are_placed() {
     }
 }
 
-/// Her paragraph, then D8, then the snapshot limit, once in SECURITY.md, as its own paragraph
+/// Her paragraph, then the snapshot limit, then her pointer, once in SECURITY.md, as its own paragraph
 /// directly after the council's.
 #[test]
 fn pdoor_the_security_paragraph_is_placed() {
@@ -3419,14 +3448,15 @@ fn pdoor_the_security_paragraph_is_placed() {
     );
     assert_eq!(
         security
-            .matches(&format!("{GDOOR_SECURITY}\n\n{placed}"))
+            .matches(&format!("{}\n\n{placed}", gdoor_security_as_placed()))
             .count(),
         1,
         "directly after the council's paragraph"
     );
-    for text in [PDOOR_SECURITY, PDOOR_D8] {
+    for text in [PDOOR_SECURITY, PDOOR_RESTART_POINTER] {
         assert_eq!(security.matches(text).count(), 1, "{text}");
     }
+    assert_eq!(security.matches(PDOOR_D8).count(), 0, "D8 is superseded");
 }
 
 /// Her pointer, once in the patch crate's documentation of Git acquisition and once at each of
@@ -3445,5 +3475,172 @@ fn pdoor_the_library_pointer_is_placed() {
             "{file}"
         );
         assert_eq!(words.matches(PDOOR_SECURITY).count(), 0, "{file}");
+    }
+}
+
+// Lane PDOOR, ruling 5 PART W: the readers' texts (files of `ruling-texts/fix-round/`, byte for
+// byte) in the places the ruling and Vesper's answers name.
+const PDOOR5_EXIT_4_CELL: &str = r"Malformed input, stale admission, an existing artifact, an unsupported council platform, a refused Linux startup check, or a protocol or I/O failure.";
+const PDOOR5_EXIT_3_CELL: &str = r"I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, writing output, or a refused Linux descriptor check at engine startup.";
+const PDOOR5_WAIT_LOSS: &str = r"If DDF loses the result while waiting for a restarted process, the diagnostic alone cannot establish whether that process ran the command or wrote output.";
+const PDOOR5_EXIT_POINTER: &str = r"C3 includes failure to bind the replacement to the running DDF executable; see `SECURITY.md`, “Patch and agent child descriptors,” for the restart boundary and its explicit-loader and wrapper limit.";
+const PDOOR5_HOOKS_POINTER: &str = r"See `SECURITY.md`, “Patch and agent child descriptors,” for how DDF binds the replacement hook executable and which explicit-loader, emulator or instrumentation-wrapper invocations fail closed when a restart is required.";
+const PDOOR5_HOOK_DEADLINE: &str = r"The Linux startup check and any restart precede these internal deadlines. The client can already be counting that time.";
+const PDOOR5_COMMANDS: &str = r"On Linux, commands that may start a program require readable `/proc/thread-self/fd` and `/proc/thread-self/fdinfo`. This interface requires Linux 3.17 or later; an older, hidden, non-procfs or incompatible procfs fails closed for child-producing commands. Each descriptor reading has a five-second wall-time limit; exceeding it is an uncertain-reading refusal, including under host load. A caller's inheritable descriptor above 2 can cause one automatic restart before the command runs. The restart is attempted only after DDF binds the file backing its live code; inability to prove or launch that file refuses the command. Leave `DDF_RESTARTED_BY` unset. If the initial check cannot complete, engine commands exit 3, council commands exit 4 and hooks return an event document with exit 0. See [Exit codes](output-and-exit-codes.md#exit-codes) and [Agent hooks](agent-hooks.md).";
+const PDOOR5_R81: &str = r"- **R81.** (PDOOR, KI-460) On Linux, the CLI checks inherited descriptors before dispatching commands that may start a child. These include one-shot Git reads and file comparisons, `rpc`, `mcp`, `daemon start`, `bench`, `deploy doctor`, `agent check`, `agent doctor --gate`, agent hooks and the seven council commands in R79. An inheritable descriptor above 2 can cause one restart (K15). If the startup check cannot complete, including where procfs is hidden, or the restarted process still finds such a descriptor, engine commands exit 3, council commands exit 4 and hooks return a did-not-run or UNJUDGED document with exit 0. The check precedes the server protocol or hook event. Git admission, patch acquisition, the configured judge, policy checks, the ranker and the seal helper also check before child operations. Leave `DDF_RESTARTED_BY` unset. See the direct-library limit below.";
+const PDOOR5_R81_INSERT: &str = r"Before that restart, DDF binds the replacement to the file backing its live code; inability to prove or launch that file is a startup refusal.";
+const PDOOR5_K15: &str = r"- **K15.** (PDOOR, KI-460) Each Linux startup check reads the descriptor listing and the flags of descriptors above 2. If any are inheritable, one extra process waits while the restarted process checks again and runs the command. For a daemon the wait can last for its lifetime. This is the same restart counted in K9. Child launch checks add further reads.";
+const PDOOR5_LIBRARY_LIMIT: &str = r"- **Direct library calls on Linux (KI-460).** Patch acquisition and Git admission check for inheritable descriptors above 2 before child operations. A direct call refuses the pending launch on a detected inheritable descriptor or an uncertain check. It cannot restart the embedding process. Another thread can change the table between the snapshot and the launch. Serialize descriptor changes with child creation or use the CLI. See “Patch and agent child descriptors” in `SECURITY.md`.";
+const PDOOR5_ROW_126_AFTER: &str = r"One restart from an identity-bound DDF executable if needed, then a fresh check. On startup refusal the engine exits 3, the council exits 4 and hooks return an event document with exit 0. Direct library checks refuse the pending launch instead of restarting the host. See R81, K15 and the stated limit.";
+const PDOOR5_ROW_60_AFTER: &str = r"On Linux the seven commands in R79 use the shared CLI check in row 126. If the initial check finds inheritable descriptors above 2, DDF restarts once through `posix_spawn` with a close action for each. A marker that does not name the parent causes exit 4. Signal termination follows P39. Off Linux the seven commands refuse before starting a program.";
+const PDOOR5_CHANGELOG: &str = r"- **Linux council Git children (KI-457).** `council prepare`, `status` and `import` join the other four child-producing council commands in checking inherited descriptors before Git starts.
+- **Linux child processes (KI-460).** One shared CLI startup check covers Git, judges, helpers and council programs. An inheritable descriptor above 2 can cause one restart from an identity-bound DDF executable. A failed startup check or inability to bind and launch that executable refuses the operation. See R81 and K15 in the [release notes](docs/release-notes/0.11.2.md) for exit codes, costs and direct-library limits.";
+const PDOOR5_EVIDENCE: &str = r"**Linux descriptor checks, 2026-12-14 (pre-tag candidates).** For KI-457 the council `prepare` comparison on `1deccedc` recorded 13 Git starts per case. Plain, handed-file and lock-wrapper runs returned identical output. None of those Git processes held a descriptor above 2. In the MACX control under the same lock wrapper, all 13 held the lock descriptor.
+
+For KI-460 the one-shot working-tree comparison on `dac778a6` recorded seven Git starts in each of the plain, handed-file and lock-wrapper cases. The answers matched and no Git process held a descriptor above 2. In the corresponding handed-file and lock-wrapper controls on `1deccedc`, all seven Git processes received the handed descriptor. These observations do not establish what other clients supply.
+
+The local gate on `dac778a6` passed 39 of 39 steps. Its build container could not run the hidden-procfs case. The lane's supplied host receipt reports that the earlier descriptor suite required that case and passed 14 of 14; this block does not independently reproduce that run. The first gate's hook-state permission failure did not recur in two isolated runs or the second gate, and its cause remains unknown. These checks do not establish an atomic snapshot for multithreaded library users or equivalent behaviour on macOS.";
+const PDOOR5_ADVISORY: &str = r"**KI-460 — inherited child descriptors.** On Linux, 0.11.1 and the pre-repair 0.11.2 candidate passed caller-supplied inheritable pipe and socket capabilities to Git on the measured one-shot, RPC, MCP, daemon and agent-hook paths and to the configured judge on `agent check` and Stop. The behavior was inherited from 0.11.1, not introduced by CFGHOOK. An intermediate PDOOR candidate, when invoked through the dynamic loader and forced to restart, re-executed the loader and could execute the first positional file instead of DDF. DDF 0.11.2 checks descriptors before dispatch, binds any replacement controller to the file backing live DDF code and restarts once if necessary; inability to prove or launch that executable refuses the operation. Direct child checks refuse the pending launch on a detected inheritable descriptor above 2 or an uncertain reading. See SECURITY.md for the multithreaded-library limit.";
+const PDOOR5_PROVIDER_RESERVED: &str = r"DDF_COUNCIL_PROVIDER_ENV holds DDF_RESTARTED_BY, which is reserved for DDF and cannot be passed to a provider";
+const PDOOR5_DAEMON_RESTART_SIGNAL: &str = r"After a descriptor-closing restart, a signal sent only to the waiting first controller ends that controller by the same signal; the restarted daemon then receives its parent-death SIGTERM and performs the ordinary socket removal and graceful drain independently. The caller that waited on the first controller can therefore observe the signal before the restarted daemon has finished draining.";
+
+/// Ruling 5 PART W: every text once in its place; R81 carries Vesper's sentence after its K15
+/// sentence; the daemon's restart-signal sentence (Vesper's answer 8, section 2) once, in the
+/// daemon guide directly after its opening lifecycle bullet, and in no other document (her answer
+/// 8a, section (c)); her provider-variable error is the review crate's constant.
+#[test]
+fn pdoor_ruling_5_texts_are_placed() {
+    let k15 = "An inheritable descriptor above 2 can cause one restart (K15).";
+    let r81 = PDOOR5_R81.replace(k15, &format!("{k15} {PDOOR5_R81_INSERT}"));
+    let row_126 = format!(
+        "| {PDOOR5_ROW_126_AFTER} | CLI wrappers, agent clients, RPC and MCP hosts, daemon operators and library embedders |"
+    );
+    let exit_3 = format!("| 3 | {PDOOR5_EXIT_3_CELL} | `check_environment` |");
+    let exit_4 = format!("| 4 | {PDOOR5_EXIT_4_CELL} | `change_input` |");
+    let exit_pointer = format!("{PDOOR5_WAIT_LOSS} {PDOOR5_EXIT_POINTER}");
+    let hooks_pointer = format!("  {PDOOR5_WAIT_LOSS} {PDOOR5_HOOKS_POINTER}");
+    let row_60 = format!("| {PDOOR5_ROW_60_AFTER} |");
+    for (document, text) in [
+        ("docs/reference/output-and-exit-codes.md", exit_3.as_str()),
+        ("docs/reference/output-and-exit-codes.md", exit_4.as_str()),
+        (
+            "docs/reference/output-and-exit-codes.md",
+            exit_pointer.as_str(),
+        ),
+        ("docs/reference/agent-hooks.md", hooks_pointer.as_str()),
+        ("docs/reference/agent-hooks.md", PDOOR5_HOOK_DEADLINE),
+        ("docs/reference/commands.md", PDOOR5_COMMANDS),
+        ("docs/release-notes/0.11.2.md", r81.as_str()),
+        ("docs/release-notes/0.11.2.md", PDOOR5_K15),
+        ("docs/release-notes/0.11.2.md", PDOOR5_LIBRARY_LIMIT),
+        ("docs/release-notes/0.11.2.md", row_126.as_str()),
+        ("docs/release-notes/0.11.2.md", row_60.as_str()),
+        (
+            "docs/release-notes/0.11.2.md",
+            "81 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (169 entries)",
+        ),
+        (
+            "docs/release-notes/0.11.2.md",
+            "register (126 rows, every one with a",
+        ),
+        ("CHANGELOG.md", PDOOR5_CHANGELOG),
+        ("EVIDENCE.md", PDOOR5_EVIDENCE),
+        ("docs/advisories/DDF-2026-013.md", PDOOR5_ADVISORY),
+        ("SECURITY.md", PDOOR_COUNCIL_FOLD),
+    ] {
+        assert_eq!(
+            repo_text(document).matches(text).count(),
+            1,
+            "not once in {document}: {text}"
+        );
+    }
+    let lifecycle = "  agent ship in `contrib/` ([running as a service](#running-as-a-service)).\n";
+    assert_eq!(
+        repo_text("docs/OPERATIONS_AND_DAEMON.md")
+            .matches(&format!("{lifecycle}- {PDOOR5_DAEMON_RESTART_SIGNAL}\n"))
+            .count(),
+        1,
+        "the daemon's restart-signal sentence directly after the lifecycle bullet"
+    );
+    for document in PDOOR5_DOCUMENTS {
+        let count = repo_text(document)
+            .matches(PDOOR5_DAEMON_RESTART_SIGNAL)
+            .count();
+        let once = usize::from(document == "docs/OPERATIONS_AND_DAEMON.md");
+        assert_eq!(
+            count, once,
+            "the daemon's restart-signal sentence in {document}"
+        );
+    }
+    let execution = repo_text("crates/deep-diff-forge-review/src/execution.rs");
+    assert_eq!(
+        const_value(&execution, "RESERVED_PROVIDER_NAME"),
+        PDOOR5_PROVIDER_RESERVED,
+        "the provider list's reserved-name error"
+    );
+}
+
+/// The documents ruling 5 changed, with the guides that copy the exit codes.
+const PDOOR5_DOCUMENTS: [&str; 13] = [
+    "SECURITY.md",
+    "README.md",
+    "CHANGELOG.md",
+    "EVIDENCE.md",
+    "docs/release-notes/0.11.2.md",
+    "docs/reference/commands.md",
+    "docs/reference/output-and-exit-codes.md",
+    "docs/reference/agent-hooks.md",
+    "docs/REVIEW_COUNCIL.md",
+    "docs/advisories/DDF-2026-013.md",
+    "docs/OPERATIONS_AND_DAEMON.md",
+    "docs/BASH_API_CONTRACTS.md",
+    "docs/CLAUDE_CODE_BASH_CLI.md",
+];
+
+/// Ruling 5 PART W: the texts it replaced are in no document ruling 5 changed and in no code or
+/// comment of the product door, `main`, the council's CLI and the exit registry; the council's
+/// former marker name is gone with them.
+#[test]
+fn pdoor_ruling_5_former_texts_are_gone() {
+    let code = [
+        "crates/deep-diff-forge-cli/src/door.rs",
+        "crates/deep-diff-forge-cli/src/main.rs",
+        "crates/deep-diff-forge-review/src/cli.rs",
+        "crates/deep-diff-forge-review/src/execution.rs",
+        "crates/deep-diff-forge-core/src/exit.rs",
+    ]
+    .map(|file| {
+        let text = repo_text(file);
+        format!("{text}\n{}", comment_words(&text))
+    });
+    for words in [
+        r"On Linux, a child-producing command may transparently restart once to close inherited descriptors. If it cannot establish the required complete, clean descriptor reading, it writes exactly one of the following lines to standard error, writes nothing to standard output and exits 3 (`check_environment`):",
+        r"On Linux, an agent hook may transparently restart once before it reads its event or changes hook state. If it cannot establish the required complete, clean descriptor reading, it retains exit 0 and returns the event-appropriate did-not-run or UNJUDGED document with exactly one of these fixed reasons:",
+        r"**Patch and agent child descriptors.** On Linux, every child-producing one-shot, RPC, MCP, daemon and agent command passes through the inherited-descriptor door before its first Git or judge program. The first controller restarts once with close actions when needed, and the restarted controller refuses unless a second complete reading finds no inheritable descriptor above 2. Direct patch and judge library calls refuse on a found descriptor or uncertain reading and retain the multithreaded look-to-spawn limit stated for direct review-library calls. RPC and MCP use standard input and output for their protocol; the daemon creates its listener and lock after the door and keeps them close-on-exec.",
+        r"On Linux, every child-producing command requires a complete bounded reading of `/proc/self/fd` and its descriptor metadata before any Git, judge or helper program starts; if procfs is absent, hidden, malformed, changes incompatibly during the reading or cannot be read, DDF starts no program and exits with `check_environment`. Proved child-free commands do not require procfs.",
+        r"On Linux, `prepare`, `status`, `review`, `gate`, `import`, `export-tuicr` and `import-tuicr` can restart the controller to close inheritable descriptors above 2. The waiting controller returns the restarted controller's exit code. If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. This is a signal result, outside the council's exit codes.",
+        r"Exit 4 covers malformed input, stale admission, an existing artifact, a protocol or I/O failure, an unsupported platform, or a failed controller descriptor check or restart.",
+        r"- **P39.** (CN) If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. Treat 128+N as a signal result.",
+        r"- If a signal ends the restarted controller, the waiting controller returns 128 plus the signal number. Leave `DDF_COUNCIL_RESTARTED_BY` unset. A value that does not name the parent causes a refusal.",
+        r"a `DDF_COUNCIL_RESTARTED_BY` value that does not name the parent is refused",
+        r"Direct library calls refuse the pending child launch if the check finds an inheritable descriptor above 2 or returns an uncertain result.",
+        r"I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, or writing output.",
+        r"Malformed input, stale admission, an existing artifact, or a protocol or I/O failure.",
+        r"and before the command runs: no thread exists yet and nothing has been read or opened.",
+        r"`main`, before any thread, read or open.",
+        r"The inherited-descriptor door (lane PDOOR, KI-460): before any command runs",
+        r"DDF_COUNCIL_RESTARTED_BY",
+        r"68 changes in reporting and 14 costs (167 entries)",
+        r"register (125 rows,",
+    ] {
+        for document in PDOOR5_DOCUMENTS {
+            assert!(
+                !repo_text(document).contains(words),
+                "{document} retains {words:?}"
+            );
+        }
+        for text in &code {
+            assert!(!text.contains(words), "the code retains {words:?}");
+        }
     }
 }

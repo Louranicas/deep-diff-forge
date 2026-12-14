@@ -132,18 +132,20 @@ another), `mode_changed` (only the mode changed, such as the executable bit), `b
 | --- | --- | --- |
 | 0 | Success. | `proceed` |
 | 2 | CLI usage / argument error. | `fix_invocation` |
-| 3 | I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, or writing output. | `check_environment` |
+| 3 | I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, writing output, or a refused Linux descriptor check at engine startup. | `check_environment` |
 | 4 | Invalid input: a patch or analysis input that fails to parse or validate, `--stdin-patch` input in which Git finds no patch (`no_patch_in_input`), input over the byte budget, an invalid receipt, a named path that is not a regular file, or a refused Git acquisition or file pair. | `change_input` |
 | 6 | Daemon / interactive-terminal failure. | `check_environment` |
 | 7 | Input contract refused. A contract the caller asked for, or the check the command exists to make, did not hold; stderr names the reason class in one line `refused: <text> (<tag>)` (see [Refusal reasons (exit 7)](#refusal-reasons-exit-7)). Gates should pass both `--require-files` and `--require-hunks`. | `change_input` |
 | 101 | Internal error (a panic). Report it as a bug. | `report_bug` |
 
-On Linux, a child-producing command may transparently restart once to close inherited descriptors. If it cannot establish the required complete, clean descriptor reading, it writes exactly one of the following lines to standard error, writes nothing to standard output and exits 3 (`check_environment`):
+On Linux, a command that may start a child can restart once to close inheritable descriptors above 2. If the entry check refuses an engine command, including `rpc`, `mcp`, `daemon start` or `agent check`, the CLI exits 3 (`check_environment`). C1, C2, C4 and a C3 produced before a replacement process launches leave standard output empty. A C3 produced after DDF loses supervision of a launched replacement may follow output already written by that process. Council commands use their own diagnostics and exit 4. Agent hooks return an event document on standard output and exit 0. These rules apply at startup, before command dispatch consumes protocol or event input.
 
 1. `deep-diff-forge: the restarted process found an inheritable descriptor outside standard input, output and error and refused the command`
 2. `deep-diff-forge: inherited descriptors could not be checked completely; command dispatch refused`
 3. `deep-diff-forge: the command could not complete restart or supervision`
 4. `deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started`
+
+If DDF loses the result while waiting for a restarted process, the diagnostic alone cannot establish whether that process ran the command or wrote output. C3 includes failure to bind the replacement to the running DDF executable; see `SECURITY.md`, “Patch and agent child descriptors,” for the restart boundary and its explicit-loader and wrapper limit.
 
 Exit 6 on the terminal's side is a terminal that fails once a command uses it: the cockpit
 that could not take or run the terminal it was given (`error: review requires an interactive
@@ -171,7 +173,7 @@ The `council` subcommands use their own family ([review council](../REVIEW_COUNC
 | --- | --- | --- |
 | 0 | The requested council operation completed under its contract; `status` exit 0 means ready for human review. | `proceed` |
 | 3 | I/O failure after the decision was recorded: the journal holds it; run the same import again to complete it. | `check_environment` |
-| 4 | Malformed input, stale admission, an existing artifact, or a protocol or I/O failure. | `change_input` |
+| 4 | Malformed input, stale admission, an existing artifact, an unsupported council platform, a refused Linux startup check, or a protocol or I/O failure. | `change_input` |
 | 7 | HOLD: failed, missing or inconclusive evidence, or an import conflict. | `review_evidence` |
 
 **Next** is what a caller, person or agent, should do. `schema exit-codes`, `explain --json`

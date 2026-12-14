@@ -10,7 +10,8 @@
 pub const SUCCESS: i32 = 0;
 /// The arguments were not understood.
 pub const USAGE: i32 = 2;
-/// Reading or decoding input, or writing output, failed.
+/// Reading or decoding input, or writing output, failed; or the Linux descriptor check at engine
+/// startup refused.
 pub const IO: i32 = 3;
 /// The input was read but is not valid for the command.
 pub const INVALID_INPUT: i32 = 4;
@@ -29,7 +30,8 @@ pub const SIGNAL_BASE: i32 = 128;
 pub const COUNCIL_COMPLETED: i32 = 0;
 /// Council: an I/O failure after the decision was recorded (`import-tuicr --execute`).
 pub const COUNCIL_RECORDED_INCOMPLETE: i32 = 3;
-/// Council: malformed input, stale admission, an existing artifact, or a protocol or I/O failure.
+/// Council: malformed input, stale admission, an existing artifact, an unsupported council platform,
+/// a refused Linux startup check, or a protocol or I/O failure.
 pub const COUNCIL_REFUSED: i32 = 4;
 /// Council: HOLD (failed, missing or inconclusive evidence, or an import conflict).
 pub const COUNCIL_HOLD: i32 = 7;
@@ -136,7 +138,7 @@ pub const EXIT_CODES: &[ExitCode] = &[
         "engine",
         IO,
         "io",
-        "I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, or writing output.",
+        "I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, writing output, or a refused Linux descriptor check at engine startup.",
         NextAction::CheckEnvironment,
     ),
     entry(
@@ -185,7 +187,7 @@ pub const EXIT_CODES: &[ExitCode] = &[
         "council",
         COUNCIL_REFUSED,
         "refused",
-        "Malformed input, stale admission, an existing artifact, or a protocol or I/O failure.",
+        "Malformed input, stale admission, an existing artifact, an unsupported council platform, a refused Linux startup check, or a protocol or I/O failure.",
         NextAction::ChangeInput,
     ),
     entry(

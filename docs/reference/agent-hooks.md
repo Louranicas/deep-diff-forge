@@ -1102,7 +1102,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   with the reason, a start says that stops will not be judged, and advice says each reason
   once in a session, not after every tool call.
 
-  On Linux, an agent hook may transparently restart once before it reads its event or changes hook state. If it cannot establish the required complete, clean descriptor reading, it retains exit 0 and returns the event-appropriate did-not-run or UNJUDGED document with exactly one of these fixed reasons:
+  On Linux, if the initial check finds an inheritable descriptor above 2, the hook can restart once to close it before reading the event or changing hook state. Leave `DDF_RESTARTED_BY` unset. If the startup check refuses the hook, the hook exits 0 and returns a did-not-run document for SessionStart or PostToolUse, or an UNJUDGED document for Stop, with one of these reasons:
 
   1. `the restarted hook found an inheritable descriptor outside standard input, output and error`
   2. `inherited descriptors could not be checked completely`
@@ -1111,9 +1111,11 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
 
   These reasons contain no descriptor number, target, identity, raw operating-system error or caller-controlled marker value.
 
+  If DDF loses the result while waiting for a restarted process, the diagnostic alone cannot establish whether that process ran the command or wrote output. See `SECURITY.md`, “Patch and agent child descriptors,” for how DDF binds the replacement hook executable and which explicit-loader, emulator or instrumentation-wrapper invocations fail closed when a restart is required.
+
 - **One deadline for each hook.** Everything a stop does (Git, hashing the rankers, every
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
-  advice has 4 of 5 and a start 8 of 10. A step gets the time that is left, never a limit of
+  advice has 4 of 5 and a start 8 of 10. The Linux startup check and any restart precede these internal deadlines. The client can already be counting that time. A step gets the time that is left, never a limit of
   its own on top. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a

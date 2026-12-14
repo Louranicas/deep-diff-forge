@@ -4,7 +4,7 @@
 //!
 //! On Linux, every command that may start a program (Git, a judge, a helper, the council's
 //! programs) passes [`pass`] at the start of `main`, after the argument checks that start nothing
-//! and before the command runs: no thread exists yet and nothing has been read or opened. A
+//! and before the command runs: the process is still single-threaded and command input has not been consumed. A
 //! command proved to start no program ([`policy`]: a closed list; a new command is doored) does
 //! not pass it and needs no `/proc`.
 //!
@@ -217,7 +217,7 @@ fn agent_policy(args: &[String]) -> Policy {
 
 /// The door (see the module): nothing for a child-free command or off Linux; on Linux, go on,
 /// end as the restarted controller ended, or refuse on the command's surface. Called once, by
-/// `main`, before any thread, read or open.
+/// `main`, after the initial argument checks and before command dispatch.
 pub(crate) fn pass(args: &[String]) {
     let Policy::Doored(surface) = policy(args) else {
         return;

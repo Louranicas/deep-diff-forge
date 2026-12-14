@@ -36,6 +36,7 @@ Verified against `crates/deep-diff-forge-daemon/src/`,
   slot. A second signal during the drain exits immediately with `128 + signal`
   (143 for SIGTERM, 130 for SIGINT). Per-user systemd units and a macOS launchd
   agent ship in `contrib/` ([running as a service](#running-as-a-service)).
+- After a descriptor-closing restart, a signal sent only to the waiting first controller ends that controller by the same signal; the restarted daemon then receives its parent-death SIGTERM and performs the ordinary socket removal and graceful drain independently. The caller that waited on the first controller can therefore observe the signal before the restarted daemon has finished draining.
 - Not implemented: any response cache (`cache_entries` is always `0`), the
   `cache` command, server-push subscriptions, log levels other than `warn` and
   `info`, TCP and Windows named pipes. Runtime metrics (`daemon.metrics`),

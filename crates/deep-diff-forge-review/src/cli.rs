@@ -99,13 +99,14 @@ fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
 /// command passes it at the start of the program; no other council command does.
 ///
 /// The descriptor door of the seven child-producing commands is reached on Linux only: on another
-/// system the dispatch refuses them (KI-454, lane MACX). In Vesper's words (lane GDOOR, answer 0,
-/// D(d)): On Linux, before argument parsing or any program start, the child-producing council
-/// commands completely read the process's descriptor table. A first controller with an
-/// inheritable descriptor above 2 restarts once with close actions for every such descriptor and
-/// waits; the restarted controller never restarts and refuses unless its own complete reading
-/// finds none. Every reading error or bound is a refusal. This CLI proof relies on the
-/// pre-dispatch process being single-threaded and creating or closing no inheritable descriptor
+/// system the dispatch refuses them (KI-454, lane MACX). In Vesper's words (lane GDOOR, answer
+/// 0, D(d), with Astra's A-L2 as Vesper's answer 2 accepted it): On Linux, after startup-option and
+/// help handling, before subcommand-specific processing or any council program start, the
+/// child-producing council commands completely read the process's descriptor table. A first
+/// controller with an inheritable descriptor above 2 restarts once with close actions for every
+/// such descriptor and waits; the restarted controller never restarts and refuses unless its own
+/// complete reading finds none. Every reading error or bound is a refusal. This CLI proof relies on
+/// the pre-dispatch process being single-threaded and creating or closing no inheritable descriptor
 /// between the reading and `posix_spawn`; members pin that interval and the restarted check. It
 /// does not claim an atomic boundary for direct calls to the review library.
 ///
