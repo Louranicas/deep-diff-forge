@@ -2097,7 +2097,10 @@ fn a_judge_inside_the_repository_it_would_judge_is_not_run() {
     let inside = root.join("tools");
     std::fs::create_dir(&inside).unwrap();
     // (written by a child process, like every program a test starts: ETXTBSY)
-    write_program(&inside.join("forge-warden"), &std::fs::read_to_string(&script).unwrap());
+    write_program(
+        &inside.join("forge-warden"),
+        &std::fs::read_to_string(&script).unwrap(),
+    );
     let (_, stdout, _) = hook_on_path("stop", &[&inside], &event);
     let said = system_message(&stdout);
     assert!(
