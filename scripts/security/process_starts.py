@@ -29,6 +29,13 @@ entry, the restart function and the second complete reading), `thread`, `test-on
 `deep-diff-forge-testkit`, which no crate may take as a normal or build dependency. Every member a
 row names must exist as a function of the repository. Clippy's `disallowed-methods` stays a
 secondary alarm; this inventory does not rely on it.
+
+Two spellings would hide a start from the patterns above, and each fails closed on its own: a `use`
+item that renames a process primitive (`Command as Cmd`), and a production `type` alias whose
+right side names `Command` or `Child` (`type P = std::process::Command;`, `type C =
+tokio::process::Child;`, or the imported `type P = Command;`), whose uses (`P::new`, `P::status`)
+no pattern reads (lane PDOOR's closing; the reviewer's plant Q5, Vesper's answer 9, section 3).
+A process method taken as a value, without a call spelling, is not read by this inventory.
 """
 import pathlib
 import re
@@ -73,6 +80,9 @@ RENAMED = re.compile(
     r"\b(?:Command|CommandExt|spawn|output|status|exec|posix_spawnp?|v?fork|execv\w*|execl\w*|fexecve"
     r"|system|popen|syscall|run_bounded|checked_start|supervise|output_spawned|restart_ended)\s+as\s+(?!_\b)\w+"
 )
+
+# A type alias of a process type would hide its uses (`P::new`, `P::status`) the same way.
+ALIASED = re.compile(r"\btype\s+\w+[^=;{]*=[^;]*\b(?:Command|Child)\b[^;]*;")
 
 
 def strip(src, keep_use=False):
@@ -234,6 +244,25 @@ def renamed_imports(root):
     return found
 
 
+def aliased_types(root):
+    """`file: text` of every production `type` alias that names `Command` or `Child` (outside
+    `#[cfg(test)]` items and the module files declared under them)."""
+    root = pathlib.Path(root)
+    files = production_files(root)
+    test_files = test_module_files(root, files)
+    found = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        if rel in test_files:
+            continue
+        clean = strip(path.read_text(encoding="utf-8"))
+        tests, _ = test_spans(clean)
+        for m in ALIASED.finditer(clean):
+            if not any(a <= m.start() <= b for a, b in tests):
+                found.append(f"{rel}: {' '.join(m.group(0).split())}")
+    return found
+
+
 def members(root):
     names = set()
     for path in pathlib.Path(root).glob("crates/*/**/*.rs"):
@@ -318,6 +347,8 @@ def check(root, manifest_text=None):
         errors.append(f"manifest row with no candidate (moved or removed): {key}")
     for item in renamed_imports(root):
         errors.append(f"an import renames a process primitive (its uses would not be found): {item}")
+    for item in aliased_types(root):
+        errors.append(f"a type alias names a process type (its uses would not be found): {item}")
     for wrong in testkit_dependents(root):
         errors.append(f"{TESTKIT} is a non-test dependency of {wrong}")
     return errors
@@ -326,7 +357,8 @@ def check(root, manifest_text=None):
 class ProcessStartControls(unittest.TestCase):
     """The inventory's planted controls (Vesper's answer 5, section 5: a raw `Command` start,
     `posix_spawn`, `exec*`, `fork`, a same-named non-process method, a thread spawn, a moved start
-    and a wrapper-hidden start), each on a scratch tree, with the clean control."""
+    and a wrapper-hidden start; a renamed import and a type alias of a process type), each on a
+    scratch tree, with the clean control."""
 
     BASE = (
         "use std::process::Command;\n"
@@ -398,6 +430,24 @@ class ProcessStartControls(unittest.TestCase):
         self.assertTrue(any("renames a process primitive" in e for e in self.errors(renamed)))
         renamed = "use std::process::{Command as Cmd, Stdio};\n" + self.BASE
         self.assertTrue(any("renames a process primitive" in e for e in self.errors(renamed)))
+
+    def test_a_type_alias_of_a_process_type_fails(self):
+        alias = "a type alias names a process type"
+        # Clean controls: an alias of another type, and a name that only begins with `Command`.
+        self.assertEqual(self.errors("type Lines = Vec<String>;\ntype CommandLine = String;\n" + self.BASE), [])
+        for planted in [
+            "type P = std::process::Command;\nfn d() { let mut c = P::new(\"/usr/bin/git\"); let go = P::status; let _ = go(&mut c); }\n",
+            "type P = Command;\n",
+            "type C = std::process::Child;\n",
+            "type T = tokio::process::Command;\n",
+            "pub(crate) type C = tokio::process::Child;\n",
+            "type R = std::io::Result<std::process::Child>;\n",
+        ]:
+            errors = self.errors(self.BASE + planted)
+            self.assertTrue(any(alias in e for e in errors), (planted, errors))
+        # A test region's alias is the test-only row's, not a production alias.
+        tests = "#[cfg(test)]\nmod tests {\n    type P = std::process::Command;\n}\n"
+        self.assertFalse(any(alias in e for e in self.errors(self.BASE + tests)))
 
     def test_a_wrapper_hidden_start_and_a_second_start_fail(self):
         self.assert_unlisted(self.BASE + "fn hidden() { let _ = run_bounded(&mut c, b\"\", l); }\n", "run_bounded")
