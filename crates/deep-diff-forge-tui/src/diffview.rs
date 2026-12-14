@@ -4737,15 +4737,15 @@ mod tests {
     }
 
     /// Vesper's answer 5, section 2, at frame budget `budget`, on `skipped_review` with frames at
-    /// height 100,000. Side by side and inline, three histories end in a first visit with Dark:
-    /// the returns (Dark, Midnight, Mono, Dark, Midnight, Mono, Dark at width 81), then width 82;
-    /// the same returns, then width 83; no return (Midnight, Mono, Dark at width 81), then width
-    /// 82. Each history runs once with the released limits (the tip) and once with the landed
-    /// one-view control. Before the first visit, its view is not kept, and it is not the width-81
-    /// view; the memo key is shared only side by side at width 82. Each first visit counts every pair it did not complete, exactly, and holds
-    /// [`assert_by_pair_and_coordinate`]. The two builds' first visits are byte-identical where
-    /// they completed the same pairs, and always where the memo key is not shared or no view was
-    /// returned to.
+    /// height 100,000. Side by side and inline, three histories end in a first visit with Dark: the
+    /// returns (Dark, Midnight, Mono, Dark, Midnight, Mono, Dark at width 81), then width 82; the
+    /// same returns, then width 83; no return (Midnight, Mono, Dark at width 81), then width 82.
+    /// Each history runs once with the released limits (the tip) and once with the landed one-view
+    /// control. Before the first visit, its view is not kept, and it is not the width-81 view; the
+    /// memo key is shared only side by side at width 82. Each first visit counts every pair it did
+    /// not complete, exactly, and holds [`assert_by_pair_and_coordinate`]. The two builds' first
+    /// visits are byte-identical where they completed the same pairs, and always where the memo key
+    /// is not shared or no view was returned to.
     #[expect(
         clippy::too_many_lines,
         reason = "one history, its proofs and every clause read together"
