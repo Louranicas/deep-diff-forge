@@ -13,6 +13,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - After a complete write and exit 0, a parsed `deep-diff-forge.rank.v0` document must carry `input_sha256` as the lowercase hexadecimal SHA-256 of the exact unit patch bytes. A missing or unequal value gives “the admitted ranker's rank document is not for this patch”. Older or custom rankers that omit this field can no longer supply the comparison. A matching digest and a complete write do not prove the ranker read or used the patch. A small patch can fit in the pipe even if the ranker reads nothing.
 - Only the unsuccessful-exit and incomplete-write reasons gain the suffix “; the admitted ranker also wrote standard error, which is not repeated because it may quote the patch”, and only when the finished run returned nonempty standard error. The check never repeats that stream.
 - The API documentation for `deep_diff_forge_core::process::Finished::input_written` now explains the limits of a completed pipe write.
+### Fixed (KI-434, the ledger's verdict digest)
+
+- A commit’s ledger record now carries a verdict digest only for an accepted verdict. In 0.11.1 and the 0.11.2 candidate (`4c044fa1`), the stop could record the SHA-256 of the selected run’s collected stdout whenever it decoded as UTF-8, passed the duplicate-key check and parsed as JSON. This included `{}`, `[]`, an unknown schema, a missing summary, a wrong policy, patch or ranker seal, a verdict inconsistent with the exit, a malformed rule, complete output from a judge that then died by signal and, in bound mode, either a verdict naming another commit pair or a v2 verdict with no `seals.claims` member. The digest covers the exact collected output DDF accepted as the verdict for the run's exit and inputs and, in bound mode, whose claims name the commit and its parent. A new member `seals.verdict_sha256_status` says `accepted` (with the digest), `no_accepted_verdict` (with null) or `omitted_for_tree`. Records stay `v` 1. The stop's decisions are unchanged.
+
+### Changed behaviour (lane LEDGER-V, KI-434)
+
+- **Wholeness readers refuse inconsistent newly qualified pairs.** `agent verify-branch` refuses a ledger with a record whose `verdict_sha256_status` disagrees with its digest or its unit, or is not one this build writes, as it refuses any record that is not whole, and names the line. A record with no status, as every earlier build wrote, is read as before. Older binaries ignore the member and cannot detect that damage. The stop's frontier reads the recorded outcome as before.
 
 ### Fixed (KI-424, collecting a judge's output after exit)
 
@@ -28,6 +35,33 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Changed (API of `deep-diff-forge-core`)
 
 - `process::Limits` adds `post_exit_drain`, charged from observation of the child's exit at up to 10 ms per collection poll. Update existing literals that specify every field. `Limits::within(outer, stdout_bytes, stderr_bytes)` reserves the smaller of `outer` and `process::POST_EXIT_DRAIN` (250 ms) for collection and assigns the remainder to `time`. Exhaustive matches on `process::Stopped` must handle `PostExitDrainTimedOut { grace, status }`. `process::Finished` adds `pub input_written: bool`. Update struct literals that supply every field and patterns that destructure every field without `..`. The field is true for empty input or a completed write and false when the write ended with `BrokenPipe`. A completed write does not establish how much the child read. `Limits::within` is a `const fn`. The display text for `Stopped::TimedOut` uses seconds for whole-second limits and whole milliseconds for other limits.
+
+### Changed (`highlight` notes on stderr)
+
+- **`highlight` now reports a parse timeout on stderr** (KI-425). Colour is on by default when
+  stdout is a terminal. `--color` also enables it through a pipe. `--no-color` wins over either
+  setting and skips parsing. When a progress check cancels the parse, stdout still contains
+  terminal-safe uncoloured text and the command still exits 0. Previously stderr was empty. It now
+  contains one line, `note: syntax highlighting was unavailable (parse time budget exceeded);
+  showing terminal-safe uncoloured text`. The note contains no path or source text. Scripts that
+  treat any stderr output as failure may now reject a successful fallback. Check the exit status for
+  command failure and handle this note separately if colour is required. An unrecognised extension
+  and a successful query with no spans still give uncoloured text without a note.
+- **Scripts using `highlight` with colour enabled** (KI-436). Five previously silent fallbacks now
+  write one note to stderr. The note identifies a source byte limit, syntax tree node or depth
+  limit, grammar load failure or highlight query compilation failure. Stdout still contains
+  terminal-safe uncoloured text and the command still exits 0. Scripts that reject any stderr
+  output may now reject a successful fallback. Check the exit status for command failure. If you
+  only need plain text, use `--no-color`. Empty stderr alone does not guarantee coloured output.
+
+### Changed (API of `deep-diff-forge-syntax`)
+
+- **New public items for highlighting** (KI-439). `highlight_checked(language, source)` returns a
+  `HighlightOutcome`: `Highlighted(spans)`, whose spans may be empty, or the reason highlighting
+  was unavailable: `UnsupportedLanguage`, `GrammarUnavailable`, `ByteBudgetExceeded`,
+  `TimeBudgetExceeded`, `NodeBudgetExceeded`, `DepthLimitExceeded` or `QueryUnavailable`.
+  `HighlightOutcome::into_spans` returns the spans of `Highlighted` and an empty vector for every
+  other outcome, as `highlight` does.
 
 ### Changed (cockpit redraws on large patches)
 

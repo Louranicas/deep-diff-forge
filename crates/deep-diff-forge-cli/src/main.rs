@@ -22,6 +22,7 @@ mod eval;
 mod fail_on;
 mod file_pair;
 mod git_input;
+mod highlight_text;
 mod limiter;
 mod mcp;
 mod refusal;
@@ -1470,7 +1471,12 @@ fn print_structural_json(diff: &deep_diff_forge_syntax::StructuralDiff) {
 /// Colour is on when stdout is a terminal (or `--color` is forced) and off when
 /// piped (or `--no-color`). Either way the output is terminal-safe: the source is
 /// routed through the same control-char sanitiser, so a hostile file cannot
-/// inject escapes — only fixed SGR colour codes are emitted.
+/// inject escapes — only fixed SGR colour codes are emitted. With colour on,
+/// a parse timeout, an exceeded byte, node or depth limit, a grammar load
+/// failure or a query compilation failure produces terminal-safe plain text
+/// on stdout and one note on stderr ([`highlight_text`]). An unrecognised
+/// extension or a successful query with no spans produces plain text
+/// without a note.
 fn highlight_cmd(opts: &[String]) {
     use std::io::IsTerminal as _;
     let positionals = args::admit_or_exit(
@@ -1488,24 +1494,20 @@ fn highlight_cmd(opts: &[String]) {
     };
     let source = read_source_file_or_exit(path);
     let language = deep_diff_forge_syntax::detect_language(path);
-
-    let color = if opts.iter().any(|a| a == "--no-color") {
-        false
-    } else if opts.iter().any(|a| a == "--color") {
-        true
-    } else {
-        std::io::stdout().is_terminal()
-    };
-
-    if color {
-        emit(&deep_diff_forge_syntax::highlight_to_ansi(
-            language, &source,
-        ));
-    } else {
-        // No colour requested/available: still sanitise so a hostile file is safe.
-        // Line feeds stay line breaks without colour too (bug hunt 2026-10-28, H4-01: the first
-        // fix covered only the coloured path, so piped output was still one line).
-        emit(&deep_diff_forge_syntax::display_safe_lines(&source));
+    let color = highlight_text::color_selected(opts, std::io::stdout().is_terminal());
+    // With colour on, a timeout (KI-425), a byte, node or depth limit, a grammar load failure or
+    // a query compilation failure (KI-436) sends terminal-safe plain text to stdout and one note
+    // to stderr. With colour off, highlighting is skipped and no note is emitted.
+    let (text, note) = highlight_text::render(
+        language,
+        &source,
+        color,
+        deep_diff_forge_syntax::highlight_checked,
+    );
+    if let Err(err) =
+        highlight_text::write(&text, note, &mut std::io::stdout(), &mut std::io::stderr())
+    {
+        refusal::stdout_failed(&err);
     }
 }
 
@@ -2260,7 +2262,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "highlight",
         "deep-diff-forge highlight <path> [--color|--no-color]",
-        "Print a source file with terminal-safe syntax highlighting.",
+        "Print terminal-safe source. Colour defaults to terminal stdout. --no-color wins and skips parsing.",
     ),
     (
         "council",
