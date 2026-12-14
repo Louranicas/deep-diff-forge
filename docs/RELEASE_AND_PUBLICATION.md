@@ -159,8 +159,11 @@ of one of them says what its hooks met under its panic.
 - [ ] `CARGO_TARGET_DIR=target cargo clippy --workspace --all-targets --locked -- -D warnings -W clippy::pedantic`
 - [ ] `CARGO_TARGET_DIR=target scripts/test_step.sh`
 - [ ] `cargo check --locked --manifest-path fuzz/Cargo.toml --bins`
-- [ ] `cargo deny check` and `cargo deny --manifest-path fuzz/Cargo.toml --locked check`
-- [ ] `cargo audit --deny warnings` for both `Cargo.lock` and `fuzz/Cargo.lock`
+- [ ] For each pair, run the online audit first and the deny check second in the same Cargo home. Run all four checks and require all four to pass.
+- [ ] `cargo audit --deny warnings`
+- [ ] `cargo deny --locked check`
+- [ ] `cargo audit --deny warnings --file fuzz/Cargo.lock`
+- [ ] `cargo deny --manifest-path fuzz/Cargo.toml --locked check`
 - [ ] `DDF_SOAK_SECONDS=10 python3 scripts/security/daemon_soak.py`
 - [ ] `python3 scripts/security/privacy_probe.py`
 - [ ] Regenerated `sbom.spdx.json` matches the committed dependency graph
