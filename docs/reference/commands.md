@@ -218,24 +218,37 @@ process CPU ticks per key press. Elapsed response time was not measured. Termina
 rendering were not tested. A note's title
 reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
-Large patches can still be expensive to redraw. In two tmux runs at 80×20 with 300,000 keycap pairs
-inline, the first `j` used 88–89 CPU ticks and the next five used 6–8 each. In separate sequences
-the first Ctrl-d used 89–90 ticks and the next five used 6–8 each. With 20,000 flag pairs, either
-key used 0–1 ticks per press inline at 80×20 and side by side at 100×20. A zero means the sample
-recorded no whole tick.
+Large patches can still be expensive to redraw. In two tmux runs of the one-view build (TUI-W3) at
+80×20 with 300,000 keycap pairs inline, the first `j` used 88–89 CPU ticks and the next five used
+6–8 each. In separate sequences the first Ctrl-d used 89–90 ticks and the next five used 6–8 each.
+With 20,000 flag pairs, either key used 0–1 ticks per press inline at 80×20 and side by side at
+100×20. A zero means the sample recorded no whole tick.
 
-Side by side at 100×20 on a 986,435-line patch ending in 100,000 keycap pairs, `j` and Ctrl-d used
-10–12 ticks per press. On development build `079836dd`, unchanged context lines filled the cache
-before those pairs and the same keys used 154–261 ticks per press.
+Side by side at 100×20 on a 986,435-line patch ending in 100,000 keycap pairs, `j` and Ctrl-d on
+TUI-W3 used 10–12 ticks per press. On development build `079836dd`, unchanged context lines filled
+the cache before those pairs and the same keys used 154–261 ticks per press.
 
-On a separate 300,001-pair patch at 80×20, toggling wrap used 237–445 ticks per press, switching
-layouts used 236–251 and changing theme used 235–274. On development build `d8acb3f7` the
-corresponding ranges were 31–53, 26–32 and 30–31. These figures describe those runs. Results vary
-with the machine and its load.
+In two tmux runs on a 300,001-pair patch at 80×20, we pressed each toggle six times in its own
+sequence. On this build the first press used 369–555 CPU ticks for wrap (`w`), 254–440 for layout
+(`s`) and 248–433 for theme (`T`). The sixth press used 8–11, 6–10 and 6–10 ticks respectively. On
+the one-view build (TUI-W3) the sixth press used 244–433, 250–432 and 247–420 ticks respectively.
 
-The cockpit keeps up to 524,288 stable results for pairs with different text in the document cache.
-Unchanged context lines shown side by side take no entries. Each stored pair needs two patch lines,
-so a single patch within the 1,000,000-line limit of `review` cannot fill this cache.
+A return can still be expensive while skipped comparisons remain. For example, the fourth, fifth and
+sixth wrap presses used 8, 43 and 8 ticks in one run. Cycling through five views with
+`T T w T w T T w T w` used 238–554 ticks per press on this build and 242–554 on TUI-W3. These
+measurements describe CPU use on a loaded machine. They do not predict elapsed response time.
+
+The cockpit keeps look-alike results for up to four views of one review. A view is an exact
+combination of diff-pane width, layout, wrap setting and palette. Each view can hold up to 524,288
+stable results for pairs with different text. The views share a limit of 1,048,576 entries. Each
+stored pair needs two patch lines, so a patch within the 1,000,000-line limit of `review` cannot
+fill one view's entry allowance. The same patch revisited under several exact views can reach the
+shared entry limit. Unchanged context lines use no pair entries, but a view containing only equal
+pairs can still take a view slot.
+
+Adding a fifth view drops the least recently used view. The shared entry and allocation limits can
+force the cockpit to drop one or more other views sooner, least recently used first. Starting a
+frame for another review clears all the previous review's view tables.
 
 The retained tables cap their requested backing allocation at 63 MiB and keep the counted store
 objects below 1 MiB. This is an allocation-request bound, not a process-RSS bound: allocator
@@ -251,7 +264,17 @@ The cockpit retains stable completed look-alike decisions for a bounded number o
 current immutable review. Returning to an exact width, layout, wrap and palette can therefore reuse
 prior decisions. Cache hits consume no frame comparison budget, so the current frame's “pairs given
 only the released reading” warning can be smaller or absent. A first visit, an evicted view, or a
-different review is judged cold.
+different review gets no decisions from these retained tables.
+
+Having no retained table does not mean that every comparison is recomputed. A separate cache can
+still answer a comparison with matching text and rendering inputs. Because that separate cache has
+its own history and can share a key between distinct views, a first visit after returns need not
+complete the same pairs as the one-view build within the frame budget; every pair it does not
+complete is included in the warning. Returning to a retained view can let the cockpit finish
+comparisons it previously skipped. A look-alike or uncertain-width note can then appear beside its
+pair. A comparison that finds a difference adds no note. Existing source rows and completed notes
+keep their content and styling. New notes and a change in warning height can shift which rows are
+visible.
 
 ## Source files
 
