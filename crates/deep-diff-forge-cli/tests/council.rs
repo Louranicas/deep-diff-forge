@@ -1807,6 +1807,66 @@ fn a_forged_base_object_is_refused_before_any_run_exists() {
     assert!(!f.run.exists());
 }
 
+/// Register KI-432, lane INPUT (Vesper's answer 0, Q4: a pin, no product change): `prepare`
+/// hands Git bytes on its standard input twice, an object to re-hash (`--stdin`) and the snapshot's
+/// paths (`--stdin-paths`). A Git that exits 0 reading none of them and printing nothing is
+/// refused by what its output must be, an object's own ID and one ID per path, before any run
+/// exists. The stand-in Git ahead of the real one on `PATH` does so for one form; a stand-in that
+/// passes every call through prepares the same change (the control).
+#[test]
+fn prepare_refuses_a_git_that_hashes_no_input() {
+    let real = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("git"))
+                .find(|git| git.is_absolute() && git.is_file())
+        })
+        .expect("a Git on PATH");
+    for (form, refusal) in [
+        ("", ""),
+        ("--stdin ", "a base object does not hash to its ID"),
+        ("--stdin-paths ", "snapshot hashing was incomplete"),
+    ] {
+        let f = Fixture::new();
+        // (the pattern `" --stdin "` does not match `--stdin-paths`, which a space follows)
+        let stand_in = format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" hash-object \"*\" {form}\"*) exit 0;;\nesac\nexec '{}' \"$@\"\n",
+            real.display()
+        );
+        let git_path = f.bin.join("git");
+        fs::write(
+            &git_path,
+            if form.is_empty() {
+                format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.display())
+            } else {
+                stand_in
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&git_path, fs::Permissions::from_mode(0o700)).unwrap();
+        // (a file outside the analysis, changed after the base: its base blob is re-hashed and the
+        // snapshot hashed, as in `a_forged_base_object_is_refused_before_any_run_exists`)
+        f.commit("y.rs", "pub fn before() {}\n");
+        let result = prepare_with_mutation_base(&f, |f| {
+            fs::write(f.repository.join("y.rs"), "pub fn after() {}\n").unwrap();
+        });
+        let said = String::from_utf8_lossy(&result.stderr);
+        if form.is_empty() {
+            assert!(
+                result.status.success(),
+                "(control) prepare through a Git that reads its input failed: {said}"
+            );
+            continue;
+        }
+        assert!(
+            said.contains(refusal),
+            "a Git that hashed no input ({form}) was not refused by {refusal:?}: {said}"
+        );
+        assert_eq!(result.status.code(), Some(4), "{form}: {said}");
+        assert!(!f.run.exists(), "{form}: a run exists after the refusal");
+    }
+}
+
 #[test]
 fn a_binary_base_file_turned_into_rust_is_in_scope() {
     let f = Fixture::new();

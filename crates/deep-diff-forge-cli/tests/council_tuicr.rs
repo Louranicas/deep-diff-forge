@@ -268,11 +268,18 @@ if os.path.basename(sys.argv[0])=='codex':
 else:
     print(json.dumps({'is_error':False,'structured_output':report,'modelUsage':{h.get('model','claude-fake-opus'):{'inputTokens':1}}}))
 ";
-/// Records argv/stdin; `review add` appends to the session file like tuicr's store does.
+/// Records argv/stdin; `review add` appends to the session file like tuicr's store does. In the
+/// modes `noread0` and `noreadwell` (register KI-432, lane INPUT) `review add` reads none of its
+/// input and writes nothing to the session: it prints nothing, or a well-formed comment.
 const FAKE_TUICR: &str = r"#!/usr/bin/python3
 import json,os,sys
 log=os.environ['DDF_FAKE_TUICR_LOG'];mode=os.environ.get('DDF_FAKE_TUICR_MODE','normal')
-args=sys.argv[1:];data=sys.stdin.read()
+args=sys.argv[1:]
+if mode in('noread0','noreadwell') and args[:2]==['review','add']:
+    with open(log,'a') as f:f.write(json.dumps({'argv':args,'stdin':None})+'\n')
+    if mode=='noread0':sys.exit(0)
+    print(json.dumps({'id':'fake-%d'%sum(1 for _ in open(log)),'location':'x','path':None,'start_line':None,'end_line':None,'side':None,'comment_type':'note','author':'x','lifecycle_state':'local_draft','created_at':'now','content':'x'}));sys.exit(0)
+data=sys.stdin.read()
 with open(log,'a') as f:f.write(json.dumps({'argv':args,'stdin':data})+'\n')
 if args[:3]==['review','list','--repo'] and len(args)==4:
     listed=[] if mode=='unlisted' else [{'path':os.environ['DDF_FAKE_TUICR_SESSION'],'active':mode=='active'}]
@@ -599,6 +606,57 @@ fn tuicr_failure_is_typed_keeps_stderr_and_leaves_no_ledger() {
             .iter()
             .all(|n| n["status"] == "created")
     );
+}
+
+/// Whether the export ledger's file `name` is a completion record (`.json`), not an intent marker.
+fn is_record(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|ext| ext == "json")
+}
+
+/// Register KI-432, lane INPUT (Vesper's answer 0, Q4: a pin, no product change): a tuicr whose
+/// `review add` exits 0 having read none of the comment it was given is refused, and no export
+/// ledger record is written for it. One that prints nothing is refused by its output; one that
+/// prints a well-formed comment is refused because the session, read again, does not hold it.
+/// The fake that reads its input exports the same notes (the control).
+#[test]
+fn a_tuicr_that_reads_no_input_is_refused_and_leaves_no_ledger_record() {
+    for (mode, refusal) in [
+        ("normal", ""),
+        ("noread0", "tuicr output rejected: review add:"),
+        ("noreadwell", "tuicr export stopped (diverged)"),
+    ] {
+        let f = Fixture::new();
+        let session = f.session("session.json", |_| {});
+        let out = f.export(&session, &["--execute"], mode);
+        if refusal.is_empty() {
+            let result = json(&out);
+            assert!(
+                result["notes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|n| n["status"] == "created"),
+                "(control) a tuicr that reads its input did not take the notes: {result}"
+            );
+            assert!(
+                f.ledger_files().iter().any(|name| is_record(name)),
+                "(control) no ledger record: {:?}",
+                f.ledger_files()
+            );
+            continue;
+        }
+        assert!(
+            stderr(&out).contains(refusal),
+            "{mode}: a tuicr that read no input was not refused by {refusal:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(out.status.code(), Some(4), "{mode}: {}", stderr(&out));
+        assert!(
+            !f.ledger_files().iter().any(|name| is_record(name)),
+            "{mode}: a ledger record was written for a comment tuicr did not read: {:?}",
+            f.ledger_files()
+        );
+    }
 }
 
 #[test]
