@@ -172,7 +172,7 @@ server on an owner-private Unix domain socket.
 - **No repository unless allowed.** `review.change` reads Git only in a repository whose
   canonical path and Git top level are both at or under a root named with
   `daemon start --allow-repo PATH` (also `rpc` and `mcp`). Without one it reads nothing.
-  Before the first repository-dependent Git command of a request, the server asks `git version`. RPC and daemon `review.change` return error 3 for a refused version and -32602 for an effective configuration-hook definition. MCP `review_change` returns a tool result with `isError: true` in either case (since 0.11.2, [SECURITY.md](../../SECURITY.md)). `--allow-unaudited-git-minor
+  Before the first repository-dependent Git command of a request, the server asks `git version`. RPC and daemon `review.change` return error 3 for a refused version and -32602 for an effective configuration-hook definition, and for a configuration listing after a command that can run a hook that does not complete (its own words; no answer). MCP `review_change` returns a tool result with `isError: true` in either case (since 0.11.2, [SECURITY.md](../../SECURITY.md)). `--allow-unaudited-git-minor
   MAJOR.MINOR` at start-up (also for `rpc`, `mcp`, the one-shot `--git-*` reads and `council`)
   admits exactly one newer minor, admitted but unaudited; no request can set it.
   Symlinks are resolved first, and Git is stopped after 30 s. A Git failure is error 3.

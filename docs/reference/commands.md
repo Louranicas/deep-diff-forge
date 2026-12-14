@@ -19,7 +19,7 @@ selects the JSON form of `--rank`, `--diagnostics` and `--cluster` (and is accep
 refused when given twice; here only `--address` and `--path` repeat (and `--allow-repo` and
 `--workload` repeat on their own commands).
 
-Before repository work DDF checks the selected Git version. A refused version or a hook definition in the effective Git configuration stops a one-shot Git read with exit 3. RPC and daemon requests return error 3 for the version and -32602 for the definition. MCP returns a tool result with `isError: true`. Council preparation reports its own refusal. See [Git admission](../../SECURITY.md) for the version table and risks.
+Before repository work DDF checks the selected Git version. A refused version or a hook definition in the effective Git configuration stops a one-shot Git read with exit 3. RPC and daemon requests return error 3 for the version and -32602 for the definition. A configuration listing after a command that can run a hook that does not complete is refused as a definition is, with its own words; no answer is returned. MCP returns a tool result with `isError: true`. Council preparation reports its own refusal. See [Git admission](../../SECURITY.md) for the version table and risks.
 
 To admit one exact newer minor for this process, give `--allow-unaudited-git-minor MAJOR.MINOR` once after the Git selection, `rpc`, `mcp`, `daemon start` or `council`. Only a direct file comparison takes it first. The agent commands have no override. After finding a repository, `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` make an initial configuration listing. A refused version, a hook definition at that check or a failed listing gives exit 3 without a document.
 
@@ -75,15 +75,8 @@ S3.27.h: a reading under that bound, text with a few stray bytes, is decoded los
 for code evidence beside the binary change, and a file it gives evidence for carries
 `"diff_suppressed": "content"`, as does every such change on a path of a language the readers
 read, whatever its share of odd bytes; nothing of the decoding reaches a document but positions
-and labels). A
-second reading (or `git check-attr`) that the byte budget or the 120 s limit cuts off never
-leaves a binary change silent and never fails the review: the file stays `binary_changed`, and
-the attribute label stands, else it carries `"diff_suppressed": "unread"`. A `git check-attr`
-that fails in another way (its 64 KiB output cap included), or a path that cannot be passed to
-it, counts as an attribute (`"diff_suppressed": "attribute"`). Paths are read again
-in Git's order, each within the budget less every other section as it stands, so a large file
-that does not fit is `unread` and the files after it are still read; once the time limit has
-run out, every binary change not yet read again is `unread`. A binary by content whose text
+and labels).
+A second reading (or `git check-attr`) that the byte budget or the 120 s limit cuts off does not by itself fail the review: the file stays `binary_changed`, and the attribute label stands, else it carries `"diff_suppressed": "unread"`. After a timed-out event-capable command, DDF spends at most one additional second on its required post-command configuration listing. If that listing is clear, the timeout degradation stands. A hook definition, a listing DDF cannot read in the expected form, or a listing that cannot complete within that allowance refuses the repository read; no review answer is returned. A `git check-attr` that fails in another way (its 64 KiB output cap included), or a path that cannot be passed to it, counts as an attribute (`"diff_suppressed": "attribute"`). Paths are read again in Git's order, each within the budget less every other section as it stands, so a large file that does not fit is `unread` and the files after it are still read; once the ordinary time limit has run out, every binary change not yet read again is `unread` and no later second-reading command starts. A binary by content whose text
 form passes the 64 MiB budget is therefore labelled `unread`. A binary section stays
 unlabelled only when no attribute covers it and Git's second reading of it succeeded, is
 not valid UTF-8 (nor UTF-16 or UTF-32), and is either over the bound above or gives no code
