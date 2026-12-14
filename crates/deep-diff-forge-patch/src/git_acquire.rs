@@ -7668,6 +7668,94 @@ exit 0
             "(control) the command did not start under the named environment: {log}"
         );
     }
+
+    /// The merge's composition in the admission's `bounded` (the Claude reviewer's L2 on
+    /// `b4d3abf7`): a `git version` that answers and exits, and leaves a process of its own
+    /// holding its output open past the read's time, is the admission's timeout: the read's
+    /// `TimedOut`, named as the command asked for, and that command does not start. Before lane
+    /// DRAIN's `Stopped::PostExitDrainTimedOut` was read as a timeout here, it was a launch
+    /// failure. The control: the same stand-in without the held output admits the command. The
+    /// holder leaves the stand-in's process group by `setsid` (a process of the group is killed
+    /// when the group's leader exits, so it holds nothing), and the stand-in exits only once the
+    /// holder has said it is out (as `deep_diff_forge_core::process`'s own member does it): Linux
+    /// only, where `setsid` is a program.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process and finds `sleep`"
+    )]
+    fn a_git_version_that_leaves_its_output_open_is_the_admissions_timeout() {
+        let sleep = std::process::Command::new("sh")
+            .args(["-c", "command -v sleep"])
+            .output()
+            .unwrap();
+        let sleep = String::from_utf8(sleep.stdout).unwrap().trim().to_owned();
+        let setsid = std::process::Command::new("sh")
+            .args(["-c", "command -v setsid"])
+            .output()
+            .unwrap();
+        let setsid = String::from_utf8(setsid.stdout).unwrap().trim().to_owned();
+        assert!(setsid.starts_with('/'), "(control) no setsid: {setsid:?}");
+        for held in [false, true] {
+            let dir = Scratch::new(&format!("carry-preflight-drain-{held}"));
+            let program = dir.join("git");
+            let body = format!(
+                r#"here='{here}'
+printf '%s\n' "$*" >> "$here/log"
+for a in "$@"; do case $a in version)
+  echo 'git version 2.56.1'
+  if [ -f "$here/held" ]; then
+    L=$$; trap 'exit 0' USR1
+    '{setsid}' sh -c "kill -USR1 $L; exec '{sleep}' 3" &
+    while :; do '{sleep}' 0.01; done
+  fi
+  exit 0;; esac; done
+exit 0
+"#,
+                here = dir.path().display()
+            );
+            let made = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                    "sh",
+                    &body,
+                ])
+                .arg(&program)
+                .status()
+                .unwrap();
+            assert!(made.success(), "the stand-in Git was not written");
+            if held {
+                std::fs::write(dir.join("held"), "").unwrap();
+            }
+            let options = GitAcquireOptions {
+                git_program: program.into_os_string(),
+                time_limit: std::time::Duration::from_millis(1500),
+                ..GitAcquireOptions::default()
+            };
+            let answer = runner(&options, dir.path())
+                .run("git ls-files", &[OsStr::new("ls-files")], &[0], 4096)
+                .map(drop);
+            let log = log(dir.path());
+            if held {
+                assert_eq!(
+                    answer,
+                    Err(GitAcquireError::TimedOut {
+                        command: "git ls-files",
+                        limit_ms: 1500
+                    }),
+                    "a git version that held its output open: {log}"
+                );
+                assert!(
+                    !log.contains("ls-files"),
+                    "the command started after the admission timed out: {log}"
+                );
+            } else {
+                assert_eq!(answer, Ok(()), "(control) {log}");
+            }
+        }
+    }
 }
 
 /// Lane CARRY of 0.11.3, D1 (Vesper's answer 0, sections 1, 2 and 4, members 3 and 4): the
@@ -8433,8 +8521,10 @@ mod git_start_inventory {
 
     /// What is looked for: her list ("every remaining `Command::new`, `spawn`, `exec`,
     /// `run_bounded`, `output_spawned` and direct Git program construction"), with the streamed
-    /// raw helper, the runner's private builder and the admission's two entries.
-    const PATTERNS: [&str; 10] = [
+    /// raw helper, the runner's private builder and the admission's two entries; and the two
+    /// listing helpers that start `git config` with no preflight of their own, so that a new
+    /// caller of either changes a row (the Claude reviewer's L1 on `b4d3abf7`).
+    const PATTERNS: [&str; 12] = [
         "Command::new",
         ".spawn(",
         "exec(",
@@ -8445,6 +8535,8 @@ mod git_start_inventory {
         "git_program",
         "require_under",
         "require_within",
+        "checked_listing(",
+        "refuse_hooks(",
     ];
 
     /// `(file under src/, function (or "(item)"), pattern, count, what the row is)`. The start
@@ -8586,6 +8678,55 @@ mod git_start_inventory {
             ".spawn(",
             1,
             "`check-ignore`: not event-capable (pinned below); preflight first",
+        ),
+        (
+            "git_acquire.rs",
+            "output_reading",
+            "refuse_hooks(",
+            1,
+            "the listing before an event-capable command, after the preflight",
+        ),
+        (
+            "git_acquire.rs",
+            "listing_within",
+            "refuse_hooks(",
+            1,
+            "the listing before an event-capable command, after the preflight",
+        ),
+        (
+            "git_acquire.rs",
+            "listed_after",
+            "refuse_hooks(",
+            1,
+            "the listing after an event-capable command of the start API",
+        ),
+        (
+            "git_acquire.rs",
+            "refuse_hooks",
+            "refuse_hooks(",
+            1,
+            "listing helper (private), no preflight of its own: its definition",
+        ),
+        (
+            "git_acquire.rs",
+            "refuse_hooks",
+            "checked_listing(",
+            1,
+            "listing helper (private): the listing it refuses on",
+        ),
+        (
+            "git_acquire.rs",
+            "hook_free_listing",
+            "checked_listing(",
+            1,
+            "`git config --list` after its own preflight",
+        ),
+        (
+            "git_acquire.rs",
+            "checked_listing",
+            "checked_listing(",
+            1,
+            "listing helper (private), no preflight of its own: its definition",
         ),
     ];
 

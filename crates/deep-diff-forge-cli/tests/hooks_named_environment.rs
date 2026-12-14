@@ -208,6 +208,15 @@ impl Probe {
     /// This binary with `args` and `stdin`, from the repository, `extra` in its environment:
     /// what it printed on standard output, and the patches the judge was given since.
     fn run(&self, args: &[&str], stdin: &str, extra: &[(&str, &str)]) -> (String, String) {
+        let out = self.output(args, stdin, extra);
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            std::fs::read_to_string(&self.copy).unwrap_or_default(),
+        )
+    }
+
+    /// [`Self::run`]'s process, its standard output and error both kept.
+    fn output(&self, args: &[&str], stdin: &str, extra: &[(&str, &str)]) -> std::process::Output {
         let _ = std::fs::remove_file(&self.copy);
         let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
             .current_dir(&self.root)
@@ -233,11 +242,7 @@ impl Probe {
             .unwrap()
             .write_all(stdin.as_bytes())
             .unwrap();
-        let out = child.wait_with_output().unwrap();
-        (
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            std::fs::read_to_string(&self.copy).unwrap_or_default(),
-        )
+        child.wait_with_output().unwrap()
     }
 
     /// `agent check` with the stand-in judge: what it said and the patch the judge was given.
@@ -490,6 +495,65 @@ fn a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not() {
         assert!(
             patch.is_empty() && calls.is_empty(),
             "{set:?}: a Git or the judge was started on a malformed set ({} Git calls)",
+            calls.len()
+        );
+    }
+}
+
+/// The merge's composition at the three doors (lane CARRY, the Claude reviewer's L2 on
+/// `b4d3abf7`): `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` take the
+/// door that refuses a caller's `GIT_CONFIG_COUNT` set that is not well formed first, in its own
+/// words (lane HOOKS-ENV's finding 5, carried onto the door by lane CARRY): with
+/// `GIT_CONFIG_COUNT=1` and no key, each says which variable and what is wrong, never "Git could
+/// not say which repository", and starts no Git. The control: each starts Git with no such set.
+#[test]
+fn the_three_doors_refuse_a_malformed_config_count_by_name_and_start_no_git() {
+    let p = Probe::new("doors-count");
+    let judge = p.judge.to_str().unwrap().to_owned();
+    let doors: [(&str, Vec<&str>); 3] = [
+        (
+            "agent verify-branch",
+            vec!["agent", "verify-branch", "HEAD~1..HEAD"],
+        ),
+        (
+            "agent doctor --gate",
+            vec!["agent", "doctor", "--gate", "--judge", &judge],
+        ),
+        (
+            "agent policy-accept",
+            vec![
+                "agent",
+                "policy-accept",
+                "--commit",
+                "HEAD",
+                "--judge",
+                &judge,
+            ],
+        ),
+    ];
+    for (what, args) in &doors {
+        let _ = p.calls();
+        let out = p.output(args, "", &[]);
+        assert!(
+            !p.calls().is_empty(),
+            "(control) {what}: no Git started: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = p.output(args, "", &[("GIT_CONFIG_COUNT", "1")]);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = p.calls();
+        assert!(
+            said.contains("GIT_CONFIG_COUNT=1 and GIT_CONFIG_KEY_0 is not set")
+                && !said.contains("Git could not say which repository"),
+            "{what}: the door did not refuse the malformed set by name: {said}"
+        );
+        assert!(
+            calls.is_empty(),
+            "{what}: a Git was started on a malformed set ({} Git calls): {said}",
             calls.len()
         );
     }

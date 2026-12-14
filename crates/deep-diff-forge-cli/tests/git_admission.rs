@@ -118,13 +118,23 @@ impl Stand {
                 .stdout,
         )
         .unwrap();
+        let head = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v head"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
         // `version`: the line in `line-N` for the Nth time it is asked, else `line`. Any other
         // call: its subcommand recorded in `calls`; with the file `swallow`, the probe's own
         // `config hook.ddfprobe.*` is not written (a Git with no configuration hooks); with
         // `nohooks`, the real Git runs with its filesystem hooks off as well. The
         // `GIT_CONFIG_COUNT` each `git version` saw is recorded in `version-env`, and each call
         // of the capability probe's (in a `git-probe-*` directory) with the `HOME` and the
-        // `GIT_CONFIG_COUNT` it saw in `probe-env` (lane CARRY of 0.11.3).
+        // `GIT_CONFIG_COUNT` it saw in `probe-env` (lane CARRY of 0.11.3). With `big`, the first
+        // call of the capability probe writes 1,200,000 bytes into its directory, more than the
+        // probe's scratch may hold (the Claude reviewer's L3 on `b4d3abf7`).
         let script = format!(
             r#"#!/bin/sh
 here='{bin}'
@@ -142,6 +152,9 @@ fi
 printf '%s\n' "$sub" >> "$here/calls"
 # (lane CARRY: what the capability probe's own Git calls see of the caller's configuration)
 case "$PWD" in */git-probe-*) printf '%s home=%s count=%s\n' "$sub" "${{HOME-}}" "${{GIT_CONFIG_COUNT-}}" >> "$here/probe-env";; esac
+case "$PWD" in */git-probe-*)
+  if [ -f "$here/big" ] && [ ! -f "$here/big-done" ]; then : > "$here/big-done"; '{head}' -c 1200000 /dev/zero > ./ddf-probe-big; fi;;
+esac
 # (ruling 6 of the lane, C1a: the second reading, a writer at a chosen call, an unreadable listing)
 case " $* " in *" --text "*) printf 'second-reading\n' >> "$here/calls";; esac
 for at in check-attr text; do
@@ -162,7 +175,8 @@ if [ -f "$here/nohooks" ]; then exec '{real}' -c core.hooksPath=/dev/null "$@"; 
 exec '{real}' "$@"
 "#,
             bin = bin.display(),
-            real = real.trim()
+            real = real.trim(),
+            head = head.trim()
         );
         program(&bin.join("git"), &script);
         Self {
@@ -716,6 +730,23 @@ fn apples_line_is_admitted_only_by_its_probe() {
     assert_eq!(code, Some(3), "{said}");
     assert!(said.contains("version line changed"), "{said}");
     std::fs::remove_file(s.bin.join("line-2")).unwrap();
+    // Its scratch grows past its bound: refused, and the scratch is gone (the Claude reviewer's
+    // L3 on `b4d3abf7`).
+    s.says(apple);
+    std::fs::write(s.bin.join("big"), "").unwrap();
+    let (code, said) = s.cli(&[], &[]);
+    assert_eq!(code, Some(3), "{said}");
+    assert!(said.contains(vendor), "{said}");
+    assert!(
+        said.contains("its scratch directory grew past its bound"),
+        "{said}"
+    );
+    assert!(
+        s.bin.join("big-done").exists(),
+        "(control) the probe's Git did not write into its scratch"
+    );
+    assert_eq!(leftovers(), 0, "a probe's scratch was left");
+    std::fs::remove_file(s.bin.join("big")).unwrap();
     // Apple's line above its row, and another vendor: refused with no probe.
     for line in [
         "git version 2.54.0 (Apple Git-1)",
