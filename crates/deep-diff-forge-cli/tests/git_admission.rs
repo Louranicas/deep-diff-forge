@@ -118,7 +118,10 @@ impl Stand {
         // `version`: the line in `line-N` for the Nth time it is asked, else `line`. Any other
         // call: its subcommand recorded in `calls`; with the file `swallow`, the probe's own
         // `config hook.ddfprobe.*` is not written (a Git with no configuration hooks); with
-        // `nohooks`, the real Git runs with its filesystem hooks off as well.
+        // `nohooks`, the real Git runs with its filesystem hooks off as well. The
+        // `GIT_CONFIG_COUNT` each `git version` saw is recorded in `version-env`, and each call
+        // of the capability probe's (in a `git-probe-*` directory) with what it saw in
+        // `probe-env` (lane CARRY of 0.11.3).
         let script = format!(
             r#"#!/bin/sh
 here='{bin}'
@@ -128,11 +131,14 @@ for a in "$@"; do
   case "$a" in -c|-C) take=1;; -*) ;; *) sub=$a; break;; esac
 done
 if [ "$sub" = version ]; then
+  printf 'count=%s\n' "${{GIT_CONFIG_COUNT-}}" >> "$here/version-env"
   n=$(cat "$here/count" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$here/count"
   if [ -f "$here/line-$n" ]; then cat "$here/line-$n"; else cat "$here/line"; fi
   exit 0
 fi
 printf '%s\n' "$sub" >> "$here/calls"
+# (lane CARRY: what the capability probe's own Git calls see of the caller's configuration)
+case "$PWD" in */git-probe-*) printf '%s count=%s\n' "$sub" "${{GIT_CONFIG_COUNT-}}" >> "$here/probe-env";; esac
 # (ruling 6 of the lane, C1a: the second reading, a writer at a chosen call, an unreadable listing)
 case " $* " in *" --text "*) printf 'second-reading\n' >> "$here/calls";; esac
 for at in check-attr text; do
@@ -710,6 +716,64 @@ fn apples_line_is_admitted_only_by_its_probe() {
         assert!(said.contains(vendor), "{line}: {said}");
         assert_eq!(s.calls(), Vec::<String>::new(), "{line}: Git ran");
     }
+}
+
+/// Lane CARRY of 0.11.3, D2 (Vesper's answer 0, section 6: "The Apple capability probe should
+/// retain its dedicated, cleared probe environment and scratch semantics rather than ingest
+/// repository or caller configuration"; "Members must prove malformed configuration starts
+/// neither one"). At a hook door (`agent doctor --gate`) whose named environment holds the
+/// caller's well-formed `GIT_CONFIG_*` set, with Apple's line: the set reaches `git version`
+/// (the control) and no call of the probe's own Git sees it. With a malformed set (a count and
+/// no key), the same door asks no version and starts no Git, the probe's included.
+#[test]
+fn apples_probe_keeps_its_cleared_environment_and_a_malformed_set_starts_neither() {
+    let s = Stand::new("apple-named");
+    let apple = "git version 2.39.5 (Apple Git-154)";
+    let seen = |name: &str| std::fs::read_to_string(s.bin.join(name)).unwrap_or_default();
+    s.says(apple);
+    std::fs::write(s.bin.join("swallow"), "").unwrap();
+    let set = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "carry.mark"),
+        ("GIT_CONFIG_VALUE_0", "x"),
+    ];
+    let out = s.run(&["agent", "doctor", "--gate"], &set, "");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        s.calls().iter().any(|call| call == "add"),
+        "(control) the probe did not run: {said}"
+    );
+    assert!(
+        seen("version-env").lines().any(|line| line == "count=1"),
+        "(control) the caller's set did not reach `git version`: {}",
+        seen("version-env")
+    );
+    let probe = seen("probe-env");
+    assert!(
+        !probe.is_empty() && probe.lines().all(|line| line.ends_with(" count=")),
+        "the probe's own Git saw the caller's configuration: {probe}"
+    );
+    for name in ["version-env", "probe-env"] {
+        let _ = std::fs::remove_file(s.bin.join(name));
+    }
+    s.says(apple);
+    let out = s.run(
+        &["agent", "doctor", "--gate"],
+        &[("GIT_CONFIG_COUNT", "1")],
+        "",
+    );
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        s.versions_asked(),
+        0,
+        "`git version` was asked on a malformed set: {said}"
+    );
+    assert_eq!(
+        s.calls(),
+        Vec::<String>::new(),
+        "a Git, the probe's among them, was started on a malformed set: {said}"
+    );
+    assert_eq!(seen("probe-env"), "", "the probe ran on a malformed set");
 }
 
 /// Ruling 1 of the lane, row 8: on macOS, `/usr/bin/git` (Apple's build, from the Command Line

@@ -417,8 +417,27 @@ pub enum NotAdmitted {
 /// request is the process.
 static REQUEST: Mutex<Vec<Decided>> = Mutex::new(Vec::new());
 
-/// One decision of [`REQUEST`]: the Git program, the search path, the decision.
-type Decided = (OsString, Option<OsString>, Result<Admitted, Refusal>);
+/// One decision of [`REQUEST`]: the Git program, the named environment it was asked under (none:
+/// the inherited one), the search path, the decision.
+type Decided = (
+    OsString,
+    Option<Vec<(OsString, OsString)>>,
+    Option<OsString>,
+    Result<Admitted, Refusal>,
+);
+
+/// The environment a Git command of the caller starts from, before the caller's overlays (lane
+/// CARRY of 0.11.3, Vesper's answer 0, section 6: "the admission's `git version` must run under
+/// the same named environment and overlays that select the eventual Git executable; inherited
+/// whole-process Git variables are not correct").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Base<'a> {
+    /// This process's own environment, less [`crate::git::ENV_REMOVED`].
+    Inherited,
+    /// A cleared environment holding exactly these variables (the hooks' named list: lane
+    /// HOOKS-ENV of 0.11.3, `crate::git::hooks_environment`).
+    Named(&'a [(OsString, OsString)]),
+}
 
 /// Apple executables and lines that passed [`apple_probe`] in this process.
 static APPLE_CHECKED: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
@@ -432,13 +451,19 @@ pub fn begin_request() {
         .clear();
 }
 
-/// The `PATH` a command with the extra environment `env` would search.
-fn search_path(env: &[(OsString, OsString)]) -> Option<OsString> {
-    env.iter()
-        .rev()
-        .find(|(name, _)| name == "PATH")
-        .map(|(_, value)| value.clone())
-        .or_else(process_path)
+/// The `PATH` a command started from `base` with the extra environment `env` would search: the
+/// last one `env` sets, else the named list's, else (inherited) this process's.
+fn search_path(base: Base<'_>, env: &[(OsString, OsString)]) -> Option<OsString> {
+    let last_path = |list: &[(OsString, OsString)]| {
+        list.iter()
+            .rev()
+            .find(|(name, _)| name == "PATH")
+            .map(|(_, value)| value.clone())
+    };
+    last_path(env).or_else(|| match base {
+        Base::Inherited => process_path(),
+        Base::Named(kept) => last_path(kept),
+    })
 }
 
 /// This process's `PATH`: the environment read through this one door.
@@ -468,16 +493,20 @@ fn executable(program: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
         .and_then(|found| std::fs::canonicalize(found).ok())
 }
 
-/// The output of `git version` from `/` under the launcher's hardening and `env`, within `time`.
+/// The output of `git version` from `/` under the launcher's hardening, started from `base` with
+/// `env` over it, within `time`.
 fn version_output(
     program: &OsStr,
+    base: Base<'_>,
     env: &[(OsString, OsString)],
     time: Duration,
 ) -> Result<Vec<u8>, NotAdmitted> {
     let mut command = launcher(program);
-    command
-        .current_dir("/")
-        .envs(env.iter().map(|(k, v)| (k, v)));
+    command.current_dir("/");
+    if let Base::Named(kept) = base {
+        command.env_clear().envs(kept.iter().map(|(k, v)| (k, v)));
+    }
+    command.envs(env.iter().map(|(k, v)| (k, v)));
     for name in crate::git::ENV_REMOVED {
         command.env_remove(name);
     }
@@ -550,27 +579,47 @@ pub fn require_within(
     env: &[(OsString, OsString)],
     time: Duration,
 ) -> Result<Admitted, NotAdmitted> {
-    let path = search_path(env);
+    require_under(program, Base::Inherited, env, time)
+}
+
+/// [`require_within`] for a Git command started from `base` with `env` over it: `git version` is
+/// asked under that same environment, so the executable it names is the one the command would
+/// start (lane CARRY of 0.11.3, Vesper's answer 0, section 6). Apple's capability probe keeps
+/// its own cleared environment ([`apple_probe`]); it is given the executable that environment's
+/// search path names. A decision is kept for the program, the named list and the search path.
+///
+/// # Errors
+/// [`NotAdmitted`]: the refusal, or why `git version` could not be read.
+pub fn require_under(
+    program: &OsStr,
+    base: Base<'_>,
+    env: &[(OsString, OsString)],
+    time: Duration,
+) -> Result<Admitted, NotAdmitted> {
+    let path = search_path(base, env);
+    let named = match base {
+        Base::Inherited => None,
+        Base::Named(kept) => Some(kept.to_vec()),
+    };
     {
         let decided = REQUEST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((.., decision)) = decided
-            .iter()
-            .find(|(named, searched, _)| named == program && *searched == path)
-        {
+        if let Some((.., decision)) = decided.iter().find(|(asked, under, searched, _)| {
+            asked == program && *under == named && *searched == path
+        }) {
             return decision.clone().map_err(NotAdmitted::Refused);
         }
     }
-    let output = version_output(program, env, time.min(COMMAND_TIME))?;
+    let output = version_output(program, base, env, time.min(COMMAND_TIME))?;
     let decision = decide(&output, unaudited_minor(), |family| match family {
-        Family::Apple => apple_checked(program, path.as_deref(), env, &output),
+        Family::Apple => apple_checked(program, path.as_deref(), base, env, &output),
         Family::Upstream => Err("no evidence function for upstream Git".to_owned()),
     });
     REQUEST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((program.to_owned(), path, decision.clone()));
+        .push((program.to_owned(), named, path, decision.clone()));
     decision.map_err(NotAdmitted::Refused)
 }
 
@@ -624,11 +673,13 @@ fn probe_place() -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-/// Apple's evidence, once per process for the absolute executable and the exact line: the probe,
-/// then the line read again from that executable must be the same.
+/// Apple's evidence, once per process for the absolute executable and the exact line: the probe
+/// (in its own cleared environment), then the line read again from that executable, under the
+/// environment it was first read under (`base` and `env`), must be the same.
 fn apple_checked(
     program: &OsStr,
     path: Option<&OsStr>,
+    base: Base<'_>,
     env: &[(OsString, OsString)],
     line: &[u8],
 ) -> Result<(), String> {
@@ -646,7 +697,7 @@ fn apple_checked(
         }
     }
     apple_probe(&exe, &probe_place()?)?;
-    let again = version_output(exe.as_os_str(), env, COMMAND_TIME).map_err(|e| match e {
+    let again = version_output(exe.as_os_str(), base, env, COMMAND_TIME).map_err(|e| match e {
         NotAdmitted::Launch { detail, .. } => detail,
         NotAdmitted::Refused(refusal) => refusal.to_string(),
     })?;

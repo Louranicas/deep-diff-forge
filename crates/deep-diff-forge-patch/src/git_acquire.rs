@@ -88,6 +88,7 @@ use deep_diff_forge_core::DiffSuppression;
 use deep_diff_forge_core::git::{
     HookScan, LISTING_CONFIG, LISTING_CONFIG_BUDGET, able_to_run_a_hook, hook_scan,
 };
+use deep_diff_forge_core::git_admission::Base;
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -702,9 +703,11 @@ impl Runner<'_> {
         }
         // `git version` is the admission's own question; every other command waits for the
         // admission of this request (lane CFGHOOK of 0.11.2: `deep_diff_forge_core::git_admission`).
-        if args.first().is_none_or(|first| *first != "version") {
-            self.admitted(command)?;
-        }
+        // A refused environment is refused first, `git version` included (lane CARRY, D2).
+        self.preflight(
+            command,
+            args.first().is_none_or(|first| *first != "version"),
+        )?;
         if !able {
             return self.output_spawned(command, args, ok_codes, budget, input);
         }
@@ -751,14 +754,46 @@ impl Runner<'_> {
         done
     }
 
+    /// What every Git start of a runner does first, in [`Self::output_reading`],
+    /// [`Self::listing_within`], [`Self::index_listing`] and `CheckIgnore::start` (lane CARRY of
+    /// 0.11.3, D2; Vesper's answer 0, section 6): a [`GitEnvironment::Refused`] returns lane
+    /// HOOKS-ENV's words "before `git version`, the Apple probe, command construction or any
+    /// other Git start", "even when admission was cached by an earlier call"; then, where `admit`
+    /// (every command but `git version` itself), the admission of this request's Git
+    /// ([`Self::admitted`]).
+    fn preflight(&self, command: &'static str, admit: bool) -> Result<(), GitAcquireError> {
+        let base = match &self.options.environment {
+            GitEnvironment::Refused(words) => {
+                return Err(GitAcquireError::InvalidSelection {
+                    detail: words.clone(),
+                });
+            }
+            GitEnvironment::Inherited => Base::Inherited,
+            GitEnvironment::Named(kept) => Base::Named(kept),
+        };
+        if admit {
+            self.admitted(command, base)?;
+        }
+        Ok(())
+    }
+
     /// The admission of this runner's Git for the current request
-    /// ([`deep_diff_forge_core::git_admission::require`]): refused as
+    /// ([`deep_diff_forge_core::git_admission::require_under`]), `git version` asked under the
+    /// environment the command starts from (`base`) with the options' and the runner's overlays
+    /// over it, in the order [`Self::command`] sets them: refused as
     /// [`GitAcquireError::GitNotAdmitted`]; `git version` that cannot be run or read is that
     /// command's failure, named as `command`, the command it was asked before.
-    fn admitted(&self, command: &'static str) -> Result<(), GitAcquireError> {
-        use deep_diff_forge_core::git_admission::{NotAdmitted, require_within};
+    fn admitted(&self, command: &'static str, base: Base<'_>) -> Result<(), GitAcquireError> {
+        use deep_diff_forge_core::git_admission::{NotAdmitted, require_under};
         let left = time_left(self.deadline);
-        match require_within(&self.options.git_program, &self.options.env, left) {
+        let overlays: Vec<(OsString, OsString)> = self
+            .options
+            .env
+            .iter()
+            .chain(&self.config_env)
+            .cloned()
+            .collect();
+        match require_under(&self.options.git_program, base, &overlays, left) {
             Ok(_) => Ok(()),
             Err(NotAdmitted::Refused(refusal)) => {
                 Err(met(GitAcquireError::GitNotAdmitted(refusal)))
@@ -968,8 +1003,9 @@ impl Runner<'_> {
     where
         K: KeepRecords + Send + 'static,
     {
-        // (the admission of this request's Git first, as every command but `version` waits for it)
-        self.admitted("git ls-files")?;
+        // (the refused environment, then the admission of this request's Git, first, as every
+        // command but `version` waits for them: lane CARRY, D2)
+        self.preflight("git ls-files", true)?;
         self.index_listing_within(keep, INDEX_RECORD_MOST)
     }
 
@@ -1018,6 +1054,8 @@ impl Runner<'_> {
     where
         K: KeepRaw + Send + 'static,
     {
+        // (the refused environment, then the admission, before any start: lane CARRY, D2)
+        self.preflight(command, true)?;
         let mut cmd = self.command(args)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2061,9 +2099,15 @@ fn no_repository_message(stderr: &[u8]) -> bool {
 /// (`--allow-unaudited-git-minor`). The admission of this request was decided before the
 /// discovery ran: this reads that decision again and runs nothing.
 fn messages_audited(options: &GitAcquireOptions) -> bool {
-    use deep_diff_forge_core::git_admission::{How, require_within};
-    require_within(
+    use deep_diff_forge_core::git_admission::{How, require_under};
+    let base = match &options.environment {
+        GitEnvironment::Refused(_) => return false,
+        GitEnvironment::Inherited => Base::Inherited,
+        GitEnvironment::Named(kept) => Base::Named(kept),
+    };
+    require_under(
         &options.git_program,
+        base,
         &options.env,
         std::time::Duration::ZERO,
     )
@@ -3110,7 +3154,7 @@ impl CheckIgnore {
         reason = "the git-acquisition door: the walk's one check-ignore, hardened by core::git, is reaped when it cannot be used"
     )]
     fn start(runner: &Runner<'_>) -> Result<Self, GitAcquireError> {
-        runner.admitted("git check-ignore")?;
+        runner.preflight("git check-ignore", true)?;
         let mut child = runner
             .command(&[
                 OsStr::new("check-ignore"),
@@ -7200,5 +7244,241 @@ mod index_listing_tests {
             assert_eq!(done.unwrap(), Err(why), "{name}");
             assert!(took < wait, "{name}: not stopped at once: {took:?}");
         }
+    }
+}
+
+/// Lane CARRY of 0.11.3, D2 (Vesper's answer 0, section 6): the one preflight of the four start
+/// paths ([`Runner::output_reading`], [`Runner::listing_within`], [`Runner::index_listing`],
+/// `CheckIgnore::start`) refuses a [`GitEnvironment::Refused`] with its own words before any Git
+/// starts, `git version` and Apple's probe among them, also when the admission was decided by an
+/// earlier call; and the admission's `git version` runs under the named environment the command
+/// starts from. Each member's stand-in Git records every start.
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+
+    /// The refused environment's words in these members.
+    const WORDS: &str = "a refused environment (lane CARRY's member)";
+
+    /// The four start paths, by name, in the order [`start`] takes them.
+    const PATHS: [&str; 4] = [
+        "output_reading",
+        "listing_within",
+        "index_listing",
+        "CheckIgnore::start",
+    ];
+
+    /// What a listing of these members keeps: nothing.
+    struct Nothing;
+
+    impl KeepRaw for Nothing {
+        fn raw(&mut self, _record: &[u8]) -> Result<(), ListingStop> {
+            Ok(())
+        }
+    }
+
+    impl KeepRecords for Nothing {
+        fn record(&mut self, _mode: u32, _path: &[u8]) -> Result<(), ListingStop> {
+            Ok(())
+        }
+    }
+
+    /// A stand-in Git in a new directory (written by a child process: KI-443), which records
+    /// every start in `log` (its arguments, then `CARRY_NAMED` and whether `HOME` is set, from
+    /// its environment), answers `git version` with `line` and a configuration listing with one
+    /// key and no hook, and ends any other call with nothing. It uses shell built-ins only: a
+    /// named environment may hold no `PATH` but its own directory.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process"
+    )]
+    fn logging_git(name: &str, line: &str) -> (Scratch, PathBuf) {
+        let dir = Scratch::new(&format!("carry-preflight-{name}"));
+        let program = dir.join("git");
+        let body = format!(
+            r#"here='{here}'
+printf '%s named=%s home=%s\n' "$*" "${{CARRY_NAMED-}}" "${{HOME+set}}" >> "$here/log"
+for a in "$@"; do case $a in version) echo '{line}'; exit 0;; config) printf 'command\0core.hookspath\0'; exit 0;; esac; done
+exit 0
+"#,
+            here = dir.path().display()
+        );
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(made.success(), "the stand-in Git was not written");
+        (dir, program)
+    }
+
+    /// The stand-in's recorded starts, one a line.
+    fn log(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("log")).unwrap_or_default()
+    }
+
+    fn runner<'a>(options: &'a GitAcquireOptions, cwd: &Path) -> Runner<'a> {
+        Runner {
+            options,
+            cwd: cwd.to_path_buf(),
+            deadline: deadline_after(options.time_limit),
+            config_env: Vec::new(),
+        }
+    }
+
+    /// Start path `path` of [`PATHS`] once with `runner`.
+    fn start(path: usize, runner: &Runner<'_>) -> Result<(), GitAcquireError> {
+        let ls_files = [OsStr::new("ls-files"), OsStr::new("-z")];
+        match path {
+            0 => runner.run("git ls-files", &ls_files, &[0], 4096).map(drop),
+            1 => runner
+                .listing_within("git ls-files", &ls_files, Nothing, INDEX_RECORD_MOST)
+                .map(drop),
+            2 => runner.index_listing(Nothing).map(drop),
+            _ => CheckIgnore::start(runner).map(drop),
+        }
+    }
+
+    fn refused_with_its_words(answer: &Result<(), GitAcquireError>) -> bool {
+        matches!(answer, Err(GitAcquireError::InvalidSelection { detail }) if detail == WORDS)
+    }
+
+    /// Vesper's answer 0, section 6: "Members must prove malformed configuration starts neither
+    /// one" (`git version`, Apple's probe): at each start path a refused environment returns its
+    /// words and the stand-in, which says Apple's line, records no start. `git version` asked by
+    /// itself is refused the same way. The control: the same path under the inherited
+    /// environment starts the stand-in.
+    #[test]
+    fn a_refused_environment_starts_no_git_at_any_start_path() {
+        for (n, name) in PATHS.iter().enumerate() {
+            let (dir, program) =
+                logging_git(&format!("cold-{n}"), "git version 2.39.5 (Apple Git-154)");
+            let options = GitAcquireOptions {
+                git_program: program.into_os_string(),
+                environment: GitEnvironment::Refused(WORDS.to_owned()),
+                ..GitAcquireOptions::default()
+            };
+            let answer = start(n, &runner(&options, dir.path()));
+            assert!(refused_with_its_words(&answer), "{name}: {answer:?}");
+            assert_eq!(
+                log(dir.path()),
+                "",
+                "{name}: a Git was started on a refused environment"
+            );
+        }
+        let (dir, program) = logging_git("cold-version", "git version 2.56.1");
+        let options = GitAcquireOptions {
+            git_program: program.into_os_string(),
+            environment: GitEnvironment::Refused(WORDS.to_owned()),
+            ..GitAcquireOptions::default()
+        };
+        let answer = runner(&options, dir.path())
+            .run("git version", &[OsStr::new("version")], &[0], 4096)
+            .map(drop);
+        assert!(refused_with_its_words(&answer), "git version: {answer:?}");
+        assert_eq!(
+            log(dir.path()),
+            "",
+            "git version: started on a refused environment"
+        );
+        for (n, name) in PATHS.iter().enumerate() {
+            let (dir, program) = logging_git(&format!("control-{n}"), "git version 2.56.1");
+            let options = GitAcquireOptions {
+                git_program: program.into_os_string(),
+                ..GitAcquireOptions::default()
+            };
+            let answer = start(n, &runner(&options, dir.path()));
+            assert!(answer.is_ok(), "{name} (control): {answer:?}");
+            assert!(
+                log(dir.path())
+                    .lines()
+                    .any(|line| line.contains(" version ")),
+                "{name} (control): the stand-in was not asked its version: {}",
+                log(dir.path())
+            );
+        }
+    }
+
+    /// Vesper's answer 0, section 6: the refusal comes first "even when admission was cached by
+    /// an earlier call". At each start path an earlier call under the inherited environment has
+    /// the stand-in's version refused (the decision kept for the request); the same program under
+    /// a refused environment then returns the environment's words, not the kept decision, and no
+    /// second start is recorded.
+    #[test]
+    fn a_refused_environment_is_refused_first_when_admission_was_cached() {
+        for (n, name) in PATHS.iter().enumerate() {
+            let (dir, program) = logging_git(&format!("warm-{n}"), "git version 2.54.1");
+            let inherited = GitAcquireOptions {
+                git_program: program.into_os_string(),
+                ..GitAcquireOptions::default()
+            };
+            let first = start(n, &runner(&inherited, dir.path()));
+            assert!(
+                matches!(first, Err(GitAcquireError::GitNotAdmitted(_))),
+                "{name} (control): the version was not refused: {first:?}"
+            );
+            assert_eq!(
+                log(dir.path()).lines().count(),
+                1,
+                "{name} (control): the version was not asked once: {}",
+                log(dir.path())
+            );
+            let refused = GitAcquireOptions {
+                environment: GitEnvironment::Refused(WORDS.to_owned()),
+                ..inherited.clone()
+            };
+            let answer = start(n, &runner(&refused, dir.path()));
+            assert!(
+                refused_with_its_words(&answer),
+                "{name}: the kept admission answered before the refused environment: {answer:?}"
+            );
+            assert_eq!(
+                log(dir.path()).lines().count(),
+                1,
+                "{name}: a Git was started on a refused environment: {}",
+                log(dir.path())
+            );
+        }
+    }
+
+    /// Vesper's answer 0, section 6: "the admission's `git version` must run under the same named
+    /// environment and overlays that select the eventual Git executable". A named environment whose
+    /// `PATH` is the stand-in's directory alone (not on this process's `PATH`) and which holds
+    /// `CARRY_NAMED` and no `HOME`: the version is asked of the stand-in, with `CARRY_NAMED` and no
+    /// `HOME`, before the command, which has the same (the control).
+    #[test]
+    fn the_admission_asks_git_version_under_the_named_environment() {
+        let (dir, _program) = logging_git("named", "git version 2.56.1");
+        let options = GitAcquireOptions {
+            git_program: OsString::from("git"),
+            environment: GitEnvironment::Named(vec![
+                (OsString::from("PATH"), dir.path().as_os_str().to_owned()),
+                (OsString::from("CARRY_NAMED"), OsString::from("yes")),
+            ]),
+            ..GitAcquireOptions::default()
+        };
+        runner(&options, dir.path())
+            .run("git ls-files", &[OsStr::new("ls-files")], &[0], 4096)
+            .unwrap();
+        let log = log(dir.path());
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(
+            lines
+                .first()
+                .is_some_and(|line| line.ends_with(" version named=yes home=")),
+            "the version was not asked of the named environment's Git under that environment: {log}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(" ls-files ") && line.ends_with(" named=yes home=")),
+            "(control) the command did not start under the named environment: {log}"
+        );
     }
 }
