@@ -496,7 +496,10 @@ fn version_output(
     reason = "the admission's Git door: `git version` and the capability probe, both bounded"
 )]
 fn launcher(program: impl AsRef<OsStr>) -> std::process::Command {
-    std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    // The door's restart marker is no program's (lane PDOOR, KI-460).
+    command.env_remove(crate::descriptors::RESTARTED_BY);
+    command
 }
 
 /// The most time one command of the admission takes: `git version` and each of the probe's.

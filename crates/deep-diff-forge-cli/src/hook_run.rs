@@ -4487,6 +4487,8 @@ fn without_git_redirection(command: &mut std::process::Command) {
     for name in judge_env_removed(std::env::vars_os().map(|(name, _)| name)) {
         command.env_remove(name);
     }
+    // The descriptor door's restart marker is no program's (lane PDOOR, KI-460).
+    command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
 }
 
 /// What the judge said when it gave no verdict: the `name` and `message` of the last JSON line
@@ -10564,6 +10566,8 @@ fn sealed_rankers_by(
 ) -> Result<Candidates, String> {
     let mut command = std::process::Command::new(program);
     command.args(["agent", "hook", SEAL_WORD]);
+    // The descriptor door's restart marker is not the helper's (lane PDOOR, KI-460).
+    command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
     if let Some(dir) = crate::flag_value(args, "--ranker-dir") {
         command.arg("--ranker-dir").arg(dir);
     }

@@ -484,6 +484,9 @@ pub fn envelope(args: &[String]) -> Result<(String, i32), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate this executable: {e}"))?;
     let mut child = Command::new(exe)
         .args(command)
+        // The descriptor door's restart marker is not the wrapped command's: that command passes
+        // the door itself (lane PDOOR, KI-460).
+        .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -575,6 +575,8 @@ impl Runner<'_> {
         // that path must remove the variable last or repeat the removal"): the two overlays above
         // are applied after the removal, so neither can put `GIT_CONFIG_PARAMETERS` back.
         cmd.env_remove("GIT_CONFIG_PARAMETERS");
+        // The descriptor door's restart marker is not Git's (lane PDOOR, KI-460).
+        cmd.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
         cmd
     }
 
