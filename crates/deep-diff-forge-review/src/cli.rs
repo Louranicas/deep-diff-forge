@@ -162,7 +162,9 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
 }
 /// The door's reading: the inheritable descriptors above 2, or the one uncertainty refusal.
 fn door_reading() -> Result<Vec<std::os::fd::RawFd>> {
-    crate::descriptors::inheritable()
+    // The strict reading: no thread of this process exists yet (Vesper's answer 1 on lane
+    // PDOOR's question, section 1).
+    crate::descriptors::inheritable(deep_diff_forge_core::descriptors::Mode::EntryStrict)
         .map_err(|_| ReviewFailure(crate::descriptors::UNCERTAIN.into()))
 }
 /// The re-started controller's check: `starter`, the marker's value, names the live parent that
@@ -556,6 +558,7 @@ mod door_tests {
     use super::{restarted, start_without_inherited_descriptors};
     use crate::ReviewFailure;
     use crate::descriptors::{UNCERTAIN, testing};
+    use deep_diff_forge_core::descriptors::Mode;
     use std::ffi::OsStr;
 
     const STRAY: &str = "council: DDF_COUNCIL_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller the council re-started itself): unset it";
@@ -587,7 +590,13 @@ mod door_tests {
                 Ok(()) => panic!("the marker {wrong:?} was trusted"),
             }
         }
+        testing::modes();
         assert!(restarted(OsStr::new(&parent)).is_ok(), "the waiting parent");
+        assert_eq!(
+            testing::modes(),
+            [Mode::EntryStrict],
+            "the restarted controller's reading is the strict one"
+        );
         let (read, write) = nix::unistd::pipe().unwrap();
         match restarted(OsStr::new(&parent)) {
             Err(ReviewFailure(words)) => {
@@ -613,10 +622,16 @@ mod door_tests {
         crate::clean_rerun!(a_close_on_exec_only_controller_does_not_restart);
         let pipe = std::io::pipe().unwrap();
         let file = std::fs::File::open("/dev/null").unwrap();
+        testing::modes();
         match start_without_inherited_descriptors() {
             Ok(None) => {}
             other => panic!("a close-on-exec-only controller: {other:?}"),
         }
+        assert_eq!(
+            testing::modes(),
+            [Mode::EntryStrict],
+            "the first controller's reading is the strict one"
+        );
         for kind in testing::EVERY {
             match testing::with_fault(kind, start_without_inherited_descriptors) {
                 Err(ReviewFailure(words)) => assert_eq!(words, UNCERTAIN, "{kind:?}"),

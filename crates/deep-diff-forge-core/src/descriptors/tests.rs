@@ -1,6 +1,6 @@
 use super::{
-    BOUNDS, Bounds, EVERY, Uncertain, inheritable, inheritable_from, reserve, reserved, restart,
-    testing,
+    BOUNDS, Bounds, EVERY, Mode, Uncertain, inheritable, inheritable_from, reserve, reserved,
+    restart, testing,
 };
 use nix::fcntl::OFlag;
 use std::ffi::{CString, OsString};
@@ -13,14 +13,24 @@ use std::time::Duration;
 fn record(flags: &str) -> Vec<u8> {
     format!("pos:\t0\n{flags}\nmnt_id:\t15\nino:\t42\n").into_bytes()
 }
-/// [`inheritable_from`] over `names` with `records(number)` as each record, under `bounds`, the
-/// clock standing still.
+/// [`inheritable_from`] in [`Mode::EntryStrict`] over `names` with `records(number)` as each
+/// record, under `bounds`, the clock standing still.
 fn reading(
     names: &[&str],
     records: impl Fn(RawFd) -> std::io::Result<Vec<u8>>,
     bounds: &Bounds,
 ) -> Result<Vec<RawFd>, Uncertain> {
+    reading_in(Mode::EntryStrict, names, records, bounds)
+}
+/// [`reading`] in `mode`.
+fn reading_in(
+    mode: Mode,
+    names: &[&str],
+    records: impl Fn(RawFd) -> std::io::Result<Vec<u8>>,
+    bounds: &Bounds,
+) -> Result<Vec<RawFd>, Uncertain> {
     inheritable_from(
+        mode,
         names.iter().map(|name| Ok(name.as_bytes().to_vec())),
         |number, _| records(number),
         bounds,
@@ -153,6 +163,7 @@ fn an_entry_or_record_error_refuses_and_is_not_read_again() {
     ];
     assert_eq!(
         inheritable_from(
+            Mode::EntryStrict,
             entries,
             |_, _| Ok(record("flags:\t02")),
             &BOUNDS,
@@ -235,6 +246,7 @@ fn every_bound_refuses_when_exceeded_and_never_returns_part() {
     );
     let mut clock = Duration::ZERO;
     let late = inheritable_from(
+        Mode::EntryStrict,
         ["3", "4"].iter().map(|name| Ok(name.as_bytes().to_vec())),
         |_, _| Ok(record("flags:\t02")),
         &bounds,
@@ -372,10 +384,10 @@ fn this_process_s_own_table_is_read_completely() {
     if !clean(NAME) {
         return;
     }
-    assert_eq!(inheritable(), Ok(vec![]), "a clean re-run");
+    assert_eq!(inheritable(Mode::EntryStrict), Ok(vec![]), "a clean re-run");
     let (cloexec_read, cloexec_write) = std::io::pipe().unwrap();
     assert_eq!(
-        inheritable(),
+        inheritable(Mode::EntryStrict),
         Ok(vec![]),
         "a close-on-exec pipe was returned"
     );
@@ -384,15 +396,23 @@ fn this_process_s_own_table_is_read_completely() {
         nix::fcntl::open("/dev/null", OFlag::O_RDONLY, nix::sys::stat::Mode::empty()).unwrap();
     let mut expected = vec![read.as_raw_fd(), write.as_raw_fd(), file.as_raw_fd()];
     expected.sort_unstable();
-    let mut found = inheritable().unwrap();
+    let mut found = inheritable(Mode::EntryStrict).unwrap();
     found.sort_unstable();
     assert_eq!(found, expected, "the inheritable pipe and file");
     for kind in EVERY {
         testing::give_fault(kind);
-        assert_eq!(inheritable(), Err(kind), "the fault {kind:?}");
+        assert_eq!(
+            inheritable(Mode::EntryStrict),
+            Err(kind),
+            "the fault {kind:?}"
+        );
     }
     drop((read, write, file));
-    assert_eq!(inheritable(), Ok(vec![]), "after the close");
+    assert_eq!(
+        inheritable(Mode::EntryStrict),
+        Ok(vec![]),
+        "after the close"
+    );
     drop((cloexec_read, cloexec_write));
     ran();
 }
@@ -406,7 +426,7 @@ fn the_restarted_half() {
     let Some(expects) = std::env::var_os(HALF_EXPECTS) else {
         return;
     };
-    let found = match inheritable() {
+    let found = match inheritable(Mode::EntryStrict) {
         Ok(found) => format!("{found:?}"),
         Err(uncertain) => format!("{uncertain:?}"),
     };
@@ -437,7 +457,7 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
     for case in ["made", "reused", "closed", "none"] {
         let (a_read, a_write) = inheritable_pipe();
         let (b_read, b_write) = inheritable_pipe();
-        let plan = inheritable().unwrap();
+        let plan = inheritable(Mode::EntryStrict).unwrap();
         let mut sorted = plan.clone();
         sorted.sort_unstable();
         let mut planned = vec![
@@ -569,4 +589,300 @@ fn the_reading_names_the_typed_constant_and_no_number_for_it() {
     for number in ["0o2000000", "02000000", "524288", "0x80000"] {
         assert!(!spelled.contains(number), "the bit is spelled as {number}");
     }
+}
+
+// ---- the two modes (Vesper's answer 1 on lane PDOOR's question, sections 1 and 3) ----
+
+/// An `io::Error` with the raw `errno`.
+fn errno(code: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(code)
+}
+
+/// Section 1, on given tables: `ENOENT` for a listed number's record omits that number in
+/// [`Mode::ConcurrentSpawn`] only, and the reading goes on to the next one; in
+/// [`Mode::EntryStrict`] it is [`Uncertain::Record`]. Every other error is
+/// [`Uncertain::Record`] in both modes, an error kind without an `errno` and an `errno` that
+/// only resembles absence among them; no record is read again.
+#[test]
+fn enoent_omits_a_number_only_at_a_concurrent_boundary() {
+    use nix::libc::{EACCES, EBADF, EINTR, EIO, ENOENT, ENOTDIR};
+    let lost = |code: Option<i32>| {
+        let tries = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = tries.clone();
+        let records = move |number: RawFd| {
+            if number == 4 {
+                counted.set(counted.get() + 1);
+                return Err(code.map_or_else(|| std::io::Error::other("no errno"), errno));
+            }
+            Ok(record("flags:\t02"))
+        };
+        (tries, records)
+    };
+    let (tries, records) = lost(Some(ENOENT));
+    testing::take_omitted();
+    assert_eq!(
+        reading_in(Mode::ConcurrentSpawn, &["3", "4", "5"], records, &BOUNDS),
+        Ok(vec![3, 5]),
+        "ENOENT in the concurrent mode"
+    );
+    assert_eq!(
+        (tries.get(), testing::take_omitted()),
+        (1, 1),
+        "ENOENT: read once, omitted once"
+    );
+    let (tries, records) = lost(Some(ENOENT));
+    assert_eq!(
+        reading_in(Mode::EntryStrict, &["3", "4", "5"], records, &BOUNDS),
+        Err(Uncertain::Record),
+        "ENOENT in the strict mode"
+    );
+    assert_eq!(
+        (tries.get(), testing::take_omitted()),
+        (1, 0),
+        "strict ENOENT: read once"
+    );
+    for code in [
+        Some(EACCES),
+        Some(EIO),
+        Some(EINTR),
+        Some(EBADF),
+        Some(ENOTDIR),
+        None,
+    ] {
+        for mode in [Mode::ConcurrentSpawn, Mode::EntryStrict] {
+            let (tries, records) = lost(code);
+            assert_eq!(
+                reading_in(mode, &["3", "4", "5"], records, &BOUNDS),
+                Err(Uncertain::Record),
+                "{code:?} in {mode:?} was returned as absence"
+            );
+            assert_eq!(tries.get(), 1, "{code:?} in {mode:?}: read again");
+        }
+    }
+    let not_found_kind = |number: RawFd| {
+        if number == 4 {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        Ok(record("flags:\t02"))
+    };
+    assert_eq!(
+        reading_in(Mode::ConcurrentSpawn, &["3", "4"], not_found_kind, &BOUNDS),
+        Err(Uncertain::Record),
+        "a NotFound kind without ENOENT"
+    );
+    assert_eq!(testing::take_omitted(), 0, "nothing else was omitted");
+}
+
+/// Section 3, the deterministic seams on this process's own table (a clean re-run): a listed
+/// close-on-exec descriptor closed after the listing (`ENOENT` at its record's open) and one
+/// closed after its record was opened (`ENOENT` at its read) are omitted in
+/// [`Mode::ConcurrentSpawn`], which still finds the stable inheritable control, and refuse in
+/// [`Mode::EntryStrict`] (the strict-mode member: each vanished-record point); a listed number
+/// reused after the listing for an inheritable descriptor is read as that descriptor in both
+/// modes; a real error other than `ENOENT` at the first record's open (`ENOTDIR`) or read
+/// (`EISDIR`) refuses in both.
+#[test]
+fn a_record_lost_after_the_listing_is_omitted_only_in_the_concurrent_mode() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    const NAME: &str = "descriptors::tests::a_record_lost_after_the_listing_is_omitted_only_in_the_concurrent_mode";
+    if !clean(NAME) {
+        return;
+    }
+    let (control_read, control_write) = inheritable_pipe();
+    let mut control = vec![control_read.as_raw_fd(), control_write.as_raw_fd()];
+    control.sort_unstable();
+    let sorted = |found: Result<Vec<RawFd>, Uncertain>| {
+        found.map(|mut found| {
+            found.sort_unstable();
+            found
+        })
+    };
+    for at_read in [false, true] {
+        for mode in [Mode::ConcurrentSpawn, Mode::EntryStrict] {
+            let case = format!(
+                "lost at its {}, {mode:?}",
+                if at_read { "read" } else { "open" }
+            );
+            let (lost_read, lost_write) = std::io::pipe().unwrap();
+            let target = lost_read.as_raw_fd();
+            let held: Rc<RefCell<Option<std::io::PipeReader>>> =
+                Rc::new(RefCell::new(Some(lost_read)));
+            let closed = Rc::new(std::cell::Cell::new(false));
+            let (step_held, step_closed) = (held.clone(), closed.clone());
+            testing::give_step(move |point| {
+                let now = if at_read {
+                    point == Some(target)
+                } else {
+                    point.is_none()
+                };
+                if now {
+                    drop(step_held.borrow_mut().take());
+                    step_closed.set(true);
+                }
+            });
+            testing::take_omitted();
+            let found = sorted(inheritable(mode));
+            assert!(
+                closed.get(),
+                "{case}: the step did not close the descriptor"
+            );
+            match mode {
+                Mode::ConcurrentSpawn => {
+                    assert_eq!(found, Ok(control.clone()), "{case}");
+                    assert_eq!(testing::take_omitted(), 1, "{case}: omitted");
+                }
+                Mode::EntryStrict => {
+                    assert_eq!(found, Err(Uncertain::Record), "{case}");
+                    assert_eq!(testing::take_omitted(), 0, "{case}: omitted");
+                }
+            }
+            drop((held, lost_write));
+        }
+    }
+    for mode in [Mode::ConcurrentSpawn, Mode::EntryStrict] {
+        let (reused, reused_write) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        let number = reused.as_raw_fd();
+        let slot = Rc::new(RefCell::new(None));
+        let step_slot = slot.clone();
+        let mut target = Some(reused);
+        testing::give_step(move |point| {
+            if point.is_none() {
+                // `dup2` puts another, inheritable pipe, made after the listing, under the listed
+                // close-on-exec number; the other pipe's own numbers are closed again.
+                let mut reused = target.take().unwrap();
+                let (other, other_write) = inheritable_pipe();
+                nix::unistd::dup2(&other, &mut reused).unwrap();
+                drop((other, other_write));
+                *step_slot.borrow_mut() = Some(reused);
+            }
+        });
+        let mut expected = control.clone();
+        expected.push(number);
+        expected.sort_unstable();
+        assert_eq!(sorted(inheritable(mode)), Ok(expected), "reused, {mode:?}");
+        drop((slot, reused_write));
+    }
+    for point in [testing::Point::Open, testing::Point::Read] {
+        for mode in [Mode::ConcurrentSpawn, Mode::EntryStrict] {
+            testing::give_other_error(point);
+            assert_eq!(
+                inheritable(mode),
+                Err(Uncertain::Record),
+                "a real error other than ENOENT at the {point:?}, {mode:?}"
+            );
+        }
+    }
+    assert_eq!(
+        sorted(inheritable(Mode::EntryStrict)),
+        Ok(control.clone()),
+        "after the seams"
+    );
+    drop((control_read, control_write));
+    ran();
+}
+
+/// What one churn member does: in its clean re-run, beside a stable inheritable pipe, `churn`
+/// runs on another thread (or nothing does) while this thread makes concurrent readings; every
+/// reading completes and finds exactly the stable pipe. Returns the readings made and the
+/// numbers omitted (`ENOENT`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: bounds the churn by the clock"
+)]
+fn readings_beside(churn: Option<fn(&std::sync::atomic::AtomicBool)>) -> (usize, usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (control_read, control_write) = inheritable_pipe();
+    let mut control = vec![control_read.as_raw_fd(), control_write.as_raw_fd()];
+    control.sort_unstable();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let worker = churn.map(|churn| {
+        let stop = stop.clone();
+        std::thread::spawn(move || churn(&stop))
+    });
+    testing::take_omitted();
+    let start = std::time::Instant::now();
+    let mut readings = 0usize;
+    let mut omitted = 0usize;
+    while readings < 400
+        || (churn.is_some() && omitted == 0 && start.elapsed() < Duration::from_secs(20))
+    {
+        let mut found = inheritable(Mode::ConcurrentSpawn)
+            .unwrap_or_else(|uncertain| panic!("reading {readings} refused: {uncertain:?}"));
+        found.sort_unstable();
+        assert_eq!(
+            found, control,
+            "reading {readings} did not find exactly the stable control"
+        );
+        readings += 1;
+        omitted += testing::take_omitted();
+    }
+    stop.store(true, Ordering::Relaxed);
+    if let Some(worker) = worker {
+        worker.join().unwrap();
+    }
+    drop((control_read, control_write));
+    (readings, omitted)
+}
+
+/// Section 3: under a thread that makes and closes close-on-exec pipes, no concurrent reading
+/// refuses, every one finds the stable control, and at least one number was omitted (the churn
+/// reached the reading).
+#[test]
+fn concurrent_readings_beside_pipe_churn_find_the_control() {
+    if !clean("descriptors::tests::concurrent_readings_beside_pipe_churn_find_the_control") {
+        return;
+    }
+    let (readings, omitted) = readings_beside(Some(|stop| {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(std::io::pipe().unwrap());
+        }
+    }));
+    assert!(
+        omitted > 0,
+        "{readings} readings omitted no number: the churn never reached one"
+    );
+    ran();
+}
+
+/// Section 3: under a thread that starts Git children (`git --version`, one after another, each
+/// under a deadline), no concurrent reading refuses, every one finds the stable control, and at
+/// least one number was omitted.
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test: starts Git children")]
+fn concurrent_readings_beside_git_children_find_the_control() {
+    if !clean("descriptors::tests::concurrent_readings_beside_git_children_find_the_control") {
+        return;
+    }
+    let (readings, omitted) = readings_beside(Some(|stop| {
+        let limits = crate::process::Limits {
+            time: Duration::from_secs(10),
+            stdout_bytes: 4096,
+            stderr_bytes: 4096,
+        };
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut git = std::process::Command::new("git");
+            git.arg("--version");
+            crate::process::run_bounded(&mut git, b"", limits).unwrap();
+        }
+    }));
+    assert!(
+        omitted > 0,
+        "{readings} readings omitted no number: the churn never reached one"
+    );
+    ran();
+}
+
+/// Section 3, the unchurned control: with no other thread, 400 concurrent readings all complete,
+/// find exactly the stable control and omit nothing.
+#[test]
+fn concurrent_readings_without_churn_find_the_control_and_omit_nothing() {
+    if !clean(
+        "descriptors::tests::concurrent_readings_without_churn_find_the_control_and_omit_nothing",
+    ) {
+        return;
+    }
+    let (readings, omitted) = readings_beside(None);
+    assert_eq!((readings, omitted), (400, 0), "unchurned readings");
+    ran();
 }

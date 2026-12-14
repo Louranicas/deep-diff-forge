@@ -3,7 +3,7 @@
 //! The council's use of the shared descriptor reading (`deep_diff_forge_core::descriptors`; lane
 //! GDOOR of 0.11.2, register KI-457): its two refusal lines (Vesper's answer 1, section 3) and
 //! the check a child-program door makes immediately before it makes its child's command.
-use deep_diff_forge_core::descriptors::Uncertain;
+use deep_diff_forge_core::descriptors::{Mode, Uncertain};
 use std::os::fd::RawFd;
 
 /// The one line a child-program door gets when this process holds a descriptor above 2 that is
@@ -15,19 +15,22 @@ pub(crate) const UNCERTAIN: &str =
     "council: inherited descriptors could not be checked; no program was started";
 
 /// The inheritable descriptors above 2 this process holds now: one complete reading
-/// (`deep_diff_forge_core::descriptors::inheritable`).
+/// (`deep_diff_forge_core::descriptors::inheritable`) by the rule of `mode`: the CLI door's two
+/// readings are [`Mode::EntryStrict`], every child-program door's is [`Mode::ConcurrentSpawn`]
+/// (Vesper's answer 1 on lane PDOOR's question, section 1).
 ///
 /// # Errors
-/// [`Uncertain`] for every error of the reading.
-pub(crate) fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
+/// [`Uncertain`] for every error of the reading but the one `mode` names.
+pub(crate) fn inheritable(mode: Mode) -> Result<Vec<RawFd>, Uncertain> {
     #[cfg(test)]
     {
         testing::reached();
+        testing::read_in(mode);
         if let Some(fault) = testing::fault() {
             return Err(fault);
         }
     }
-    deep_diff_forge_core::descriptors::inheritable()
+    deep_diff_forge_core::descriptors::inheritable(mode)
 }
 
 /// The check of a child-program door: none when this process holds no inheritable descriptor
@@ -36,7 +39,7 @@ pub(crate) fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
 /// # Errors
 /// The refusal, as [`crate::ReviewFailure`].
 pub(crate) fn refuse_inheritable() -> crate::Result<()> {
-    match inheritable() {
+    match inheritable(Mode::ConcurrentSpawn) {
         Ok(found) if found.is_empty() => Ok(()),
         Ok(_) => Err(crate::ReviewFailure(FOUND.into())),
         Err(_) => Err(crate::ReviewFailure(UNCERTAIN.into())),
@@ -49,10 +52,19 @@ pub(crate) fn refuse_inheritable() -> crate::Result<()> {
 /// reading's own faults, at their places, are the shared crate's members).
 #[cfg(test)]
 pub(crate) mod testing {
-    use deep_diff_forge_core::descriptors::Uncertain;
-    use std::cell::Cell;
+    use deep_diff_forge_core::descriptors::{Mode, Uncertain};
+    use std::cell::{Cell, RefCell};
     thread_local! {
         static FAULT: Cell<Option<Uncertain>> = const { Cell::new(None) };
+        static MODES: RefCell<Vec<Mode>> = const { RefCell::new(Vec::new()) };
+    }
+    /// A reading on this thread is made in `mode`.
+    pub(super) fn read_in(mode: Mode) {
+        MODES.with_borrow_mut(|modes| modes.push(mode));
+    }
+    /// The modes of this thread's readings since the last call, in order, taken.
+    pub(crate) fn modes() -> Vec<Mode> {
+        MODES.take()
     }
     /// Panic unless this process is a test's clean re-run: a test that reaches a child-program
     /// door starts with [`crate::clean_rerun!`] or runs in a re-run of its own.
@@ -95,7 +107,13 @@ pub(crate) mod testing {
             unchanged();
         };
         let (read, write) = nix::unistd::pipe().unwrap();
+        modes();
         refused(call(), super::FOUND, "an inheritable pipe");
+        assert_eq!(
+            modes(),
+            [Mode::ConcurrentSpawn],
+            "{place}: a child-program door's reading is the concurrent one"
+        );
         drop((read, write));
         for kind in EVERY {
             refused(

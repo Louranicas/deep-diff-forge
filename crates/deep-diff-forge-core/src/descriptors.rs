@@ -12,6 +12,21 @@
 //! shortens the list. Nothing of a descriptor but its number leaves this module: no target,
 //! identity or kind. A system without a readable `/proc` gets [`Uncertain::Directory`].
 //!
+//! The one exception is the caller's to choose, by [`Mode`] (Vesper's answer 1 on lane PDOOR's
+//! question, section 1): in [`Mode::ConcurrentSpawn`], the reading at a library boundary before a
+//! child is started in a process that may have other threads, `ENOENT` when a listed number's
+//! record is opened or while that open record is read means the number was closed during the
+//! reading, and it is omitted; every other error still refuses, and nothing is read again or
+//! listed a second time. [`Mode::EntryStrict`], the reading at a door where no other thread
+//! exists, refuses on that `ENOENT` too. There is no default.
+//!
+//! At a direct library child boundary, DDF takes one bounded descriptor snapshot while an embedding
+//! process may have other threads. A descriptor number listed by that snapshot and then lost with
+//! `ENOENT` while its metadata is opened or read is treated as closed; every other incomplete or
+//! malformed record refuses. Another thread can close, reuse or create a descriptor after it was
+//! observed and before the program starts, so embedders that require an atomic boundary must
+//! serialize descriptor mutation with child creation.
+//!
 //! [`restart`] starts a program through `posix_spawn` with a close action for each descriptor a
 //! reading returned and waits for it. The close actions run in the child between fork and exec,
 //! so they need no descriptor made from a number (`unsafe`, forbidden in this workspace). Which
@@ -37,7 +52,8 @@ pub enum Uncertain {
     Entry,
     /// An entry's name is not a decimal descriptor number, does not fit one, or is listed twice.
     Name,
-    /// A listed descriptor's `fdinfo` record could not be opened or read.
+    /// A listed descriptor's `fdinfo` record could not be opened or read (in
+    /// [`Mode::ConcurrentSpawn`], for a reason other than `ENOENT`).
     Record,
     /// The record has no `flags:` field, more than one, or one that is not octal digits fitting
     /// the platform's flag type.
@@ -58,6 +74,20 @@ impl fmt::Display for Uncertain {
     }
 }
 impl std::error::Error for Uncertain {}
+
+/// Which rule a reading applies to a listed descriptor whose record is lost with `ENOENT` (Vesper's
+/// answer 1 on lane PDOOR's question, section 1). The caller names it at every reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The authoritative first door of a process, before any thread of its own exists: nothing
+    /// should close a listed descriptor, so `ENOENT` at its record's open or read is
+    /// [`Uncertain::Record`] and refuses.
+    EntryStrict,
+    /// A library or pre-spawn boundary in a process that may have other threads: `ENOENT` at a
+    /// listed descriptor's record's open or read means another thread closed it during the
+    /// reading, and the number is omitted; every other error is still [`Uncertain`].
+    ConcurrentSpawn,
+}
 
 /// The bounds of one reading: exceeding one refuses; it never returns a partial list.
 #[derive(Debug, Clone, Copy)]
@@ -83,9 +113,10 @@ pub const BOUNDS: Bounds = Bounds {
 /// The inheritable descriptors above 2 from one complete reading of `names` (the directory's
 /// entries, in its order, as read) and `record` (the `fdinfo` record of one listed descriptor,
 /// at most the bytes it is given plus one), under `bounds`, with `elapsed` the time since the
-/// reading began. Every listed name is read before any record. Pure: [`inheritable`] gives it
-/// the process's own table.
+/// reading began, by the rule of `mode`. Every listed name is read before any record. Pure:
+/// [`inheritable`] gives it the process's own table.
 fn inheritable_from<N, R>(
+    mode: Mode,
     names: N,
     mut record: R,
     bounds: &Bounds,
@@ -118,7 +149,22 @@ where
         let limit = bounds
             .record_bytes
             .min(bounds.total_bytes.saturating_sub(total));
-        let bytes = record(number, limit).map_err(|_| Uncertain::Record)?;
+        let bytes = match record(number, limit) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if mode == Mode::ConcurrentSpawn
+                    && error.raw_os_error() == Some(nix::libc::ENOENT) =>
+            {
+                // Closed by another thread after the listing: omitted, not read again.
+                #[cfg(test)]
+                testing::omitted();
+                if elapsed() > bounds.time {
+                    return Err(Uncertain::Bound);
+                }
+                continue;
+            }
+            Err(_) => return Err(Uncertain::Record),
+        };
         if bytes.len() > limit {
             return Err(Uncertain::Bound);
         }
@@ -170,17 +216,17 @@ fn flags(record: &[u8]) -> Result<OFlag, Uncertain> {
 }
 
 /// The inheritable descriptors above 2 this process holds now, from one complete reading of its
-/// own table under [`BOUNDS`] (see the module).
+/// own table under [`BOUNDS`], by the rule of `mode` (see the module).
 ///
 /// # Errors
-/// [`Uncertain`] for every error of the reading; it is never retried.
+/// [`Uncertain`] for every error of the reading but the one `mode` names; it is never retried.
 #[expect(
     clippy::disallowed_methods,
     reason = "the descriptor reading's door: times the reading against its bound"
 )]
-pub fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
+pub fn inheritable(mode: Mode) -> Result<Vec<RawFd>, Uncertain> {
     use nix::fcntl::{open, openat};
-    use nix::sys::stat::Mode;
+    use nix::sys::stat::Mode as Permissions;
     use std::io::Read as _;
     #[cfg(test)]
     let fault = testing::fault();
@@ -189,19 +235,24 @@ pub fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
     let start = std::time::Instant::now();
     let directory = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
     let proc_self =
-        open("/proc/self", directory, Mode::empty()).map_err(|_| Uncertain::Directory)?;
+        open("/proc/self", directory, Permissions::empty()).map_err(|_| Uncertain::Directory)?;
     let fd = if fault == Some(Uncertain::Directory) {
         "fd-injected-missing"
     } else {
         "fd"
     };
-    let listing = openat(&proc_self, fd, directory | OFlag::O_NOFOLLOW, Mode::empty())
-        .map_err(|_| Uncertain::Directory)?;
+    let listing = openat(
+        &proc_self,
+        fd,
+        directory | OFlag::O_NOFOLLOW,
+        Permissions::empty(),
+    )
+    .map_err(|_| Uncertain::Directory)?;
     let records = openat(
         &proc_self,
         "fdinfo",
         directory | OFlag::O_NOFOLLOW,
-        Mode::empty(),
+        Permissions::empty(),
     )
     .map_err(|_| Uncertain::Directory)?;
     let mut listing = nix::dir::Dir::from_fd(listing).map_err(|_| Uncertain::Directory)?;
@@ -221,18 +272,30 @@ pub fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
         Some(Uncertain::Name) => names.push(Ok(b"3x".to_vec())),
         _ => {}
     }
+    #[cfg(test)]
+    testing::after_listing();
+    #[cfg(test)]
+    let other = testing::other_error();
     let record = |number: RawFd, limit: usize| -> std::io::Result<Vec<u8>> {
         let number = if fault == Some(Uncertain::Record) {
             RawFd::MAX
         } else {
             number
         };
-        let file = openat(
-            &records,
-            number.to_string().as_str(),
+        #[cfg_attr(not(test), expect(unused_mut, reason = "a test's seam changes them"))]
+        let (mut name, mut open_flags) = (
+            number.to_string(),
             OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-            Mode::empty(),
-        )?;
+        );
+        #[cfg(test)]
+        match other {
+            Some(testing::Point::Open) => open_flags |= OFlag::O_DIRECTORY,
+            Some(testing::Point::Read) => name = ".".into(),
+            None => {}
+        }
+        let file = openat(&records, name.as_str(), open_flags, Permissions::empty())?;
+        #[cfg(test)]
+        testing::after_open(number);
         let mut bytes = Vec::new();
         std::fs::File::from(file)
             .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
@@ -251,7 +314,9 @@ pub fn inheritable() -> Result<Vec<RawFd>, Uncertain> {
     } else {
         BOUNDS
     };
-    let found = inheritable_from(names, record, &bounds, &mut || start.elapsed());
+    let found = inheritable_from(mode, names, record, &bounds, &mut || start.elapsed());
+    #[cfg(test)]
+    testing::end_step();
     drop(listing);
     found
 }
@@ -324,9 +389,63 @@ pub fn restart(
 mod testing {
     use super::Uncertain;
     use std::cell::{Cell, RefCell};
+    /// Where a reading's record of the first descriptor above 2 gets a real error that is not
+    /// `ENOENT`: its open (`ENOTDIR`) or its read (`EISDIR`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Point {
+        Open,
+        Read,
+    }
+    type Step = Box<dyn FnMut(Option<super::RawFd>)>;
     thread_local! {
         static FAULT: Cell<Option<Uncertain>> = const { Cell::new(None) };
         static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static OTHER: Cell<Option<Point>> = const { Cell::new(None) };
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+        static OMITTED: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The real error this thread's next reading gives its first record, taken.
+    pub(super) fn other_error() -> Option<Point> {
+        OTHER.take()
+    }
+    /// Give this thread's next reading a real error other than `ENOENT` at `point` of its first
+    /// record.
+    pub(super) fn give_other_error(point: Point) {
+        OTHER.set(Some(point));
+    }
+    /// Give this thread's next reading `step`, run once after its listing (with `None`) and once
+    /// after each record's open, before its read (with the record's number); taken by the
+    /// reading's end.
+    pub(super) fn give_step(step: impl FnMut(Option<super::RawFd>) + 'static) {
+        STEP.set(Some(Box::new(step)));
+    }
+    /// The reading's listing is complete.
+    pub(super) fn after_listing() {
+        STEP.with_borrow_mut(|step| {
+            if let Some(step) = step {
+                step(None);
+            }
+        });
+    }
+    /// The record of `number` is open and not yet read.
+    pub(super) fn after_open(number: super::RawFd) {
+        STEP.with_borrow_mut(|step| {
+            if let Some(step) = step {
+                step(Some(number));
+            }
+        });
+    }
+    /// Take this thread's step (the reading's end).
+    pub(super) fn end_step() {
+        STEP.set(None);
+    }
+    /// A listed number lost with `ENOENT` was omitted (a concurrent reading).
+    pub(super) fn omitted() {
+        OMITTED.set(OMITTED.get() + 1);
+    }
+    /// The numbers this thread's readings have omitted, taken.
+    pub(super) fn take_omitted() -> usize {
+        OMITTED.take()
     }
     /// The fault this thread's next reading is given, taken: one reading only, so a reading made
     /// again after an error would not fail again.
