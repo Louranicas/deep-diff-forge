@@ -1249,6 +1249,7 @@ mod descriptor_boundary_tests {
     /// this test process may hold its runner's descriptors.)
     #[test]
     fn a_real_inheritable_pipe_refuses_the_admission() {
+        let _held = crate::descriptors::tests::inheritable_held();
         let dir = scratch("real");
         let (stub, called) = stand_in(&dir);
         let (read, write) = nix::unistd::pipe().unwrap();

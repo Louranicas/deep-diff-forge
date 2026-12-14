@@ -439,6 +439,16 @@ fn listed() -> Vec<RawFd> {
         })
         .collect()
 }
+/// Lane PDOOR ruling 8: this library test binary runs its members on several threads of one
+/// process, and a re-run started by [`clean`] receives every descriptor this process holds open
+/// across `exec` at its spawn that [`listed`] did not list. Each member that, outside a clean
+/// re-run, holds such a descriptor or calls [`restart`] or [`restart_ended`] takes this lock for
+/// its whole body; [`clean`] holds it from its listing to the end of its re-run.
+pub(crate) fn inheritable_held() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 /// `true` in the clean re-run of the test `name`, where its body runs and ends with [`ran`];
 /// otherwise run it again, alone, through [`restart`] with a close action for every descriptor
 /// above 2 this process lists (a superset of the inheritable ones), panic unless its body ran to
@@ -449,11 +459,14 @@ fn clean(name: &str) -> bool {
         assert_eq!(running, name, "the re-run of another test reached this one");
         return true;
     }
-    let code = restart(
-        &listed(),
-        &alone(name),
-        &environment(&[(RERUN, name.into())]),
-    )
+    let code = {
+        let _held = inheritable_held();
+        restart(
+            &listed(),
+            &alone(name),
+            &environment(&[(RERUN, name.into())]),
+        )
+    }
     .unwrap_or_else(|error| panic!("the clean re-run of {name} was not started: {error:?}"));
     assert_eq!(
         code, RAN,
@@ -644,6 +657,7 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
 #[test]
 fn a_close_action_or_spawn_failure_is_an_error() {
     const HALF: &str = "descriptors::tests::the_restarted_half";
+    let _held = inheritable_held();
     for bad in [-1, RawFd::MAX] {
         assert!(
             matches!(restart(&[bad], &alone(HALF), &[]), Err(RestartError::Io(_))),
@@ -792,6 +806,7 @@ fn the_ending_half() {
 #[test]
 fn a_restarted_program_s_end_is_reported_and_repeated() {
     use nix::sys::signal::Signal;
+    let _held = inheritable_held();
     let end = |how: &str| {
         restart_ended(
             &[],
@@ -866,6 +881,7 @@ fn ended_directly(how: &str, ignored: Option<&str>) -> std::process::ExitStatus 
 fn a_signal_the_runtime_takes_once_still_ends_the_program_by_that_signal() {
     use nix::sys::signal::Signal;
     use std::os::unix::process::ExitStatusExt as _;
+    let _held = inheritable_held();
     for signal in [Signal::SIGSEGV, Signal::SIGBUS] {
         let how = format!("signal-{}", signal.as_str());
         let restarted = restart_ended(

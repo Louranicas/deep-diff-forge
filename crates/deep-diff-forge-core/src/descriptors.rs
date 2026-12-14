@@ -999,4 +999,4 @@ const EVERY: [Uncertain; 6] = [
 /// the reading's rules on given tables (pure), and on this process's own in a clean re-run. Linux
 /// only: the reading is of Linux's `/proc` (off Linux it is refused, as `Directory`).
 #[cfg(all(test, target_os = "linux"))]
-mod tests;
+pub(crate) mod tests;
