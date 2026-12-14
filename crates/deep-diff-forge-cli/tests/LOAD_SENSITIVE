@@ -1,22 +1,39 @@
 # Tests that fail for a cause outside the code under test, each with its cause written above it
 # (the file keeps its name of 0.11.1: the first cause looked for was the host's load). A name
-# whose cause is not measured is marked so. One test a line, by the name its test binary prints
-# and `--exact` matches: a test of this directory by its function name, as it is written after
-# `fn`; a unit test of a library by its path in that library (`module::tests::name`). `#` starts a
-# comment, and blank lines are skipped.
+# whose cause is not measured is marked so. One test per line, using the name the test binary prints and `--exact` matches.
+# Use a bare function name for an integration test and a qualified path
+# such as `module::tests::name` for a library unit test. `#` starts a comment, and blank lines are skipped.
+# `linux: <name>` lists a test that runs on Linux only, its
+# own `cfg_attr(not(target_os = "linux"), ignore …)` ignoring it elsewhere: an integration test by
+# its name or a unit test by its path. On Linux it is as every other entry; on another system the
+# step requires its test target to list it as ignored and to run it 0 times; a list that marks a
+# test fails the step when `uname -s` fails or says nothing (lane LIST of 0.11.3, rulings 1 and 2).
+# No other prefix is read. Before either pass the step asks the compiled test targets which tests
+# they hold and which they ignore here (lane TESTS-1 of 0.11.3, KI-396): each name must occur
+# exactly once in the all-tests listing, and a Linux-only name zero times in the ignored listing
+# on Linux and once elsewhere, or the step fails before anything runs. That check is the only one
+# of a marked name's attribute: nothing reads it in Rust source since lane TESTS-2 of 0.11.3 (the
+# last part of KI-396), so a marked unit test is taken as a marked integration test is.
+# Neither job reads the attribute itself. For a test listed once and marked Linux-only,
+# preflight checks that it is not ignored on Linux and is ignored on macOS. A test that
+# runs on both systems passes this check on Linux and fails it on macOS before either pass.
 #
 # Who reads it: the gate's test step, scripts/test_step.sh (the step `test` of ci.yml's job `gate`
 # and of scripts/ci_local.sh, and the step `test on macOS` of the job `macos`). It runs the
 # workspace's tests with these names skipped, then these names alone, one at a time
-# (`--test-threads=1`): every name here runs in every gate. The mutation driver does not read it
-# yet (it is to pass them as `--skip` filters and to rerun alone a mutant that only they caught).
+# (`--test-threads=1`). Pass one skips all listed names. On a successful gate, pass two runs each
+# unmarked name once. A Linux-only name runs once on Linux and stays ignored elsewhere. The
+# mutation driver does not read it yet (it is to pass them as `--skip` filters and to rerun alone
+# a mutant that only they caught).
 #
 # How a name gets on it: a failure of the test that is not of the code, recorded with the run that
 # showed it (a command and its log) and its cause, while the test passes on the same tree
 # otherwise; it comes off by a measurement that the cause is gone. A name that is here because
 # the code is slow is a finding about the code, not an entry. The test
-# `the_load_sensitive_list_names_tests_that_exist` (in agent_hook.rs) fails when a name here is
-# no test function of this directory or of the library its path names, or is here twice.
+# `the_load_sensitive_list_names_tests_that_exist` in agent_hook.rs rejects
+# duplicate list entries. For a bare name it requires exactly one occurrence
+# of `fn NAME()` across `crates/*/tests/*.rs`. For a qualified name it checks
+# for a source match in at least one crate.
 #
 # Five names (a `.git` above the hooks' state directory, lane P5b's M7) came off with package P5c of 0.11.1 by its measurement M-LS: 5 of 5 pass alone, one thread, with an empty `.git`, a repository, a linked tree's `.git` file above TMPDIR and at the default; 0 of 5 with P5c undone (lane logs ~/.cache/ddf-t/w111P5c/logs/mls-*.log, 2026-11-25).
 
@@ -35,6 +52,37 @@
 # it said before, word for word (lane logs ~/.cache/ddf-t/w111C3/, 2026-11-26). That a start among
 # so many trees runs out of its time on that runner is a finding about the code, reported.
 session_start_states_the_contract_and_whether_a_stop_can_be_judged
+
+# Cause read from its failures: a rendering fixture's premise about time (lane GATE of 0.11.2,
+# register KI-331, logs ~/.cache/ddf-t/w112GATE/). The test's second half (`crowded_stop`) asserts
+# one message that holds forty-five failing commits in its three forms (with their rules, twenty
+# by the names of their rules, the rest counted) and the session's own, the newest, named first;
+# so one stop must judge all forty-five, one run of the judge each, in its 41 s of judging, and
+# a stop that runs out of time rightly leaves the newest to the next stop. Two lanes' gates that
+# ran at once (AGY-1 and LEARN, 2026-12-03 09:34, three build slots) each failed it so: "the
+# session's own commit is not named". This fixture uses 45 failures; the earlier 40-item fixture
+# did not exercise the omitted-count form. Measured here (sampled): the stop took 25.0 s for its
+# 50 runs of the judge with the whole agent_hook suite beside it, and the test passed 7 of 7
+# alone, beside a second build and beside 12 busy loops on 4 CPUs. (A run of it beside the suite
+# was red by another cause, the ranker seal's 8 s limit, a product limit registered apart as
+# KI-367 and no part of this entry.)
+a_stops_message_is_bounded_and_what_blocks_keeps_its_rule
+
+# The seven-second case (lane GATE of 0.11.2, register KI-331, logs ~/.cache/ddf-t/w112GATE/r16.log;
+# measured again by lane GATE-2, register KI-371, logs ~/.cache/ddf-t/w113GATE2/logs/m2.log, m3.log,
+# m4.log). This fixture needs one delayed attempt that asks about both commits, with the time its
+# stop had left when it came to its commits (the return of the slow listing) measured from both
+# sides on the monotonic clock: a lower bound greater than 7.00 s and an upper bound at most
+# 7.55 s; four attempts at most. At c1059bb8 it passed 5/5 alone, each on its first attempt
+# (lower bounds 7.441–7.487 s, upper bounds 7.500 s). At 159380ce, whose upper bound was read from
+# two files' times on the wall clock, it passed 5/5 alone (lower bounds 7.461–7.482 s, upper
+# bounds 7.478–7.497 s), and beside 12 busy loops on four CPUs it failed 2/2: each of eight
+# attempts came to its commits inside that window (lower bounds 7.440–7.469 s, upper bounds
+# 7.460–7.492 s) and asked about one commit; their lower bounds at the end were −0.08 to 1.28 s.
+# Alone, at the lane's first commit, the bound at the listing's return and the bound at the start
+# of the first ask were 1.35 to 3.21 s apart (ten attempts); what the stop did in that time, and
+# under the load, was not measured. Not measured under load at c1059bb8.
+a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both
 
 # Cause measured (lane Q3 of 0.11.1, 2026-11-27, logs ~/.cache/ddf-t/w111Q3/): the test, not
 # the code. The graph crate's timing tests failed when the cost of a scan grew 3 or more times as
@@ -71,12 +119,26 @@ evidence::tests::long_lines_of_every_trigger_rank_in_bounded_time
 # run 2: one JavaScript word 3.15 (74.6 ms at size 160000, 235.0 ms at 320000)
 lexical::tests::a_long_javascript_word_scans_in_linear_time
 
-# Cause not measured alone. A stop's six-second look at the project's other working trees: the
-# test expects the sixth of six trees to be looked at with what is left of the time and so
-# "5 working trees … were not reached in that time"; on GitHub's macos-26 runner, in the third
-# macOS run (PR #131, run 45778782579, job 139768857754, agent_hook.rs:11030), while the whole
-# suite ran at once, the stop said "6 working trees of this project were not reached": the time
-# was spent before the sixth tree. Its first pass was the only failure of that run (218 of 219
-# passed), and the second pass of the listed tests alone passed (rc 0). The same test passed in
-# the two earlier macOS runs and on ubuntu-26.04 and ubuntu-22.04-arm.
-trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them
+# Cause measured (lane LIST of 0.11.3, register KI-344): the test's own work. It builds an index
+# whose listings pass 64 MiB (18,200 entries of 3,764-byte paths) and starts a session and stops on
+# it with the debug binary; the start and the stop each stage the whole tree. Quiet (load 1.4), the
+# start took 5.87 s of its 8 s and the stop 5.99 s (probe /var/mnt/storage/ddf-tmp/w113LIST/probes/
+# stop.py); with the 59 MB debug binary of lane HOOKS' profile (merged from 099d4afe), quiet (load
+# 2.2 to 2.6), five runs: the start 4.70 to 5.35 s of its 8 s, the stop 4.79 to 5.09 s. Beside a load of 58 one stop took 29.1 s, 18.3 s of it Git's own work on that index, and
+# the start 8.04 s; with two other members of the lane beside it and another lane's full gate
+# running, its stop was UNJUDGED ("the rankers could not be listed and hashed in the time a hook
+# has": ~/.cache/ddf-t/w113LIST/logs/checks-plants-1.log); alone, on one thread, at a load of 58 it
+# passed (logs/big-member-1.log). Linux only: on macOS an absolute path is at most 1,024 bytes, so
+# the listings pass 64 MiB only with about 82,000 entries, whose start took 7.52 s of its 8 s on the
+# debug binary here, quiet (ruling 1 of the lane); 6.35 to 6.67 s with the 59 MB one (three runs).
+linux: a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole
+
+# Cause inferred and not measured (the Claude reviewer's words, report 4 of lane CFGHOOK, note N8;
+# the reviewer's inference: the one-second allowance running out under load). This member of the
+# patch crate (crates/deep-diff-forge-patch/tests/config_hooks.rs) was red once with
+# `ConfigurationUnchecked` where it expects `ConfigurationUnreadable`, run with four test threads
+# beside another probe batch (/var/mnt/storage/ddf-tmp/rev-cfghook/logs4/turn3.log); alone it
+# passed 5 of 5 at io pressure 85 to 91 % (the same note). Vesper's rule (answer 20, section 2):
+# one isolated green rerun closes a load-induced failure; a repeated isolated
+# `ConfigurationUnchecked` is a real failure.
+an_allowance_listing_that_is_not_clear_gives_no_answer

@@ -726,6 +726,17 @@ fn patch_option_rows<'a>(
             "--fail-on",
             vec!["--stdin-patch", "--rank", "--fail-on", "security,shape"],
         ),
+        (
+            "--accept-unread",
+            vec![
+                "--stdin-patch",
+                "--rank",
+                "--fail-on",
+                "security",
+                "--accept-unread",
+                "binary",
+            ],
+        ),
         ("--jsonl", vec!["--stdin-patch", "--jsonl"]),
         ("--rank", vec!["--stdin-patch", "--rank"]),
         ("--diagnostics", vec!["--stdin-patch", "--diagnostics"]),
@@ -769,6 +780,10 @@ fn patch_option_rows<'a>(
 }
 
 /// One admitted invocation for each option of the other commands.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row for each option `--help` documents"
+)]
 fn command_option_rows<'a>(source: &'a str, socket: &'a str) -> Vec<(&'static str, Vec<&'a str>)> {
     let repo = env!("CARGO_MANIFEST_DIR");
     vec![
@@ -858,6 +873,10 @@ fn command_option_rows<'a>(source: &'a str, socket: &'a str) -> Vec<(&'static st
         ),
         ("--corpus", vec!["eval", "--corpus", "/nonexistent"]),
         ("--family", vec!["explain", "7", "--family", "engine"]),
+        (
+            "--allow-unaudited-git-minor",
+            vec!["--allow-unaudited-git-minor", "2.57", source, source],
+        ),
         ("--color", vec!["highlight", source, "--color"]),
         ("--no-color", vec!["highlight", source, "--no-color"]),
         ("--probe", vec!["review", "--probe"]),
@@ -902,8 +921,9 @@ fn admits_every_documented_option(rows: &[(&str, Vec<&str>)]) {
     }
 }
 
-/// PATCH's one hunk address, and a first-page outline cursor for it: the seal's first 16 hex
-/// digits, the selection's digest, then the item and line to resume at.
+/// PATCH's one hunk address, and a first-page outline cursor for it, as this engine mints it
+/// (the patch, the selection and the engine's listing, then the item and hunk to resume at): a
+/// cursor of PATCH in the form of 0.11.1 is refused as another engine's (register KI-277).
 fn view_handles() -> (String, String) {
     let (_, outline, _) = run(&["--stdin-patch", "--outline"], PATCH);
     let outline: serde_json::Value = serde_json::from_str(&outline).unwrap();
@@ -911,12 +931,16 @@ fn view_handles() -> (String, String) {
         .as_str()
         .unwrap()
         .to_owned();
-    let seal = deep_diff_forge_core::sha256_hex(PATCH.as_bytes());
-    let cursor = format!(
-        "{}.{}.0.0",
-        &seal[..16],
-        &deep_diff_forge_core::sha256_hex(b"outline")[..8]
-    );
+    let review = deep_diff_forge_patch::SealedReview::new(
+        PATCH.as_bytes(),
+        deep_diff_forge_patch::InputGuards {
+            files: false,
+            hunks: false,
+        },
+        "0.0.0-test",
+    )
+    .unwrap();
+    let cursor = deep_diff_forge_daemon::views::outline_cursor(&review, 0, 0);
     (address, cursor)
 }
 
@@ -950,6 +974,65 @@ fn help_lists_no_planned_mode_and_each_withdrawn_one_is_refused() {
             );
         }
     }
+}
+
+/// `claude-code-contract` states what ships. Until 0.11.2 it promised "future JSON/JSONL modes"
+/// with "stable file, hunk, span, and annotation ids" (JSON had long shipped; there are no span
+/// or annotation ids) and a `--human` that was never planned (audit contracts RC-03). Each of
+/// its first and last guarantees is checked here against the binary: every contract command
+/// refuses an argument with exit 2 and prints the same text twice; every hunk of a review
+/// document carries a 64-hex `address` and `body_sha256`, and the same input gives the same bytes.
+#[test]
+fn claude_code_contract_states_what_ships() {
+    let (code, stdout, _) = run(&["claude-code-contract"], "");
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains(
+            "  - a contract command takes no arguments and prints the same fixed text on stdout.\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "  - the review document (--json, review.v0) gives each hunk an `address` (SHA-256\n    over its path, ranges and body) and a `body_sha256`; the same input gives\n    byte-identical output.\n"
+        ),
+        "{stdout}"
+    );
+    for stale in ["future", "--human", "span", "annotation ids"] {
+        assert!(!stdout.contains(stale), "{stale}: {stdout}");
+    }
+    for command in [
+        "claude-code-contract",
+        "chain-contract",
+        "cluster-contract",
+        "loom-contract",
+    ] {
+        let (first, text, _) = run(&[command], "");
+        let (second, again, _) = run(&[command], "");
+        assert_eq!((first, second), (0, 0), "{command}");
+        assert_eq!(text, again, "{command}");
+        let (refused, out, _) = run(&[command, "x"], "");
+        assert_eq!((refused, out.as_str()), (2, ""), "{command} x");
+    }
+    let patch = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n@@ -10,2 +10,2 @@\n x\n-y\n+z\ndiff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-p\n+q\n";
+    let (code, document, err) = run(&["--stdin-patch", "--json"], patch);
+    assert_eq!(code, 0, "{err}");
+    let (_, again, _) = run(&["--stdin-patch", "--json"], patch);
+    assert_eq!(document, again);
+    let review: serde_json::Value = serde_json::from_str(&document).unwrap();
+    assert_eq!(review["schema"], "deep-diff-forge.review.v0");
+    let hex = |v: &serde_json::Value| {
+        v.as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let mut hunks = 0;
+    for file in review["files"].as_array().unwrap() {
+        for hunk in file["hunks"].as_array().unwrap() {
+            assert!(hex(&hunk["address"]) && hex(&hunk["body_sha256"]), "{hunk}");
+            hunks += 1;
+        }
+    }
+    assert_eq!(hunks, 3, "{review}");
 }
 
 /// `loom-contract` records the withdrawal instead of promising phases nobody owns.
@@ -1818,6 +1901,7 @@ fn action_texts_reachable_from_exit_7_are_pinned() {
             ("chain_not_ready", "check_environment"),
             ("fail_on_label", "review_evidence"),
             ("fail_on_truncated", "review_evidence"),
+            ("fail_on_unread", "review_evidence"),
             ("require_pass_no_unit", "review_evidence"),
             ("require_pass_not_pass", "review_evidence"),
             ("branch_unverified", "review_evidence"),
@@ -2004,8 +2088,13 @@ const BROKEN_PIPE_SITES: &[(&str, &str, &str)] = &[
     ),
     (
         "deep-diff-forge-daemon/src/serve.rs",
-        "request",
-        "the daemon serving a peer",
+        "closed_by_daemon",
+        "classifies a daemon connection the daemon closed, not stdout",
+    ),
+    (
+        "deep-diff-forge-core/src/process.rs",
+        "input_writer",
+        "a child's input pipe the child closed, not stdout (KI-424; Vesper, answer 5)",
     ),
 ];
 
@@ -2148,6 +2237,14 @@ fn refusal_driver(
             "refused: the evidence of 1 files was cut at 32 rows (--fail-on evidence_truncated)"
                 .into(),
         ),
+        // KI-029: a binary on stdin is not read, and a class reads content
+        "fail_on_unread" => (
+            owned(&["--stdin-patch", "--rank", "--json", "--fail-on", "security"]),
+            "diff --git a/i.png b/i.png\nindex 1111111..2222222 100644\nBinary files a/i.png and b/i.png differ\n".into(),
+            here,
+            "refused: 1 files were not read, so security cannot say what they hold (--fail-on unread)"
+                .into(),
+        ),
         // F3.e: outside any repository there is no unit to judge
         "require_pass_no_unit" => (
             owned(&["agent", "check", "--require-pass"]),
@@ -2235,18 +2332,22 @@ enum Out {
     Full,
 }
 
-/// Run the binary in `dir` (its own `HOME`) with stdout as `out` says.
+/// Run the binary in `dir`, with `home` as its `HOME`, and stdout as `out` says. The home lies
+/// outside the repository a class runs in: since lane C2.4 of 0.11.2 `agent check` refuses
+/// where the hooks' scratch directory would lie inside the project (a home that is the working
+/// tree; `a_check_whose_state_directory_lies_inside_the_project_refuses` holds that member),
+/// and these runs drive the refusal classes, not that one.
 fn run_refusal(
     args: &[String],
     stdin: &str,
-    dir: &std::path::Path,
+    (dir, home): (&std::path::Path, &std::path::Path),
     out: Out,
 ) -> (Option<i32>, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
     command
         .args(args)
         .current_dir(dir)
-        .env("HOME", dir)
+        .env("HOME", home)
         .env_remove("XDG_STATE_HOME")
         .env_remove("CLAUDE_PROJECT_DIR")
         .stdin(Stdio::piped())
@@ -2325,9 +2426,11 @@ fn first_reason(stderr: &str) -> Option<(&str, &str)> {
 #[test]
 fn every_refusal_names_its_reason_on_stderr() {
     let scratch = deep_diff_forge_testkit::Scratch::new("refusal-reasons");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     for (class, tag, form) in refusal_classes() {
         let (args, stdin, dir, want) = refusal_driver(&class, &scratch);
-        let (code, stdout, stderr) = run_refusal(&args, &stdin, &dir, Out::Piped);
+        let (code, stdout, stderr) = run_refusal(&args, &stdin, (&dir, &home), Out::Piped);
         assert_eq!(code, Some(7), "{class}: {stderr}");
         assert_eq!(
             first_reason(&stderr),
@@ -2350,6 +2453,8 @@ fn every_refusal_names_its_reason_on_stderr() {
 #[test]
 fn a_closed_stdout_keeps_every_verdict_refusal() {
     let scratch = deep_diff_forge_testkit::Scratch::new("closed-stdout");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let full = std::path::Path::new("/dev/full").exists();
     let mut verdicts = 0;
     for (class, tag, form) in refusal_classes() {
@@ -2362,7 +2467,7 @@ fn a_closed_stdout_keeps_every_verdict_refusal() {
             if out == Out::Full && !full {
                 continue; // no /dev/full on this platform (Linux has it; the gate runs on Linux)
             }
-            let (code, _, stderr) = run_refusal(&args, &stdin, &dir, out);
+            let (code, _, stderr) = run_refusal(&args, &stdin, (&dir, &home), out);
             assert_eq!(
                 (code, first_reason(&stderr)),
                 (Some(7), Some((want.as_str(), tag.as_str()))),
@@ -2431,5 +2536,837 @@ fn reason_classes_match_the_document() {
         "removing one is a new ledger version",
     ] {
         assert!(flat.contains(words), "agent-hooks.md: {words}");
+    }
+}
+
+/// The header of `SECURITY.md`'s table "Deployments and adversaries" (lane C2 of 0.11.2).
+const THREAT_HEADER: &str = "| Row | Deployment and adversary | Static or concurrent | May read | May execute | May write | Words returned | Authority | Ways out |";
+
+/// The rows of that table, cell by cell, as the document must have them.
+const THREAT_ROWS: [[&str; 9]; 12] = [
+    [
+        "1",
+        "A patch's author; the tools that take a patch (the CLI's patch input, `review_patch`, `rank_patch`, `review_outline`, `review_hunks`, `diagnose_patch`, `verify_findings`, and the socket's and `rpc`'s patch methods)",
+        "static",
+        "the patch only; no repository and no file it names",
+        "nothing",
+        "nothing",
+        "its paths and lines, escaped for a terminal and in JSON; the text reaches a model as data",
+        "the gate flags (`--require-*`) and the judge decide; a review is evidence",
+        "defects",
+    ],
+    [
+        "2",
+        "A repository's author, its files written before the call; `review_change` under `--allow-repo`",
+        "static",
+        "what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c). The look covers the repository's own Git directories in every selection (it opens and lists the directories under them, an absorbed submodule's among them) and, before a working-tree read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink is told by its mode's type bits, whatever its other bits, as Git decides it (since lane STREAM); a regular file or a symbolic link of the index whose working-tree entry has become a directory, with no symbolic link on the way to it, is looked at as a submodule too; an index entry of any other type refuses the working-tree read (0.11.1 and the earlier commits of 0.11.2 put an outside HEAD's commit id in a working-tree answer through a gitlink of mode 160755 and through a tracked file replaced by such a directory, measured). An index entry marked assume-unchanged or skip-worktree is looked at too, although Git's working-tree comparison does not examine it: where such an entry's working-tree path is a directory whose `.git` leads outside the roots or cannot be verified, the read is refused (0.11.1 answered; stated limit L2h). A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole index (`git ls-files --stage`) as a stream (since lane STREAM; before, a listing over 64 MiB was refused, \"Git output exceeds the 67108864-byte budget\"); a record over 64 MiB or not in the form Git writes, or more kept than a cap below, refuses the read. The reader holds one record of at most 64 MiB at a time. The front-coded paths selected for the submodule look are separately capped at 64 MiB, and the tracked-directory tree is capped at 64 MiB by its names/nodes/slots accounting. Transient buffers, allocator capacity and the directory-type cache are additional bounded memory. The selected paths include gitlinks and regular-file or symlink index entries whose working-tree entries Git will examine as directories, and such entries marked assume-unchanged or skip-worktree, which Git does not examine. Before any Git command that compares content, the directories on the way to every path the read compares are looked at by `lstat` (since C2.10): a symbolic link among them that resolves outside the roots, or does not resolve, refuses the read; Git opens `<directory>/.gitattributes` through such a link in every selection (0.11.1 read it, measured). A directory on the way that cannot be looked at refuses the read as not looked at; a lookup that fails because the path or one of its components is too long refuses it with a sentence that names both causes (since C2.10b; stated limit L2g). With untracked files, a listed untracked symbolic link that resolves to a FIFO refuses the read; a listed path that is found to be a FIFO when its type is looked at also refuses: `git diff --no-index` reads either as a pipe (0.11.1 put the bytes a writer sent into an outside FIFO in an answer, measured). A FIFO already present in the work tree is not listed by Git and is absent from the answer; it is not opened. A link to anything else is shown as its own text, except a link to a directory, which is refused as before (since C2.10). A listed untracked entry whose type cannot be read refuses the read as not looked at. With untracked files, the directories Git's untracked listing probes, and the tracked directories on the way, are looked at for a `.git` first, and one that leads outside the roots (it, the Git directory it names, that directory's `commondir`, `objects`, `refs`) or does not resolve refuses the read, as does a nested Git directory whose `HEAD` is neither a regular file nor a link or whose `commondir` is not a regular file: Git's listing reads a nested repository's `HEAD` there (since C2.10; 0.11.1 read an outside one, measured). An untracked directory this process may not search is not entered and does not refuse the read (since C2.10b; 0.11.1 answered, the earlier 0.11.2 refused): the kernel refuses this process a search of it and its `.git` cannot be looked at (EACCES each), so Git, started by this server, cannot look at its `.git` or open anything under it either (measured by the shim and the inotify watch of lane C2.10b; stated limit L2f). Any other error on the way to a nested `.git` (EPERM among them) still refuses the read as not looked at.",
+        "no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9)",
+        "the index's cached stat data, and a shared split-index file's modification time (L2d)",
+        "the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated",
+        "the operator's roots",
+        "stated limits L2a, L2b, L2c, L2d, L2e, L2f, L2g, L2h",
+    ],
+    [
+        "3",
+        "A repository's author and a process writing under the root while a `review_change` call runs",
+        "concurrent",
+        "as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b)",
+        "a filter written into the configuration after the listing runs (L3a)",
+        "as row 2",
+        "as row 2",
+        "none beyond row 2: every check is followed by a use",
+        "stated limits L3a, L3b",
+    ],
+    [
+        "4",
+        "A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT`",
+        "static",
+        "every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository",
+        "as row 2",
+        "as row 2",
+        "as row 2",
+        "the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user",
+        "stated limits L4a, L4b",
+    ],
+    [
+        "5",
+        "An agent confined to its workspace (the root) while the server is not",
+        "static and concurrent",
+        "rows 2 and 3, the agent in both roles: the server reads for it what it cannot",
+        "rows 2 and 3",
+        "rows 2 and 3",
+        "as row 2",
+        "the agent's confinement, which does not reach Git started by the server",
+        "**Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a",
+    ],
+    [
+        "6",
+        "The hooks, outside an agent's sandbox, with the agent confined to its workspace",
+        "static and concurrent",
+        "the project's Git directory and object store (L6a), and its `info/exclude`, which the hooks copy only when a regular file stands at that name; a checked-out submodule's Git directory wherever its `.git` names it (L6a); files outside the workspace that the repository's configuration names (`include.path`, `core.attributesFile`, `diff.orderFile`): read by Git, not repeated in a hook's words (L6g)",
+        "the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration by a process that can write the user's state directory (row 8)",
+        "the hooks' records under the Git common directory; the state directory, the hooks' scratch repositories in it included; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace, and through an `objects` link, the modification times of existing objects there (L6a)",
+        "the hooks' messages to the agent, with the ids of commits read through links inside the Git directory (L6a); a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it",
+        "the judge on the pull request; the hooks are advice",
+        "the decision of row 5: stated limits L6a, L6f, L6g",
+    ],
+    [
+        "7",
+        "An agent or shell running as the user, unconfined, and the hooks",
+        "static and concurrent",
+        "everything the user can",
+        "everything the user can",
+        "the settings, Git's records, the hooks' state, key, ledger, scratch and judge",
+        "the hooks' messages",
+        "the judge on the pull request; the hooks are advice, not a boundary",
+        "stated limit L7a",
+    ],
+    [
+        "8",
+        "Another process of the same user",
+        "concurrent",
+        "everything the user can, between any check and its use",
+        "everything the user can",
+        "everything the user can",
+        "none of DDF's",
+        "the OS account is the boundary: owner-only modes, socket credentials and private directories do not keep it out",
+        "stated limit L8a",
+    ],
+    [
+        "9",
+        "The user's protected Git configuration (global, system, command) and the filters it installs",
+        "static",
+        "(trusted)",
+        "its filters, on the files a repository's attributes choose, unless the repository's configuration names the same driver (\"Repository reads are opt-in\", below)",
+        "what its filters write",
+        "their output, which is what the repository stores (a Git LFS pointer)",
+        "the user, as Git's own model has it",
+        "trusted (decided 2026-10-31)",
+    ],
+    [
+        "10",
+        "Another user or an unrelated tenant on the host",
+        "static and concurrent",
+        "nothing of the daemon: it serves only its own user",
+        "nothing",
+        "nothing",
+        "nothing",
+        "not supported: use an OS account of its own",
+        "out of scope",
+    ],
+    [
+        "11",
+        "The administrator or the kernel",
+        "static and concurrent",
+        "everything",
+        "everything",
+        "everything",
+        "everything",
+        "trusted",
+        "out of scope",
+    ],
+    [
+        "12",
+        "A program that shows MCP or JSON answers to a person",
+        "static",
+        "the answers",
+        "nothing",
+        "nothing",
+        "the wire text is escaped; strings decoded from it carry their raw control characters",
+        "the program that renders them",
+        "stated limit L12a",
+    ],
+];
+
+/// The stated limits under that table, each item whole (its lines joined by one space), as the
+/// document must have them (review of C2 part one, Astra M4 and C2-CL-M3: only ids and rows were
+/// read, and a limit's prose could change unseen).
+const THREAT_LIMITS: [&str; 19] = [
+    "- **L2a** (row 2): files the repository's configuration names outside the root (`include.path`, `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are not in an answer, and they can influence it. Open until Git is confined.",
+    "- **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git directory and the common directory, a `.git` that is a link, and a Git directory that contains a `reftable/tables.list` entry (the enumerated layouts; \"Repository reads are opt-in\", below). A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. The look covers the repository's own Git directories in every selection (it opens and lists the directories under them, an absorbed submodule's among them) and, before a working-tree read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink is told by its mode's type bits, whatever its other bits, as Git decides it (since lane STREAM); a regular file or a symbolic link of the index whose working-tree entry has become a directory, with no symbolic link on the way to it, is looked at as a submodule too; an index entry of any other type refuses the working-tree read (0.11.1 and the earlier commits of 0.11.2 put an outside HEAD's commit id in a working-tree answer through a gitlink of mode 160755 and through a tracked file replaced by such a directory, measured). An index entry marked assume-unchanged or skip-worktree is looked at too, although Git's working-tree comparison does not examine it: where such an entry's working-tree path is a directory whose `.git` leads outside the roots or cannot be verified, the read is refused (0.11.1 answered; stated limit L2h). A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole index (`git ls-files --stage`) as a stream (since lane STREAM; before, a listing over 64 MiB was refused, \"Git output exceeds the 67108864-byte budget\"); a record over 64 MiB or not in the form Git writes, or more kept than a cap below, refuses the read. The reader holds one record of at most 64 MiB at a time. The front-coded paths selected for the submodule look are separately capped at 64 MiB, and the tracked-directory tree is capped at 64 MiB by its names/nodes/slots accounting. Transient buffers, allocator capacity and the directory-type cache are additional bounded memory. The selected paths include gitlinks and regular-file or symlink index entries whose working-tree entries Git will examine as directories, and such entries marked assume-unchanged or skip-worktree, which Git does not examine. Before the look, the server's first Git process reads the repository's control files (`.git`, `HEAD`, `commondir`, `config` with its includes, `config.worktree`) through such a link; its answer is three directories, each checked. Layouts the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs` as links to a repository outside the root put its history in a range and a working-tree answer, and an `index` that is a link had a working-tree read refresh the file outside (measured). On macOS, which resolves no path of 1,024 bytes or more, a submodule whose `.git` file or `commondir` names its directory by a joined spelling that long is refused (already observed before C2.8m on the macOS CI image: C2.8b's own check, by the system's path limit). Git can resolve a long `commondir` spelling when the resolved path it builds stays within the system's limit, and does not resolve the target of such a `.git` file (it checks the spelling with `/HEAD` appended): the refusals measured on the macOS CI job, Git's reading from its source.",
+    "- **L2c** (row 2): a file under a root is in scope by its name there: an untracked hard link to a file that also has a name outside the roots is read (measured).",
+    "- **L2d** (row 2): a working-tree read can have Git refresh the cached stat data of the repository's index, as a plain `git diff` does (\"Repository reads are opt-in\", below). A staged read can update the modification time of a shared split-index file (contents unchanged; measured on 0.11.1, the lane's base and this build). With a sparse index, a `working_tree` review over RPC, MCP or the daemon socket can update existing tree objects' modification times and write a new tree object into the repository's object store. The new object was observed in the changed fixture with Git 2.56.1 on Linux at the lane base and on the 0.11.2 candidate. This sparse-index effect was not measured on 0.11.1, on macOS or with another Git version (KI-412).",
+    "- **L2e** (row 2): a FIFO (or another file that blocks on open) at a `.gitattributes` or `.gitignore` inside the repository can hold a read until the 30-second Git limit when its input does not arrive, and the read then ends in the time-out error; nothing outside the roots is read.",
+    "- **L2f** (row 2): an untracked directory this process may not search is skipped after a search of the directory and a lookup of its `.git` both fail with EACCES and a subsequent no-follow type check through the same parent descriptor still reports a directory (since C2.10b; the search is asked of the directory itself with the effective credentials and without following a link, `faccessat` with `X_OK`, `AT_EACCESS` and `AT_SYMLINK_NOFOLLOW`, from its parent opened as a directory without following its final component if that component is a link, `O_DIRECTORY | O_NOFOLLOW` (an earlier component replaced concurrently: L3b); only a raw EACCES counts) on the condition that the Git this server starts runs as this process runs: the same effective user and group ids, supplementary groups, file-system ids, capabilities, security-module domain, root directory and mount and user namespaces, with no set-id, file-capability or policy transition when Git is executed. By reading (`Runner::command` in `git_acquire.rs`): the server starts Git with `std::process::Command`, a working directory and an environment, and changes no credential, root or namespace between the look and the child; what it cannot know is a set-id or file-capability Git program, or a security policy that gives Git another domain at `exec`. By reading the Linux raw backend of rustix 1.1.6; not measured: when the kernel returns ENOSYS for `faccessat2`, this flag combination has no fallback. The review is refused as in 0.11.2. Before lane PIDX, that backend fell back to the old `faccessat` call when the real and effective ids were equal (lane C2.10b's reading of rustix): this trades that fallback for the no-follow check.",
+    "- **L2g** (row 2): a review is refused when a filesystem lookup this server needs for it fails because the path or one of its components is too long (a whole path of 4,096 bytes or more on Linux, 1,024 on macOS; a component exceeding the filesystem's name limit), with a sentence that names both causes: a shorter checkout helps only when the whole path is too long, and a staged or range review may succeed if it avoids the failing lookup (since C2.10b; 0.11.1 answered: measured by lane C2.10b, whose scan of 509 local repositories found no tracked path longer than 348 bytes, and by Astra, whose 256-byte gitlink leaf was refused at 326 bytes by its absolute name).",
+    "- **L2h** (row 2): an index entry marked assume-unchanged or skip-worktree whose working-tree path is a directory whose `.git` leads outside the roots or cannot be verified refuses the working-tree read, although Git's working-tree comparison does not examine such an entry (0.11.1 answered an empty review). It is not given back: in a sparse checkout Git clears the skip-worktree mark of a path that exists when it reads the index (measured with Git 2.56.1: `ls-files -v` prints `H`, its comparison read the outside `HEAD` (by the shim and the inotify watch), and 0.11.1 put the outside commit id in its answer), so a mark read otherwise than from Git's own reading of the same index would let that read through (`a_sparse_checkout_entry_git_unmarks_over_an_outside_repository_is_refused`).",
+    "- **L3a** (row 3): a filter written into the repository's configuration after the server listed its filters runs (measured).",
+    "- **L3b** (row 3): a checked path replaced by a link during a call is read, the answer naming the path under the root (measured). A change of a gitlink entry's type in either direction between the look and Git's read (a regular file or a symbolic link that becomes a directory, or a directory that becomes either) is the same stated limit (since C2.8b). A directory on the way to a compared path that is replaced by a link, or a link there retargeted, between the look and Git's open is read the same way (since C2.10). An untracked link retargeted to a FIFO between the look and Git's read is read the same way (since C2.10). An untracked `.git`, or what it names, changed between the look and Git's listing is read the same way (since C2.10). During the L2f check of an untracked directory, or before Git lists it, the directory may become searchable, or the directory or its parent may change. Git may then observe a different entry or different permissions. This is a stated limit. The race was not measured.",
+    "- **L4a** (row 4): the roots are the only grant: any client of the server reads every change under them.",
+    "- **L4b** (row 4): over stdio a request has no deadline of its own; each Git call of a `review_change` has 30 s.",
+    "- **L5a** (row 5): a confined agent that can write under a root can use rows 2 and 3 to have the server read or run what the agent itself cannot.",
+    "- **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git, for reads and for the index's refresh, which rewrites the file an `index` link points at (measured: a stop and `agent check`, 0.11.1 and this build; `an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated`). With `objects` and `refs` linked to a repository outside the workspace, that repository's history is the project's to the hooks: a session's start and its stops name its commits by their ids, the project's records under the Git common directory (`ledger.jsonl`, `policy.jsonl`) keep those ids, the judge is given that repository's content in the patch and the policy at that repository's commit, and staging refreshes the modification times of existing objects in the object store the `objects` link names. A checked-out submodule whose `.git` names a Git directory outside the workspace puts that directory's `HEAD` into the patch given to the judge, not into a hook's message: the hooks do not run the look `review_change` runs. The patch lies in the stop's scratch directory while the stop runs: in the user's state directory since 0.11.2 (`deep-diff-forge/scratch`), under the Git common directory before. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. (\"One deadline for each hook\" in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and this build; `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)",
+    "- **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can have its filter run by the hook's Git.",
+    "- **L6g** (row 6): files the repository's configuration names outside the workspace (`include.path`, `core.attributesFile`, `diff.orderFile`) are read by the hooks' Git; their words are not in a hook's message, and they can influence it (measured for each key with a FIFO there, which held the hooks' Git until a hook's time ran out, on 0.11.1 and this build; `core.excludesFile` named there was not read by a hook). Open until Git is confined.",
+    "- **L7a** (row 7): an agent that runs as the user can edit everything the hooks read and keep; the hooks guard against honest mistakes (\"Not a boundary\", under Agent hooks). Two cases of it are stated where they are built (0.11.3, lane HOOKS-2). The session's record of the refs there were when it began is bound by an HMAC-SHA-256 under the hooks' key; that HMAC does not authenticate the surrounding plain state or cross a same-UID boundary. In particular, a same-user process that can read the key can forge it, and a same-user rewrite/downgrade of the state can suppress the advisory line that names a commit with a recorded FAIL or HOLD (register KI-401); the line is not authoritative, tamper-proof or a branch gate. The project's ledger is same-user-writable evidence, not an authenticated authority: its records carry no binding, and it does not preserve which cause stopped a judge run that gave no exit code (register KI-397). `agent verify-branch` and the independent judge on the pull request remain the enforcement path.",
+    "- **L8a** (row 8): another process of the same user is not isolated from the daemon, the hooks, their state or the repository.",
+    "- **L12a** (row 12): a program that decodes the JSON strings must make them safe to show.",
+];
+
+/// Lane C2 of 0.11.2 (C2.5): `SECURITY.md`'s table of deployments and adversaries is held word for
+/// word, every row of it read (not a prefix); each stated limit under it (`- **L<id>** (row <n>):`)
+/// is named in the "Ways out" cell of the row it names, every limit a cell names is listed, and
+/// one cell, row 5's, carries the owner's decision 7, so that either answer is that one cell's
+/// change. Each "threat table, L…" a sentence of `SECURITY.md` cites is a listed limit.
+#[test]
+fn the_threat_table_is_held_word_for_word() {
+    let text = repo_text("SECURITY.md");
+    let rows = table_rows(&text, THREAT_HEADER);
+    let expected: Vec<Vec<String>> = THREAT_ROWS
+        .iter()
+        .map(|row| row.iter().map(|cell| (*cell).to_owned()).collect())
+        .collect();
+    assert_eq!(rows, expected, "the threat table of SECURITY.md");
+    let list = &text[text
+        .find("Stated limits by row:")
+        .expect("the list of stated limits")..];
+    let limits: Vec<(String, String)> = list
+        .lines()
+        .skip(2)
+        .take_while(|line| line.starts_with("- **L") || line.starts_with("  "))
+        .filter_map(|line| {
+            let rest = line.strip_prefix("- **")?;
+            let (id, rest) = rest.split_once("** (row ")?;
+            let (row, _) = rest.split_once("):")?;
+            Some((id.to_owned(), row.to_owned()))
+        })
+        .collect();
+    assert!(limits.len() >= 10, "{limits:?}");
+    let whole: Vec<String> = list
+        .lines()
+        .skip(2)
+        .take_while(|line| line.starts_with("- **L") || line.starts_with("  "))
+        .fold(Vec::new(), |mut items: Vec<String>, line| {
+            if line.starts_with("- **L") {
+                items.push(line.trim().to_owned());
+            } else if let Some(last) = items.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+            items
+        });
+    assert_eq!(
+        whole,
+        THREAT_LIMITS.map(str::to_owned).to_vec(),
+        "a stated limit of SECURITY.md is not the one the contract holds"
+    );
+    let named = |cell: &str| -> Vec<String> {
+        cell.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| {
+                word.len() > 1
+                    && word.starts_with('L')
+                    && word[1..].starts_with(|c: char| c.is_ascii_digit())
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    for (id, row) in &limits {
+        let cells = rows
+            .iter()
+            .find(|cells| cells[0] == *row)
+            .unwrap_or_else(|| panic!("{id} names row {row}, which the table does not have"));
+        assert!(
+            named(&cells[8]).contains(id),
+            "{id} is not named by its row {row}: {}",
+            cells[8]
+        );
+    }
+    for cells in &rows {
+        for id in named(&cells[8]) {
+            assert!(
+                limits.iter().any(|(listed, _)| *listed == id),
+                "row {} names {id}, which is not listed",
+                cells[0]
+            );
+        }
+    }
+    let decisions: Vec<&str> = rows
+        .iter()
+        .filter(|cells| cells.iter().any(|cell| cell.contains("Decision 7")))
+        .map(|cells| cells[0].as_str())
+        .collect();
+    assert_eq!(decisions, ["5"], "the one cell of the owner's decision 7");
+    assert!(rows[4][8].starts_with("**Decision 7:** "), "{}", rows[4][8]);
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for cited in flat.split("threat table, ").skip(1) {
+        let end = cited.find(')').unwrap_or(cited.len());
+        for id in named(&cited[..end]) {
+            assert!(
+                limits.iter().any(|(listed, _)| *listed == id),
+                "SECURITY.md cites {id}, which is not listed"
+            );
+        }
+    }
+}
+
+/// Ruling 1 of lane CLI, row 10, and ruling 2, row 4: the first-run block and the hook table of
+/// `docs/reference/agent-hooks.md` quote the doctor's `error:` line, a session's start and the
+/// advice in the words the code writes. Each quote is made here from the code's own literal
+/// (`agent.rs`, `hook.rs`), so a change of the code's words turns this red until the reference
+/// follows.
+#[test]
+fn the_reference_quotes_the_readiness_and_advice_words_the_code_writes() {
+    let doc = repo_text("docs/reference/agent-hooks.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let agent = repo_text("crates/deep-diff-forge-cli/src/agent.rs");
+    let hook = repo_text("crates/deep-diff-forge-cli/src/hook.rs");
+    // the first string literal of `source` that begins with `opening`, without its quotes
+    let literal = |source: &str, opening: &str, name: &str| -> String {
+        let at = source
+            .find(&format!("\"{opening}"))
+            .unwrap_or_else(|| panic!("{name}: no literal in the code"));
+        let rest = &source[at + 1..];
+        rest[..rest.find('"').unwrap()].to_owned()
+    };
+    let error = literal(&agent, "error: the chain is not ready: ", "the error line");
+    let weak = literal(
+        &agent,
+        "the judge answered the readiness probe.",
+        "the doctor's weak checks",
+    );
+    let start = literal(
+        &hook,
+        "- The judge answered the readiness probe.",
+        "the start's weak checks",
+    );
+    let advice = literal(
+        &hook,
+        "changes still present in the working tree relative to commit {short}, where",
+        "the advice's range",
+    );
+    // step 6: the doctor's line under the starter policy, and the start's words for it
+    let quoted = error.replace("{}", &weak.replace("{}", "claims_verified"));
+    assert!(
+        doc.contains(&format!("says \"{quoted}\"")),
+        "the doctor's weak checks: agent-hooks.md"
+    );
+    let begun = start
+        .trim_start_matches("- ")
+        .replace("{}.", "claims_verified: ");
+    assert!(
+        doc.contains(&begun),
+        "the start's weak checks: agent-hooks.md"
+    );
+    // the PostToolUse cell: the advice's words as the code writes them
+    assert!(
+        doc.contains(&format!("the advice says \"{advice}\"")),
+        "the advice's range: agent-hooks.md"
+    );
+}
+
+/// Lane CLI-2 (register KI-362): the product code of `source`, the part before its
+/// `#[cfg(test)] mod tests`.
+fn product_part(source: &str) -> &str {
+    source
+        .find("#[cfg(test)]\nmod tests")
+        .map_or(source, |at| &source[..at])
+}
+
+/// Lane CLI-2 (register KI-362): the string literal of the constant `name` in the product code of
+/// `source` (the part before its `#[cfg(test)] mod tests`, so that a test's expected string is
+/// never taken for it), without its quotes; a literal continued over lines with `\` is joined
+/// as the compiler joins it.
+fn product_const(source: &str, name: &str) -> String {
+    let product = product_part(source);
+    let start = format!("const {name}: &str =");
+    let at = product
+        .find(&start)
+        .unwrap_or_else(|| panic!("{name}: no such constant in the product code"))
+        + start.len();
+    let rest = product[at..]
+        .trim_start()
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("{name}: not a string literal"));
+    let raw = &rest[..rest
+        .find("\";\n")
+        .unwrap_or_else(|| panic!("{name}: no end"))];
+    let mut joined = String::new();
+    let mut lines = raw.split("\\\n");
+    joined.push_str(lines.next().unwrap_or_default());
+    for line in lines {
+        joined.push_str(line.trim_start());
+    }
+    joined
+}
+
+/// Lane CLI-2 (register KI-362): each reference sentence that quotes one of the lane's product
+/// words is made here from the code's own constant, so a change of the code's words turns this
+/// red until the reference follows.
+#[test]
+fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
+    let flat = |path: &str| {
+        repo_text(path)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mcp = repo_text("crates/deep-diff-forge-cli/src/mcp.rs");
+    let daemon = flat("docs/reference/mcp-sdk-daemon.md");
+    // item 1: the MCP server's instructions, in each configuration
+    for name in ["WITH_REPOS", "WITHOUT_REPOS"] {
+        let words = product_const(&mcp, name);
+        assert!(
+            daemon.contains(&format!("\"{words}\"")),
+            "the instructions' sentence {name}: mcp-sdk-daemon.md"
+        );
+    }
+    let commands = flat("docs/reference/commands.md");
+    // item 2: one word alone that names an existing path
+    let pair = repo_text("crates/deep-diff-forge-cli/src/file_pair.rs");
+    let two = product_const(&pair, "TWO_PATHS");
+    let two = two.strip_prefix("error: ").unwrap_or(&two);
+    assert!(
+        commands.contains(&format!("Fewer than two paths (`{two}`;")),
+        "the one-path refusal: commands.md"
+    );
+    let first = product_const(&pair, "PATHS_FIRST");
+    let first = first.strip_prefix("error: ").unwrap_or(&first);
+    assert!(
+        commands.contains(&format!(
+            "when the next argument begins with a dash `{first}`"
+        )),
+        "the paths-first refusal: commands.md"
+    );
+    // item 3: what hook_timeout says where a Stop hook was found and not taken
+    let hooks = flat("docs/reference/agent-hooks.md");
+    let hook_run = repo_text("crates/deep-diff-forge-cli/src/hook_run.rs");
+    let timeout = product_const(&hook_run, "TIMEOUT_NOT_READ");
+    assert!(
+        hooks.contains(&format!("`hook_timeout` says \"not checked: {timeout}\"")),
+        "hook_timeout's words: agent-hooks.md"
+    );
+    for (name, said) in [
+        ("READ_HERE", "followed by \""),
+        ("NO_COMMAND_STOP_HOOK", "`hooks_registered` says \""),
+        ("TIMEOUT_NONE", "`hook_timeout` says \"not checked: "),
+    ] {
+        let words = product_const(&hook_run, name);
+        assert!(
+            hooks.contains(&format!("{said}{words}\"")),
+            "{name}: agent-hooks.md"
+        );
+    }
+    // item 4: agent check's reason for a judge named that is no file (setup's words), and the
+    // base line of a check that judged nothing
+    let check = repo_text("crates/deep-diff-forge-cli/src/agent_check.rs");
+    let agent = repo_text("crates/deep-diff-forge-cli/src/agent.rs");
+    let unresolved = product_const(&check, "JUDGE_UNRESOLVED");
+    assert!(
+        product_part(&agent).contains("crate::agent_check::JUDGE_UNRESOLVED"),
+        "agent check's words are setup's: agent.rs"
+    );
+    assert!(
+        hooks.contains(&format!(
+            "Its reason names that path: \"--judge X: {unresolved}\""
+        )),
+        "agent check's judge words: agent-hooks.md"
+    );
+    assert!(
+        hooks.contains(&format!("refused with \"--judge X: {unresolved}\"")),
+        "setup's judge words: agent-hooks.md"
+    );
+    let no_base = product_const(&check, "NO_BASE");
+    assert!(
+        hooks.contains(&format!("its text form says \"{no_base}\"")),
+        "agent check's base line: agent-hooks.md"
+    );
+    // item 5: what eval says after its error without --corpus
+    let main = repo_text("crates/deep-diff-forge-cli/src/main.rs");
+    let corpus = product_const(&main, "EVAL_DEFAULT_CORPUS");
+    assert!(
+        commands.contains(&format!("the error is followed by \"{corpus}\"")),
+        "eval's note: commands.md"
+    );
+    let read = product_const(&main, "EVAL_DEFAULT_READ");
+    assert!(
+        commands.contains(&format!("a case file missing), by \"{read}\"")),
+        "eval's note for a corpus read: commands.md"
+    );
+    let given = product_const(&main, "EVAL_GIVEN_CORPUS");
+    assert!(
+        commands.contains(&format!("with --corpus, by \"{given} DIR\"")),
+        "eval's note for --corpus: commands.md"
+    );
+    // item 6: where deploy status says the gates run
+    let gates = product_const(&main, "DEPLOY_GATES_RUN");
+    assert!(
+        commands.contains(&format!("from 0.11.3 it says \"{gates}\"")),
+        "deploy status's gates: commands.md"
+    );
+}
+
+/// Lane CLI-2, ruling 3 (Astra's CLI2-A-R3-M1): the reference quotes where a session's start ends a
+/// missing-registration link and the line it says once after its list, each from the code's own
+/// constant in `hook.rs`.
+#[test]
+fn the_reference_quotes_the_start_s_settings_line_as_the_code_writes_it() {
+    let hooks = repo_text("docs/reference/agent-hooks.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let hook_rs = repo_text("crates/deep-diff-forge-cli/src/hook.rs");
+    let checked = product_const(&hook_rs, "SETTINGS_CHECKED");
+    let seen = product_const(&hook_rs, "REGISTRATION_SEEN");
+    assert!(
+        hooks.contains(&format!("ends there at \"{seen}\"")),
+        "REGISTRATION_SEEN: agent-hooks.md"
+    );
+    assert!(
+        hooks.contains(&format!("the start says once after the list \"{checked}\"")),
+        "SETTINGS_CHECKED: agent-hooks.md"
+    );
+}
+
+/// Vesper's residual for a start from a held directory (lane CARRY of 0.11.3, Q-V2; her answer 3,
+/// section 4), verbatim.
+const PROBE_RESIDUAL: &str = "Even where the Apple-Git capability probe starts Git from a held directory identity, Git can derive and later reopen an absolute work-tree path while invoking the probe hook. DDF cannot bind that Git-internal pathname use; a concurrent rename after Git derives the path can make the probe refuse or can direct that hook lookup through the replacement name.";
+/// Her sentence while the strict policy is the default (her answer 4, section 2), verbatim.
+const PROBE_STRICT: &str = "On macOS, when the selected Git is Apple-family Git, the strict policy refuses every DDF path that would start Git because the safe supported interfaces cannot run the general-admission capability probe from the held scratch-directory identity; Git-free commands remain available.";
+/// Her operator sentence (her answer 5), verbatim.
+const PROBE_OPERATOR: &str = "To use Git-backed DDF commands on macOS under this policy, install an audited non-Apple Git and put its directory first on the controlled `PATH` used to start `deep-diff-forge`; the selected program remains subject to DDF's normal identity, version, configuration and environment admission checks.";
+
+/// Lane CARRY of 0.11.3, Q-V2 (Vesper's answers 3 to 5): each of her placed texts byte for byte in
+/// each of its places: the residual and the strict sentence in `SECURITY.md` beside the Apple-Git
+/// probe's limitation and in the probe's source; the operator sentence right after the strict one
+/// in `SECURITY.md` and as a bullet under "macOS minimums" in the platforms reference; the strict
+/// sentence on the strict policy's own variant, and the residual on the start policy, in the
+/// source.
+#[test]
+fn the_apple_probe_policy_texts_stand_in_their_places() {
+    let security = repo_text("SECURITY.md");
+    let probe = repo_text("crates/deep-diff-forge-core/src/git_admission/probe.rs");
+    let platforms = repo_text("docs/reference/supported-platforms.md");
+    let beside = format!(
+        "  executable and its truthful version are operator-trusted.\n  {PROBE_RESIDUAL}\n  {PROBE_STRICT}\n  {PROBE_OPERATOR}\n"
+    );
+    assert_eq!(security.matches(&beside).count(), 1, "SECURITY.md");
+    for text in [PROBE_RESIDUAL, PROBE_STRICT, PROBE_OPERATOR] {
+        assert_eq!(security.matches(text).count(), 1, "SECURITY.md: {text}");
+    }
+    assert!(
+        probe.contains(&format!("    ///\n    /// {PROBE_STRICT}\n    Refused,\n")),
+        "probe.rs: the strict sentence above the strict policy"
+    );
+    assert!(
+        probe.contains(&format!(
+            "/// {PROBE_RESIDUAL}\n///\n/// The platform's start policy:"
+        )),
+        "probe.rs: the residual above the start policy"
+    );
+    for text in [PROBE_RESIDUAL, PROBE_STRICT] {
+        assert_eq!(probe.matches(text).count(), 1, "probe.rs: {text}");
+    }
+    assert!(
+        platforms.contains(&format!(
+            "  runner's current macOS, not on those versions.\n  {CARRY_PLATFORMS}\n  - {PROBE_OPERATOR}\n"
+        )),
+        "supported-platforms.md: the operator sentence under macOS minimums"
+    );
+}
+
+// Lane CARRY of 0.11.3, ruling 3 PART W: the texts of its fix round, each verbatim from its
+// reader (`carry-review/ruling-texts/fix-round/`).
+/// Vesper's answer 7a, section 3: `docs/reference/commands.md`, the listing after a command that can run a hook (KI-468).
+const CARRY_K1: &str = "During patch acquisition, DDF checks the Git configuration again after each command that can run a hook. If the command times out, or if less than one second remains when DDF prepares the check after a command that finished in time, the listing gets up to one second from its own start. Otherwise it uses the rest of the read's time. A listing that finishes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A clear listing preserves the command's result, including a timeout. A hook definition, a malformed listing or a listing that does not complete stops the read without a review. In a Stop, time spent on the listing counts against the shared deadline for looking at trees.";
+/// Her answer 7a, section 3: `SECURITY.md`, the listing after such a command (KI-451, KI-468).
+const CARRY_K2: &str = "Every acquisition command that can run a hook requires a configuration listing after it starts, including when the command times out (KI-451, KI-468). The listing follows the command and uses the same admitted Git, environment, directory and 1 MiB output cap. If the command timed out, DDF gives the listing a separate one-second deadline (`POST_TIMEOUT_LISTING_ALLOWANCE`). If the command ended in time, DDF uses the ordinary read deadline when at least one second remains. With less time left, including when that deadline has just passed, DDF gives that listing up to one second from its own start. Completing before the ordinary deadline consumes no extension. Completing at or after it consumes the top-level acquisition look's one extension, after which that look starts no later Git command that can run a hook. A clear listing keeps the command's own result, including its timeout (for a binary second reading, the documented `unread`). A hook definition (`ConfigurationHook`), a malformed listing (`ConfigurationUnreadable`) or a listing that cannot start or complete within its time and output limits, be read or be waited for (`ConfigurationUnchecked`) refuses the read without an answer. A listing before a command that never started keeps its own error.";
+/// Her answer 7a, section 3: `SECURITY.md`, the first sentence group of the one extension per look.
+const CARRY_K3: &str = "Each top-level acquisition look can consume at most one separate one-second listing extension, whether the command timed out or finished in time. Selecting the one-second deadline does not consume the extension when the listing completes before the ordinary deadline; work may continue and a later listing may select it again. A listing that completes at or after the ordinary deadline consumes it. No later Git command that can run a hook starts in that look, including from another helper read; commands that cannot run a hook remain subject to the ordinary deadline. Related helper reads share an explicit private allowance scope.";
+/// Her answer 7a, section 3: the changed behaviour of KI-468 in `[Unreleased]`.
+const CARRY_K4: &str = "- **Changed behaviour (KI-468).** A Git command could finish in time but leave too little time for its required configuration listing. That could block an entire Stop during the submodule check. If less than one second remains when DDF prepares the listing, it now gives that listing up to one second from its own start. A listing that still completes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A hook definition, a malformed listing or an incomplete listing still prevents an answer.";
+/// Astra's Q-A as her answer 7 settled it: `SECURITY.md`, Apple Git's admission.
+const CARRY_QA: &str = "Only Linux builds with held-directory support can admit an Apple Git version line (`git version X.Y.Z (Apple Git-N)`), and only with an upstream base below 2.54. DDF runs `git version` to identify the build. On other systems the strict policy refuses Apple Git before starting Git in a probe repository or running the requested repository command. On Linux, the probe starts Git through the held directory’s `/proc/self/fd/N` path with `HOME=/dev/null`. If DDF cannot resolve that path to the held directory, the probe refuses. In two fresh repositories outside the allowed roots, a filesystem `post-index-change` hook must run and the same canary defined as a configuration hook must stay silent. DDF rechecks the version line and caches successful evidence for the absolute executable and exact line within the process. This behavioural check cannot rule out a different vendor implementation that the probe does not exercise. The refusal of static `hook.*.command` or `.event` definitions still applies. DDF refuses all other vendor builds.";
+/// Astra's Q-B: the admission module's list item for Apple Git.
+const CARRY_QB: &str = "//! - Apple Git (`git version X.Y.Z (Apple Git-N)`): eligible only on Linux with held-directory\n//!   support and a base below 2.54. Admission requires [`apple_probe`] and an unchanged version\n//!   line. Other systems refuse Apple Git. Every other vendor suffix refuses.";
+/// Astra's Q-C: the opening of `apple_probe`'s documentation.
+const CARRY_QC: &str = "/// Check Apple Git at `exe`. On systems other than Linux the strict policy refuses before\n/// creating a probe repository or starting a probe Git command. The caller may already have\n/// run `git version`. On Linux with held-directory support, the probe uses a new directory\n/// under `parent` and starts Git through the held working directory’s `/proc/self/fd/N` path.";
+/// Astra's Q-D: the changed behaviour of KI-461 in `[Unreleased]`.
+const CARRY_QD: &str = "- **Changed behaviour (KI-461).** On macOS, DDF now refuses Apple Git for Git-backed operations, including direct file comparisons. DDF can still run `git version` to identify Git. With Apple Git selected, `agent check` exits 3, the standard Claude Stop hook blocks when it reaches this refusal, and `deploy doctor` warns on its Git row. Reading a patch with `--stdin-patch` still works. Put an audited non-Apple Git first on the controlled `PATH` used to launch DDF. Normal admission checks still apply.";
+/// Her answer 7: the comment above `STRICT_REFUSAL`.
+const CARRY_PROBE_COMMENT: &str =
+    "/// Reason reported when the strict policy prevents the capability probe from starting.";
+/// Astra's addition as her answer 7 settled it: the platforms reference, before the operator sentence.
+const CARRY_PLATFORMS: &str = "- On macOS, DDF refuses Apple Git for Git-backed operations. Git-free commands such as `--stdin-patch` remain available.";
+/// Astra's three probe strings as her answer 7 settled them: `STRICT_REFUSAL`.
+const CARRY_STRICT: &str = "this system cannot start Git from the held scratch directory under the strict policy, so DDF did not run the probe";
+/// `MISMATCH_BEFORE`.
+const CARRY_BEFORE: &str = "DDF could not confirm the scratch directory’s identity before the next probe command, so it did not start that command";
+/// `MISMATCH_AFTER`.
+const CARRY_AFTER: &str = "DDF could not confirm the scratch directory’s identity after the probe command attempt, so it discarded the result";
+/// Astra's addition: the comment of the off-Linux member of `tests/git_admission.rs`.
+const CARRY_CLI_COMMENT: &str = "/// Lane CARRY, Q-V2. Off Linux the strict policy refuses the eligible Apple line after\n/// version identification. The stand-in records no probe or repository Git command.\n/// RPC returns an error without a result. MCP returns a tool error. Council may shorten\n/// the refusal. The Git row of `deploy doctor` warns. An audited non-Apple line passes\n/// admission at each tested door. The Git-free patch read still answers.";
+
+/// Lane CARRY of 0.11.3, ruling 3 PART W: each text of its fix round byte for byte in its place
+/// (Vesper's answers 7 and 7a; Astra's rows Q-A to Q-D and her three additions). The KI-468 member
+/// sentence of `SECURITY.md` is the lane's amendment of her answer 7's sentence, in its member
+/// names only.
+#[test]
+fn lane_carry_fix_round_texts_stand_in_their_places() {
+    let commands = repo_text("docs/reference/commands.md");
+    let security = repo_text("SECURITY.md");
+    let changelog = repo_text("CHANGELOG.md");
+    let admission = repo_text("crates/deep-diff-forge-core/src/git_admission.rs");
+    let probe = repo_text("crates/deep-diff-forge-core/src/git_admission/probe.rs");
+    let platforms = repo_text("docs/reference/supported-platforms.md");
+    let cli_tests = repo_text("crates/deep-diff-forge-cli/tests/git_admission.rs");
+    let members = "KI-468 is covered by `an_in_time_listing_cut_by_the_reads_deadline_has_the_allowance_once`, `a_definition_at_the_allowance_listing_is_the_answer`, `an_allowance_listing_that_does_not_complete_refuses_with_no_answer`, `an_allowance_listing_not_in_gits_form_is_unreadable`, `a_status_with_more_than_a_second_left_takes_no_allowance`, `a_listing_that_completes_before_the_deadline_consumes_no_extension`, `a_listing_that_completes_past_the_deadline_consumes_the_extension`, `the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing`, `a_timed_out_command_s_clear_listing_consumes_the_look_s_extension`, `one_look_s_status_and_submodule_walk_share_one_extension` and `a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds`. The control is `out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook`. The Linux surface check is `an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface`.";
+    let placed: [(&str, &str, String); 14] = [
+        (
+            "commands.md",
+            &commands,
+            format!("\n{CARRY_K1} A binary section stays\n"),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!("\n  {CARRY_K2} Members: `"),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!("_by_at_most_the_listing_allowance`. {members}\n"),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!("\n  {CARRY_K3} In a Stop that looks at several trees,"),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!(
+                "sanitized and bounded.\n  {CARRY_QA} The selected Git\n  executable and its truthful version are operator-trusted.\n"
+            ),
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!(
+                "## [Unreleased]\n\n### Changed behaviour (KI-468 and KI-461)\n\n{CARRY_K4}\n{CARRY_QD}\n\n"
+            ),
+        ),
+        (
+            "git_admission.rs",
+            &admission,
+            format!("\n{CARRY_QB}\n//! - a pre-release"),
+        ),
+        (
+            "git_admission.rs",
+            &admission,
+            format!("\n{CARRY_QC}\n///\n/// 1. in a new repository"),
+        ),
+        (
+            "probe.rs",
+            &probe,
+            format!(
+                "\n{CARRY_PROBE_COMMENT}\npub const STRICT_REFUSAL: &str = \"{CARRY_STRICT}\";\n"
+            ),
+        ),
+        (
+            "probe.rs",
+            &probe,
+            format!("\npub const MISMATCH_BEFORE: &str = \"{CARRY_BEFORE}\";\n"),
+        ),
+        (
+            "probe.rs",
+            &probe,
+            format!("\npub const MISMATCH_AFTER: &str = \"{CARRY_AFTER}\";\n"),
+        ),
+        (
+            "supported-platforms.md",
+            &platforms,
+            format!("\n  {CARRY_PLATFORMS}\n  - To use Git-backed"),
+        ),
+        (
+            "tests/git_admission.rs",
+            &cli_tests,
+            format!("\n{CARRY_CLI_COMMENT}\n#[cfg(not(target_os = \"linux\"))]\n"),
+        ),
+        ("SECURITY.md", &security, CARRY_K2.to_owned()),
+    ];
+    for (file, text, place) in &placed {
+        assert_eq!(
+            text.matches(place.as_str()).count(),
+            1,
+            "{file}: not once in its place: {place}"
+        );
+    }
+    for text in [CARRY_K2, CARRY_K3, CARRY_QA, members] {
+        assert_eq!(
+            security.matches(text).count(),
+            1,
+            "SECURITY.md: not exactly once: {text}"
+        );
+    }
+}
+
+/// Lane CARRY of 0.11.3, ruling 3 PART W: none of the strings its fix-round texts replaced, nor the
+/// earlier forms a reader's later answer superseded, anywhere in the file that held or would have
+/// held it.
+#[test]
+fn lane_carry_fix_round_replaced_strings_are_gone() {
+    let commands = repo_text("docs/reference/commands.md");
+    let security = repo_text("SECURITY.md");
+    let changelog = repo_text("CHANGELOG.md");
+    let admission = repo_text("crates/deep-diff-forge-core/src/git_admission.rs");
+    let probe = repo_text("crates/deep-diff-forge-core/src/git_admission/probe.rs");
+    let cli_tests = repo_text("crates/deep-diff-forge-cli/tests/git_admission.rs");
+    // The superseded strings, each with the file that held it or would have held it, compared
+    // with the file's whitespace joined (a wrapped sentence is found whole).
+    let gone: [(&str, &str, &str); 14] = [
+        (
+            "commands.md",
+            &commands,
+            "DDF gives its required post-command configuration listing a separate one-second allowance, at most once per read",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Every command classed as able to run a hook has its listing after it",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Each acquisition read can start at most one separate post-timeout listing",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Each acquisition read can use at most one separate one-second listing allowance",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "DDF records the in-time allowance by absolute deadline",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "a_read_that_took_the_allowance_starts_no_later_command_that_can_run_a_hook",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "is admitted only after a capability probe, once per process for its absolute executable and exact line",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Every other vendor build is refused.",
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            "it now gives that listing the same one-second allowance used after a timeout, at most once per read",
+        ),
+        (
+            "git_admission.rs",
+            &admission,
+            "with an upstream base below 2.54: admitted",
+        ),
+        (
+            "git_admission.rs",
+            &admission,
+            "Apple's capability probe (Vesper's answer 3, section 1), for the absolute executable",
+        ),
+        (
+            "probe.rs",
+            &probe,
+            "strict start policy starts no probe Git",
+        ),
+        ("probe.rs", &probe, "named another directory"),
+        (
+            "probe.rs",
+            &probe,
+            "could not be proved to identify the held directory",
+        ),
+    ];
+    for (file, text, stale) in gone {
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !joined.contains(stale),
+            "{file}: a superseded string stands: {stale}"
+        );
+    }
+    assert!(
+        !cli_tests.contains("selecting an Apple-family Git makes\n/// every DDF path"),
+        "tests/git_admission.rs: the off-Linux member's superseded comment stands"
+    );
+}
+
+/// Lane CARRY of 0.11.3, ruling 4 (the closing; Vesper's answers 8, 8a and 8b): the KI-451
+/// sentence of her answer 8 section A in place of the "at most once per read" sentence, in
+/// `CHANGELOG.md` and in the release notes' R77; "required" for "ordinary" in the KI-451 entry
+/// after a completed command (`CHANGELOG.md` and R78; her section D); the sentence on failing to
+/// read or update the scope gone from `SECURITY.md` (her answer 8b point 3).
+#[test]
+fn lane_carry_closing_texts_stand_and_what_they_replaced_is_gone() {
+    const KI451: &str = "When a Git command that can run a hook times out during patch acquisition, DDF gives its required post-command configuration listing up to one second from the listing's own start. A clear listing that finishes at or after the ordinary deadline consumes the one extension shared by all helper reads in that top-level acquisition look. The look then starts no further Git command that can run a hook.";
+    const REQUIRED: &str = "When an event-capable Git command completes but its required post-command configuration listing fails to launch";
+    let security = repo_text("SECURITY.md");
+    let changelog = repo_text("CHANGELOG.md");
+    let notes = repo_text("docs/release-notes/0.11.2.md");
+    let placed: [(&str, &str, String); 4] = [
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("still return a review. {KI451} A clear listing preserves"),
+        ),
+        (
+            "release notes R77",
+            &notes,
+            format!("still return a review. {KI451} A clear listing preserves"),
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("after a completed command.** {REQUIRED}"),
+        ),
+        (
+            "release notes R78",
+            &notes,
+            format!("(CFGHOOK, KI-451) {REQUIRED}"),
+        ),
+    ];
+    for (file, text, place) in &placed {
+        assert_eq!(
+            text.matches(place.as_str()).count(),
+            1,
+            "{file}: not once in its place: {place}"
+        );
+    }
+    let gone: [(&str, &str, &str); 7] = [
+        ("CHANGELOG.md", &changelog, "at most once per read"),
+        ("release notes", &notes, "at most once per read"),
+        ("SECURITY.md", &security, "at most once per read"),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            "its ordinary post-command configuration listing",
+        ),
+        (
+            "release notes",
+            &notes,
+            "its ordinary post-command configuration listing",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Failure to read or update that scope refuses later hook-capable work.",
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            "### Changed behaviour (lane CARRY, KI-468 and KI-461)",
+        ),
+    ];
+    for (file, text, stale) in gone {
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !joined.contains(stale),
+            "{file}: a superseded string stands: {stale}"
+        );
     }
 }

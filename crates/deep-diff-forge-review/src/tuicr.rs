@@ -28,15 +28,17 @@ use std::{
 pub const SESSION_VERSION: &str = "1.3";
 pub(crate) const SESSION_CAP: u64 = 32 * 1024 * 1024;
 const LOG_CAP: u64 = 16 * 1024 * 1024;
-/// How long one `tuicr` subcommand may run, and how much it may write. Before, a hung or very
+/// How long one `tuicr` subcommand may take in all (its output's collection after its exit
+/// included: register KI-424, Vesper's M1), and how much it may write. Before, a hung or very
 /// chatty `tuicr review list` stalled or bloated `council export-tuicr`/`import-tuicr`
 /// (production readiness 2026-11-04).
-const TUICR_LIMITS: deep_diff_forge_core::process::Limits = deep_diff_forge_core::process::Limits {
-    time: std::time::Duration::from_secs(120),
-    stdout_bytes: SESSION_CAP,
-    // 64 KiB, as a shift: a zero cap would drop the stderr a failed tuicr is reported with.
-    stderr_bytes: 1 << 16,
-};
+pub(crate) const TUICR_LIMITS: deep_diff_forge_core::process::Limits =
+    deep_diff_forge_core::process::Limits::within(
+        std::time::Duration::from_secs(120),
+        SESSION_CAP,
+        // 64 KiB, as a shift: a zero cap would drop the stderr a failed tuicr is reported with.
+        1 << 16,
+    );
 pub(crate) const SOURCE_CAP: u64 = 64 * 1024 * 1024;
 pub(crate) const LEDGER_DIR: &str = "exports";
 const NOT_AUTHORITY: &str = "Model claim, not verified fact. Local draft note only: not an approval, forge post, review mark or disposition.";
@@ -367,33 +369,42 @@ fn anchor(finding: &str, path: &str, start: usize, end: usize, lines: usize) -> 
 }
 
 /// Keep a provider-reported model name printable and short; anything else is not an identity.
+/// `[` and `]` are not in the set (lane CN round 2, row 11): a note tag could ride in them.
 fn model_name(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()
         && value.len() <= 120
         && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/@[]-".contains(&b)))
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@-".contains(&b)))
     .then(|| value.to_owned())
 }
-/// Model identity observed in a provider transcript: Claude's `modelUsage` keys or Codex's `model:` line.
-fn observed_model(provider: Provider, stdout: &[u8], stderr: &[u8]) -> String {
-    let names: Vec<String> = match provider {
+/// The model names a provider transcript reports, as written: Claude's `modelUsage` keys or
+/// Codex's `model:` line.
+fn reported_models(provider: Provider, stdout: &[u8], stderr: &[u8]) -> Vec<String> {
+    match provider {
         Provider::ClaudeCode => serde_json::from_slice::<serde_json::Value>(stdout)
             .ok()
             .and_then(|v| {
                 v["modelUsage"]
                     .as_object()
-                    .map(|o| o.keys().filter_map(|k| model_name(k)).collect())
+                    .map(|o| o.keys().cloned().collect())
             })
             .unwrap_or_default(),
         Provider::Codex => String::from_utf8_lossy(stderr)
             .lines()
             .find_map(|line| line.strip_prefix("model:"))
-            .and_then(model_name)
+            .map(str::to_owned)
             .into_iter()
             .collect(),
-    };
+    }
+}
+/// Model identity observed in a provider transcript: the reported names that are identities.
+fn observed_model(provider: Provider, stdout: &[u8], stderr: &[u8]) -> String {
+    let names: Vec<String> = reported_models(provider, stdout, stderr)
+        .iter()
+        .filter_map(|name| model_name(name))
+        .collect();
     if names.is_empty() {
         "unknown".into()
     } else {
@@ -401,6 +412,29 @@ fn observed_model(provider: Provider, stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
+/// Why a report whose model text or model name holds a note tag is not exported (KI-024).
+const FORGED_TAG: &str = "model text or the reported model name holds a council note tag (`[DDF-COUNCIL ` or `[ddf:`), which would pass for a note's header or link the note to another finding on import; not exported";
+/// Whether `text` holds one of the tags the import reads as a finding's identity.
+fn holds_a_tag(text: &str) -> bool {
+    text.contains("[DDF-COUNCIL ") || text.contains("[ddf:")
+}
+/// Whether any model-written text of `report` holds one of the tags the import reads as a
+/// finding's identity (`journal::tagged_keys`). Escaping cannot help here: the import finds a tag
+/// anywhere in a note, so such a report is refused, not exported.
+fn forges_a_tag(report: &Report) -> bool {
+    let tagged = holds_a_tag;
+    tagged(&report.summary)
+        || report.findings.iter().any(|f| {
+            tagged(&f.id)
+                || tagged(&f.claim)
+                || tagged(&f.falsifier)
+                || f.citations.iter().any(|c| tagged(&c.artifact_id))
+        })
+        || report
+            .responses
+            .iter()
+            .any(|r| tagged(&r.finding_id) || tagged(&r.rationale))
+}
 /// An admitted report with the evidence identifying it.
 struct Admitted {
     report: Report,
@@ -466,6 +500,14 @@ fn admitted_reports(
                     "provider transcript does not match its execution receipt".into(),
                 ));
             }
+            let reported = reported_models(reviewer.provider, &stdout, &stderr);
+            if forges_a_tag(&report) || reported.iter().any(|name| holds_a_tag(name)) {
+                skipped.push(SkippedReport {
+                    report: file,
+                    reason: FORGED_TAG.into(),
+                });
+                continue;
+            }
             admitted.push(Admitted {
                 model: observed_model(reviewer.provider, &stdout, &stderr),
                 report,
@@ -488,29 +530,37 @@ pub(crate) struct Binding<'a> {
 }
 impl Binding<'_> {
     /// Bytes the session reviews for `path`, or why there are none.
-    pub(crate) fn session_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
-        match &self.revision {
+    ///
+    /// # Errors
+    /// The outer error is a Git hold (the Git is not admitted, or a configuration listing defines
+    /// a hook or cannot be read): the session's bytes are unknown, and no caller reads it as a
+    /// file the session lacks (ruling 6 of lane CFGHOOK of 0.11.2, row C1). The inner error is
+    /// the file's own absence or failure.
+    pub(crate) fn session_bytes(&self, path: &str) -> Result<std::result::Result<Vec<u8>, String>> {
+        Ok(match &self.revision {
             Revision::WorkingTree => {
                 let file = self.repository.join(path);
-                let canonical = fs::canonicalize(&file).map_err(|e| e.to_string())?;
-                if !canonical.starts_with(&self.repository) {
-                    return Err("working-tree path escapes the repository".into());
+                match fs::canonicalize(&file) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(canonical) if !canonical.starts_with(&self.repository) => {
+                        Err("working-tree path escapes the repository".into())
+                    }
+                    Ok(_) => storage::read_bytes(&file, SOURCE_CAP).map_err(|e| e.to_string()),
                 }
-                storage::read_bytes(&file, SOURCE_CAP).map_err(|e| e.to_string())
             }
-            Revision::Index => storage::git_bytes(
+            Revision::Index => storage::git_bytes_or_hold(
                 &self.repository,
                 &["cat-file", "blob", &format!(":{path}")],
                 SOURCE_CAP,
-            )
+            )?
             .map_err(|e| format!("index has no blob: {e}")),
-            Revision::Commit(sha) => storage::git_bytes(
+            Revision::Commit(sha) => storage::git_bytes_or_hold(
                 &self.repository,
                 &["cat-file", "blob", &format!("{sha}:{path}")],
                 SOURCE_CAP,
-            )
+            )?
             .map_err(|e| format!("commit {sha} has no blob: {e}")),
-        }
+        })
     }
     /// Resolve a finding's target: the first candidate-file citation, verified against sealed bytes.
     fn target(&self, finding: &crate::Finding) -> Result<Target> {
@@ -543,7 +593,7 @@ impl Binding<'_> {
         if !self.session.files.contains_key(path) {
             return Err(unanchored("the session does not list this file"));
         }
-        let reviewed = self.session_bytes(path).map_err(|e| unanchored(&e))?;
+        let reviewed = self.session_bytes(path)?.map_err(|e| unanchored(&e))?;
         if reviewed != sealed {
             return Err(unanchored(&format!(
                 "the {} bytes the session reviews differ from the sealed snapshot",
@@ -560,6 +610,21 @@ impl Binding<'_> {
     }
 }
 
+/// Model text in a note (KI-024), by the project's terminal escaping
+/// ([`deep_diff_forge_core::display_safe`]): an escape sequence, another control character or a
+/// bidi or invisible character shows as `\xHH` or `\u{XXXX}`. One-line fields keep no line feed;
+/// a block keeps its line feeds but every line is quoted with `> `, so no model line can stand at
+/// the start of a line and pass for the note's `[DDF-COUNCIL …]` header.
+fn inline(text: &str) -> String {
+    deep_diff_forge_core::display_safe(text.trim()).into_owned()
+}
+fn quoted(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|line| format!("> {}", deep_diff_forge_core::display_safe(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 fn header(run_id: &str, admitted: &Admitted, item: &str, severity: &str) -> String {
     let requested = admitted
         .reviewer
@@ -596,7 +661,14 @@ fn finding_content(
     let citations = finding
         .citations
         .iter()
-        .map(|c| format!("- {}:{}-{}", c.artifact_id, c.start_line, c.end_line))
+        .map(|c| {
+            format!(
+                "- {}:{}-{}",
+                inline(&c.artifact_id),
+                c.start_line,
+                c.end_line
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let anchor = match (target, downgraded) {
@@ -618,11 +690,11 @@ fn finding_content(
         header(
             &binding.manifest.run_id,
             a,
-            &format!("finding={}", finding.id),
+            &format!("finding={}", inline(&finding.id)),
             severity_label(finding.severity)
         ),
-        finding.claim.trim(),
-        finding.falsifier.trim(),
+        quoted(&finding.claim),
+        inline(&finding.falsifier),
         if checks.is_empty() { "none" } else { &checks },
     )
 }
@@ -663,7 +735,7 @@ fn plan(
                 header(run_id, a, "finding=(report summary)", "n/a"),
                 report.verdict,
                 report.findings.len(),
-                report.summary.trim()
+                quoted(&report.summary)
             ),
         ));
         for finding in &report.findings {
@@ -691,9 +763,9 @@ fn plan(
                 .map(|r| {
                     format!(
                         "- {}: {}: {}",
-                        r.finding_id,
+                        inline(&r.finding_id),
                         r.disposition.label(),
-                        r.rationale.trim()
+                        inline(&r.rationale)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -739,7 +811,10 @@ fn tuicr_binary() -> Result<PathBuf> {
 fn tuicr(binary: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Stopped, run_bounded};
     let mut command = Command::new(binary);
-    command.args(args).current_dir(cwd);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_remove(crate::cli::RESTARTED_BY);
     let output = run_bounded(&mut command, input, TUICR_LIMITS).map_err(|stop| match stop {
         Stopped::Spawn(e) => TuicrExportError::TuicrUnavailable(e.to_string()),
         stopped => TuicrExportError::TuicrFailed {

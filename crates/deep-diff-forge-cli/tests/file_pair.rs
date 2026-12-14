@@ -177,18 +177,25 @@ fn a_file_git_cannot_open_after_the_checks_is_exit_3_not_an_empty_review() {
     let bin = dir.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let stub = bin.join("git");
-    std::fs::write(
-        &stub,
-        "#!/bin/sh\necho \"error: Could not access 'gone'\" >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Written and made executable by a child process: a file this process had open for writing
+    // can still be busy when another test thread forks (ETXTBSY).
+    assert!(
+        Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                // (`git version` answers an admitted line first: lane CFGHOOK of 0.11.2)
+                "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = version ] && { echo 'git version 2.56.1'; exit 0; }; done\necho \"error: Could not access 'gone'\" >&2\nexit 1\n",
+            ])
+            .arg(&stub)
+            .status()
+            .unwrap()
+            .success()
+    );
     let env = [ISOLATE[0], ISOLATE[1], ("PATH", bin.to_str().unwrap())];
     let cwd = Scratch::new("file-pair-cwd");
-    let (code, stdout, stderr) = (0..100)
-        .map(|_| ddf_in(cwd.path(), &env, &[&old, &new, "--json"]))
-        .find(|(_, _, stderr)| !stderr.contains("os error 26"))
-        .unwrap();
+    let (code, stdout, stderr) = ddf_in(cwd.path(), &env, &[&old, &new, "--json"]);
     assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
     assert_eq!(
         stderr,
@@ -370,7 +377,7 @@ fn help_after_the_paths_prints_the_direct_comparison_usage() {
     assert_eq!(code, 0);
     assert!(
         stdout.contains(
-            "USAGE:\n  deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]"
+            "USAGE:\n  deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [<--stdin-patch output flags but --allow-empty>]"
         ),
         "{stdout}"
     );
@@ -479,4 +486,52 @@ fn the_contracts_list_only_modes_that_run() {
         }
     }
     assert_eq!(modes, 6);
+}
+
+/// Register KI-362, lane CLI-2: an unrecognized first word that names an existing path (a file, a
+/// directory, a dangling link), with nothing after it, is a comparison with one path: it is
+/// refused with "a direct comparison needs two paths", exit 2 as before, where it was called an
+/// unknown command. With an argument after it (ruling 1 row 4: an option before the second path,
+/// a second path that begins with a dash, or `--` between them) the two paths may both be there,
+/// so it says to put them before the options, and how to give one that begins with a dash.
+/// `old.rs --rank` gets that sentence too: an option follows, and the sentence names the order
+/// the command needs without saying that a second path was given. A word that names nothing keeps
+/// the unknown command's words (the control), and `-- OLD -NEW` compares.
+#[test]
+fn one_existing_path_alone_is_a_comparison_with_one_path_not_an_unknown_command() {
+    let dir = Dir::new("one-path");
+    dir.file("old.rs", b"fn a() {}\n");
+    dir.file("new.rs", b"fn b() {}\n");
+    dir.file("-second", b"fn c() {}\n");
+    std::fs::create_dir(dir.0.join("tree")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("nowhere"), dir.0.join("dangling")).unwrap();
+    let said = |first: &str, word: &str| {
+        format!(
+            "{first}\nnote: {word} names an existing path, not a command\nusage: deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [<--stdin-patch output flags but --allow-empty>]\n"
+        )
+    };
+    let alone = "error: a direct comparison needs two paths";
+    let order = "error: put OLD and NEW before the output options. If NEW begins with a dash, use -- OLD NEW.";
+    for (args, first, word) in [
+        (&["old.rs"][..], alone, "old.rs"),
+        (&["tree"], alone, "tree"),
+        (&["dangling"], alone, "dangling"),
+        (&["old.rs", "--rank"], order, "old.rs"),
+        (&["old.rs", "--rank", "new.rs"], order, "old.rs"),
+        (&["old.rs", "-second"], order, "old.rs"),
+        (&["old.rs", "--", "new.rs"], order, "old.rs"),
+    ] {
+        let (code, stdout, stderr) = ddf_in(&dir.0, &ISOLATE, args);
+        assert_eq!((code, stdout.as_str()), (2, ""), "{args:?}: {stderr}");
+        assert_eq!(stderr, said(first, word), "{args:?}: the one-path words");
+    }
+    let (code, stdout, stderr) = ddf_in(&dir.0, &ISOLATE, &["nosuch.rs"]);
+    assert_eq!((code, stdout.as_str()), (2, ""), "{stderr}");
+    assert_eq!(
+        stderr,
+        "unknown command: nosuch.rs\nrun `deep-diff-forge --help` for supported bootstrap commands\n",
+        "the control: a word that names nothing"
+    );
+    let (code, _, stderr) = ddf_in(&dir.0, &ISOLATE, &["--", "old.rs", "-second"]);
+    assert_eq!(code, 0, "the control: -- OLD -NEW compares: {stderr}");
 }

@@ -1,0 +1,936 @@
+//! Which Git the product starts repository commands under (lane CFGHOOK of 0.11.2, register
+//! KI-429; Vesper's answers 0 to 3 in `cfghook-review/`, binding).
+//!
+//! The controls of [`crate::git::ARGS`] and the configuration listing hold for the Git whose
+//! hook semantics this release audited: an event-wide switch per event of [`crate::git::HOOK_EVENTS`]
+//! and the two key forms the listing refuses. Before the first repository-dependent Git command of
+//! a request, the product runs `git version` from `/` (bounded, no repository, the launcher's
+//! environment) and admits the line by [`TABLE`]:
+//!
+//! - an exact stable upstream release below 2.54: Git has no configuration hooks there (by Git's
+//!   history: `hook.<name>.command` first appears in v2.54.0, `94f057755b79`);
+//! - 2.54.x: refused, with no override: it runs configuration hooks and has no event-wide switch
+//!   (`hook.<event>.enabled` first appears in v2.55.0, `e9019fcafe00`);
+//! - 2.55.x and 2.56.x: admitted, the audited table (28 events, `hook.c` one blob
+//!   `d10eef4763c6` from v2.55.0 to v2.56.1);
+//! - a newer minor: refused unless the process was started with `--allow-unaudited-git-minor`
+//!   naming exactly that minor (admitted but unaudited; [`admit_unaudited_minor`]);
+//! - Apple Git (`git version X.Y.Z (Apple Git-N)`): eligible only on Linux with held-directory
+//!   support and a base below 2.54. Admission requires [`apple_probe`] and an unchanged version
+//!   line. Other systems refuse Apple Git. Every other vendor suffix refuses.
+//! - a pre-release, development, malformed, overflowed or control-bearing line: refused.
+//!
+//! The selected executable and its truthful version are operator-trusted: the table protects
+//! against unsupported semantics, not against a replacement `git` that lies.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+/// A Git version: three decimal fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl Version {
+    fn minor_pair(self) -> (u32, u32) {
+        (self.major, self.minor)
+    }
+}
+
+/// The vendor families a row of [`TABLE`] can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Family {
+    /// Upstream Git: the line is `git version X.Y.Z` and nothing else.
+    Upstream,
+    /// Apple's build: `git version X.Y.Z (Apple Git-N)`, admitted by its own evidence
+    /// ([`apple_probe`]), never by its number alone.
+    Apple,
+}
+
+/// What a row of [`TABLE`] does with a version in its range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// No configuration hooks in this range: admitted.
+    Legacy,
+    /// Configuration hooks with the audited event table and switches: admitted.
+    Audited,
+    /// Configuration hooks without an event-wide switch this release admits: refused, with no
+    /// override.
+    Never,
+    /// Admitted only after the family's own evidence function passes, once per process.
+    Evidence,
+}
+
+/// One row of the admission table: versions `from <= MAJOR.MINOR < below` of `family`.
+#[derive(Debug, Clone, Copy)]
+pub struct Row {
+    pub family: Family,
+    pub from: (u32, u32),
+    pub below: (u32, u32),
+    pub admit: Admit,
+}
+
+/// The admission table of this release. A version no row holds is newer than the audited
+/// table (refused unless [`admit_unaudited_minor`] names its minor) or of a family no row names
+/// (refused).
+pub const TABLE: &[Row] = &[
+    Row {
+        family: Family::Upstream,
+        from: (0, 0),
+        below: (2, 54),
+        admit: Admit::Legacy,
+    },
+    Row {
+        family: Family::Upstream,
+        from: (2, 54),
+        below: (2, 55),
+        admit: Admit::Never,
+    },
+    Row {
+        family: Family::Upstream,
+        from: (2, 55),
+        below: (2, 57),
+        admit: Admit::Audited,
+    },
+    Row {
+        family: Family::Apple,
+        from: (0, 0),
+        below: (2, 54),
+        admit: Admit::Evidence,
+    },
+];
+
+/// The newest minor [`TABLE`] audits; [`admit_unaudited_minor`] takes only a newer one.
+pub const NEWEST_AUDITED: (u32, u32) = (2, 56);
+
+/// The most digits a version field may have; more is refused as overflowed.
+const FIELD_DIGITS: usize = 5;
+/// The most digits of Apple's build number.
+const BUILD_DIGITS: usize = 6;
+/// The most bytes of a version line read; a longer line is refused.
+const LINE_MOST: usize = 128;
+/// The most bytes of a version shown in words.
+const SHOWN_MOST: usize = 64;
+
+/// A version line, read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Line {
+    /// `git version X.Y.Z`.
+    Upstream(Version),
+    /// `git version X.Y.Z (Apple Git-N)`.
+    Apple { base: Version, build: u32 },
+    /// Three version fields and a vendor suffix no row names (` (...)`, `.windows.N`).
+    OtherVendor,
+    /// Anything else: pre-release, development, malformed, overflowed, control-bearing.
+    Unparseable,
+}
+
+/// A decimal field of at most `digits` ASCII digits, by checked conversion.
+fn field(text: &str, digits: usize) -> Option<u32> {
+    if text.is_empty() || text.len() > digits || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Read the output of `git version`: one line, its final newline the only one.
+#[must_use]
+pub fn parse(output: &[u8]) -> Line {
+    let Some(line) = output.strip_suffix(b"\n") else {
+        return Line::Unparseable;
+    };
+    if line.len() > LINE_MOST || !line.iter().all(|b| (0x20..0x7f).contains(b)) {
+        return Line::Unparseable;
+    }
+    let Ok(line) = std::str::from_utf8(line) else {
+        return Line::Unparseable;
+    };
+    let Some(rest) = line.strip_prefix("git version ") else {
+        return Line::Unparseable;
+    };
+    let (number, suffix) = match rest.find([' ', '-']) {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let fields: Vec<&str> = number.split('.').collect();
+    let three = |fields: &[&str]| -> Option<Version> {
+        Some(Version {
+            major: field(fields.first()?, FIELD_DIGITS)?,
+            minor: field(fields.get(1)?, FIELD_DIGITS)?,
+            patch: field(fields.get(2)?, FIELD_DIGITS)?,
+        })
+    };
+    let Some(version) = three(&fields) else {
+        return Line::Unparseable;
+    };
+    if fields.len() > 3 {
+        // `2.56.1.windows.1` is Git for Windows; `2.56.1.123.gabcdef` a development build.
+        return if fields.get(3) == Some(&"windows") {
+            Line::OtherVendor
+        } else {
+            Line::Unparseable
+        };
+    }
+    if suffix.is_empty() {
+        return Line::Upstream(version);
+    }
+    let Some(vendor) = suffix.strip_prefix(" (") else {
+        return Line::Unparseable;
+    };
+    match vendor
+        .strip_prefix("Apple Git-")
+        .and_then(|build| build.strip_suffix(')'))
+        .and_then(|build| field(build, BUILD_DIGITS))
+    {
+        Some(build) => Line::Apple {
+            base: version,
+            build,
+        },
+        None => Line::OtherVendor,
+    }
+}
+
+/// How an admitted Git was admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Below 2.54: no configuration hooks.
+    Legacy,
+    /// An audited minor.
+    Audited,
+    /// A newer minor the operator admitted at start-up: admitted but unaudited.
+    Unaudited,
+    /// Apple's build, behaviorally checked by [`apple_probe`].
+    AppleChecked,
+}
+
+/// An admitted Git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admitted {
+    pub version: Version,
+    pub how: How,
+}
+
+/// Why a Git was not admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The line is not one this release reads (pre-release, development, malformed).
+    Unparseable { shown: String },
+    /// 2.54.x.
+    Gap { shown: String },
+    /// A minor newer than the audited table, not admitted at start-up.
+    Newer {
+        shown: String,
+        major: u32,
+        minor: u32,
+    },
+    /// A vendor build no row admits, or Apple's whose evidence failed (`why`).
+    Vendor { shown: String, why: Option<String> },
+}
+
+/// The fixed words of a refused version (Vesper's answer 0, section 2.3).
+pub const VERSION_NOT_ADMITTED: &str = "this Git version is not admitted for hook-free repository reads; use a Git version whose configuration-hook events DDF supports";
+
+/// The fixed words of a refused vendor build (Vesper's answer 3, section 1).
+pub const VENDOR_NOT_ADMITTED: &str = "this vendor Git build could not be admitted for hook-free repository reads; install an audited upstream Git and put it first on PATH for deep-diff-forge";
+
+impl Refusal {
+    /// The version as shown: sanitized and bounded.
+    #[must_use]
+    pub fn shown(&self) -> &str {
+        match self {
+            Self::Unparseable { shown }
+            | Self::Gap { shown }
+            | Self::Newer { shown, .. }
+            | Self::Vendor { shown, .. } => shown,
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    /// The words at a server or command-line door (the lane's words around Vesper's fixed
+    /// sentences, for a reader's wording).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unparseable { shown } => {
+                write!(f, "{VERSION_NOT_ADMITTED} (`git version` said: {shown})")
+            }
+            Self::Gap { shown } => write!(
+                f,
+                "{VERSION_NOT_ADMITTED} (Git {shown} implements configuration hooks without an event-wide disable mechanism this release admits)"
+            ),
+            Self::Newer {
+                shown,
+                major,
+                minor,
+            } => write!(
+                f,
+                "{VERSION_NOT_ADMITTED} (Git {shown} is newer than the versions this release audited for configuration hooks; an operator who accepts the stated residual may start deep-diff-forge with --allow-unaudited-git-minor {major}.{minor}: admitted but unaudited)"
+            ),
+            Self::Vendor { shown, why: None } => {
+                write!(f, "{VENDOR_NOT_ADMITTED} (`git version` said: {shown})")
+            }
+            Self::Vendor {
+                shown,
+                why: Some(why),
+            } => write!(
+                f,
+                "{VENDOR_NOT_ADMITTED} (`git version` said: {shown}; its capability probe: {why})"
+            ),
+        }
+    }
+}
+
+/// The version line as shown in words: sanitized and bounded.
+fn shown(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output.strip_suffix(b"\n").unwrap_or(output));
+    let text = text.strip_prefix("git version ").unwrap_or(&text);
+    crate::display_safe_bounded(text, SHOWN_MOST)
+}
+
+/// The minor the process admits as unaudited, set once at start-up.
+static UNAUDITED_MINOR: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// Read `MAJOR.MINOR` as `--allow-unaudited-git-minor` takes it: two decimal fields, a minor
+/// newer than [`NEWEST_AUDITED`].
+///
+/// # Errors
+/// Words for the usage error.
+pub fn parse_unaudited_minor(text: &str) -> Result<(u32, u32), String> {
+    let shown = crate::display_safe_bounded(text, SHOWN_MOST);
+    let mut parts = text.split('.');
+    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!(
+            "--allow-unaudited-git-minor takes one exact MAJOR.MINOR (such as 2.57), not {shown}"
+        ));
+    };
+    let (Some(major), Some(minor)) = (field(major, FIELD_DIGITS), field(minor, FIELD_DIGITS))
+    else {
+        return Err(format!(
+            "--allow-unaudited-git-minor takes one exact MAJOR.MINOR (such as 2.57), not {shown}"
+        ));
+    };
+    if (major, minor) <= NEWEST_AUDITED {
+        return Err(format!(
+            "--allow-unaudited-git-minor admits only a minor newer than the audited Git {}.{}, not {shown}",
+            NEWEST_AUDITED.0, NEWEST_AUDITED.1
+        ));
+    }
+    Ok((major, minor))
+}
+
+/// Admit exactly the minor `text` names for the rest of this process, as unaudited (the
+/// start-up option `--allow-unaudited-git-minor` of a one-shot command or a server; the hooks
+/// have no such option). Set once: a second call is refused.
+///
+/// # Errors
+/// Words for the usage error.
+pub fn admit_unaudited_minor(text: &str) -> Result<(), String> {
+    let minor = parse_unaudited_minor(text)?;
+    UNAUDITED_MINOR
+        .set(minor)
+        .map_err(|_| "--allow-unaudited-git-minor is given once".to_owned())
+}
+
+/// The minor this process admits as unaudited, if any.
+#[must_use]
+pub fn unaudited_minor() -> Option<(u32, u32)> {
+    UNAUDITED_MINOR.get().copied()
+}
+
+/// Decide a version line by [`TABLE`]; `evidence` is asked for a row whose admission is
+/// [`Admit::Evidence`] (an `Err` carries why it failed).
+///
+/// # Errors
+/// The [`Refusal`].
+pub fn decide(
+    output: &[u8],
+    unaudited: Option<(u32, u32)>,
+    evidence: impl FnOnce(Family) -> Result<(), String>,
+) -> Result<Admitted, Refusal> {
+    let shown = shown(output);
+    let (family, version) = match parse(output) {
+        Line::Upstream(version) => (Family::Upstream, version),
+        Line::Apple { base, .. } => (Family::Apple, base),
+        Line::OtherVendor => return Err(Refusal::Vendor { shown, why: None }),
+        Line::Unparseable => return Err(Refusal::Unparseable { shown }),
+    };
+    let pair = version.minor_pair();
+    let row = TABLE
+        .iter()
+        .find(|row| row.family == family && row.from <= pair && pair < row.below);
+    match row.map(|row| row.admit) {
+        Some(Admit::Legacy) => Ok(Admitted {
+            version,
+            how: How::Legacy,
+        }),
+        Some(Admit::Audited) => Ok(Admitted {
+            version,
+            how: How::Audited,
+        }),
+        Some(Admit::Never) => Err(Refusal::Gap { shown }),
+        Some(Admit::Evidence) => match evidence(family) {
+            Ok(()) => Ok(Admitted {
+                version,
+                how: How::AppleChecked,
+            }),
+            Err(why) => Err(Refusal::Vendor {
+                shown,
+                why: Some(why),
+            }),
+        },
+        None if family == Family::Upstream && pair > NEWEST_AUDITED => {
+            if unaudited == Some(pair) {
+                Ok(Admitted {
+                    version,
+                    how: How::Unaudited,
+                })
+            } else {
+                Err(Refusal::Newer {
+                    shown,
+                    major: version.major,
+                    minor: version.minor,
+                })
+            }
+        }
+        None => Err(Refusal::Vendor { shown, why: None }),
+    }
+}
+
+/// Why no decision could be made: `git version` could not be run, or did not end well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotAdmitted {
+    Refused(Refusal),
+    /// The launch's own failure, in the launcher's words (`what` failed: `detail`).
+    Launch {
+        timed_out: bool,
+        detail: String,
+    },
+}
+
+/// Decisions of the current request: one per Git program and search path. A server clears it at
+/// the start of every request ([`begin_request`]); a one-shot process never does, so its one
+/// request is the process.
+static REQUEST: Mutex<Vec<Decided>> = Mutex::new(Vec::new());
+
+/// One decision of [`REQUEST`]: the Git program, the named environment it was asked under (none:
+/// the inherited one), the search path, the decision.
+type Decided = (
+    OsString,
+    Option<Vec<(OsString, OsString)>>,
+    Option<OsString>,
+    Result<Admitted, Refusal>,
+);
+
+/// The environment a Git command of the caller starts from, before the caller's overlays (lane
+/// CARRY of 0.11.3, Vesper's answer 0, section 6: "the admission's `git version` must run under
+/// the same named environment and overlays that select the eventual Git executable; inherited
+/// whole-process Git variables are not correct").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Base<'a> {
+    /// This process's own environment, less [`crate::git::ENV_REMOVED`].
+    Inherited,
+    /// A cleared environment holding exactly these variables (the hooks' named list: lane
+    /// HOOKS-ENV of 0.11.3, `crate::git::hooks_environment`).
+    Named(&'a [(OsString, OsString)]),
+}
+
+/// Apple executables and lines that passed [`apple_probe`] in this process.
+static APPLE_CHECKED: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Begin a request: the next Git command of this process asks `git version` again (Vesper's
+/// answer 1: admission per request at a long-running server).
+pub fn begin_request() {
+    REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+/// The `PATH` a command started from `base` with the extra environment `env` would search: the
+/// last one `env` sets, else the named list's, else (inherited) this process's.
+fn search_path(base: Base<'_>, env: &[(OsString, OsString)]) -> Option<OsString> {
+    let last_path = |list: &[(OsString, OsString)]| {
+        list.iter()
+            .rev()
+            .find(|(name, _)| name == "PATH")
+            .map(|(_, value)| value.clone())
+    };
+    last_path(env).or_else(|| match base {
+        Base::Inherited => process_path(),
+        Base::Named(kept) => last_path(kept),
+    })
+}
+
+/// This process's `PATH`: the environment read through this one door.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the admission's search path is the one a Git command of this process would search"
+)]
+fn process_path() -> Option<OsString> {
+    std::env::var_os("PATH")
+}
+
+/// The absolute executable `program` names on `path`, as `execvp` would find it: a name with a
+/// `/` as it is, else the first regular file that is executable in a directory of `path`.
+fn executable(program: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let named = Path::new(program);
+    if program.as_encoded_bytes().contains(&b'/') {
+        return std::fs::canonicalize(named).ok();
+    }
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(named))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+        })
+        .and_then(|found| std::fs::canonicalize(found).ok())
+}
+
+/// The output of `git version` from `/` under the launcher's hardening, started from `base` with
+/// `env` over it, within `time`.
+fn version_output(
+    program: &OsStr,
+    base: Base<'_>,
+    env: &[(OsString, OsString)],
+    time: Duration,
+) -> Result<Vec<u8>, NotAdmitted> {
+    let mut command = launcher(program);
+    command.current_dir("/");
+    if let Base::Named(kept) = base {
+        command.env_clear().envs(kept.iter().map(|(k, v)| (k, v)));
+    }
+    command.envs(env.iter().map(|(k, v)| (k, v)));
+    for name in crate::git::ENV_REMOVED {
+        command.env_remove(name);
+    }
+    command.envs(crate::git::ENV_SET.iter().copied());
+    command.args(crate::git::ARGS).arg("version");
+    bounded(&mut command, "git version", time)
+}
+
+/// A command for `program`: the one door this module starts a process by.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the admission's Git door: `git version` and the capability probe, both bounded"
+)]
+fn launcher(program: impl AsRef<OsStr>) -> std::process::Command {
+    std::process::Command::new(program)
+}
+
+/// The most time one command of the admission takes: `git version` and each of the probe's.
+const COMMAND_TIME: Duration = Duration::from_secs(10);
+
+/// Run `command` bounded (`time`, 4 KiB of output), its status 0.
+fn bounded(
+    command: &mut std::process::Command,
+    what: &str,
+    time: Duration,
+) -> Result<Vec<u8>, NotAdmitted> {
+    use crate::process::{Limits, Stopped, run_bounded};
+    // (the whole of `time`, the output's collection after the exit included: lane DRAIN of
+    // 0.11.3, register KI-424, `Limits::within`; carried by lane CARRY)
+    let limits = Limits::within(time, 4096, 0);
+    match run_bounded(command, &[], limits) {
+        Ok(done) if done.status.success() => Ok(done.stdout),
+        Ok(done) => Err(NotAdmitted::Launch {
+            timed_out: false,
+            detail: format!("`{what}` ended with {}", done.status),
+        }),
+        Err(Stopped::TimedOut { .. } | Stopped::PostExitDrainTimedOut { .. }) => {
+            Err(NotAdmitted::Launch {
+                timed_out: true,
+                detail: format!("`{what}` ran past its time limit"),
+            })
+        }
+        Err(Stopped::OutputLimit { .. }) => Err(NotAdmitted::Launch {
+            timed_out: false,
+            detail: format!("`{what}` wrote more than its output limit"),
+        }),
+        Err(Stopped::Spawn(e) | Stopped::Io(e)) => Err(NotAdmitted::Launch {
+            timed_out: false,
+            detail: format!("could not run `{what}`: {e}"),
+        }),
+    }
+}
+
+/// Admission for a Git command the launcher is about to start: `program` with the extra
+/// environment `env`, decided once per request ([`begin_request`]).
+///
+/// # Errors
+/// [`NotAdmitted`]: the refusal, or why `git version` could not be read.
+pub fn require(program: &OsStr, env: &[(OsString, OsString)]) -> Result<Admitted, NotAdmitted> {
+    require_within(program, env, COMMAND_TIME)
+}
+
+/// [`require`] for a caller with `time` left: `git version` is stopped at the shorter of `time`
+/// and its own bound (the capability probe keeps its own bound per command).
+///
+/// # Errors
+/// [`NotAdmitted`]: the refusal, or why `git version` could not be read.
+pub fn require_within(
+    program: &OsStr,
+    env: &[(OsString, OsString)],
+    time: Duration,
+) -> Result<Admitted, NotAdmitted> {
+    require_under(program, Base::Inherited, env, time)
+}
+
+/// [`require_within`] for a Git command started from `base` with `env` over it: `git version` is
+/// asked under that same environment, so the executable it names is the one the command would
+/// start (lane CARRY of 0.11.3, Vesper's answer 0, section 6). Apple's capability probe keeps
+/// its own cleared environment ([`apple_probe`]); it is given the executable that environment's
+/// search path names. A decision is kept for the program, the named list and the search path.
+///
+/// # Errors
+/// [`NotAdmitted`]: the refusal, or why `git version` could not be read.
+pub fn require_under(
+    program: &OsStr,
+    base: Base<'_>,
+    env: &[(OsString, OsString)],
+    time: Duration,
+) -> Result<Admitted, NotAdmitted> {
+    let path = search_path(base, env);
+    let named = match base {
+        Base::Inherited => None,
+        Base::Named(kept) => Some(kept.to_vec()),
+    };
+    {
+        let decided = REQUEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((.., decision)) = decided.iter().find(|(asked, under, searched, _)| {
+            asked == program && *under == named && *searched == path
+        }) {
+            return decision.clone().map_err(NotAdmitted::Refused);
+        }
+    }
+    let output = version_output(program, base, env, time.min(COMMAND_TIME))?;
+    let decision = decide(&output, unaudited_minor(), |family| match family {
+        Family::Apple => apple_checked(program, path.as_deref(), base, env, &output),
+        Family::Upstream => Err("no evidence function for upstream Git".to_owned()),
+    });
+    REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((program.to_owned(), named, path, decision.clone()));
+    decision.map_err(NotAdmitted::Refused)
+}
+
+/// Where the capability probe makes its scratch repositories: set once by the program (the
+/// hooks' scratch directory in the user's state directory, outside every root it serves).
+static PROBE_SCRATCH: OnceLock<fn() -> Result<PathBuf, String>> = OnceLock::new();
+
+/// Set where [`apple_probe`] makes its scratch repositories. Set once; a second call is ignored.
+pub fn set_probe_scratch(place: fn() -> Result<PathBuf, String>) {
+    let _ = PROBE_SCRATCH.set(place);
+}
+
+/// The roots a server of this process may read; the probe's scratch lies outside each.
+static ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Note the roots a server of this process may read (`--allow-repo`).
+pub fn note_roots(roots: &[PathBuf]) {
+    ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(
+            roots
+                .iter()
+                .filter_map(|root| std::fs::canonicalize(root).ok()),
+        );
+}
+
+/// The probe's scratch place, refused where it lies inside a noted root or the current directory.
+fn probe_place() -> Result<PathBuf, String> {
+    let place = PROBE_SCRATCH
+        .get()
+        .ok_or_else(|| "this program has no scratch place for it".to_owned())?()?;
+    let resolved = std::fs::canonicalize(&place)
+        .map_err(|e| format!("its scratch place could not be resolved: {e}"))?;
+    let roots = ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let here = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| format!("the current directory could not be resolved: {e}"))?;
+    if roots
+        .iter()
+        .chain(std::iter::once(&here))
+        .any(|root| resolved.starts_with(root))
+    {
+        return Err(
+            "its scratch place lies inside an allowed root or the current directory".to_owned(),
+        );
+    }
+    Ok(resolved)
+}
+
+/// Apple's evidence, once per process for the absolute executable and the exact line: the probe
+/// (in its own cleared environment), then the line read again from that executable, under the
+/// environment it was first read under (`base` and `env`), must be the same.
+fn apple_checked(
+    program: &OsStr,
+    path: Option<&OsStr>,
+    base: Base<'_>,
+    env: &[(OsString, OsString)],
+    line: &[u8],
+) -> Result<(), String> {
+    let exe = executable(program, path)
+        .ok_or_else(|| "its executable could not be found on the search path".to_owned())?;
+    {
+        let checked = APPLE_CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if checked
+            .iter()
+            .any(|(done, said)| *done == exe && said == line)
+        {
+            return Ok(());
+        }
+    }
+    apple_probe(&exe, &probe_place()?)?;
+    let again = version_output(exe.as_os_str(), base, env, COMMAND_TIME).map_err(|e| match e {
+        NotAdmitted::Launch { detail, .. } => detail,
+        NotAdmitted::Refused(refusal) => refusal.to_string(),
+    })?;
+    if again != line {
+        return Err(
+            "the executable's version line changed between the probe and its admission".to_owned(),
+        );
+    }
+    APPLE_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((exe, line.to_vec()));
+    Ok(())
+}
+
+/// The canary the probe's hooks run: fixed bytes of this program, with no variable, path or
+/// argument in them. It makes an empty file named [`CANARY_MARK`] in the hook's working
+/// directory, which is the probe's own scratch repository (Git runs a hook at the top of the
+/// working tree: `Documentation/githooks.adoc`, "Hooks run in the root of the working tree").
+pub const CANARY_COMMAND: &str = ": >ddf-probe-ran";
+/// The file [`CANARY_COMMAND`] makes.
+pub const CANARY_MARK: &str = "ddf-probe-ran";
+
+/// Check Apple Git at `exe`. On systems other than Linux the strict policy refuses before
+/// creating a probe repository or starting a probe Git command. The caller may already have
+/// run `git version`. On Linux with held-directory support, the probe uses a new directory
+/// under `parent` and starts Git through the held working directory’s `/proc/self/fd/N` path.
+///
+/// 1. in a new repository, a filesystem `post-index-change` hook running [`CANARY_COMMAND`] runs
+///    on `git add` (the positive control: the probe can see a hook run);
+/// 2. in a second new repository, [`CANARY_COMMAND`] defined as a configuration hook for
+///    `post-index-change` does NOT run on `git add`, nor on the refresh of `git diff` after a
+///    tracked file's time changed (the measured path of KI-429).
+///
+/// Every Git runs bounded ([`crate::process::run_bounded`]: time, output, its own process group)
+/// with a cleared environment (`PATH` alone kept, `HOME` set to `/dev/null`, system and global
+/// configuration off), fixed arguments, from the probe's own repositories. Its scratch is made,
+/// written, read, timed and removed through held directories, and each Git is started by the
+/// platform's start policy ([`probe`]: lane CARRY of 0.11.3, Q-V2). The scratch is removed before
+/// the answer; a failure to remove it refuses. A build without the feature `workspace-internal`
+/// has no held directories and refuses.
+///
+/// # Errors
+/// Why the probe refused.
+pub fn apple_probe(exe: &Path, parent: &Path) -> Result<(), String> {
+    #[cfg(feature = "workspace-internal")]
+    {
+        probe::run(exe, parent, probe::this_system())
+    }
+    #[cfg(not(feature = "workspace-internal"))]
+    {
+        let _ = (exe, parent);
+        Err("this build has no held directories for its scratch".to_owned())
+    }
+}
+
+/// How Apple's capability probe makes its scratch and starts its Git (lane CARRY of 0.11.3).
+#[cfg(feature = "workspace-internal")]
+#[doc(hidden)]
+pub mod probe;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upstream(major: u32, minor: u32, patch: u32) -> Line {
+        Line::Upstream(Version {
+            major,
+            minor,
+            patch,
+        })
+    }
+
+    /// Vesper's answer 2, section 5, and answer 3, section 1: the lines read.
+    #[test]
+    fn version_lines_are_read_exactly() {
+        for (line, read) in [
+            (&b"git version 2.56.1\n"[..], upstream(2, 56, 1)),
+            (b"git version 2.53.0\n", upstream(2, 53, 0)),
+            (b"git version 1.8.3\n", upstream(1, 8, 3)),
+            (b"git version 2.57.0\n", upstream(2, 57, 0)),
+            (
+                b"git version 2.39.5 (Apple Git-154)\n",
+                Line::Apple {
+                    base: Version {
+                        major: 2,
+                        minor: 39,
+                        patch: 5,
+                    },
+                    build: 154,
+                },
+            ),
+            (b"git version 2.56.1.windows.1\n", Line::OtherVendor),
+            (b"git version 2.56.1 (Vendor Git-1)\n", Line::OtherVendor),
+            (b"git version 2.39.5 (Apple Git-154) \n", Line::OtherVendor),
+            (b"git version 2.39.5 (Apple Git-154)x\n", Line::OtherVendor),
+            (
+                b"git version 2.39.5 (Apple Git-1234567)\n",
+                Line::OtherVendor,
+            ),
+            (b"git version 2.39.5 (Apple Git-)\n", Line::OtherVendor),
+            (b"git version 2.57.0-rc0\n", Line::Unparseable),
+            (b"git version 2.57.0.rc0\n", Line::Unparseable),
+            (b"git version 2.56.1.123.gabcdef\n", Line::Unparseable),
+            (b"git version 2.56\n", Line::Unparseable),
+            (b"git version 2.56.1", Line::Unparseable),
+            (b"git version 2.56.1\n\n", Line::Unparseable),
+            (b"git version 2.56.1\r\n", Line::Unparseable),
+            (b"git version 2.56.1\x1b[0m\n", Line::Unparseable),
+            (b"git version 99999999999.1.1\n", Line::Unparseable),
+            (b"git version 4294967296.1.1\n", Line::Unparseable),
+            (b"git version +2.56.1\n", Line::Unparseable),
+            (b"git version 2..1\n", Line::Unparseable),
+            (b"Git version 2.56.1\n", Line::Unparseable),
+            (b"git  version 2.56.1\n", Line::Unparseable),
+            (b"", Line::Unparseable),
+            (b"git version \xff.56.1\n", Line::Unparseable),
+        ] {
+            assert_eq!(parse(line), read, "{}", String::from_utf8_lossy(line));
+        }
+        let long = format!("git version 2.56.1 ({})\n", "x".repeat(200));
+        assert_eq!(parse(long.as_bytes()), Line::Unparseable);
+    }
+
+    /// The admission table, row by row, and the exact-minor option.
+    #[test]
+    fn the_table_admits_by_row_and_the_option_by_exact_minor() {
+        let no_evidence = |_: Family| -> Result<(), String> { panic!("evidence asked") };
+        let how = |line: &[u8], unaudited| decide(line, unaudited, no_evidence).map(|a| a.how);
+        assert_eq!(how(b"git version 2.53.9\n", None), Ok(How::Legacy));
+        assert_eq!(how(b"git version 1.0.0\n", None), Ok(How::Legacy));
+        assert_eq!(how(b"git version 2.55.0\n", None), Ok(How::Audited));
+        assert_eq!(how(b"git version 2.56.1\n", None), Ok(How::Audited));
+        assert!(matches!(
+            how(b"git version 2.54.0\n", None),
+            Err(Refusal::Gap { .. })
+        ));
+        assert!(matches!(
+            how(b"git version 2.54.3\n", Some((2, 54))),
+            Err(Refusal::Gap { .. })
+        ));
+        assert!(matches!(
+            how(b"git version 2.57.0\n", None),
+            Err(Refusal::Newer {
+                major: 2,
+                minor: 57,
+                ..
+            })
+        ));
+        assert_eq!(
+            how(b"git version 2.57.3\n", Some((2, 57))),
+            Ok(How::Unaudited)
+        );
+        assert!(how(b"git version 2.58.0\n", Some((2, 57))).is_err());
+        assert!(how(b"git version 3.0.0\n", Some((2, 57))).is_err());
+        assert_eq!(
+            how(b"git version 3.0.1\n", Some((3, 0))),
+            Ok(How::Unaudited)
+        );
+        assert!(matches!(
+            how(b"git version 2.57.0-rc0\n", Some((2, 57))),
+            Err(Refusal::Unparseable { .. })
+        ));
+        assert!(matches!(
+            how(b"git version 2.56.1.windows.1\n", None),
+            Err(Refusal::Vendor { why: None, .. })
+        ));
+        // Apple's above its row: no evidence asked, refused.
+        assert!(matches!(
+            how(b"git version 2.54.0 (Apple Git-1)\n", None),
+            Err(Refusal::Vendor { why: None, .. })
+        ));
+        // Apple's in its row: admitted only by its evidence.
+        let apple = b"git version 2.39.5 (Apple Git-154)\n";
+        assert_eq!(
+            decide(apple, None, |family| {
+                assert_eq!(family, Family::Apple);
+                Ok(())
+            })
+            .map(|a| a.how),
+            Ok(How::AppleChecked)
+        );
+        assert_eq!(
+            decide(apple, None, |_| Err("no".to_owned())),
+            Err(Refusal::Vendor {
+                shown: "2.39.5 (Apple Git-154)".to_owned(),
+                why: Some("no".to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn the_option_takes_one_exact_newer_minor() {
+        assert_eq!(parse_unaudited_minor("2.57"), Ok((2, 57)));
+        assert_eq!(parse_unaudited_minor("3.0"), Ok((3, 0)));
+        for refused in [
+            "2.56",
+            "2.54",
+            "2.55",
+            "1.9",
+            "2.57.0",
+            "2",
+            "2.",
+            ".57",
+            "2.x",
+            "*",
+            "2.57+",
+            "latest",
+            ">=2.57",
+            "2.57-2.58",
+            " 2.57",
+            "2.57 ",
+            "",
+            "02.057x",
+            "999999.1",
+        ] {
+            assert!(parse_unaudited_minor(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_shown_version_is_sanitized_and_bounded() {
+        let refused = decide(
+            format!("git version 2.56.1\x1b]0;{}\n", "y".repeat(300)).as_bytes(),
+            None,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(!refused.shown().contains('\x1b'), "{}", refused.shown());
+        assert!(
+            refused.shown().len() <= SHOWN_MOST + 32,
+            "{}",
+            refused.shown()
+        );
+    }
+}

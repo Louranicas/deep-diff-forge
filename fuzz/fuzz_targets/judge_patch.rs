@@ -9,7 +9,7 @@
 // The property: no panic, and the patch is one the parser reads, as the hooks read it
 // (`SealedReview::new` with no guards), or refuses with an error; when it reads it, the paths
 // it reads are exactly the paths the edits changed, each once.
-use deep_diff_forge_core::process::{Limits, run_bounded};
+use deep_diff_forge_core::process::{Limits, POST_EXIT_DRAIN, run_bounded};
 use deep_diff_forge_patch::{GitAcquireOptions, InputGuards, SealedReview, judge_patch};
 use libfuzzer_sys::fuzz_target;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +76,7 @@ fn git(dir: &Path, root: &Path, args: &[&str]) {
         .args(args);
     let limits = Limits {
         time: std::time::Duration::from_secs(60),
+        post_exit_drain: POST_EXIT_DRAIN,
         stdout_bytes: 1 << 20,
         stderr_bytes: 1 << 16,
     };

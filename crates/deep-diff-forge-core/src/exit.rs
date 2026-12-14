@@ -313,6 +313,14 @@ pub const REFUSALS: &[Refusal] = &[
         since: "0.11.0",
     },
     Refusal {
+        class: "fail_on_unread",
+        tag: "--fail-on unread",
+        commands: "`--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>`",
+        stdout: Stdout::Document,
+        action: NextAction::ReviewEvidence,
+        since: "0.11.2",
+    },
+    Refusal {
         class: "require_pass_no_unit",
         tag: "--require-pass no_unit",
         commands: "`agent check`",

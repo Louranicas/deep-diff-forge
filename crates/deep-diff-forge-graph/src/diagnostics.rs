@@ -609,8 +609,17 @@ mod tests {
         let json = doc.to_json();
         let codes: Vec<&str> = doc.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&"secret_like@line"), "{codes:?}");
-        for text in [&token, &canary, &"glpat".to_owned()] {
-            assert!(!json.contains(text.as_str()), "{text} copied:\n{json}");
+        // Which text and the document's length only: the token has a token's shape (KI-364).
+        for (what, text) in [
+            ("the token", &token),
+            ("the canary", &canary),
+            ("the prefix", &"glpat".to_owned()),
+        ] {
+            assert!(
+                !json.contains(text.as_str()),
+                "{what} was copied into the document ({} bytes)",
+                json.len()
+            );
         }
         let known: Vec<&str> = [doc.seal.input_sha256.as_str(), crate::scorer_sha256()]
             .into_iter()
