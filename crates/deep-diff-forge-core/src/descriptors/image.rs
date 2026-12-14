@@ -36,7 +36,7 @@ pub(super) struct ImageBounds {
     pub(super) time: Duration,
 }
 
-/// The restart-image byte ceiling: the lane's number, pending Vesper's read (ruling 1, Part L).
+/// The restart-image byte ceiling: the lane's number (ruling 1, Part L).
 /// Its basis, measured on 2026-12-14: the release build of the CLI holds 9,006,340 bytes in its
 /// loadable segments the program does not write, the debug build the tests run 20,748,256; 64 MiB
 /// is about 7 times the release build and 3 times the debug one.
