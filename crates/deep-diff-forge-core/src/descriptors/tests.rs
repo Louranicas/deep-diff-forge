@@ -1,12 +1,11 @@
 use super::{
-    BOUNDS, Bounds, EVERY, Mode, Uncertain, inheritable, inheritable_from, reserve, reserved,
-    restart, testing,
+    BOUNDS, Bounds, EVERY, EXECUTABLE_UNPROVEN, Mode, RestartError, Uncertain, image, inheritable,
+    inheritable_from, reserve, reserved, restart, testing,
 };
 use nix::fcntl::OFlag;
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt as _;
-use std::path::Path;
 use std::time::Duration;
 
 /// A record with `flags` as its flags line.
@@ -431,6 +430,13 @@ fn listed() -> Vec<RawFd> {
                 .unwrap()
         })
         .filter(|descriptor| *descriptor > 2)
+        .collect::<Vec<RawFd>>()
+        .into_iter()
+        // The listing's own descriptor is closed by now: a close action for its number could
+        // close what the restart opens under it.
+        .filter(|descriptor| {
+            std::fs::symlink_metadata(format!("/proc/self/fd/{descriptor}")).is_ok()
+        })
         .collect()
 }
 /// `true` in the clean re-run of the test `name`, where its body runs and ends with [`ran`];
@@ -443,10 +449,8 @@ fn clean(name: &str) -> bool {
         assert_eq!(running, name, "the re-run of another test reached this one");
         return true;
     }
-    let exe = std::env::current_exe().unwrap();
     let code = restart(
         &listed(),
-        &exe,
         &alone(name),
         &environment(&[(RERUN, name.into())]),
     )
@@ -514,9 +518,13 @@ fn this_process_s_own_table_is_read_completely() {
 #[test]
 #[expect(clippy::disallowed_methods, reason = "test: reads what it must find")]
 fn the_restarted_half() {
-    let Some(expects) = std::env::var_os(HALF_EXPECTS) else {
+    let Some(mut expects) = std::env::var_os(HALF_EXPECTS) else {
         return;
     };
+    // `@PATH`: what the step between the plan and the spawn wrote there.
+    if let Some(path) = expects.to_str().and_then(|text| text.strip_prefix('@')) {
+        expects = std::fs::read_to_string(path).unwrap().into();
+    }
     let found = match inheritable(Mode::EntryStrict) {
         Ok(found) => format!("{found:?}"),
         Err(uncertain) => format!("{uncertain:?}"),
@@ -590,19 +598,24 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
             }
             _ => {}
         }
-        // The step's pipe takes the two lowest free numbers: the ones a probe pipe takes now.
+        // The step's pipe takes numbers only known when it runs (the restart holds its executable's
+        // handle by then): the step writes them where the restarted half reads its expectation.
+        let written = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("gdoor-made-{}", std::process::id()));
         let expected = if case == "made" {
-            let (probe_read, probe_write) = inheritable_pipe();
-            let mut numbers = vec![probe_read.as_raw_fd(), probe_write.as_raw_fd()];
-            numbers.sort_unstable();
-            format!("{numbers:?}")
+            let (made, there) = (made.clone(), written.clone());
+            testing::give_between_then(move || {
+                let mut numbers = made.borrow().clone();
+                numbers.sort_unstable();
+                std::fs::write(&there, format!("{numbers:?}")).unwrap();
+            });
+            format!("@{}", written.display())
         } else {
             "[]".to_owned()
         };
-        let exe = std::env::current_exe().unwrap();
         let code = restart(
             &plan,
-            &exe,
             &alone(HALF),
             &environment(&[
                 (HALF_EXPECTS, expected.clone().into()),
@@ -615,9 +628,10 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
             "{case}: the restarted half must find {expected} (its words are above)"
         );
         if case == "made" {
-            let mut made = made.borrow().clone();
-            made.sort_unstable();
-            assert_eq!(format!("{made:?}"), expected, "made: the step's pipe");
+            let mut numbers = made.borrow().clone();
+            numbers.sort_unstable();
+            assert_eq!(numbers.len(), 2, "made: the step's pipe");
+            let _ = std::fs::remove_file(&written);
         }
         drop((a, b, kept));
     }
@@ -625,30 +639,91 @@ fn a_change_between_the_plan_and_the_spawn_is_closed_or_caught() {
 }
 
 /// Item 5: a close action that cannot be added (a number out of range) and a spawn that fails
-/// are errors, and nothing is started.
+/// are errors after the image is bound, and nothing is started; the started program's exit status
+/// is returned.
 #[test]
 fn a_close_action_or_spawn_failure_is_an_error() {
-    let args = [c("x")];
+    const HALF: &str = "descriptors::tests::the_restarted_half";
     for bad in [-1, RawFd::MAX] {
         assert!(
-            restart(&[bad], Path::new("/bin/true"), &args, &[]).is_err(),
+            matches!(restart(&[bad], &alone(HALF), &[]), Err(RestartError::Io(_))),
             "the close action for {bad}"
         );
+        assert_eq!(testing::take_spawned(), None, "the close action for {bad}");
     }
-    let missing = restart(&[], Path::new("/nonexistent/ddf-gdoor"), &args, &[]);
-    assert_eq!(
-        missing.map_err(|e| e.kind()),
-        Err(std::io::ErrorKind::NotFound),
-        "a program that does not exist"
+    testing::give_spawn_program("/nonexistent/ddf-gdoor");
+    let missing = restart(&[], &alone(HALF), &[]);
+    assert!(
+        matches!(&missing, Err(RestartError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound),
+        "a program that does not exist: {missing:?}"
     );
     assert_eq!(
-        restart(&[], Path::new("/bin/true"), &args, &[]).ok(),
+        restart(
+            &[],
+            &alone("descriptors::tests::no_such_test"),
+            &environment(&[])
+        )
+        .ok(),
         Some(0)
     );
     assert_eq!(
-        restart(&[], Path::new("/bin/false"), &args, &[]).ok(),
-        Some(1)
+        restart(
+            &[],
+            &alone("descriptors::tests::the_restarted_exit"),
+            &environment(&[(EXIT, "set".into())])
+        )
+        .ok(),
+        Some(EXITED)
     );
+}
+
+/// What the restarted program sets as its exit status in
+/// [`a_close_action_or_spawn_failure_is_an_error`].
+const EXIT: &str = "DDF_GDOOR_CORE_EXIT";
+
+/// The status [`the_restarted_exit`] exits with.
+const EXITED: i32 = 9;
+
+/// Run by [`restart`] with `EXIT` set: exits with [`EXITED`]; otherwise nothing.
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test: reads its marker")]
+fn the_restarted_exit() {
+    if std::env::var_os(EXIT).is_some() {
+        std::process::exit(EXITED);
+    }
+}
+
+/// A planned number that the image's handle takes (another thread closed it after the reading)
+/// is not closed by its close action: the handle moves to a number outside the plan, and the
+/// restart starts it.
+#[test]
+fn a_planned_number_the_image_handle_takes_is_not_closed_under_it() {
+    const HALF: &str = "descriptors::tests::the_restarted_half";
+    if !clean("descriptors::tests::a_planned_number_the_image_handle_takes_is_not_closed_under_it")
+    {
+        return;
+    }
+    let (read, write) = inheritable_pipe();
+    let mut plan = vec![read.as_raw_fd(), write.as_raw_fd()];
+    plan.sort_unstable();
+    // Both planned numbers are free again: the image's handle takes the lower one.
+    drop((read, write));
+    let code = restart(
+        &plan,
+        &alone(HALF),
+        &environment(&[(HALF_EXPECTS, "[]".into()), (RERUN, HALF.into())]),
+    );
+    let spawned = testing::take_spawned();
+    assert_eq!(code.as_ref().ok(), Some(&RAN), "{code:?}");
+    let number = spawned
+        .as_deref()
+        .and_then(|program| program.strip_prefix("/proc/thread-self/fd/"))
+        .and_then(|number| number.parse::<RawFd>().ok());
+    assert!(
+        number.is_some_and(|number| !plan.contains(&number)),
+        "{spawned:?} is on the plan {plan:?}"
+    );
+    ran();
 }
 
 /// A reserved marker (lane GDOOR, KI-457; Vesper's answer 0, item 5: the marker is removed from
@@ -1282,4 +1357,612 @@ fn a_tmpfs_mounted_at_proc_gives_no_reading() {
         line.ends_with("reading Err(Directory)"),
         "a tmpfs at /proc gave a reading: {line}"
     );
+}
+
+// ---- Lane GDOOR ruling 1, Part L: the restart binds the running image (Vesper's answers 3a, 3b) ----
+
+/// One line straight to standard error (the harness does not hold it back): a hosted run's log
+/// shows it whether the member passes or not.
+fn record_line(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Her 3b member 1 (the direct control, on whatever filesystem holds this test binary: the lane's
+/// target on btrfs, where the `maps` device differs from the handle's) with 3a's direct dirty
+/// case: in a clean re-run, an inheritable pipe and an inheritable socket pair; the restart binds
+/// the running image, starts it through its held descriptor (`/proc/thread-self/fd/N`, never a
+/// name), exactly once, and the restarted half's own complete reading finds no inheritable
+/// descriptor: neither the pipe, the sockets nor the executable's handle survived the `exec`.
+/// The record line names only `device-equal`, `inode-equal`, the comparison and the restart count.
+#[test]
+fn a_direct_restart_binds_the_running_image_and_starts_its_held_descriptor() {
+    const NAME: &str = "descriptors::tests::a_direct_restart_binds_the_running_image_and_starts_its_held_descriptor";
+    const HALF: &str = "descriptors::tests::the_restarted_half";
+    if !clean(NAME) {
+        return;
+    }
+    let (read, write) = inheritable_pipe();
+    let (left, right) = std::os::unix::net::UnixStream::pair().unwrap();
+    for socket in [&left, &right] {
+        nix::fcntl::fcntl(
+            socket,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
+    }
+    let mut plan = inheritable(Mode::EntryStrict).unwrap();
+    plan.sort_unstable();
+    let mut held = vec![
+        read.as_raw_fd(),
+        write.as_raw_fd(),
+        left.as_raw_fd(),
+        right.as_raw_fd(),
+    ];
+    held.sort_unstable();
+    assert_eq!(
+        plan, held,
+        "the control: the pipe and the sockets are inheritable"
+    );
+    let code = restart(
+        &plan,
+        &alone(HALF),
+        &environment(&[(HALF_EXPECTS, "[]".into()), (RERUN, HALF.into())]),
+    );
+    let spawned = testing::take_spawned();
+    let image = testing::take_image_record();
+    assert_eq!(
+        code.as_ref().ok(),
+        Some(&RAN),
+        "the restarted half must find no inheritable descriptor: {code:?}"
+    );
+    let number = spawned
+        .as_deref()
+        .and_then(|program| program.strip_prefix("/proc/thread-self/fd/"))
+        .and_then(|number| number.parse::<RawFd>().ok());
+    assert!(
+        number.is_some_and(|number| number > 2 && !plan.contains(&number)),
+        "the restart started {spawned:?}, not its held descriptor of the image"
+    );
+    let image = image.expect("the bound image's record");
+    assert!(image.inode_equal && image.compared > 0, "{image:?}");
+    record_line(&format!(
+        "GDOOR-L-DIRECT: device-equal={} inode-equal={} comparison=equal restarts=1",
+        image.device_equal, image.inode_equal
+    ));
+    drop((read, write, left, right));
+    ran();
+}
+
+/// 3b member 4 at the restart (with 3a section 2.2): an image that cannot be bound, a live image
+/// that differs from its file in one byte (a counterfeit whose file is the same inode) and a
+/// mapping changed by the time `maps` is read again each give
+/// [`RestartError::ExecutableUnproven`], whose words are the fixed line; no step between the plan
+/// and the spawn runs and nothing is started.
+#[test]
+fn an_image_that_cannot_be_bound_starts_nothing() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    const HALF: &str = "descriptors::tests::the_restarted_half";
+    let cases: [(&str, fn()); 3] = [
+        ("unbound", testing::give_image_fault),
+        ("a counterfeit live image", || testing::give_mem_change(0)),
+        ("a changed mapping", testing::give_maps_change),
+    ];
+    for (case, give) in cases {
+        give();
+        let stepped = Rc::new(Cell::new(false));
+        let step = stepped.clone();
+        testing::give_between(move || step.set(true));
+        let answer = restart(
+            &[],
+            &alone(HALF),
+            &environment(&[(HALF_EXPECTS, "[]".into()), (RERUN, HALF.into())]),
+        );
+        let started = testing::take_spawned();
+        testing::give_between(|| {});
+        testing::between_plan_and_spawn();
+        assert!(
+            matches!(answer, Err(RestartError::ExecutableUnproven)),
+            "{case}: was restarted: {answer:?}"
+        );
+        assert_eq!(started, None, "{case}: a program was started");
+        assert!(!stepped.get(), "{case}: the restart planned");
+        assert_eq!(
+            RestartError::ExecutableUnproven.to_string(),
+            EXECUTABLE_UNPROVEN
+        );
+    }
+    // The control: the same restart, unchanged, binds and starts.
+    assert_eq!(
+        restart(
+            &[],
+            &alone(HALF),
+            &environment(&[(HALF_EXPECTS, "[]".into()), (RERUN, HALF.into())]),
+        )
+        .ok(),
+        Some(RAN)
+    );
+}
+
+/// 3b member 6 (the swap control): a copy of this test binary, started by its name, renames that
+/// name away and puts a recording script under it, then restarts: the restarted program is the
+/// original image (its `/proc/self/exe` names the renamed file) and the script records nothing.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: reads its phase and starts the copy and `cp` under a deadline"
+)]
+fn a_replaced_executable_name_does_not_redirect_the_restart() {
+    const NAME: &str =
+        "descriptors::tests::a_replaced_executable_name_does_not_redirect_the_restart";
+    struct RemovedDir(std::path::PathBuf);
+    impl Drop for RemovedDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    const PHASE: &str = "DDF_GDOOR_SWAP_PHASE";
+    const DIR: &str = "DDF_GDOOR_SWAP_DIR";
+    let args = |image: &std::path::Path| {
+        vec![
+            c(image.as_os_str().as_encoded_bytes()),
+            c(NAME),
+            c("--exact"),
+            c("--nocapture"),
+            c("--test-threads=1"),
+        ]
+    };
+    match std::env::var_os(PHASE)
+        .as_deref()
+        .and_then(|phase| phase.to_str())
+    {
+        Some("2") => {
+            println!(
+                "SWAP-PHASE2 exe {}",
+                std::fs::read_link("/proc/self/exe").unwrap().display()
+            );
+            ran();
+        }
+        Some("1") => {
+            let dir = std::path::PathBuf::from(std::env::var_os(DIR).unwrap());
+            let image = dir.join("image");
+            std::fs::rename(&image, dir.join("image.orig")).unwrap();
+            let record = dir.join("replacement-started");
+            std::fs::write(
+                &image,
+                format!(
+                    "#!/bin/sh\necho started >> '{}'\nexit 97\n",
+                    record.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&image, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            let (read, write) = inheritable_pipe();
+            let plan = inheritable(Mode::ConcurrentSpawn).unwrap();
+            let code = restart(&plan, &args(&image), &environment(&[(PHASE, "2".into())]));
+            println!("SWAP-PHASE1 restart {code:?}");
+            drop((read, write));
+            if code.as_ref().ok() == Some(&RAN) {
+                std::process::exit(RAN);
+            }
+            panic!("the swap's restart: {code:?}");
+        }
+        _ => {}
+    }
+    let exe = std::env::current_exe().unwrap();
+    let dir = RemovedDir(exe.with_file_name(format!("gdoor-swap-{}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let image = dir.0.join("image");
+    let limits = crate::process::Limits {
+        time: Duration::from_secs(120),
+        stdout_bytes: 1 << 20,
+        stderr_bytes: 1 << 20,
+    };
+    // The copy is made by a child (`cp`), so no writer of it is ever held in this process.
+    let mut copy = std::process::Command::new("cp");
+    copy.arg(&exe).arg(&image);
+    let copied = crate::process::run_bounded(&mut copy, &[], limits).unwrap();
+    assert!(copied.status.success(), "the copy of the test binary");
+    let mut first = std::process::Command::new(&image);
+    first
+        .args(args(&image).iter().skip(1).map(|arg| arg.to_str().unwrap()))
+        .env(PHASE, "1")
+        .env(DIR, &dir.0);
+    let done = crate::process::run_bounded(&mut first, &[], limits).unwrap();
+    let out = String::from_utf8_lossy(&done.stdout);
+    assert_eq!(
+        done.status.code(),
+        Some(RAN),
+        "the swap: {out} {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert!(
+        !dir.0.join("replacement-started").exists(),
+        "the restart started the replacement: {out}"
+    );
+    let original = dir.0.join("image.orig");
+    assert!(
+        out.contains(&format!("SWAP-PHASE2 exe {}", original.display())),
+        "the restarted program is not the original image: {out}"
+    );
+}
+
+// ---- The image proof on given bytes (3b member 4 and member 5) ----
+
+/// A source of given bytes at a base offset; `short` ends it early (a short read).
+struct Bytes {
+    base: u64,
+    data: Vec<u8>,
+    short: Option<u64>,
+}
+
+impl image::At for Bytes {
+    fn at(&mut self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let end = self.short.unwrap_or(u64::MAX);
+        let Some(index) = offset.checked_sub(self.base) else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        if offset >= end {
+            return Ok(0);
+        }
+        let index = usize::try_from(index).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let rest = self.data.get(index..).unwrap_or(&[]);
+        let limit = usize::try_from((end - offset).min(buf.len() as u64))
+            .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let count = rest.len().min(limit);
+        buf[..count].copy_from_slice(&rest[..count]);
+        Ok(count)
+    }
+}
+
+/// The load bias of the given image's live copy.
+const BIAS: u64 = 0x5555_0000_0000;
+
+/// Program-header entries: type, flags, offset, address, file size, memory size.
+type Loads = Vec<(u32, u32, u64, u64, u64, u64)>;
+
+/// A given ELF image: its file, the program-header entries (type, flags, offset, address, file
+/// size, memory size) and the header fields to change.
+struct Given {
+    file: Vec<u8>,
+    loads: Loads,
+}
+
+impl Given {
+    /// Read-only (headers) at 0, executable at 0x1000 (two pages, the anchor in the first),
+    /// read-only at 0x3000, writable at 0x3800 (loaded at 0x4800).
+    fn new() -> Self {
+        let mut file: Vec<u8> = (0..0x3a00_u32)
+            .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).unwrap())
+            .collect();
+        file[..64].fill(0);
+        Self {
+            file: std::mem::take(&mut file),
+            loads: vec![
+                (1, 4, 0, 0, 0x800, 0x800),
+                (1, 5, 0x1000, 0x1000, 0x2000, 0x2000),
+                (1, 4, 0x3000, 0x3000, 0x400, 0x400),
+                (1, 6, 0x3800, 0x4800, 0x200, 0x400),
+            ],
+        }
+    }
+    /// The file with its header and program headers written.
+    fn bytes(&self, change: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+        let mut file = self.file.clone();
+        file[..4].copy_from_slice(b"\x7fELF");
+        file[4] = 2;
+        file[5] = 1;
+        file[6] = 1;
+        file[16..18].copy_from_slice(&3_u16.to_le_bytes());
+        file[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        file[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        file[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        file[56..58].copy_from_slice(&u16::try_from(self.loads.len()).unwrap().to_le_bytes());
+        for (index, (kind, flags, offset, vaddr, filesz, memsz)) in self.loads.iter().enumerate() {
+            let at = 64 + index * 56;
+            file[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            file[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+            file[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+            file[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+            file[at + 24..at + 32].copy_from_slice(&vaddr.to_le_bytes());
+            file[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+            file[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
+            file[at + 48..at + 56].copy_from_slice(&0x1000_u64.to_le_bytes());
+        }
+        change(&mut file);
+        file
+    }
+}
+
+/// The live copy of `file` as the loader maps it at [`BIAS`]: each loadable segment's file bytes
+/// at its address (the writable one's relocated: each byte changed), zero elsewhere.
+fn live(file: &[u8], loads: &Loads) -> Vec<u8> {
+    let mut memory = vec![0_u8; 0x5000];
+    for (_, flags, offset, vaddr, filesz, _) in loads {
+        let (offset, vaddr, filesz) = (
+            usize::try_from(*offset).unwrap(),
+            usize::try_from(*vaddr).unwrap(),
+            usize::try_from(*filesz).unwrap(),
+        );
+        for i in 0..filesz {
+            memory[vaddr + i] = if flags & 2 == 0 {
+                file[offset + i]
+            } else {
+                file[offset + i] ^ 0x5a
+            };
+        }
+    }
+    memory
+}
+
+/// The executable mapping of the given image's live copy, with the anchor in its first page.
+fn given_mapping() -> (image::Mapping, u64) {
+    let maps = format!(
+        "{:x}-{:x} r-xp 00001000 00:26 7 /given\n",
+        BIAS + 0x1000,
+        BIAS + 0x3000
+    );
+    let mapping =
+        image::anchor_mapping(maps.as_bytes(), BIAS + 0x1100, &image::IMAGE_BOUNDS).unwrap();
+    (mapping, BIAS + 0x1100)
+}
+
+/// [`image::prove`] on `file` against `memory`, under `bounds`, the clock at `now`.
+fn prove_given(
+    file: &[u8],
+    memory: Vec<u8>,
+    short_file: Option<u64>,
+    short_live: Option<u64>,
+    bounds: &image::ImageBounds,
+    now: Duration,
+) -> Result<u64, image::Unproven> {
+    let (mapping, anchor) = given_mapping();
+    let len = file.len() as u64;
+    let mut file = Bytes {
+        base: 0,
+        data: file.to_vec(),
+        short: short_file,
+    };
+    let mut memory = Bytes {
+        base: BIAS,
+        data: memory,
+        short: short_live,
+    };
+    image::prove(
+        &mapping,
+        anchor,
+        &mut file,
+        len,
+        &mut memory,
+        bounds,
+        &mut || now,
+    )
+}
+
+/// 3b member 4 (the ELF and parser seams): the given image is proved, its non-writable segments
+/// compared; each malformed header or segment table is unproven.
+#[test]
+fn the_image_proof_refuses_every_malformed_image() {
+    let given = Given::new();
+    let good = given.bytes(|_| {});
+    let memory = || live(&good, &given.loads);
+    let bounds = image::IMAGE_BOUNDS;
+    assert_eq!(
+        prove_given(&good, memory(), None, None, &bounds, Duration::ZERO),
+        Ok(0x800 + 0x2000 + 0x400),
+        "the control: the given image, its writable segment relocated"
+    );
+    let header = |at: usize, value: &'static [u8]| {
+        given.bytes(move |file| file[at..at + value.len()].copy_from_slice(value))
+    };
+    let malformed: Vec<(&str, Vec<u8>)> = vec![
+        ("a wrong magic", header(0, b"\x7fELG")),
+        ("the 32-bit class", header(4, &[1])),
+        ("the other byte order", header(5, &[2])),
+        ("version 0", header(20, &[0, 0, 0, 0])),
+        ("a relocatable object", header(16, &[1, 0])),
+        ("a wrong program-header size", header(54, &[32, 0])),
+        ("no program header", header(56, &[0, 0])),
+        (
+            "more program headers than the bound",
+            header(56, &[0xff, 0xff]),
+        ),
+        (
+            "a table offset that overflows",
+            header(32, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        ),
+        (
+            "a table outside the file",
+            header(32, &[0, 0x3a, 0, 0, 0, 0, 0, 0]),
+        ),
+    ];
+    for (case, file) in malformed {
+        assert_eq!(
+            prove_given(&file, memory(), None, None, &bounds, Duration::ZERO),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
+    let with = |change: &dyn Fn(&mut Loads)| {
+        let mut given = Given::new();
+        change(&mut given.loads);
+        given.bytes(|_| {})
+    };
+    let segments: Vec<(&str, Vec<u8>)> = vec![
+        ("no executable segment", with(&|loads| loads[1].1 = 4)),
+        ("overlapping segments", with(&|loads| loads[2].3 = 0x2800)),
+        (
+            "a segment outside the file",
+            with(&|loads| loads[2].4 = 0x10_0000),
+        ),
+        (
+            "more in the file than in memory",
+            with(&|loads| loads[2].5 = 0x100),
+        ),
+        (
+            "no segment holds the anchor",
+            with(&|loads| loads[1].3 = 0x1200),
+        ),
+        (
+            "the anchor's segment is writable",
+            with(&|loads| loads[1].1 = 7),
+        ),
+        (
+            "no other non-writable segment",
+            with(&|loads| {
+                loads[0].1 = 6;
+                loads[2].1 = 6;
+            }),
+        ),
+    ];
+    for (case, file) in segments {
+        assert_eq!(
+            prove_given(
+                &file,
+                live(&good, &given.loads),
+                None,
+                None,
+                &bounds,
+                Duration::ZERO
+            ),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
+}
+
+/// 3b member 4 (the comparison's seams) and member 5 (the relocation control): a differing header,
+/// anchor-segment or independent read-only byte, a short read of either side, the byte ceiling and
+/// the time bound are each unproven; a differing writable byte is not compared.
+#[test]
+fn the_image_proof_compares_every_read_only_segment_and_refuses_every_shortfall() {
+    let given = Given::new();
+    let good = given.bytes(|_| {});
+    let memory = || live(&good, &given.loads);
+    let bounds = image::IMAGE_BOUNDS;
+    let differs = |at: u64| {
+        let mut memory = memory();
+        memory[usize::try_from(at).unwrap()] ^= 1;
+        memory
+    };
+    let small = image::ImageBounds {
+        image_bytes: 0x1000,
+        ..bounds
+    };
+    let cases: Vec<(&str, Result<u64, image::Unproven>)> = vec![
+        (
+            "a header byte differs",
+            prove_given(&good, differs(0x10), None, None, &bounds, Duration::ZERO),
+        ),
+        (
+            "an anchor-segment byte a page past the anchor differs",
+            prove_given(&good, differs(0x2800), None, None, &bounds, Duration::ZERO),
+        ),
+        (
+            "an independent read-only byte differs",
+            prove_given(&good, differs(0x3010), None, None, &bounds, Duration::ZERO),
+        ),
+        (
+            "a short live read",
+            prove_given(
+                &good,
+                memory(),
+                None,
+                Some(BIAS + 0x3100),
+                &bounds,
+                Duration::ZERO,
+            ),
+        ),
+        (
+            "a short file read",
+            prove_given(&good, memory(), Some(0x2100), None, &bounds, Duration::ZERO),
+        ),
+        (
+            "over the byte ceiling",
+            prove_given(&good, memory(), None, None, &small, Duration::ZERO),
+        ),
+        (
+            "over the time bound",
+            prove_given(&good, memory(), None, None, &bounds, Duration::from_secs(6)),
+        ),
+    ];
+    for (case, answer) in cases {
+        assert_eq!(answer, Err(image::Unproven), "{case}");
+    }
+    // Member 5: a writable byte that differs in another way is still not compared.
+    let mut relocated = memory();
+    relocated[0x4810] ^= 0xff;
+    assert_eq!(
+        prove_given(&good, relocated, None, None, &bounds, Duration::ZERO),
+        Ok(0x800 + 0x2000 + 0x400),
+        "a differing writable byte"
+    );
+}
+
+/// 3b step 2 on given `maps`: the one private, executable, file-backed mapping that holds the
+/// anchor; every other shape is unproven.
+#[test]
+fn the_anchor_mapping_is_one_private_executable_file_backed_line() {
+    let bounds = image::IMAGE_BOUNDS;
+    let at = 0x1100_u64;
+    let line =
+        |perms: &str, inode: &str| format!("1000-3000 {perms} 00001000 fd:01 {inode} /x y\n");
+    let ok = format!("0-1000 r--p 00000000 fd:01 7 /x\n{}", line("r-xp", "7"));
+    let found = image::anchor_mapping(ok.as_bytes(), at, &bounds).unwrap();
+    assert_eq!(
+        (
+            found.start,
+            found.end,
+            found.offset,
+            found.device,
+            found.inode
+        ),
+        (0x1000, 0x3000, 0x1000, (0xfd, 1), 7)
+    );
+    let cases: Vec<(&str, String, image::ImageBounds)> = vec![
+        (
+            "no line holds it",
+            "0-1000 r-xp 00000000 fd:01 7 /x\n".to_owned(),
+            bounds,
+        ),
+        (
+            "two lines hold it",
+            format!("{ok}1000-2000 r-xp 00000000 fd:01 7 /x\n"),
+            bounds,
+        ),
+        ("not executable", line("r--p", "7"), bounds),
+        ("shared", line("r-xs", "7"), bounds),
+        ("anonymous", line("r-xp", "0"), bounds),
+        (
+            "a malformed line elsewhere",
+            format!("{ok}zz-1 r--p 0 0:0 0\n"),
+            bounds,
+        ),
+        ("no final line feed", ok.trim_end().to_owned(), bounds),
+        (
+            "over the byte bound",
+            ok.clone(),
+            image::ImageBounds {
+                maps_bytes: 10,
+                ..bounds
+            },
+        ),
+        (
+            "over the line bound",
+            ok.clone(),
+            image::ImageBounds {
+                maps_lines: 1,
+                ..bounds
+            },
+        ),
+    ];
+    for (case, maps, bounds) in cases {
+        assert_eq!(
+            image::anchor_mapping(maps.as_bytes(), at, &bounds),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
 }

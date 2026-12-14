@@ -243,6 +243,8 @@ On Linux, the seven commands above require readable procfs, including `/proc/thr
 
 If the first check finds descriptors above 2 that would remain open across `exec`, the controller restarts once with a close action for each. The restarted controller checks again and refuses if it cannot complete the check or still finds such a descriptor. Leave `DDF_COUNCIL_RESTARTED_BY` unset. Council help and `council example` do not require this check.
 
+See `SECURITY.md`, “Patch and agent child descriptors,” for how DDF binds the replacement executable and which explicit-loader, emulator or instrumentation-wrapper invocations fail closed when a restart is required.
+
 ---
 
 See also: [`CLAUDE_CODE_BASH_CLI`](../CLAUDE_CODE_BASH_CLI.md) · [`BASH_API_CONTRACTS`](../BASH_API_CONTRACTS.md).

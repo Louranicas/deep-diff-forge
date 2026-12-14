@@ -53,7 +53,6 @@ use nix::fcntl::OFlag;
 use std::ffi::CString;
 use std::fmt;
 use std::os::fd::RawFd;
-use std::path::Path;
 use std::time::Duration;
 
 /// Why a reading did not complete. It carries no descriptor number, target, identity or kind.
@@ -120,6 +119,9 @@ pub struct Bounds {
 /// The procfs directory of the calling thread that every reading opens and holds (Linux 3.17 or
 /// later); there is no other.
 const PROCFS: &str = "/proc/thread-self";
+
+/// The restart's proof of the running image (lane GDOOR ruling 1, Part L).
+mod image;
 
 /// The bounds of every reading.
 pub const BOUNDS: Bounds = Bounds {
@@ -409,23 +411,224 @@ pub fn reserved() -> Vec<&'static str> {
         .clone()
 }
 
-/// Start `program` with `args` and `env` through `posix_spawn`, with a close action for each of
-/// `inherited` (a reading's list: [`inheritable`]), wait for it and return its exit status (128
-/// plus the number of the signal that ended it). The caller decides what the started program is
-/// told and how it checks its own table; between the reading and this call the caller creates and
-/// closes no descriptor that is open across `exec`.
+/// Why [`restart`] started nothing, or what failed once it had planned.
+#[derive(Debug)]
+pub enum RestartError {
+    /// The executable to restart could not be bound to the running image (lane GDOOR ruling 1,
+    /// Part L; Vesper's answers 3a and 3b on lane PDOOR): nothing was started.
+    ExecutableUnproven,
+    /// A close action that cannot be added, a spawn or a wait that failed.
+    Io(std::io::Error),
+}
+
+/// What [`RestartError::ExecutableUnproven`] shows (Vesper's answer 3a, section 1): it names no
+/// argument, path, descriptor, mapping, procfs content, loader option or system error.
+pub const EXECUTABLE_UNPROVEN: &str =
+    "the executable to restart could not be bound to the running DDF image";
+
+impl std::fmt::Display for RestartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExecutableUnproven => f.write_str(EXECUTABLE_UNPROVEN),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RestartError {}
+
+impl From<std::io::Error> for RestartError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<nix::errno::Errno> for RestartError {
+    fn from(error: nix::errno::Errno) -> Self {
+        Self::Io(error.into())
+    }
+}
+
+/// The out-of-line function of this module whose address the restart looks for among this
+/// process's mappings: the code it runs is in the mapping that holds it.
+#[inline(never)]
+fn anchor() -> u64 {
+    // The address of a function is a number in safe Rust; on every supported target it fits.
+    u64::try_from(anchor as fn() -> u64 as usize).unwrap_or(0)
+}
+
+/// A file read at an offset (`pread`).
+#[cfg(target_os = "linux")]
+struct ReadAt<'a>(&'a std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl image::At for ReadAt<'_> {
+    fn at(&mut self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        std::os::unix::fs::FileExt::read_at(self.0, buf, offset)
+    }
+}
+
+/// One bounded reading of `maps` below `held`: more than `limit` bytes is `None`.
+#[cfg(target_os = "linux")]
+fn read_maps(held: &std::os::fd::OwnedFd, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let maps = nix::fcntl::openat(
+        held,
+        "maps",
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+        nix::sys::stat::Mode::empty(),
+    )
+    .ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::from(maps)
+        .take(u64::try_from(limit).ok()?.checked_add(1)?)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+/// The executable to restart, bound to the running image (Vesper's answer 3b on lane PDOOR,
+/// section 1, steps 1 to 5): through a held `/proc/thread-self` that is a procfs (Part N5), the one
+/// private, executable, file-backed mapping that holds [`anchor`]; `/proc/thread-self/exe` opened
+/// `O_PATH` (kept for the start) and `O_RDONLY` (for the reading), the two the same file and its
+/// inode the mapping's (the device is not compared: on btrfs the two differ for one file); the
+/// live-image comparison ([`image::prove`]) through the held `mem`; then `maps` read again, the
+/// mapping unchanged. Returns the `O_PATH` handle, close-on-exec. Anything short of that is
+/// [`RestartError::ExecutableUnproven`], with no other candidate tried.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the restart's door: times the image proof against its bound"
+)]
+fn bound_image() -> Result<std::os::fd::OwnedFd, RestartError> {
+    use nix::fcntl::{open, openat};
+    use nix::sys::stat::{Mode as Permissions, fstat};
+    fn unproven<E>(_: E) -> RestartError {
+        RestartError::ExecutableUnproven
+    }
+    let start = std::time::Instant::now();
+    let bounds = &image::IMAGE_BOUNDS;
+    #[cfg(test)]
+    if testing::take_image_fault() {
+        return Err(RestartError::ExecutableUnproven);
+    }
+    let directory = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let held = open(PROCFS, directory, Permissions::empty()).map_err(unproven)?;
+    procfs(&held).map_err(unproven)?;
+    let anchor = anchor();
+    let maps = read_maps(&held, bounds.maps_bytes).ok_or(RestartError::ExecutableUnproven)?;
+    let mapping = image::anchor_mapping(&maps, anchor, bounds).map_err(unproven)?;
+    let flags = OFlag::O_CLOEXEC | OFlag::O_NOCTTY;
+    let kept =
+        openat(&held, "exe", OFlag::O_PATH | flags, Permissions::empty()).map_err(unproven)?;
+    let read =
+        openat(&held, "exe", OFlag::O_RDONLY | flags, Permissions::empty()).map_err(unproven)?;
+    let (kept_is, read_is) = (
+        fstat(&kept).map_err(unproven)?,
+        fstat(&read).map_err(unproven)?,
+    );
+    let inode = read_is.st_ino;
+    if (kept_is.st_dev, kept_is.st_ino) != (read_is.st_dev, read_is.st_ino)
+        || inode != mapping.inode
+    {
+        return Err(RestartError::ExecutableUnproven);
+    }
+    let len = u64::try_from(read_is.st_size).map_err(unproven)?;
+    let mem =
+        openat(&held, "mem", OFlag::O_RDONLY | flags, Permissions::empty()).map_err(unproven)?;
+    let (read, mem) = (std::fs::File::from(read), std::fs::File::from(mem));
+    let mut file = ReadAt(&read);
+    let live = ReadAt(&mem);
+    #[cfg(test)]
+    let live = testing::Changed(live, testing::take_mem_change().map(|at| (anchor, at)));
+    let mut live = live;
+    let compared = image::prove(
+        &mapping,
+        anchor,
+        &mut file,
+        len,
+        &mut live,
+        bounds,
+        &mut || start.elapsed(),
+    )
+    .map_err(unproven)?;
+    let again = read_maps(&held, bounds.maps_bytes).ok_or(RestartError::ExecutableUnproven)?;
+    #[cfg(test)]
+    let again = testing::changed_maps(again, mapping.inode);
+    if image::anchor_mapping(&again, anchor, bounds) != Ok(mapping) {
+        return Err(RestartError::ExecutableUnproven);
+    }
+    #[cfg(test)]
+    testing::record_image(testing::ImageRecord {
+        device_equal: mapping.device
+            == (
+                nix::sys::stat::major(read_is.st_dev),
+                nix::sys::stat::minor(read_is.st_dev),
+            ),
+        inode_equal: true,
+        compared,
+    });
+    let _ = compared;
+    Ok(kept)
+}
+
+/// Off Linux nothing binds the running image: every restart is unproven.
+#[cfg(not(target_os = "linux"))]
+fn bound_image() -> Result<std::os::fd::OwnedFd, RestartError> {
+    Err(RestartError::ExecutableUnproven)
+}
+
+/// `image` under a number none of `inherited` names: where another thread closed one of the
+/// planned numbers after the reading and the image's handle took it, its close action would close
+/// the handle; it is duplicated (close-on-exec, the lowest free number each time) until a number
+/// outside the plan holds it, at most once per planned number. The duplicates on planned numbers
+/// are closed again once it is found.
+fn above_the_plan(
+    image: std::os::fd::OwnedFd,
+    inherited: &[RawFd],
+) -> Result<std::os::fd::OwnedFd, RestartError> {
+    use std::os::fd::AsRawFd as _;
+    let mut on_the_plan = Vec::new();
+    let mut image = image;
+    while inherited.contains(&image.as_raw_fd()) {
+        if on_the_plan.len() >= inherited.len() {
+            return Err(RestartError::ExecutableUnproven);
+        }
+        let moved = image.try_clone()?;
+        on_the_plan.push(image);
+        image = moved;
+    }
+    drop(on_the_plan);
+    Ok(image)
+}
+
+/// Restart the running program: the file that backs its live code ([`bound_image`]), started
+/// through `posix_spawn` as `/proc/thread-self/fd/N` for its held `O_PATH` handle (close-on-exec,
+/// so it is gone in the started program, and not among the close actions), with `args` and `env`
+/// and a close action for each of `inherited` (a reading's list: [`inheritable`]); wait for it and
+/// return its exit status (128 plus the number of the signal that ended it). No `argv[0]`,
+/// loader, `PATH` or other name is ever a candidate. The caller decides what the started program
+/// is told and how it checks its own table; between the reading and this call the caller creates
+/// and closes no descriptor that is open across `exec`.
 ///
 /// # Errors
-/// A close action that cannot be added (a number out of range), a spawn that fails (the program
-/// cannot be executed among them) or a wait that fails.
+/// [`RestartError::ExecutableUnproven`] where the image cannot be bound: nothing is started;
+/// [`RestartError::Io`] for a close action that cannot be added (a number out of range), a spawn
+/// or a wait that fails.
 pub fn restart(
     inherited: &[RawFd],
-    program: &Path,
     args: &[CString],
     env: &[CString],
-) -> std::io::Result<i32> {
+) -> Result<i32, RestartError> {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
     use nix::sys::wait::{WaitStatus, waitpid};
+    let image = above_the_plan(bound_image()?, inherited)?;
+    let program = format!(
+        "/proc/thread-self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&image)
+    );
+    #[cfg(test)]
+    let program = testing::take_spawn_program().unwrap_or(program);
     let mut actions = PosixSpawnFileActions::init()?;
     for descriptor in inherited {
         actions.add_close(*descriptor)?;
@@ -433,7 +636,10 @@ pub fn restart(
     let attributes = PosixSpawnAttr::init()?;
     #[cfg(test)]
     testing::between_plan_and_spawn();
-    let child = posix_spawn(program, &actions, &attributes, args, env)?;
+    #[cfg(test)]
+    testing::spawned(&program);
+    let child = posix_spawn(program.as_str(), &actions, &attributes, args, env)?;
+    drop(image);
     loop {
         match waitpid(child, None) {
             Ok(WaitStatus::Exited(_, code)) => return Ok(code),
@@ -480,6 +686,90 @@ mod testing {
         static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
         static OMITTED: Cell<usize> = const { Cell::new(0) };
         static KIND: Cell<Option<nix::sys::statfs::FsType>> = const { Cell::new(None) };
+        static IMAGE_FAULT: Cell<bool> = const { Cell::new(false) };
+        static MEM_CHANGE: Cell<Option<u64>> = const { Cell::new(None) };
+        static SPAWN_PROGRAM: RefCell<Option<String>> = const { RefCell::new(None) };
+        static SPAWNED: RefCell<Option<String>> = const { RefCell::new(None) };
+        static IMAGE: Cell<Option<ImageRecord>> = const { Cell::new(None) };
+        static MAPS_CHANGE: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Make this thread's next image binding find its mapping changed at the second reading of
+    /// `maps` (its inode field another).
+    pub(super) fn give_maps_change() {
+        MAPS_CHANGE.set(true);
+    }
+    /// `maps` as given, or, after [`give_maps_change`], with `inode`'s field changed.
+    pub(super) fn changed_maps(maps: Vec<u8>, inode: u64) -> Vec<u8> {
+        if !MAPS_CHANGE.take() {
+            return maps;
+        }
+        String::from_utf8(maps)
+            .unwrap()
+            .replace(&format!(" {inode} "), &format!(" {} ", inode + 1))
+            .into_bytes()
+    }
+    /// What this thread's last bound image showed: the `maps` device against the handle's (a
+    /// record only), the inode, and the bytes compared.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct ImageRecord {
+        pub(super) device_equal: bool,
+        pub(super) inode_equal: bool,
+        pub(super) compared: u64,
+    }
+    pub(super) fn record_image(record: ImageRecord) {
+        IMAGE.set(Some(record));
+    }
+    /// The last bound image's record (taken).
+    pub(super) fn take_image_record() -> Option<ImageRecord> {
+        IMAGE.take()
+    }
+    /// Make this thread's next image binding unproven before it reads anything.
+    pub(super) fn give_image_fault() {
+        IMAGE_FAULT.set(true);
+    }
+    pub(super) fn take_image_fault() -> bool {
+        IMAGE_FAULT.take()
+    }
+    /// Make this thread's next image binding read the live byte `at` bytes past the anchor
+    /// changed (a counterfeit live image whose file is the same inode).
+    pub(super) fn give_mem_change(at: u64) {
+        MEM_CHANGE.set(Some(at));
+    }
+    pub(super) fn take_mem_change() -> Option<u64> {
+        MEM_CHANGE.take()
+    }
+    /// A live-memory source with one byte changed: `(the anchor, bytes past it)`.
+    #[cfg(target_os = "linux")]
+    pub(super) struct Changed<A>(pub(super) A, pub(super) Option<(u64, u64)>);
+    #[cfg(target_os = "linux")]
+    impl<A: super::image::At> super::image::At for Changed<A> {
+        fn at(&mut self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            let count = self.0.at(buf, offset)?;
+            if let Some((start, past)) = self.1 {
+                let target = start + past;
+                if offset <= target && target < offset + count as u64 {
+                    let index = usize::try_from(target - offset)
+                        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+                    buf[index] ^= 0xff;
+                }
+            }
+            Ok(count)
+        }
+    }
+    /// Give this thread's next restart `program` to start in place of the held descriptor's name.
+    pub(super) fn give_spawn_program(program: &str) {
+        SPAWN_PROGRAM.set(Some(program.to_owned()));
+    }
+    pub(super) fn take_spawn_program() -> Option<String> {
+        SPAWN_PROGRAM.take()
+    }
+    /// The restart is about to start `program`.
+    pub(super) fn spawned(program: &str) {
+        SPAWNED.set(Some(program.to_owned()));
+    }
+    /// The program this thread's last restart started (taken), `None` when it started none.
+    pub(super) fn take_spawned() -> Option<String> {
+        SPAWNED.take()
     }
     /// Give this thread's next reading `kind` as the filesystem type of its held procfs handle.
     pub(super) fn give_filesystem_type(kind: nix::sys::statfs::FsType) {
@@ -583,6 +873,16 @@ mod testing {
     /// Give this thread's next [`super::restart`] `step`, run between its plan and its spawn.
     pub(super) fn give_between(step: impl FnOnce() + 'static) {
         BETWEEN.set(Some(Box::new(step)));
+    }
+    /// Run `then` after the step already given (if any), between the plan and the spawn.
+    pub(super) fn give_between_then(then: impl FnOnce() + 'static) {
+        let first = BETWEEN.with_borrow_mut(Option::take);
+        BETWEEN.set(Some(Box::new(move || {
+            if let Some(first) = first {
+                first();
+            }
+            then();
+        })));
     }
 }
 

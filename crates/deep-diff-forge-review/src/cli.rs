@@ -160,13 +160,9 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
     env.push(c_string(
         format!("{RESTARTED_BY}={}", nix::unistd::getpid()).into_bytes(),
     )?);
-    // Linux names this very executable even if its file was replaced since it started.
-    let program = if cfg!(target_os = "linux") {
-        std::path::PathBuf::from("/proc/self/exe")
-    } else {
-        std::env::current_exe()?
-    };
-    deep_diff_forge_core::descriptors::restart(&inherited, &program, &args, &env)
+    // The file that backs this controller's live code, bound and started through its held
+    // descriptor; where it cannot be bound nothing is started (lane GDOOR ruling 1, Part L).
+    deep_diff_forge_core::descriptors::restart(&inherited, &args, &env)
         .map(Some)
         .map_err(spawn_failure)
 }
