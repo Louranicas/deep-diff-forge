@@ -17862,10 +17862,10 @@ fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
     })
 }
 
-/// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
-/// so a renamed or removed test leaves no stale name for a run that skips the list: a test
-/// function of any crate's `tests/*.rs` by its name, defined there exactly once, a unit test of a
-/// library by its path in it (`module::tests::name`).
+/// Check for duplicate list entries and look up each name in the source.
+/// For a bare name, require exactly one occurrence of `fn NAME()` across
+/// `crates/*/tests/*.rs`. For a qualified name, look for a matching source
+/// path, module markers and function spelling in at least one crate.
 #[test]
 fn the_load_sensitive_list_names_tests_that_exist() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
