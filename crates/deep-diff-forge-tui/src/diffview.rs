@@ -4491,6 +4491,409 @@ mod tests {
         );
     }
 
+    /// The pairs of `app` whose texts differ, in document order: each removed line with the
+    /// added line it pairs with, as both layouts pair them.
+    fn pairs_of(app: &ReviewApp) -> Vec<(&PatchLine, &PatchLine)> {
+        app.content()
+            .iter()
+            .flat_map(|file| &file.patch_twin.hunks)
+            .flat_map(|hunk| pair_hunk(&hunk.lines))
+            .filter_map(|pair| match pair {
+                (Some(old), Some(new))
+                    if old.kind == PatchLineKind::Removed && old.text != new.text =>
+                {
+                    Some((old, new))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The answers one view keeps after a frame, in the order of [`pairs_of`].
+    type Answers = Vec<Option<judge::Verdict>>;
+
+    /// The frame's document of `app` at `width`, as [`diff_window`] makes it.
+    fn document_at(app: &ReviewApp, width: usize) -> judge::Document {
+        judge::Document {
+            id: app.document_id(),
+            width,
+            side: app.layout() == LayoutMode::SideBySide,
+            wrap: app.wrap_lines(),
+        }
+    }
+
+    /// The answers the view of `palette` at `width` keeps for the pairs of `app`.
+    fn answers(app: &ReviewApp, palette: &Palette, width: usize) -> Answers {
+        let document = document_at(app, width);
+        pairs_of(app)
+            .into_iter()
+            .map(|pair| judge::kept_answer(document, *palette, pair))
+            .collect()
+    }
+
+    /// The memo's geometry key for the pairs of `app`'s first file at `width`, as the frame's
+    /// rows make their mode.
+    fn memo_key_at(app: &ReviewApp, width: usize) -> (bool, usize, usize, usize, bool) {
+        let options = RowOptions {
+            fold: app.fold(),
+            side: app.layout() == LayoutMode::SideBySide,
+            width,
+            wrap_lines: app.wrap_lines(),
+            gutter: gutter_width(&app.content()[0]),
+        };
+        judge::memo_key(if options.side {
+            Mode::Side(options.col(), options.wrap_lines)
+        } else {
+            Mode::Inline(options)
+        })
+    }
+
+    /// Whether `row` is a row of a `\` note: inline, the note's indent and then its text in the
+    /// note style; side by side, a cell in the note style on each side of the divider.
+    fn is_note_row(row: &Line<'_>, palette: &Palette) -> bool {
+        let note = note_style(palette);
+        match &row.spans[..] {
+            [indent, text] => {
+                indent.style == Style::default()
+                    && indent.content.bytes().all(|byte| byte == b' ')
+                    && text.style == note
+            }
+            [left, divider, right] => {
+                left.style == note
+                    && right.style == note
+                    && divider.content == " │ "
+                    && divider.style == Style::default().fg(palette.border)
+            }
+            _ => false,
+        }
+    }
+
+    /// A whole frame's rows by coordinate: its source rows (every row that is not a note row),
+    /// and after each the note rows drawn below it before the next source row.
+    fn by_coordinate(
+        frame: &WindowFrame,
+        palette: &Palette,
+    ) -> (Vec<Line<'static>>, Vec<Vec<Line<'static>>>) {
+        assert_eq!(
+            (frame.2, frame.0.len()),
+            (0, frame.1),
+            "the frame is not its whole document"
+        );
+        let (mut rows, mut notes) = (Vec::new(), Vec::<Vec<Line<'static>>>::new());
+        for row in &frame.0 {
+            if is_note_row(row, palette) {
+                notes
+                    .last_mut()
+                    .expect("a note row before the first source row")
+                    .push(row.clone());
+            } else {
+                rows.push(row.clone());
+                notes.push(Vec::new());
+            }
+        }
+        (rows, notes)
+    }
+
+    /// The reference of one view (Vesper's answer 5): the fresh full-budget frame and the floor,
+    /// the frame whose added readings all stop at once (frame budget 0), with the answers their
+    /// view keeps. They have the same source rows; their note rows differ only after a pair whose
+    /// note needs the added readings, which `owner` names at that coordinate (an index of
+    /// [`pairs_of`]).
+    struct Oracle {
+        fresh: Answers,
+        rows: Vec<Line<'static>>,
+        fresh_notes: Vec<Vec<Line<'static>>>,
+        floor_notes: Vec<Vec<Line<'static>>>,
+        owner: Vec<Option<usize>>,
+    }
+
+    /// The [`Oracle`] of the view of `palette` at `width`; the stores are emptied before each
+    /// frame and after the last, and the test budgets are cleared.
+    fn oracle(app: &ReviewApp, palette: &Palette, width: usize) -> Oracle {
+        let judged = |budgets: Option<(usize, usize)>| {
+            judge::clear_stores();
+            set_test_budgets(budgets);
+            let w = diff_window(app, palette, width, 0, 100_000);
+            let answers = answers(app, palette, width);
+            judge::clear_stores();
+            set_test_budgets(None);
+            ((w.lines, w.total, w.offset, w.footer), answers)
+        };
+        let (fresh_frame, fresh) = judged(None);
+        let (floor_frame, floor) = judged(Some((usize::MAX, 0)));
+        assert!(
+            fresh_frame.3.is_none(),
+            "the oracle: the fresh frame did not complete every pair"
+        );
+        let (rows, fresh_notes) = by_coordinate(&fresh_frame, palette);
+        let (floor_rows, floor_notes) = by_coordinate(&floor_frame, palette);
+        assert!(
+            rows == floor_rows,
+            "the oracle: the floor's source rows are not the fresh frame's"
+        );
+        let mut noted = Vec::new();
+        for (k, (fresh, floor)) in fresh.iter().zip(&floor).enumerate() {
+            assert!(
+                floor.is_none() || floor == fresh,
+                "the oracle, pair {k}: the floor's answer is not the fresh one"
+            );
+            if floor.is_none() && fresh.is_none_or(|verdict| verdict.note().is_some()) {
+                noted.push(k);
+            }
+        }
+        let mut noted = noted.into_iter();
+        let mut owner = Vec::new();
+        for (c, (fresh, floor)) in fresh_notes.iter().zip(&floor_notes).enumerate() {
+            owner.push((fresh != floor).then(|| {
+                assert!(
+                    fresh.len() > floor.len() && fresh.starts_with(floor),
+                    "the oracle, after source row {c}: the floor's note rows do not begin the fresh ones"
+                );
+                noted
+                    .next()
+                    .expect("the oracle: note rows the fresh frame adds and no pair's note")
+            }));
+        }
+        assert_eq!(
+            noted.next(),
+            None,
+            "the oracle: a pair's note that the fresh frame does not add"
+        );
+        Oracle {
+            fresh,
+            rows,
+            fresh_notes,
+            floor_notes,
+            owner,
+        }
+    }
+
+    /// Vesper's answer 5, section 1, for one whole frame of the oracle's view and the answers its
+    /// view keeps right after it. Every source row is the fresh frame's at its coordinate; every
+    /// answer kept is the fresh judgement of its pair; after a pair the frame completed, the note
+    /// rows are the fresh frame's; after a pair the frame did not complete, the floor's (either,
+    /// for a pair whose fresh answer is not kept: a contextual result); every other note row is
+    /// the fresh frame's.
+    fn assert_by_pair_and_coordinate(
+        label: &str,
+        (frame, answers): (&WindowFrame, &Answers),
+        oracle: &Oracle,
+        palette: &Palette,
+    ) {
+        let (rows, notes) = by_coordinate(frame, palette);
+        assert!(
+            rows == oracle.rows,
+            "{label}: a source row is not the fresh frame's row at its coordinate"
+        );
+        assert_eq!(answers.len(), oracle.fresh.len(), "{label}: the pairs");
+        for (k, (now, fresh)) in answers.iter().zip(&oracle.fresh).enumerate() {
+            assert!(
+                now.is_none() || now == fresh,
+                "{label}, pair {k}: a completed pair's verdict is not the fresh judgement"
+            );
+        }
+        for (c, (now, owner)) in notes.iter().zip(&oracle.owner).enumerate() {
+            let (fresh, floor) = (&oracle.fresh_notes[c], &oracle.floor_notes[c]);
+            let allowed = match *owner {
+                Some(k) if answers[k].is_none() && oracle.fresh[k].is_none() => {
+                    now == fresh || now == floor
+                }
+                Some(k) if answers[k].is_none() => now == floor,
+                _ => now == fresh,
+            };
+            assert!(
+                allowed,
+                "{label}, after source row {c}: a note row is not the fresh judgement's for its pair's state"
+            );
+        }
+    }
+
+    /// What [`first_visits_after_returns`] found at one frame budget.
+    #[derive(Default)]
+    struct FirstVisits {
+        /// The two builds completed different pairs on a first visit whose memo key is shared.
+        differ: bool,
+        /// A trusted note of the landed control is absent on the tip, its pair counted.
+        counted: bool,
+        /// The first visits compared byte for byte.
+        identical: usize,
+    }
+
+    /// Vesper's answer 5, section 2, at frame budget `budget`, on `skipped_review` with frames at
+    /// height 100,000. Side by side and inline, three histories end in a first visit with Dark:
+    /// the returns (Dark, Midnight, Mono, Dark, Midnight, Mono, Dark at width 81), then width 82;
+    /// the same returns, then width 83; no return (Midnight, Mono, Dark at width 81), then width
+    /// 82. Each history runs once with the released limits (the tip) and once with the landed
+    /// one-view control. Before the first visit, its view is not kept and the last view is the
+    /// width-81 Dark view, a distinct view; the memo key is shared only side by side at width
+    /// 82. Each first visit counts every pair it did not complete, exactly, and holds
+    /// [`assert_by_pair_and_coordinate`]. The two builds' first visits are byte-identical where
+    /// they completed the same pairs, and always where the memo key is not shared or no view was
+    /// returned to.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one history, its proofs and every clause read together"
+    )]
+    fn first_visits_after_returns(budget: usize) -> FirstVisits {
+        let (dark, mid, mono) = (
+            ThemeKind::Dark.palette(),
+            ThemeKind::Midnight.palette(),
+            ThemeKind::Mono.palette(),
+        );
+        let returns = [
+            (dark, 81),
+            (mid, 81),
+            (mono, 81),
+            (dark, 81),
+            (mid, 81),
+            (mono, 81),
+            (dark, 81),
+        ];
+        let no_return = [(mid, 81), (mono, 81), (dark, 81)];
+        let mut app = skipped_review();
+        let pairs = pairs_of(&app).len();
+        let mut found = FirstVisits::default();
+        for side in [false, true] {
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            assert_eq!(
+                app.layout() == LayoutMode::SideBySide,
+                side,
+                "the fixture: the layout"
+            );
+            for (walk, last) in [(&returns[..], 82), (&returns[..], 83), (&no_return[..], 82)] {
+                let label = format!(
+                    "budget {budget}, side {side}, {} views, then width {last}",
+                    walk.len()
+                );
+                let oracle = oracle(&app, &dark, last);
+                assert!(
+                    pairs == 45 && oracle.fresh.iter().all(Option::is_some),
+                    "{label}: the fixture: a pair the fresh frame does not keep"
+                );
+                let run = |one_view: bool| {
+                    let _limits = one_view.then(judge::KeptLimitsFor::one_view);
+                    judge::clear_stores();
+                    set_test_budgets(Some((usize::MAX, budget)));
+                    for (palette, width) in walk {
+                        let _ = diff_window(&app, palette, *width, 0, 100_000);
+                    }
+                    let before = judge::kept_views();
+                    let w = diff_window(&app, &dark, last, 0, 100_000);
+                    set_test_budgets(None);
+                    let answers = answers(&app, &dark, last);
+                    ((w.lines, w.total, w.offset, w.footer), answers, before)
+                };
+                let (landed, now) = (run(true), run(false));
+                let (other, first) = (document_at(&app, 81), document_at(&app, last));
+                let shares = memo_key_at(&app, 81) == memo_key_at(&app, last);
+                assert_eq!(
+                    shares,
+                    side && last == 82,
+                    "{label}: the fixture: which views share the memo's key"
+                );
+                for (name, run) in [("tip", &now), ("landed", &landed)] {
+                    assert!(
+                        other != first
+                            && run.2.first() == Some(&(other, dark))
+                            && run.2.iter().all(|(document, _)| *document != first),
+                        "{label}, {name}: before the first visit its view is kept, or the view used last is not the width-81 Dark view"
+                    );
+                }
+                for (name, run) in [("tip", &now), ("landed", &landed)] {
+                    let kept = run.1.iter().filter(|answer| answer.is_some()).count();
+                    assert_eq!(
+                        (base_only(run.0.3.as_ref()), run.0.3.is_none()),
+                        (pairs - kept, kept == pairs),
+                        "{label}, {name}: every pair not completed by this frame is counted exactly once"
+                    );
+                    assert_by_pair_and_coordinate(
+                        &format!("{label}, {name}"),
+                        (&run.0, &run.1),
+                        &oracle,
+                        &dark,
+                    );
+                }
+                let completed =
+                    |answers: &Answers| answers.iter().map(Option::is_some).collect::<Vec<bool>>();
+                let same = completed(&now.1) == completed(&landed.1);
+                if shares && walk.len() == returns.len() {
+                    if same {
+                        assert!(
+                            now.0 == landed.0,
+                            "{label}: two first visits that complete the same pairs are not byte-identical"
+                        );
+                        found.identical += 1;
+                    }
+                    found.differ |= !same;
+                    let (tip_notes, landed_notes) = (
+                        by_coordinate(&now.0, &dark).1,
+                        by_coordinate(&landed.0, &dark).1,
+                    );
+                    found.counted |= oracle.owner.iter().enumerate().any(|(c, owner)| {
+                        owner.is_some_and(|k| {
+                            landed.1[k].is_some()
+                                && now.1[k].is_none()
+                                && landed_notes[c] == oracle.fresh_notes[c]
+                                && tip_notes[c] != landed_notes[c]
+                        })
+                    });
+                } else {
+                    assert!(
+                        same && now.0 == landed.0,
+                        "{label}: a first visit the memo cannot carry returns into is not the landed frame byte for byte"
+                    );
+                    found.identical += 1;
+                }
+            }
+        }
+        found
+    }
+
+    /// Lane TUI-W4, Vesper's answer 5, section 2: [`first_visits_after_returns`] at frame budget
+    /// 3,000, where the fixture is not vacuous: a pair only the landed control completes carries
+    /// a trusted note there that the tip does not show, the pair counted in its warning.
+    #[test]
+    fn a_first_visit_after_returns_keeps_the_restated_condition() {
+        let found = first_visits_after_returns(3000);
+        set_test_budgets(None);
+        assert!(
+            found.differ && found.counted,
+            "the fixture: at budget 3,000 no trusted note of the landed control is counted on the tip"
+        );
+        assert_eq!(
+            found.identical, 5,
+            "the first visits compared byte for byte"
+        );
+    }
+
+    /// Lane TUI-W4, Vesper's answer 5, section 2: [`first_visits_after_returns`] at every frame
+    /// budget from 100 to 5,950 in steps of 50. Some budget completes different pairs at width
+    /// 82; every clause holds at every budget. Run it in release: `cargo test --release -p
+    /// deep-diff-forge-tui --lib -- --ignored --exact
+    /// diffview::tests::a_first_visit_after_returns_keeps_the_restated_condition_at_every_budget
+    /// --nocapture`.
+    #[test]
+    #[ignore = "a sweep of 118 frame budgets: run it in release"]
+    fn a_first_visit_after_returns_keeps_the_restated_condition_at_every_budget() {
+        let (mut differ, mut counted, mut identical) = (0_usize, 0_usize, 0_usize);
+        for budget in (100..=5950).step_by(50) {
+            let found = first_visits_after_returns(budget);
+            differ += usize::from(found.differ);
+            counted += usize::from(found.counted);
+            identical += found.identical;
+        }
+        set_test_budgets(None);
+        println!(
+            "budgets 118; width 82 after returns: completed sets differ at {differ}, a landed note counted on the tip at {counted}; first visits byte-identical {identical}"
+        );
+        assert!(
+            differ > 0,
+            "no budget completes different pairs at width 82"
+        );
+    }
+
     /// One visit of a view: its whole document and its windows.
     type Visit = (WindowFrame, Vec<WindowFrame>);
 

@@ -1155,6 +1155,33 @@ pub(super) fn clear_stores() {
     KEPT.with_borrow_mut(|kept| *kept = Tables::default());
 }
 
+/// The memo's geometry key of `mode` (tests of other modules).
+#[cfg(test)]
+pub(super) fn memo_key(mode: Mode) -> (bool, usize, usize, usize, bool) {
+    mode.key()
+}
+
+/// The views this thread keeps answers for, used last first (tests of other modules).
+#[cfg(test)]
+pub(super) fn kept_views() -> Vec<(Document, Palette)> {
+    KEPT.with_borrow(Tables::views)
+}
+
+/// The answer the view of `document` and `palette` keeps for the pair `old`, `new`, read as a
+/// frame reads it (tests of other modules).
+#[cfg(test)]
+pub(super) fn kept_answer(
+    document: Document,
+    palette: Palette,
+    (old, new): (&PatchLine, &PatchLine),
+) -> Option<Verdict> {
+    let pair = (
+        std::ptr::from_ref(old) as usize,
+        std::ptr::from_ref(new) as usize,
+    );
+    Kept::get(document, &palette, pair)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
