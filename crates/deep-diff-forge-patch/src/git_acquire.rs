@@ -1751,7 +1751,7 @@ pub enum RepositoryDiscovery {
     Repository(RepositoryDirs),
     /// The admitted Git, with this exact discovery, accepted no repository: it exited 128, wrote
     /// nothing on its standard output and, under `LC_ALL=C`, exactly one complete no-repository
-    /// message audited for its admitted row ([`no_repository_message`]). This does not say that
+    /// message audited for its admitted row (`no_repository_message`). This does not say that
     /// no `.git` entry exists: an empty or damaged `.git` gives the same answer.
     NoRepositoryAccepted,
 }
@@ -1828,8 +1828,8 @@ fn messages_audited(options: &GitAcquireOptions) -> bool {
 /// A door's one bounded repository discovery (lane CFGHOOK of 0.11.2, Vesper's answers 5 and
 /// 6): `git rev-parse` as [`repository_dirs`] runs it, with `LC_ALL=C` set last, classified once.
 /// Exit 0 is [`RepositoryDiscovery::Repository`]; exit 128 with nothing on the standard output and
-/// exactly one audited no-repository message ([`no_repository_message`]) from an audited row
-/// ([`messages_audited`]) is [`RepositoryDiscovery::NoRepositoryAccepted`]; everything else is
+/// exactly one audited no-repository message (`no_repository_message`) from an audited row
+/// (`messages_audited`) is [`RepositoryDiscovery::NoRepositoryAccepted`]; everything else is
 /// refused: another status, a signal, a byte on the standard output, any other or changed
 /// message, output over its budget, the time limit.
 ///
