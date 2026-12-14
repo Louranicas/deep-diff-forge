@@ -6,11 +6,12 @@
 //! carries the digest only of the exact collected output the base verdict validator accepted for
 //! the run's exit, policy, patch and ranker and, in bound mode, whose claims name the commit pair;
 //! `seals.verdict_sha256_status` says which: `accepted` (with the digest), `no_accepted_verdict`
-//! (with null), `omitted_for_tree`. A record with no status is legacy and unqualified; a new pair
-//! that disagrees refuses the ledger where it must be whole (`agent verify-branch`). The stop's
-//! decisions are unchanged: they read the recorded outcome, never the digest.
+//! (with null), `omitted_for_tree`. A `seals` object without a status is read in the legacy
+//! format; its digest alone establishes no acceptance. A null `seals` value has no digest to
+//! qualify. An unknown status, or one inconsistent with the unit or digest, causes `agent
+//! verify-branch` to refuse the ledger. The stop's frontier continues to use the recorded outcome.
 //!
-//! The invariant every member holds, in Vesper's words: "a ledger digest is emitted only from the
+//! The writer must satisfy this invariant from Vesper: "a ledger digest is emitted only from the
 //! final accepted token corresponding to the same policy, patch, ranker, exit and, when bound,
 //! commit pair recorded for that unit." `Case::invariant` checks the recorded status and digest
 //! against captured runs in the cases that call it. Individual tests assert the expected decisions,
