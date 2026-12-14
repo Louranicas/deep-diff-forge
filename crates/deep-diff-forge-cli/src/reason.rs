@@ -4,13 +4,13 @@
 //! decided where it is decided without the class (`hook::blocks_now`,
 //! `hook::decide_stop_trees`), and the column "holds" below says what those decide.
 //!
-//! The rule of the codes (stated in `docs/reference/agent-hooks.md`, "Reason classes", which
-//! holds this table word for word): a code's meaning never changes; codes are added without a
-//! version change; a consumer treats an unknown code as not a PASS; removing one is a new
-//! ledger version. The three codes written before this table (`work.unreadable`,
-//! `work.skip_worktree`, `hold.version_gap`, and `fail.stands`, `fail.new`,
-//! `fail.unsaved_continuing`, `hold.rule`, `pass`) keep their spelling: ledgers on disk hold
-//! them.
+//! The rule of the codes (when a meaning may change, how codes are added and removed, what a
+//! consumer does with an unknown one) is stated once, in `docs/reference/agent-hooks.md`,
+//! "Reason classes", which also holds this table word for word
+//! (`tests/contract.rs`, `reason_classes_match_the_document`). The eight codes written before
+//! this table (`pass`, `fail.new`, `fail.stands`, `fail.unsaved_continuing`, `hold.rule`,
+//! `hold.version_gap`, `work.unreadable`, `work.skip_worktree`) keep their spelling: ledgers on
+//! disk hold them.
 
 /// Why an outcome is what it is. Every variant has its row in [`ReasonClass::row`], which is
 /// matched exhaustively: a new cause cannot be built without its code, its printed phrase,
@@ -25,6 +25,7 @@ pub(crate) enum ReasonClass {
     HoldClaimsUnverified,
     HoldNotes,
     HoldVersionGap,
+    HoldUnread,
     WorkUnreadable,
     WorkSkipWorktree,
     ChainJudgeMissing,
@@ -40,6 +41,7 @@ pub(crate) enum ReasonClass {
     ChainNotAVerdict,
     ChainPatchTooLarge,
     TimeJudgeStopped,
+    TimeJudgeOutputCollection,
     TimeNoTimeLeft,
     TimeNotAsked,
     TimeGit,
@@ -71,7 +73,7 @@ pub(crate) enum ReasonClass {
 
 impl ReasonClass {
     /// Every class, in the order of the table.
-    pub(crate) const ALL: [Self; 50] = [
+    pub(crate) const ALL: [Self; 52] = [
         Self::Pass,
         Self::FailNew,
         Self::FailStands,
@@ -80,6 +82,7 @@ impl ReasonClass {
         Self::HoldClaimsUnverified,
         Self::HoldNotes,
         Self::HoldVersionGap,
+        Self::HoldUnread,
         Self::WorkUnreadable,
         Self::WorkSkipWorktree,
         Self::ChainJudgeMissing,
@@ -95,6 +98,7 @@ impl ReasonClass {
         Self::ChainNotAVerdict,
         Self::ChainPatchTooLarge,
         Self::TimeJudgeStopped,
+        Self::TimeJudgeOutputCollection,
         Self::TimeNoTimeLeft,
         Self::TimeNotAsked,
         Self::TimeGit,
@@ -178,7 +182,7 @@ impl ReasonClass {
             ),
             Self::FailUnsavedContinuing => (
                 "fail.unsaved_continuing",
-                "FAIL STANDS (the hook cannot keep its own record)",
+                "FAIL STANDS (this stop could not save its record)",
                 "never",
                 "a failure at a stop that follows a block while the state cannot be saved",
             ),
@@ -205,6 +209,12 @@ impl ReasonClass {
                 "block once, then HOLD",
                 "once for each cause, at most three stops",
                 "the judge holds only for a label it does not know",
+            ),
+            Self::HoldUnread => (
+                "hold.unread",
+                "HOLD",
+                "never",
+                "the judge passed the unit, and deep-diff-forge held it for a person to check file coverage",
             ),
             Self::WorkUnreadable => (
                 "work.unreadable",
@@ -295,6 +305,12 @@ impl ReasonClass {
                 "UNJUDGED",
                 "never",
                 "the judge was stopped before it gave a verdict",
+            ),
+            Self::TimeJudgeOutputCollection => (
+                "time.judge_output_collection",
+                "UNJUDGED",
+                "never",
+                "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed",
             ),
             Self::TimeNoTimeLeft => (
                 "time.no_time_left",
@@ -485,7 +501,7 @@ pub(crate) fn class_of_words(words: &str) -> ReasonClass {
             ReasonClass::PlaceGitFailed
         }
     };
-    let opening: [(&str, ReasonClass); 14] = [
+    let opening: [(&str, ReasonClass); 19] = [
         (
             "the judge refused the policy, the ranking or the ranker (exit 4)",
             ReasonClass::ChainJudgeRefused,
@@ -496,6 +512,31 @@ pub(crate) fn class_of_words(words: &str) -> ReasonClass {
         ),
         (
             "the judge was stopped before it gave a verdict",
+            ReasonClass::TimeJudgeStopped,
+        ),
+        // (register KI-424: a judge still running at the end of its time, and one that exited but
+        // whose output could not be collected; a reason kept with the opening above is still a
+        // stopped judge's)
+        (
+            "the judge did not exit within the child-running time allotted to this run",
+            ReasonClass::TimeJudgeStopped,
+        ),
+        (
+            "the judge exited, but its bounded output could not be completely collected",
+            ReasonClass::TimeJudgeOutputCollection,
+        ),
+        // (a run that gave no exit code for another cause than its time, KI-391: the class a
+        // stop records for it)
+        (
+            "the judge could not be started",
+            ReasonClass::TimeJudgeStopped,
+        ),
+        (
+            "the judge run could not be completed",
+            ReasonClass::TimeJudgeStopped,
+        ),
+        (
+            "the judge was ended by signal",
             ReasonClass::TimeJudgeStopped,
         ),
         (

@@ -36,11 +36,29 @@ fn scratch(name: &str) -> Scratch {
     Scratch(guard.path().to_owned(), guard)
 }
 
-/// Writes an executable shell script.
+/// A concurrently spawned child can inherit a writable descriptor for a script and temporarily
+/// prevent execution with ETXTBSY. The parent now writes only a staging file and a child installs
+/// the executable.
 fn tool(path: &Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".staged");
+    let staged = PathBuf::from(staged);
+    std::fs::write(&staged, format!("#!/bin/sh\n{body}")).unwrap();
+    let made = Command::new("install")
+        .arg("-m")
+        .arg("755")
+        .arg(&staged)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "install {} {}: {}",
+        staged.display(),
+        path.display(),
+        String::from_utf8_lossy(&made.stderr)
+    );
 }
 
 /// `PATH` with `bin` first, so its stand-ins shadow the real tools.
@@ -123,8 +141,19 @@ fn diverged_remote(s: &Scratch) -> (PathBuf, String) {
     git(&b, &["push", "-q", "origin", "main"]);
     let hook = a.join(".git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::copy(format!("{ROOT}/scripts/hooks/pre-push"), &hook).unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // (made by a child process, as `tool` makes a stand-in: git runs it)
+    let made = Command::new("install")
+        .arg("-m")
+        .arg("755")
+        .arg(format!("{ROOT}/scripts/hooks/pre-push"))
+        .arg(&hook)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "install the pre-push hook: {}",
+        String::from_utf8_lossy(&made.stderr)
+    );
     tool(&s.0.join("bin/gitleaks"), GITLEAKS);
     (a, path_with(&s.0.join("bin")))
 }
@@ -586,6 +615,52 @@ fn the_campaign_uses_nothing_bash_3_2_lacks() {
 
 /// P7: each step's line carries its time, and what it skipped in one form; a failed step shows
 /// the end of its output; the receipt lists every step with its status, seconds and skip.
+/// Lane CN round 2, row 6: where the council's real-Podman suite cannot run (here: the runtime
+/// answers that the gate image is absent), a per-commit gate shows a SKIP line with the reason and
+/// passes; the owner's full gate (`DDF_GATE_FULL=1`) fails that step with the same reason.
+/// The functions are sourced from a file: macOS's bash 3.2 sources nothing from `<(…)`, which
+/// stopped this test there with "`council_sandbox_step`: command not found" (lane MAC2).
+#[test]
+fn the_council_sandbox_step_skips_per_commit_and_fails_in_full_mode() {
+    let s = scratch("council-sandbox-step");
+    for (full, status, failed) in [("", "SKIP", "0"), ("1", "FAIL", "1")] {
+        let out = run(Command::new("bash")
+            .current_dir(&s.0)
+            .env("DDF_GATE_FULL", full)
+            .env("DDF_COUNCIL_PODMAN", "/bin/false")
+            .env("DDF_COUNCIL_GATE_IMAGE", "localhost/ddf-cn-absent:step")
+            .env("DDF_GATE_KEEP", s.0.join("keep"))
+            .args([
+                "-c",
+                r#"gate_steps="$1/steps-$DDF_GATE_FULL.tsv"; scratch="$1"; failed=0
+. "$2/scripts/gate_steps.sh"
+sed -n '/^council_sandbox_ready() {/,/^}/p;/^council_sandbox() {/,/^}/p;/^council_sandbox_step() {/,/^}/p;/^council_sandbox_missing() {/,/^}/p;/^skip_step() {/,/^}/p' "$2/scripts/ci_local.sh" >"$1/council-steps.sh"
+. "$1/council-steps.sh"
+council_sandbox_step
+echo "failed: $failed""#,
+                "bash",
+            ])
+            .arg(&s.0)
+            .arg(ROOT));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            stdout.lines().any(|l| l.starts_with(&format!(
+                "{status} council sandbox planted breaches (real Podman) ("
+            ))),
+            "full={full}: {stdout}"
+        );
+        assert!(
+            stdout.contains("gate image localhost/ddf-cn-absent:step is not present"),
+            "full={full}: {stdout}"
+        );
+        assert!(
+            stdout.ends_with(&format!("failed: {failed}\n")),
+            "full={full}: {stdout}"
+        );
+    }
+}
+
 #[test]
 fn the_gate_says_how_long_each_step_took_and_what_it_skipped() {
     let s = scratch("gate-steps");
@@ -670,6 +745,54 @@ echo "failed: $failed""#,
             Some("12 rows (12 no FW_BIN)"),
             None
         ]
+    );
+}
+
+/// KI-152: a failed step names the test runner's verdicts it printed, however far above its
+/// last 15 lines they are (a `... FAILED` line 100 lines above the end), and its whole output
+/// is kept in a file under `DDF_GATE_KEEP`, whose path the gate prints; the last 15 lines are
+/// printed as before.
+#[test]
+fn a_failed_step_names_its_test_verdicts_and_keeps_its_whole_output() {
+    let s = scratch("gate-steps-kept");
+    let out = run(Command::new("bash")
+        .current_dir(&s.0)
+        .args([
+            "-c",
+            r#"gate_steps="$1/steps.tsv"
+DDF_GATE_KEEP="$1/kept"
+. "$2/scripts/gate_steps.sh"
+step "buried" sh -c 'echo "test a::b ... FAILED"; i=0; while [ $i -lt 100 ]; do i=$((i+1)); echo "line $i"; done; exit 101'
+echo "failed: $failed""#,
+            "bash",
+        ])
+        .arg(&s.0)
+        .arg(ROOT));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout.starts_with("FAIL buried (") && stdout.ends_with("    line 100\nfailed: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\n    test a::b ... FAILED\n"),
+        "a failed step does not name the test that failed above its last 15 lines: {stdout}"
+    );
+    let kept = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("    whole output: "))
+        .unwrap_or_else(|| {
+            panic!("a failed step does not print where its output is kept: {stdout}")
+        });
+    assert!(
+        kept.starts_with(s.0.join("kept").to_str().unwrap())
+            && kept.ends_with(".failed-buried.log"),
+        "{kept}"
+    );
+    let whole = std::fs::read_to_string(kept).unwrap();
+    assert!(
+        whole.starts_with("test a::b ... FAILED\n") && whole.ends_with("line 100\n"),
+        "the kept file does not hold the step's whole output: {whole}"
     );
 }
 
@@ -1180,19 +1303,38 @@ fn package_release_refuses_without_an_epoch() {
 // --- scripts/test_step.sh (the gate's test step) -----------------------------------------
 
 /// The names `LOAD_SENSITIVE` lists, read as `the_load_sensitive_list_names_tests_that_exist`
-/// (in `agent_hook.rs`) reads them: one a line, `#` starts a comment, blank lines are skipped.
+/// (in `agent_hook.rs`) reads them: one a line, `#` starts a comment, blank lines are skipped,
+/// and a name marked `linux: ` is the name (lane LIST, ruling 1).
 fn listed(list: &str) -> Vec<String> {
     list.lines()
         .filter_map(|line| line.split('#').next().map(str::trim))
         .filter(|name| !name.is_empty())
-        .map(str::to_owned)
+        .map(|name| name.strip_prefix("linux: ").unwrap_or(name).to_owned())
         .collect()
 }
 
-/// A stand-in `cargo` that writes each call's arguments as a line of `$CALLS`, answers a call
-/// with `--test-threads=1` with a passing line for each name after `--` (all but `$DROP`), and
-/// exits with `$PASS1` on any other call.
-const CARGO: &str = r#"printf '%s\n' "$*" >>"$CALLS"
+/// A stand-in `cargo`. A call with `--list` stands for the compiled test targets' own lists (lane
+/// TESTS-1, KI-396): its arguments go as a line of `$LISTS`, and it prints `name: test` for each
+/// line of `$TARGETS` (the stand-in targets' tests, concatenated as cargo concatenates its
+/// targets' lists: `name`, or `name ignored` for a test ignored on this system), with `--ignored`
+/// only the ignored ones; when `$TARGETS` has the line `FAIL`, it says a compile error on its
+/// stderr and exits 101 instead, and when it has the line `FAIL_IGNORED`, so does a call with
+/// `--ignored` alone. Any other call writes its arguments as a line of `$CALLS`,
+/// answers a call with `--test-threads=1` with a passing line for each name after `--` (all but
+/// `$DROP`), and exits with `$PASS1` on any other call.
+const CARGO: &str = r#"case " $* " in
+*" --list "*)
+  printf '%s\n' "$*" >>"$LISTS"
+  if grep -q -x FAIL "$TARGETS"; then echo "error: could not compile the stand-in" >&2; exit 101; fi
+  case " $* " in
+  *" --ignored "*)
+    if grep -q -x FAIL_IGNORED "$TARGETS"; then echo "error: could not compile the stand-in" >&2; exit 101; fi
+    sed -n 's/^\([^ ]*\) ignored$/\1: test/p' "$TARGETS" ;;
+  *) sed 's/ ignored$//; s/$/: test/' "$TARGETS" ;;
+  esac
+  exit 0 ;;
+esac
+printf '%s\n' "$*" >>"$CALLS"
 case " $* " in
 *" --test-threads=1 "*)
   after=
@@ -1207,20 +1349,71 @@ esac
 exit "${PASS1:-0}"
 "#;
 
-/// Runs `scripts/test_step.sh` in `checkout` with the stand-in `cargo`: (its output, the
-/// calls, each split into words).
+/// Runs `scripts/test_step.sh` in `checkout` with the stand-in `cargo`, on Linux by a stand-in
+/// `uname`: (its output, the calls, each split into words).
 fn test_step(s: &Scratch, checkout: &Path, pass1: u8, drop: &str) -> (Output, Vec<Vec<String>>) {
+    test_step_on(s, checkout, pass1, drop, "Linux")
+}
+
+/// [`test_step`] on the system `system`, as a stand-in `uname -s` says it (`FAIL`: it exits 1
+/// and says nothing; `EMPTY`: it exits 0 and says nothing). The stand-in targets hold each test
+/// the checkout's `LOAD_SENSITIVE` lists, once, and ignore a test it marks `linux: ` on any system
+/// but `Linux`: what a correctly marked list compiles to.
+fn test_step_on(
+    s: &Scratch,
+    checkout: &Path,
+    pass1: u8,
+    drop: &str,
+    system: &str,
+) -> (Output, Vec<Vec<String>>) {
+    let list =
+        std::fs::read_to_string(checkout.join("crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE"))
+            .unwrap_or_default();
+    let targets: String = list
+        .lines()
+        .filter_map(|line| line.split('#').next().map(str::trim))
+        .filter(|name| !name.is_empty())
+        .map(|line| match line.strip_prefix("linux: ") {
+            Some(name) if system != "Linux" => format!("{name} ignored\n"),
+            Some(name) => format!("{name}\n"),
+            None => format!("{line}\n"),
+        })
+        .collect();
+    test_step_with(s, checkout, pass1, drop, system, &targets)
+}
+
+/// [`test_step_on`] with the stand-in targets' tests `targets` (a line each: `name`, or `name
+/// ignored`).
+fn test_step_with(
+    s: &Scratch,
+    checkout: &Path,
+    pass1: u8,
+    drop: &str,
+    system: &str,
+    targets: &str,
+) -> (Output, Vec<Vec<String>>) {
     let bin = s.0.join("bin");
+    let listed = s.0.join("targets");
+    std::fs::write(&listed, targets).unwrap();
     tool(&bin.join("cargo"), CARGO);
+    tool(
+        &bin.join("uname"),
+        r#"case $UNAME_S in FAIL) exit 1 ;; EMPTY) exit 0 ;; esac
+echo "$UNAME_S""#,
+    );
     let calls = s.0.join("calls");
     let _ = std::fs::remove_file(&calls);
+    let _ = std::fs::remove_file(s.0.join("lists"));
     let out = run(Command::new("bash")
         .arg(format!("{ROOT}/scripts/test_step.sh"))
         .current_dir(checkout)
         .env("PATH", path_with(&bin))
         .env("CALLS", &calls)
+        .env("LISTS", s.0.join("lists"))
+        .env("TARGETS", &listed)
         .env("PASS1", pass1.to_string())
-        .env("DROP", drop));
+        .env("DROP", drop)
+        .env("UNAME_S", system));
     let calls = std::fs::read_to_string(&calls)
         .unwrap_or_default()
         .lines()
@@ -1295,6 +1488,11 @@ fn the_test_step_runs_every_load_sensitive_test_alone_after_the_others() {
         "every listed name that pass 1 skips must run alone in pass 2"
     );
     assert!(said.contains("pass 1 rc=0, pass 2 rc=0"), "{said}");
+    // before either pass, the test targets' own lists: every test, then those ignored here
+    // (lane TESTS-1, KI-396)
+    let lists = std::fs::read_to_string(s.0.join("lists")).unwrap_or_default();
+    let listing = "test --workspace --locked --no-fail-fast --tests -- --list --format terse";
+    assert_eq!(lists, format!("{listing}\n{listing} --ignored\n"));
 
     // a failing first pass: the second still runs, and the step fails
     let (out, calls) = test_step(&s, Path::new(ROOT), 101, "");
@@ -1332,6 +1530,359 @@ fn the_test_step_runs_every_load_sensitive_test_alone_after_the_others() {
     std::fs::write(&list, "# none\n").unwrap();
     let (out, calls) = test_step(&s, &checkout, 0, "");
     assert!(!out.status.success() && calls.is_empty(), "{out:?}");
+}
+
+/// Lane LIST, ruling 1: a line `linux: <name>` lists a test that runs on Linux only. On Linux it
+/// is as every other entry (skipped in the first pass, run once alone in the second); on another
+/// system it is skipped in the first pass, named in the second, and must run there 0 times (its
+/// own `cfg_attr` ignores it): one that runs fails the step in its own words, and an unmarked
+/// entry keeps its rule. A line with any other `:` or a space is refused before anything runs.
+/// Since lane TESTS-1 (KI-396) the mark may be on a unit test, by its module path. (The check of
+/// the mark by the test targets' own lists, before either pass:
+/// `a_linux_only_mark_is_checked_by_the_test_targets_own_lists`.)
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of the marker's cases, each run and asserted in its row"
+)]
+fn a_test_listed_for_linux_only_runs_alone_there_and_nowhere_else() {
+    let s = scratch("test-step-linux-only");
+    let checkout = s.0.join("checkout");
+    let list = checkout.join("crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE");
+    std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+    std::fs::write(
+        &list,
+        "one_test\nlinux: two_test  # why\nm::tests::three_test\n",
+    )
+    .unwrap();
+    let words = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    // Show the step's stdout and stderr together where the assertion reports the step output.
+    // The old failure showed only stdout.
+    let shown = |out: &Output| {
+        format!(
+            "{}\n(stderr) {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let after = |call: &[String]| -> Vec<String> {
+        call.iter()
+            .skip_while(|word| *word != "--")
+            .skip(1)
+            .cloned()
+            .collect()
+    };
+    let all = ["one_test", "two_test", "m::tests::three_test"];
+    // Linux: every entry skipped, then each run once alone
+    let (out, calls) = test_step_on(&s, &checkout, 0, "", "Linux");
+    assert!(out.status.success(), "on Linux: {}", shown(&out));
+    assert_eq!(
+        after(&calls[1])[2..],
+        all,
+        "on Linux the second pass names every entry: {}",
+        shown(&out)
+    );
+    let skipped: Vec<String> = after(&calls[0])[1..]
+        .chunks(2)
+        .map(|pair| pair[1].clone())
+        .collect();
+    assert_eq!(
+        skipped,
+        all,
+        "the first pass skips every entry: {}",
+        shown(&out)
+    );
+    // Linux: the marked entry not run is missing, as any entry
+    let (out, _) = test_step_on(&s, &checkout, 0, "two_test", "Linux");
+    assert!(
+        !out.status.success()
+            && words(&out).contains("pass 2 did not run each listed test once: two_test (0 runs)"),
+        "on Linux a marked test not run passed: {}",
+        shown(&out)
+    );
+    // another system: the marked entry is named and ignored (0 runs): the step passes
+    let (out, calls) = test_step_on(&s, &checkout, 0, "two_test", "Darwin");
+    assert!(out.status.success(), "on Darwin, ignored: {}", shown(&out));
+    assert_eq!(
+        after(&calls[1])[2..],
+        all,
+        "the second pass names the marked entry too: {}",
+        shown(&out)
+    );
+    // another system: a marked entry that runs fails the step by its own words
+    let (out, _) = test_step_on(&s, &checkout, 0, "", "Darwin");
+    assert!(
+        !out.status.success()
+            && words(&out)
+                .contains("pass 2 ran on Darwin a test listed for Linux only: two_test (1 runs)"),
+        "a test listed for Linux only that ran on Darwin passed: {}",
+        shown(&out)
+    );
+    // another system: an unmarked entry keeps its rule
+    let (out, _) = test_step_on(&s, &checkout, 0, "one_test", "Darwin");
+    assert!(
+        !out.status.success()
+            && words(&out).contains("pass 2 did not run each listed test once: one_test (0 runs)"),
+        "on Darwin an unmarked test not run passed: {}",
+        shown(&out)
+    );
+    // a `uname -s` that fails or says nothing: a list that marks a test fails before either pass
+    // (Astra's M4); a list that marks none runs as before, asking no `uname`
+    for said in ["FAIL", "EMPTY"] {
+        let (out, calls) = test_step_on(&s, &checkout, 0, "two_test", said);
+        assert!(
+            !out.status.success()
+                && calls.is_empty()
+                && words(&out).contains("`uname -s` failed or said nothing"),
+            "a marked list ran with a uname that {said}: {}",
+            shown(&out)
+        );
+    }
+    std::fs::write(&list, "one_test\nm::tests::three_test\n").unwrap();
+    let (out, calls) = test_step_on(&s, &checkout, 0, "", "FAIL");
+    assert!(
+        out.status.success() && calls.len() == 2,
+        "an unmarked list did not run as before beside a failing uname: {}",
+        shown(&out)
+    );
+    // a unit test (by its module path) may carry the mark since lane TESTS-1 (KI-396; ruling 4
+    // of lane LIST had refused it while the mark was checked in Rust source): on Linux it runs
+    // once alone, on another system its target lists it as ignored and it runs 0 times
+    std::fs::write(&list, "one_test\nlinux: m::tests::three_test\n").unwrap();
+    let (out, calls) = test_step_on(&s, &checkout, 0, "", "Linux");
+    assert!(
+        out.status.success() && after(&calls[1])[2..] == ["one_test", "m::tests::three_test"],
+        "on Linux a marked unit test did not run once alone: {} {calls:?}",
+        shown(&out)
+    );
+    let (out, calls) = test_step_on(&s, &checkout, 0, "m::tests::three_test", "Darwin");
+    assert!(
+        out.status.success() && after(&calls[1])[2..] == ["one_test", "m::tests::three_test"],
+        "on Darwin a marked unit test, ignored there, was not taken: {} {calls:?}",
+        shown(&out)
+    );
+    // names with an empty segment, marked or not: refused before anything runs, on the platform
+    // where a marked test runs 0 times too (Astra's M5)
+    for system in ["Linux", "Darwin"] {
+        for line in [
+            "linux: ::two_test",
+            "linux: two_test::",
+            "linux: m::::two_test",
+            "m::::two_test",
+        ] {
+            std::fs::write(&list, format!("one_test\n{line}\n")).unwrap();
+            let (out, calls) = test_step_on(&s, &checkout, 0, "", system);
+            assert!(
+                !out.status.success()
+                    && calls.is_empty()
+                    && words(&out).contains("cannot read the line"),
+                "on {system} the line {line:?} was taken: {}",
+                shown(&out)
+            );
+        }
+    }
+    // lines that are neither a name nor `linux: ` and a name: refused before anything runs
+    for line in [
+        "macos: two_test",
+        "linux:two_test",
+        "linux:  two_test",
+        "two test",
+        "linux: ",
+    ] {
+        std::fs::write(&list, format!("one_test\n{line}\n")).unwrap();
+        let (out, calls) = test_step_on(&s, &checkout, 0, "", "Linux");
+        assert!(
+            !out.status.success()
+                && calls.is_empty()
+                && words(&out).contains("cannot read the line"),
+            "the line {line:?} was taken: {}",
+            shown(&out)
+        );
+    }
+}
+
+/// Lane TESTS-1 (KI-396): before either pass the step asks the compiled test targets which tests
+/// they hold and which of them they ignore on this system (`--list`, then `--list --ignored`),
+/// and a marked entry is held to those lists, not to the spelling of an attribute in Rust source.
+/// The stand-in targets here stand for what a compile gives: an unmarked test that the old source
+/// check accepted (its expected attribute text above another item of the same name, as a fixture
+/// in a string; measured by lane TESTS-1) is not ignored off Linux, and is refused there before
+/// anything runs; a correctly marked one that the old check refused (a comment inside the
+/// attribute) is ignored off Linux, and is taken. A name the targets do not hold is refused, in
+/// words that tell it from one they hold and ignore; a name two targets hold is refused; a marked
+/// test ignored on Linux is refused; a listing that fails fails the step, and nothing runs.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of the listing's cases, each run and asserted in its row"
+)]
+fn a_linux_only_mark_is_checked_by_the_test_targets_own_lists() {
+    let s = scratch("test-step-listed");
+    let checkout = s.0.join("checkout");
+    let list = checkout.join("crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE");
+    std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+    std::fs::write(&list, "one_test\nlinux: two_test\n").unwrap();
+    let words = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    let path = "crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE";
+    let listings = || {
+        std::fs::read_to_string(s.0.join("lists"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    // an unmarked test (not ignored by its target) that is marked in the list: off Linux it would
+    // run, so it is refused before either pass; on Linux it is taken and runs once
+    let (out, calls) = test_step_with(&s, &checkout, 0, "", "Darwin", "one_test\ntwo_test\n");
+    assert!(
+        !out.status.success()
+            && calls.is_empty()
+            && listings() == 2
+            && words(&out).contains(&format!(
+                "{path} marks two_test for Linux only, and on Darwin its test target does not list it as ignored, so it would run here"
+            )),
+        "on Darwin a marked test its target does not ignore was taken: {} {calls:?}",
+        words(&out)
+    );
+    let (out, calls) = test_step_with(&s, &checkout, 0, "", "Linux", "one_test\ntwo_test\n");
+    assert!(
+        out.status.success() && calls.len() == 2,
+        "on Linux a marked test its target runs was refused: {}",
+        words(&out)
+    );
+    // a correctly marked test, whatever its attribute's spelling: its target lists it as
+    // ignored off Linux; the step takes it there and it runs 0 times
+    let (out, calls) = test_step_with(
+        &s,
+        &checkout,
+        0,
+        "two_test",
+        "Darwin",
+        "one_test\ntwo_test ignored\n",
+    );
+    assert!(
+        out.status.success() && calls.len() == 2,
+        "on Darwin a marked test its target ignores was refused: {}",
+        words(&out)
+    );
+    // a marked test its target ignores on Linux: refused before either pass
+    let (out, calls) = test_step_with(
+        &s,
+        &checkout,
+        0,
+        "",
+        "Linux",
+        "one_test\ntwo_test ignored\n",
+    );
+    assert!(
+        !out.status.success()
+            && calls.is_empty()
+            && words(&out).contains(&format!(
+                "{path} marks two_test for Linux only, and on Linux its test target lists it as ignored"
+            )),
+        "on Linux a marked test its target ignores was taken: {}",
+        words(&out)
+    );
+    // a name no target holds, marked or not, on either system: refused before either pass, in
+    // words that tell it from a test that is held and ignored
+    for (system, targets, absent) in [
+        ("Darwin", "one_test\n", "two_test"),
+        ("Linux", "one_test\n", "two_test"),
+        ("Darwin", "two_test ignored\n", "one_test"),
+        ("Linux", "two_test\n", "one_test"),
+    ] {
+        let (out, calls) = test_step_with(&s, &checkout, 0, "", system, targets);
+        assert!(
+            !out.status.success()
+                && calls.is_empty()
+                && words(&out).contains(&format!(
+                    "{path} names {absent}, which the test targets list 0 times: a name must be one test"
+                ))
+                && !words(&out).contains("as ignored"),
+            "on {system} the absent {absent} was taken or not told apart: {}",
+            words(&out)
+        );
+    }
+    // a name two targets hold (two integration tests of one name): refused before either pass
+    let (out, calls) = test_step_with(
+        &s,
+        &checkout,
+        0,
+        "",
+        "Linux",
+        "one_test\ntwo_test\none_test\n",
+    );
+    assert!(
+        !out.status.success()
+            && calls.is_empty()
+            && words(&out).contains(&format!(
+                "{path} names one_test, which the test targets list 2 times: a name must be one test"
+            )),
+        "a name two targets hold was taken: {}",
+        words(&out)
+    );
+    // a unit test by its module path, marked: held to its target's lists as any other name
+    std::fs::write(&list, "one_test\nlinux: m::tests::three_test\n").unwrap();
+    let (out, calls) = test_step_with(
+        &s,
+        &checkout,
+        0,
+        "",
+        "Darwin",
+        "one_test\nm::tests::three_test\n",
+    );
+    assert!(
+        !out.status.success()
+            && calls.is_empty()
+            && words(&out).contains(&format!(
+                "{path} marks m::tests::three_test for Linux only, and on Darwin its test target does not list it as ignored, so it would run here"
+            )),
+        "on Darwin a marked unit test its target does not ignore was taken: {}",
+        words(&out)
+    );
+    // the names are matched whole: a longer name that ends in a listed one is not it
+    let (out, calls) = test_step_with(
+        &s,
+        &checkout,
+        0,
+        "",
+        "Linux",
+        "one_test\nx::m::tests::three_test\n",
+    );
+    assert!(
+        !out.status.success()
+            && calls.is_empty()
+            && words(&out).contains(&format!(
+                "{path} names m::tests::three_test, which the test targets list 0 times"
+            )),
+        "a name was matched inside a longer one: {}",
+        words(&out)
+    );
+    // a listing that fails: shown, the step fails, and no pass runs
+    let (out, calls) = test_step_with(&s, &checkout, 0, "", "Linux", "FAIL\n");
+    assert!(
+        !out.status.success()
+            && calls.is_empty()
+            && words(&out).contains("error: could not compile the stand-in")
+            && words(&out).contains("the test targets could not be listed"),
+        "a failed listing was not refused: {}",
+        words(&out)
+    );
+    // the second listing (`--ignored`) alone fails: the same (the Claude reviewer's L1 of review 1)
+    let (out, calls) = test_step_with(
+        &s,
+        &checkout,
+        0,
+        "",
+        "Linux",
+        "one_test\nm::tests::three_test\nFAIL_IGNORED\n",
+    );
+    assert!(
+        !out.status.success()
+            && calls.is_empty()
+            && words(&out).contains("the test targets' ignored tests could not be listed"),
+        "a failed listing of the ignored tests was not refused: {}",
+        words(&out)
+    );
 }
 
 // --- release.yml's own checks, run for real (lane T3e of 0.11.1) ----------------------------

@@ -1,10 +1,10 @@
 # The state-version matrix of scripts/contract_matrix.sh (F4.d): the published deep-diff-forge
 # binaries (0.9.0 and 0.10.0, which write hook state v10; named by DDF_RANKER_090 and
-# DDF_RANKER_0100 and accepted by their SHA-256 in binaries.tsv) and this build (v13; it reads
-# v10 to v13) on one session that the other wrote, in both directions, and the published ones on
+# DDF_RANKER_0100 and accepted by their SHA-256 in binaries.tsv) and this build (v14; it reads
+# v10 to v14) on one session that the other wrote, in both directions, and the published ones on
 # the states a build of 0.11.0 wrote in v11, v12 and v13 (tests/fixtures/hook-state/). Sourced by
 # it; its functions are in scope. Measured: a newer build carries an older session over (written
-# again as v13; the failure that blocked under the older blocks once more, its unkeyed digests
+# again as v14; the failure that blocked under the older blocks once more, its unkeyed digests
 # being emptied, and then stands; the commit judged before is not judged again); an older build
 # refuses a newer session at a stop as UNJUDGED and keeps its files byte for byte.
 # (tests/agent_hook.rs every_schema_since_the_last_release_is_read holds this build on the
@@ -89,7 +89,7 @@ for published_one in ranker-0.9.0:DDF_RANKER_090 ranker-0.10.0:DDF_RANKER_0100; 
     if session_by "${!var}" && [ "$(schema_now)" = deep-diff-forge.hook-state.v10 ]; then
       before="$(runs)"
       by "$ddf" stop Stop "$d/judge" && expect block "deep-diff-forge: the judge fails this change (" &&
-        [ "$(schema_now)" = deep-diff-forge.hook-state.v13 ] && [ "$(runs)" -eq $((before + 1)) ] &&
+        [ "$(schema_now)" = deep-diff-forge.hook-state.v14 ] && [ "$(runs)" -eq $((before + 1)) ] &&
         by "$ddf" stop Stop "$d/judge" && expect allow "deep-diff-forge: FAIL STANDS. " &&
         [ "$(runs)" -eq $((before + 2)) ] && ok=1
     fi
@@ -99,7 +99,7 @@ for published_one in ranker-0.9.0:DDF_RANKER_090 ranker-0.10.0:DDF_RANKER_0100; 
   id="state-written-by-this-build-is-refused-and-kept-by-$v"
   if published "$role" "$var" "$id"; then
     captured "$id"
-    if session_by "$ddf" && [ "$(schema_now)" = deep-diff-forge.hook-state.v13 ] && before="$(kept)" &&
+    if session_by "$ddf" && [ "$(schema_now)" = deep-diff-forge.hook-state.v14 ] && before="$(kept)" &&
       by "${!var}" stop Stop "$d/judge" && expect allow "UNJUDGED" && [[ "$said" == *"cannot be read as a state"* ]] &&
       [ "$(kept)" = "$before" ]
     then pass "$id"; else fail "$id" "$why; schema $(schema_now)"; fi

@@ -1,0 +1,16 @@
+x = aéeval(y)
+pass
+y = 1
+x = ́eval(y)
+pass
+y = 2
+c = http.clientéx
+pass
+y = 3
+r = subprocess.run(c)
+pass
+y = 4
+x = eval(y)
+pass
+y = 5
+x = a eval(y)

@@ -148,6 +148,8 @@ fn setup_refuses_the_judged_options_without_hooks_or_their_path() {
     let dir = scratch.path().to_str().unwrap();
     let file = scratch.write("f", "x\n");
     let file = file.to_str().unwrap();
+    // (lane CLI-2, ruling 1 row 1: a directory as the judge was "no such file")
+    let directory_judge = format!("--judge {dir}: could not resolve this path to a regular file");
     for (args, said) in [
         (vec!["--ranker-dir", dir], "add --hooks"),
         (vec!["--policy", "p.toml"], "add --hooks"),
@@ -158,8 +160,9 @@ fn setup_refuses_the_judged_options_without_hooks_or_their_path() {
         (vec!["--hooks", "--ranker-dir", file], "not a directory"),
         (
             vec!["--hooks", "--judge", "/nonexistent/ddf-judge"],
-            "--judge /nonexistent/ddf-judge: no such file",
+            "--judge /nonexistent/ddf-judge: could not resolve this path to a regular file",
         ),
+        (vec!["--hooks", "--judge", dir], directory_judge.as_str()),
     ] {
         let line = [&["agent", "setup", "--client", "claude"][..], &args].concat();
         let (code, stdout, stderr) = run(&line);

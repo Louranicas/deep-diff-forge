@@ -25,6 +25,31 @@ use deep_diff_forge_patch::{GitAcquireOptions, diff_files};
 pub(crate) const USAGE: &str =
     "deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]";
 
+/// The refusal of a direct comparison given fewer than two paths: after `--`, and where the one
+/// word given alone names an existing path ([`one_path`]; before 0.11.3 that said "unknown
+/// command", register KI-362).
+pub(crate) const TWO_PATHS: &str = "error: a direct comparison needs two paths";
+
+/// The refusal of a first word that is no command but names an existing path where
+/// [`requested`] saw no second path right after it, the next argument beginning with a dash: the two paths may
+/// both be there, an option between them or a second path that begins with a dash (lane CLI-2,
+/// ruling 1 row 4, Astra's words).
+pub(crate) const PATHS_FIRST: &str =
+    "error: put OLD and NEW before the output options. If NEW begins with a dash, use -- OLD NEW.";
+
+/// The refusal of a first word that is no command but names an existing path: [`TWO_PATHS`]
+/// where nothing follows it, [`PATHS_FIRST`] where an argument does (`followed`), then what the
+/// word is and the usage. Exit 2, as for an unknown command.
+pub(crate) fn one_path(word: &str, followed: bool) -> ! {
+    eprintln!("{}", if followed { PATHS_FIRST } else { TWO_PATHS });
+    eprintln!(
+        "note: {} names an existing path, not a command",
+        display_safe_bounded(word, 200)
+    );
+    eprintln!("usage: {USAGE}");
+    std::process::exit(exit::USAGE);
+}
+
 /// Whether the arguments after an unrecognised first word ask for a direct comparison: a second
 /// path follows it. A lone unknown word stays an unknown command.
 pub(crate) fn requested(rest: &[String]) -> bool {
@@ -36,7 +61,7 @@ pub(crate) fn run(args: &[String]) {
     let explicit = args.first().is_some_and(|first| first == "--");
     let args = if explicit { &args[1..] } else { args };
     let [old, new, opts @ ..] = args else {
-        eprintln!("error: a direct comparison needs two paths");
+        eprintln!("{TWO_PATHS}");
         eprintln!("usage: {USAGE}");
         std::process::exit(exit::USAGE);
     };

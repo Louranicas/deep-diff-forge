@@ -8,7 +8,11 @@
 // walk, the reading of either version or the judging of exits 0, 7 and 8 (sealed to the seals
 // the document itself names, so a sealed document reaches every check); a document is whole for
 // at most the version it names; a pass, hold or fail is given only on a whole document that says
-// that outcome; and exit 7, the judge's fail, is never taken as a pass or a hold.
+// that outcome; and exit 7, the judge's fail, is never taken as a pass or a hold. Register KI-434
+// (Vesper, answer 1, Q7): a verdict digest is made exactly when the base validator accepted the
+// document for its exit and seals (`judged`, before S3.21's FAIL of an exit 7 whose document is
+// no verdict), and it is the SHA-256 of the exact bytes the document was read from: an unaccepted
+// document never makes one, an accepted one always does.
 use libfuzzer_sys::fuzz_target;
 use serde_json::Value;
 
@@ -56,10 +60,34 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(defect_in(&document, version), None, "a decision on a part");
             assert_eq!(document["verdict"], outcome, "{judged:?} on exit {code}");
         }
-        let stop = hook::stop_judged(Some(code), Some(&document), None, sealed);
+        // (the stop's own reading, with no output collected: no digest can be made)
+        let (stop, none) = hook::stop_judged_with(Some(code), Some(&document), None, None, sealed);
+        assert!(none.is_none(), "a digest made of no collected output");
         assert!(
             code != 7 || matches!(stop, Judged::Fail { .. }),
             "{stop:?} on exit 7"
         );
+        let (with, validated) = hook::stop_judged_with(
+            Some(code),
+            Some(&document),
+            Some(hook::Collected::of(data)),
+            None,
+            sealed,
+        );
+        assert_eq!(with, stop, "the digest changed the answer on exit {code}");
+        let accepted = validated.map(hook::ValidatedVerdict::unbound);
+        let base = !matches!(judged, Judged::Unjudged { .. });
+        assert_eq!(
+            accepted.is_some(),
+            base,
+            "a verdict digest disagrees with the base validator on exit {code}: {judged:?}"
+        );
+        if let Some(accepted) = accepted {
+            assert_eq!(
+                accepted.sha256(),
+                deep_diff_forge_core::sha256_hex(data),
+                "a verdict digest of other bytes than were read"
+            );
+        }
     }
 });

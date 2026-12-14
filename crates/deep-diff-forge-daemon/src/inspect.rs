@@ -188,6 +188,7 @@ fn lock_state(lock: &Path) -> LockState {
 mod tests {
     use super::*;
     use crate::serve::run_server;
+    use crate::test_wait::{BOUND, finished};
     use deep_diff_forge_testkit::Scratch;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -247,7 +248,14 @@ mod tests {
             }
         );
         request(&location, r#"{"id":2,"method":"daemon.shutdown"}"#).unwrap();
-        server.join().unwrap().unwrap();
+        // Bounded (lane S1): under an engine per connection (lane T3b's plant S080-P2) the stop
+        // reaches another engine and the server never returns; the test hung past 900 s.
+        finished(
+            server,
+            BOUND,
+            "the daemon's return after its daemon.shutdown was answered",
+        )
+        .expect("the daemon stopped cleanly");
     }
 
     #[test]
@@ -384,7 +392,7 @@ mod tests {
         let found = socket_state(&SocketLocation::at(&path));
         // Wake the accept if `socket_state` never connected, so the join cannot hang.
         let _ = std::os::unix::net::UnixStream::connect(&path);
-        closer.join().unwrap();
+        finished(closer, BOUND, "the fake daemon's accept");
         assert!(matches!(found, SocketState::Unreachable(_)), "{found:?}");
     }
 

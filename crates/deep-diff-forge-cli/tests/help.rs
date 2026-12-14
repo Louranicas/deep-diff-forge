@@ -118,11 +118,21 @@ fn a_non_utf8_argument_is_an_io_error_not_a_panic() {
 
 /// Bug hunt 2026-11-01: a `-h` given as an option's value is the value. Before, `review
 /// --findings -h` printed the review help with exit 0 instead of reading the file named `-h`.
+/// Lane TUI round 2, row 8: run with `--probe`, since the live `review` with its standard output
+/// not a terminal (as here) now refuses with exit 2 before it opens any file; without `--probe`
+/// this command exited 3 (`cannot read findings -h`) through 0.11.1 and the first round, and
+/// exits 2 now (held by `review.rs` `the_redirected_refusal_comes_before_any_file_is_opened`).
 #[test]
 fn a_dash_h_value_is_not_a_help_request() {
-    let (code, stdout, stderr) = run(&["review", "--findings", "-h"]);
+    let (code, stdout, stderr) = run(&["review", "--probe", "--findings", "-h"]);
     assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
     assert!(stderr.contains("cannot read findings -h"), "{stderr}");
+    let (code, _, stderr) = run(&["review", "--findings", "-h"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("standard output is not a terminal"),
+        "{stderr}"
+    );
 }
 
 /// Bug hunt 2026-11-01: `review` takes the word `help` only as its first argument. Before, a

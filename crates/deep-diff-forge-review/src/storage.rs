@@ -276,6 +276,7 @@ pub(crate) fn git_bytes(repository: &Path, args: &[&str], cap: u64) -> Result<Ve
 fn git_command(repository: &Path) -> Command {
     let mut command = Command::new("git");
     command
+        .env_remove(crate::cli::RESTARTED_BY)
         .args(deep_diff_forge_core::git::ARGS)
         .envs(deep_diff_forge_core::git::ENV_SET.iter().copied())
         .current_dir(repository);
@@ -288,32 +289,32 @@ fn git_command(repository: &Path) -> Command {
 /// (`deep_diff_forge_patch::GitAcquireOptions`). Before, `council status`, `prepare` and `import`
 /// waited without one (production readiness 2026-11-04).
 const GIT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
-/// [`git_bytes`] with `input` on Git's standard input, under [`GIT_TIME_LIMIT`] and with at most
-/// `cap` bytes of output.
+/// The bounds of one council Git command with at most `cap` bytes of output: [`GIT_TIME_LIMIT`] in
+/// all, its output's collection after its exit included (register KI-424; Vesper's M1: the total
+/// it had before).
+pub(crate) const fn git_limits(cap: u64) -> deep_diff_forge_core::process::Limits {
+    deep_diff_forge_core::process::Limits::within(GIT_TIME_LIMIT, cap, 0)
+}
+
+/// [`git_bytes`] with `input` on Git's standard input, under [`git_limits`].
 pub(crate) fn git_input(
     repository: &Path,
     args: &[&str],
     input: &[u8],
     cap: u64,
 ) -> Result<Vec<u8>> {
-    use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
-    let limits = Limits {
-        time: GIT_TIME_LIMIT,
-        stdout_bytes: cap,
-        stderr_bytes: 0,
-    };
-    let done =
-        run_bounded(git_command(repository).args(args), input, limits).map_err(
-            |stop| match stop {
-                Stopped::OutputLimit { .. } => {
-                    ReviewFailure("Git output acquisition budget exceeded".into())
-                }
-                Stopped::Spawn(e) | Stopped::Io(e) => ReviewFailure::from(e),
-                timed_out @ Stopped::TimedOut { .. } => {
-                    ReviewFailure(format!("Git acquisition command stopped: {timed_out}"))
-                }
-            },
-        )?;
+    use deep_diff_forge_core::process::{Stopped, run_bounded};
+    let done = run_bounded(git_command(repository).args(args), input, git_limits(cap)).map_err(
+        |stop| match stop {
+            Stopped::OutputLimit { .. } => {
+                ReviewFailure("Git output acquisition budget exceeded".into())
+            }
+            Stopped::Spawn(e) | Stopped::Io(e) => ReviewFailure::from(e),
+            stopped @ (Stopped::TimedOut { .. } | Stopped::PostExitDrainTimedOut { .. }) => {
+                ReviewFailure(format!("Git acquisition command stopped: {stopped}"))
+            }
+        },
+    )?;
     require(done.status.success(), "Git acquisition command failed")?;
     Ok(done.stdout)
 }
@@ -649,11 +650,21 @@ fn verify_analysis(analysis: &serde_json::Value, request: &Request) -> Result<St
     )?;
     Ok(review_id)
 }
+/// Every gate mounts paths under the run directory, and Podman's `--volume` splits its value at
+/// `:` and its options at `,`: such a run would pass every review round and then have each gate
+/// refused after the vendoring slot is spent (KI-087). `prepare` refuses it before anything exists.
+fn mountable_run_path(directory: &Path) -> Result<()> {
+    require(
+        directory.to_str().is_some_and(|p| !p.contains([':', ','])),
+        "run directory path is not UTF-8 or holds ':' or ','; council gates mount paths under it and Podman's --volume splits at ':' and ','; choose another run directory",
+    )
+}
 /// Capture a validated analysis, decision and caller-selected context into a new private run.
 /// # Errors
 /// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs.
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
     validate_request(&request)?;
+    crate::execution::operator_names()?; // the operator's names (KI-022), before any run
     let repository = fs::canonicalize(&request.repository)?;
     require(repository.is_dir(), "repository must be a directory")?;
     request.repository = repository.display().to_string();
@@ -681,6 +692,7 @@ pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
             .file_name()
             .ok_or_else(|| ReviewFailure("run directory must end in a new name".into()))?,
     );
+    mountable_run_path(directory)?;
     let inventory = inventory(&repository)?;
     let tree_before = fingerprint_tree(&repository, &inventory)?;
     let policy_bytes = POLICY.iter().map(|(_, text)| text.len()).sum::<usize>();
@@ -1080,6 +1092,38 @@ mod tests {
         }
     }
 
+    /// Vesper's M1 of lane DRAIN (register KI-424): each of the review crate's bounded programs
+    /// keeps the total time it had before the collection after a child's exit had a bound of its
+    /// own: that collection comes out of the total, never on top of it.
+    #[test]
+    fn the_review_programs_keep_their_former_total_time() {
+        use std::time::Duration;
+        for (program, limits, before) in [
+            (
+                "a provider's --version",
+                crate::execution::VERSION_LIMITS,
+                Duration::from_secs(10),
+            ),
+            ("a council Git command", git_limits(1024), GIT_TIME_LIMIT),
+            (
+                "a tuicr subcommand",
+                crate::tuicr::TUICR_LIMITS,
+                Duration::from_secs(120),
+            ),
+        ] {
+            assert_eq!(
+                limits.time + limits.post_exit_drain,
+                before,
+                "{program} has a total other than the one it had"
+            );
+            assert_eq!(
+                limits.post_exit_drain,
+                deep_diff_forge_core::process::POST_EXIT_DRAIN
+            );
+        }
+        assert_eq!(GIT_TIME_LIMIT, Duration::from_secs(120));
+    }
+
     /// Anchor A-02: council storage strips every inherited variable that would point Git at
     /// another repository. Before, an inherited `GIT_DIR` made `rev-parse HEAD` name another
     /// repository while `--show-toplevel` still passed the top-level check.
@@ -1100,6 +1144,14 @@ mod tests {
             command
                 .get_envs()
                 .any(|(name, value)| name == "GIT_NO_LAZY_FETCH" && value == Some("1".as_ref()))
+        );
+        // KI-322: the system attributes file is not read, and the value is set on the command,
+        // so an inherited `GIT_ATTR_NOSYSTEM=0` is replaced.
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "GIT_ATTR_NOSYSTEM" && value == Some("1".as_ref())),
+            "council storage's Git reads the system attributes file"
         );
     }
 }

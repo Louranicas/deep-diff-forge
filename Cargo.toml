@@ -23,7 +23,7 @@ resolver = "2"
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.11.1"
+version = "0.11.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Louranicas/deep-diff-forge"
@@ -59,20 +59,20 @@ allow_attributes_without_reason = "deny"
 # version bump is a single edit to `[workspace.package].version` + the lines
 # below.
 [workspace.dependencies]
-deep-diff-forge-core = { path = "crates/deep-diff-forge-core", version = "0.11.1" }
-deep-diff-forge-patch = { path = "crates/deep-diff-forge-patch", version = "0.11.1" }
-deep-diff-forge-projection = { path = "crates/deep-diff-forge-projection", version = "0.11.1" }
-deep-diff-forge-pipeline = { path = "crates/deep-diff-forge-pipeline", version = "0.11.1" }
-deep-diff-forge-syntax = { path = "crates/deep-diff-forge-syntax", version = "0.11.1" }
-deep-diff-forge-graph = { path = "crates/deep-diff-forge-graph", version = "0.11.1" }
-deep-diff-forge-agent = { path = "crates/deep-diff-forge-agent", version = "0.11.1" }
-deep-diff-forge-tui = { path = "crates/deep-diff-forge-tui", version = "0.11.1" }
-deep-diff-forge-cluster = { path = "crates/deep-diff-forge-cluster", version = "0.11.1" }
-deep-diff-forge-learning = { path = "crates/deep-diff-forge-learning", version = "0.11.1" }
-deep-diff-forge-daemon = { path = "crates/deep-diff-forge-daemon", version = "0.11.1" }
-deep-diff-forge-sdk = { path = "crates/deep-diff-forge-sdk", version = "0.11.1" }
+deep-diff-forge-core = { path = "crates/deep-diff-forge-core", version = "0.11.2" }
+deep-diff-forge-patch = { path = "crates/deep-diff-forge-patch", version = "0.11.2" }
+deep-diff-forge-projection = { path = "crates/deep-diff-forge-projection", version = "0.11.2" }
+deep-diff-forge-pipeline = { path = "crates/deep-diff-forge-pipeline", version = "0.11.2" }
+deep-diff-forge-syntax = { path = "crates/deep-diff-forge-syntax", version = "0.11.2" }
+deep-diff-forge-graph = { path = "crates/deep-diff-forge-graph", version = "0.11.2" }
+deep-diff-forge-agent = { path = "crates/deep-diff-forge-agent", version = "0.11.2" }
+deep-diff-forge-tui = { path = "crates/deep-diff-forge-tui", version = "0.11.2" }
+deep-diff-forge-cluster = { path = "crates/deep-diff-forge-cluster", version = "0.11.2" }
+deep-diff-forge-learning = { path = "crates/deep-diff-forge-learning", version = "0.11.2" }
+deep-diff-forge-daemon = { path = "crates/deep-diff-forge-daemon", version = "0.11.2" }
+deep-diff-forge-sdk = { path = "crates/deep-diff-forge-sdk", version = "0.11.2" }
 
-deep-diff-forge-review = { path = "crates/deep-diff-forge-review", version = "0.11.1" }
+deep-diff-forge-review = { path = "crates/deep-diff-forge-review", version = "0.11.2" }
 # Test-only and never published: path only, so `cargo publish` strips it from dev-dependencies
 # (deny.toml `allow-wildcard-paths` admits exactly this). Never a normal dependency (B-05 table).
 deep-diff-forge-testkit = { path = "crates/deep-diff-forge-testkit" }
@@ -82,11 +82,35 @@ deep-diff-forge-testkit = { path = "crates/deep-diff-forge-testkit" }
 # whose parse_seal bench was 1.27x slower than main's, reproduced locally and in CI; built with
 # one unit each, the two were within 1.01x (measured, 2026-11-04). It also makes the release
 # build more reproducible. Checked by release_workflow.rs.
+# Debug builds (and so the tests' binary) carry line tables, not the whole debug information
+# (lane HOOKS of 0.11.3, register KI-367). Every stop of a hook test hashes this binary as its
+# ranker within the seal's 8 s: with the whole debug information the binary was 132,034,456
+# bytes and took 1.26 s to hash on a quiet desktop (3ee44398, 2026-12-07). With line tables only
+# it is 58,366,120 bytes, and the helper that hashes it took 0.58 s quiet and 2.86 s beside 32
+# busy loops started in the build turn (hyperfine, ten runs each, 2026-12-07).
+# Under the measured 64-loop load the old debug seal reached its 8 s limit; the new helper averaged
+# 4.943 s. The test profile inherits line-tables-only debug information. The measured backtrace
+# retained file and line for all seven displayed frames. Two crate function names lost their module
+# path. Use full debug information to inspect crate locals and types.
+# (CONTRIBUTING.md says how to get them back.) The profile change leaves release-profile
+# settings unchanged.
+[profile.dev]
+debug = "line-tables-only"
+
 # The hash is optimized in debug builds too. The stop hook seals a verdict to the ranker it
 # gave, which is this binary: unoptimized, hashing a debug binary of 90 MB took seven seconds
 # for every stop, and the hook tests two minutes instead of one second.
 [profile.dev.package.deep-diff-forge-core]
 opt-level = 3
+
+# The graph crate is optimized in debug builds too (lane QA2a of 0.11.2): its tests are CPU-bound
+# scans, 221 s of every gate unoptimized and 29 s at opt-level 2 (graph tests as the gate runs
+# them, 608f15b0). Debug assertions and overflow checks stay on (an overflow in the crate still
+# panics). The scan-cost tests judge the optimized scan, as the release binary runs it: lane Q3's
+# plants P1 to P3 still fail, and so does P4' (the walk from the line start with each byte used
+# through black_box); P4 as first written passes, as LLVM folds its unused walk to one read.
+[profile.dev.package.deep-diff-forge-graph]
+opt-level = 2
 
 [profile.release]
 codegen-units = 1
