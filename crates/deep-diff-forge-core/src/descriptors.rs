@@ -246,7 +246,8 @@ fn flags(record: &[u8]) -> Result<OFlag, Uncertain> {
 
 /// `held`, an open `/proc/thread-self` handle, is of a procfs: `fstatfs` on it reports
 /// `PROC_SUPER_MAGIC` (in a test, the type its seam gives); anything else, its error included, is
-/// [`Uncertain::Directory`].
+/// [`Uncertain::Directory`]. Off Linux there is no procfs: always [`Uncertain::Directory`].
+#[cfg(target_os = "linux")]
 fn procfs(held: &impl std::os::fd::AsFd) -> Result<(), Uncertain> {
     let kind = nix::sys::statfs::fstatfs(held)
         .map_err(|_| Uncertain::Directory)?
@@ -258,6 +259,10 @@ fn procfs(held: &impl std::os::fd::AsFd) -> Result<(), Uncertain> {
     } else {
         Err(Uncertain::Directory)
     }
+}
+#[cfg(not(target_os = "linux"))]
+fn procfs(_held: &impl std::os::fd::AsFd) -> Result<(), Uncertain> {
+    Err(Uncertain::Directory)
 }
 
 /// The bounds of one reading: [`BOUNDS`], or a test's (its `Bound` fault allows no entry; its
@@ -685,6 +690,7 @@ mod testing {
         static OTHER: Cell<Option<Point>> = const { Cell::new(None) };
         static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
         static OMITTED: Cell<usize> = const { Cell::new(0) };
+        #[cfg(target_os = "linux")]
         static KIND: Cell<Option<nix::sys::statfs::FsType>> = const { Cell::new(None) };
         static IMAGE_FAULT: Cell<bool> = const { Cell::new(false) };
         static MEM_CHANGE: Cell<Option<u64>> = const { Cell::new(None) };
@@ -772,10 +778,12 @@ mod testing {
         SPAWNED.take()
     }
     /// Give this thread's next reading `kind` as the filesystem type of its held procfs handle.
+    #[cfg(target_os = "linux")]
     pub(super) fn give_filesystem_type(kind: nix::sys::statfs::FsType) {
         KIND.set(Some(kind));
     }
     /// The type a test gave (taken), else `None`.
+    #[cfg(target_os = "linux")]
     pub(super) fn filesystem_type() -> Option<nix::sys::statfs::FsType> {
         KIND.take()
     }
