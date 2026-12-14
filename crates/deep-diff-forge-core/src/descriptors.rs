@@ -602,7 +602,7 @@ fn above_the_plan(
     Ok(image)
 }
 
-/// Restart the running program: the file that backs its live code ([`bound_image`]), started
+/// Restart the running program: the file that backs its live code (bound by `bound_image`), started
 /// through `posix_spawn` as `/proc/thread-self/fd/N` for its held `O_PATH` handle (close-on-exec,
 /// so it is gone in the started program, and not among the close actions), with `args` and `env`
 /// and a close action for each of `inherited` (a reading's list: [`inheritable`]); wait for it and
