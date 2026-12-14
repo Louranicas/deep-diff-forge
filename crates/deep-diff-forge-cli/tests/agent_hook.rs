@@ -1942,7 +1942,7 @@ fn doctor_gate_reads_policy_self_protection_from_rule_outcomes() {
 
 /// Run a hook with `path` as the whole `PATH` (plus the system's, so `git` and `sh` are found).
 /// What every stop after the first says of a session that no session-start hook recorded.
-const START_NOT_RECORDED_AGAIN: &str = "deep-diff-forge: 1 thing in this project is not judged: what was committed before this session's first hook.";
+const START_NOT_RECORDED_AGAIN: &str = "deep-diff-forge: 1 thing in this project is not judged: what was committed before the project/base was recorded.";
 
 fn hook_on_path(event: &str, path: &[&Path], input: &Value) -> (i32, String, String) {
     let mut dirs: Vec<PathBuf> = path.iter().map(|dir| dir.to_path_buf()).collect();
@@ -2939,7 +2939,7 @@ fn work_and_policy_the_session_committed_are_judged_from_where_it_began() {
     let head = git(&root, &["rev-parse", "HEAD"]);
     assert!(
         reason.contains(&format!(
-            "changes since commit {}, which HEAD named when this session's hooks first ran",
+            "changes since commit {}, which HEAD named when the project/base now kept for this session was recorded",
             &head[..7]
         )),
         "{reason}"
@@ -4140,7 +4140,7 @@ fn the_state_of_a_session_is_in_the_users_state_directory_or_the_hook_says_it_ha
 /// all does it stay silent.
 #[test]
 fn a_stop_that_is_its_sessions_first_hook_is_never_silent() {
-    const NOT_RECORDED: &str = "This session's start was not recorded: its first hook here ran after the session had begun, so work committed before that hook is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict (a session that ended before its stop); otherwise it was not judged. For a session to be judged from its start, the session-start hook must be installed before the session begins";
+    const NOT_RECORDED: &str = "This session's start was not recorded: the project/base now kept for it was recorded when a later hook first completed the baseline record, so work committed before that record is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict; otherwise it was not judged. To have work judged from the session's start, resolve any Git hold and start a new session with the session-start hook installed before the session begins";
     let scratch = Scratch::new("hook-first-stop");
     let root = repository(&scratch);
     let (script, log, exit_file) = judge(
@@ -4574,7 +4574,7 @@ fn a_failure_with_thousands_of_violations_is_remembered() {
 /// session-start hook, the first stop says it, once.
 #[test]
 fn a_start_that_was_not_recorded_is_said_at_the_stop_whoever_recorded() {
-    const NOT_RECORDED: &str = "This session's start was not recorded: its first hook here ran after the session had begun, so work committed before that hook is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict (a session that ended before its stop); otherwise it was not judged.";
+    const NOT_RECORDED: &str = "This session's start was not recorded: the project/base now kept for it was recorded when a later hook first completed the baseline record, so work committed before that record is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict; otherwise it was not judged.";
     let scratch = Scratch::new("hook-late-start");
     let root = repository(&scratch);
     let (script, log, exit_file) = failing_judge(&scratch);
@@ -4622,8 +4622,9 @@ fn a_start_that_was_not_recorded_is_said_at_the_stop_whoever_recorded() {
     let decision = stop_from(&root, "2a", &script);
     let reason = blocked(&decision);
     assert!(
-        reason.contains("which HEAD named when this session's hooks first ran")
-            && !reason.contains("since this session began")
+        reason.contains(
+            "which HEAD named when the project/base now kept for this session was recorded"
+        ) && !reason.contains("since this session began")
             && !reason.contains(NOT_RECORDED),
         "{reason}"
     );
@@ -13332,12 +13333,21 @@ fn look_record_fault(record: &str) -> Option<String> {
         .map(|(place, _)| format!("the look at the project's tree ran in another place: {place}"))
 }
 
+/// The hold's own look, before a stop reads anything (lane CFGHOOK of 0.11.2: `held_at`): the
+/// Git version from `/`, the stop's own tree's directories and its configuration listing, then
+/// the project's tree's directories (the same repository: listed once).
+const HOLD_LOOK: &str = "other other\nlinked other\nlinked look-config\nproject other\n";
+
 /// The checks of test 2 on [`look_recorder`]'s record of one stop, which is then emptied for
-/// the next stop.
+/// the next stop: the record begins with the hold's look ([`HOLD_LOOK`]), and the rest is read
+/// by [`look_record_fault`].
 fn look_began_in_the_project(record: &Path) {
-    let text = std::fs::read_to_string(record).unwrap_or_default();
+    let whole = std::fs::read_to_string(record).unwrap_or_default();
     std::fs::write(record, "").unwrap();
-    if let Some(fault) = look_record_fault(&text) {
+    let text = whole.strip_prefix(HOLD_LOOK).unwrap_or_else(|| {
+        panic!("the record does not begin with the hold's look; the record:\n{whole}")
+    });
+    if let Some(fault) = look_record_fault(text) {
         panic!("{fault}; the record:\n{text}");
     }
 }
@@ -18833,22 +18843,35 @@ fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
     })
 }
 
-/// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
-/// so a renamed or removed test leaves no stale name for a run that skips the list: a test
-/// function of this directory by its name, a unit test of a library by its path in it
-/// (`module::tests::name`).
+/// Check for duplicate list entries and look up each name in the source.
+/// For a bare name, require exactly one occurrence of `fn NAME()` across
+/// `crates/*/tests/*.rs`. For a qualified name, look for a matching source
+/// path, module markers and function spelling in at least one crate.
 #[test]
 fn the_load_sensitive_list_names_tests_that_exist() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let list = std::fs::read_to_string(tests.join("LOAD_SENSITIVE")).unwrap();
-    let mut sources = String::new();
-    for entry in std::fs::read_dir(&tests).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|extension| extension == "rs") {
-            sources.push_str(&std::fs::read_to_string(&path).unwrap());
+    let mut sources = Vec::new();
+    for krate in std::fs::read_dir(&crates).unwrap() {
+        let Ok(entries) = std::fs::read_dir(krate.unwrap().path().join("tests")) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "rs") {
+                sources.push(std::fs::read_to_string(&path).unwrap());
+            }
         }
     }
+    // how many times `fn NAME()` is written in the crates' `tests/*.rs`
+    let defined = |name: &str| -> usize {
+        let function = format!("fn {name}()");
+        sources
+            .iter()
+            .map(|text| text.matches(&function).count())
+            .sum()
+    };
     let lines: Vec<&str> = list
         .lines()
         .filter_map(|line| line.split('#').next().map(str::trim))
@@ -18865,13 +18888,22 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     let unknown: Vec<&&str> = names
         .iter()
         .filter(|name| match name.rsplit_once("::") {
-            None => !sources.contains(&format!("fn {name}()")),
+            None => defined(name) == 0,
             Some((path, function)) => !a_unit_test_exists(&crates, path, function),
         })
         .collect();
     assert!(
         unknown.is_empty(),
         "LOAD_SENSITIVE names tests that are not here: {unknown:?}"
+    );
+    // the test step's second pass requires each listed name's result line exactly once
+    let more_than_once: Vec<&&str> = names
+        .iter()
+        .filter(|name| !name.contains("::") && defined(name) > 1)
+        .collect();
+    assert!(
+        more_than_once.is_empty(),
+        "LOAD_SENSITIVE names tests defined more than once in the crates' tests/*.rs: {more_than_once:?}"
     );
     // the reader of unit tests' paths, on a name that is there (a reader that always said no
     // would pass this test once no listed name has a module path)
@@ -19535,11 +19567,16 @@ fn an_advice_hook_writes_no_state_through_a_link_put_at_the_state_directory() {
     )
     .unwrap();
     let (armed, waiting) = (scratch.join("armed"), scratch.join("waiting"));
+    // (it waits at the hook's first Git call after the hold's look, which reads no state: the
+    // Git version, the directories and the configuration listing, three calls; lane CFGHOOK of
+    // 0.11.2, `held_at`)
+    let count = scratch.join("calls");
     let first = git_with(
         &scratch,
         "git-waits",
         &format!(
-            "if [ -e '{armed}' ] && [ ! -e '{waiting}' ]; then : > '{waiting}'; while [ -e '{armed}' ]; do sleep 0.05; done; fi",
+            "n=$(cat '{count}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{count}'; if [ $n -eq 4 ] && [ -e '{armed}' ] && [ ! -e '{waiting}' ]; then : > '{waiting}'; while [ -e '{armed}' ]; do sleep 0.05; done; fi",
+            count = count.display(),
             armed = armed.display(),
             waiting = waiting.display()
         ),
@@ -19647,7 +19684,7 @@ fn a_lock_that_cannot_be_taken_keeps_no_state_and_a_stop_says_its_cause_first() 
     let reason = blocked(&said);
     assert!(
         reason.starts_with("deep-diff-forge: this session's lock cannot be taken where its state is kept (the session's lock file ")
-            && reason.contains("Read what follows with that: \"when this session's hooks first ran\" means this stop; a commit marked \"not this session's\" may be this session's own work"),
+            && reason.contains("Read what follows with that: \"when the project/base now kept for this session was recorded\" means this stop; a commit marked \"not this session's\" may be this session's own work"),
         "{reason}"
     );
     assert!(
@@ -23227,4 +23264,373 @@ fn the_session_start_names_the_settings_and_the_setup_command_once() {
             && !stdout.contains("hooks_registered:"),
         "the control: {stdout}"
     );
+}
+
+/// A recording stand-in for Git, first on `PATH` (lane CFGHOOK of 0.11.2, Vesper's answer 7):
+/// it keeps each call's arguments and the directory it started in, then runs Git. With the file
+/// `lib-hook` in its directory holding `n`, the `n`th library entry re-resolution (`git rev-parse
+/// --show-toplevel` alone) first appends `lib-hook-text` to `config`: a persistent hook
+/// definition exposed before that library bracket. With `disc-once`, the next door discovery
+/// answers Git's plain no-repository message; with `disc-malformed`, every door discovery answers
+/// that message with a byte after it; with `disc-sleep`, it outlasts its time; with `list-fail`,
+/// every configuration listing fails.
+struct RecordingGit {
+    bin: PathBuf,
+    calls: PathBuf,
+}
+
+/// The arguments of the door's one discovery and of every configuration listing, as recorded.
+const DOOR_DISCOVERY: &str = "rev-parse --show-toplevel --absolute-git-dir --git-common-dir";
+const LISTING: &str = "config --list --includes --show-scope --null --name-only";
+/// A library entry re-resolution: where shared acquisition and judge-patch code ask Git again
+/// for the top level, from the top level the door found (`git_acquire::acquire`,
+/// `judge_patch::source`). Under `agent doctor --gate` both measured ones are `source`'s: the
+/// probe's patch (`judge_patch_probed`), then the staged patch (`staged_patch`).
+const ENTRY: &str = "rev-parse --show-toplevel";
+
+impl RecordingGit {
+    fn new(scratch: &Scratch, config: &Path) -> Self {
+        let bin = scratch.join("recording-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let calls = scratch.join("recorded.calls");
+        let real = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> '@CALLS@'
+pwd -P >> '@CALLS@.cwd'
+case " $* " in
+*" @ENTRY@ ")
+  if [ -f '@BIN@/lib-hook' ]; then
+    n=$(( $(cat '@BIN@/lib-seen' 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > '@BIN@/lib-seen'
+    if [ "$n" = "$(cat '@BIN@/lib-hook')" ]; then
+      cat '@BIN@/lib-hook-text' >> '@CONFIG@'
+      rm -f '@BIN@/lib-hook'
+    fi
+  fi;;
+*" @DOOR@ ")
+  if [ -f '@BIN@/disc-once' ]; then
+    rm -f '@BIN@/disc-once'
+    printf 'fatal: not a git repository (or any of the parent directories): .git\n' >&2
+    exit 128
+  fi
+  if [ -f '@BIN@/disc-malformed' ]; then
+    printf 'fatal: not a git repository (or any of the parent directories): .git\nx' >&2
+    exit 128
+  fi
+  [ -f '@BIN@/disc-sleep' ] && exec sleep 60;;
+*" @LISTING@ ")
+  [ -f '@BIN@/list-fail' ] && { echo 'fatal: the listing failed' >&2; exit 1; };;
+esac
+exec '@REAL@' "$@"
+"#
+        .replace("@CALLS@", &calls.display().to_string())
+        .replace("@BIN@", &bin.display().to_string())
+        .replace("@CONFIG@", &config.display().to_string())
+        .replace("@ENTRY@", ENTRY)
+        .replace("@DOOR@", DOOR_DISCOVERY)
+        .replace("@LISTING@", LISTING)
+        .replace("@REAL@", real.trim());
+        write_program(&bin.join("git"), &script);
+        Self { bin, calls }
+    }
+
+    /// The recorded calls since the last look, each as (the directory it started in, its
+    /// arguments without Git's global options), cleared.
+    fn calls(&self) -> Vec<(PathBuf, String)> {
+        let cwd_file = self.calls.with_extension("calls.cwd");
+        let args = std::fs::read_to_string(&self.calls).unwrap_or_default();
+        let cwds = std::fs::read_to_string(&cwd_file).unwrap_or_default();
+        let _ = std::fs::remove_file(&self.calls);
+        let _ = std::fs::remove_file(&cwd_file);
+        assert_eq!(args.lines().count(), cwds.lines().count());
+        cwds.lines()
+            .map(PathBuf::from)
+            .zip(args.lines().map(|call| {
+                let mut words = call.split(' ').peekable();
+                let mut kept: Vec<&str> = Vec::new();
+                while let Some(word) = words.next() {
+                    if kept.is_empty() && (word == "-c" || word == "-C") {
+                        let _ = words.next();
+                    } else if !(kept.is_empty() && word.starts_with('-')) {
+                        kept.push(word);
+                    }
+                }
+                kept.join(" ")
+            }))
+            .collect()
+    }
+
+    /// `agent doctor --gate --json` from `dir` with this stand-in first on `PATH`: its exit code,
+    /// its document where it wrote one, and its standard error.
+    fn doctor_gate(&self, dir: &Path, home: &Path, extra: &[&str]) -> (i32, Option<Value>, String) {
+        let _ = self.calls();
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .current_dir(dir)
+            .envs(ISOLATE)
+            .env("HOME", home)
+            .env(
+                "PATH",
+                format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .args(["agent", "doctor", "--gate", "--json"])
+            .args(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            serde_json::from_slice(&out.stdout).ok(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+/// Whether a recorded call (without Git's global options) asks Git where the repository's
+/// directories are: the top level, the Git or common directory, a path in it, or the object
+/// format. These are `rev-parse` calls with no `--verify`.
+fn layout_query(args: &str) -> bool {
+    args.starts_with("rev-parse ") && !args.contains("--verify")
+}
+
+/// Whether a recorded call resolves the repository's identity again: the top level, the Git
+/// directory, the common directory or a path in it.
+fn re_resolution(args: &str) -> bool {
+    layout_query(args)
+        && [
+            "--show-toplevel",
+            "--git-dir",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--git-path",
+        ]
+        .iter()
+        .any(|option| args.split(' ').any(|word| word == *option))
+}
+
+/// Lane CFGHOOK of 0.11.2, Vesper's answer 7, section 2 (register KI-438 states the limit, L3b):
+/// "one assertion-level member around the measured `doctor --gate` call graph", from a
+/// subdirectory of a repository where the gate is ready, with a recording stand-in for Git:
+///
+/// 1. "the door performs exactly one three-option discovery and one successful door-wide
+///    listing";
+/// 2. "every library re-resolution occurs only in the `Repository` arm, starts from the
+///    discovered `dirs.top`, and is covered by the library's required configuration listings":
+///    each re-resolution starts in the top level the door found (not the subdirectory); each
+///    library entry re-resolution (`git rev-parse --show-toplevel` alone) is followed, before any
+///    call that is not another layout query, by a configuration listing from that top level, and
+///    every other re-resolution comes after such a listing;
+/// 3. "`NoRepositoryAccepted`, malformed discovery, timeout, hold and listing refusal start none
+///    of those library calls": besides `git version`, only the door's discovery and, for the
+///    hold and the listing refusal, the door's listing;
+/// 4. "when a recording stand-in exposes a persistent hook definition before a library bracket,
+///    the gate refuses, emits no ready answer and the hook canary remains absent": at the first
+///    and at the second library entry re-resolution (the probe's patch, then the staged patch).
+///
+/// Its plants (her words: "remove the `Repository`-arm guard or one required library
+/// pre-listing") fail on "library repository work ran after no repository was accepted" or "the
+/// library command ran before its configuration was listed". No member claims that a repository
+/// replaced at the same path between the door's listing and a library re-resolution is detected:
+/// that is the registered limit.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member over the four items of the ruling"
+)]
+fn doctor_gate_library_work_runs_only_in_the_repository_arm_inside_its_listings() {
+    let (scratch, root, home, script, _log, _exit_file) = gate_fixture("doctor-gate-library");
+    let judge_arg = ["--judge", script.to_str().unwrap()];
+    std::fs::create_dir(root.join(".claude")).unwrap();
+    std::fs::write(
+        root.join(".claude/settings.local.json"),
+        stop_hook_settings(&script),
+    )
+    .unwrap();
+    let top = std::fs::canonicalize(&root).unwrap();
+    let sub = top.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let config_path = top.join(".git/config");
+    let config = std::fs::read(&config_path).unwrap();
+    let version = git(&root, &["version"]);
+    assert!(
+        version.starts_with("git version 2.55.") || version.starts_with("git version 2.56."),
+        "this member needs an audited Git, 2.55 or 2.56 (configuration hooks with the event switch); found {version:?}"
+    );
+    let stand_in = RecordingGit::new(&scratch, &config_path);
+    let (canary, ran) = (scratch.join("canary"), scratch.join("canary.log"));
+    write_program(
+        &canary,
+        &format!("#!/bin/sh\necho ran >> '{}'\n", ran.display()),
+    );
+    let hook_text = format!(
+        "[hook \"lib\"]\n\tcommand = {}\n\tevent = post-index-change\n",
+        canary.display()
+    );
+    std::fs::write(stand_in.bin.join("lib-hook-text"), &hook_text).unwrap();
+    // a refresh rewrites the index (and Git emits `post-index-change`) before each look
+    let touch = || {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(top.join("a.rs"))
+            .unwrap();
+        let then = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(then + std::time::Duration::from_secs(7))
+            .unwrap();
+    };
+    let names = |calls: &[(PathBuf, String)]| -> Vec<String> {
+        calls.iter().map(|(_, args)| args.clone()).collect()
+    };
+
+    // items 1 and 2: the Repository arm, no hook
+    touch();
+    let (code, doc, stderr) = stand_in.doctor_gate(&sub, &home, &judge_arg);
+    let calls = stand_in.calls();
+    assert_eq!(
+        (code, doc.as_ref().and_then(|d| d["ok"].as_bool())),
+        (0, Some(true)),
+        "(control) the gate was not ready from a subdirectory with no hook: {stderr} {doc:?}"
+    );
+    let all = names(&calls);
+    assert!(
+        calls.len() > 3
+            && calls[0].1 == "version"
+            && calls[1].1 == DOOR_DISCOVERY
+            && calls[1].0 == sub
+            && calls[2].1 == LISTING
+            && calls[2].0 == top,
+        "the door did not take its discovery from where it was asked and then its listing of that repository: {all:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, args)| args == DOOR_DISCOVERY)
+            .count(),
+        1,
+        "the door did not perform exactly one three-option discovery: {all:?}"
+    );
+    let library: Vec<usize> = (3..calls.len())
+        .filter(|at| re_resolution(&calls[*at].1))
+        .collect();
+    assert!(
+        library.iter().filter(|at| calls[**at].1 == ENTRY).count() >= 2,
+        "(control) the gate's expansion made fewer than two library entry re-resolutions: {all:?}"
+    );
+    for at in library {
+        let (cwd, args) = &calls[at];
+        assert_eq!(
+            cwd, &top,
+            "the library re-resolution `{args}` did not start from the discovered top level: {all:?}"
+        );
+        let entry = (0..=at)
+            .rev()
+            .find(|e| calls[*e].1 == ENTRY)
+            .unwrap_or_else(|| panic!("`{args}` came before any library entry: {all:?}"));
+        let listed = (entry + 1..calls.len())
+            .find(|j| !layout_query(&calls[*j].1))
+            .filter(|j| calls[*j].1 == LISTING && calls[*j].0 == top && (at == entry || *j < at));
+        assert!(
+            listed.is_some(),
+            "the library command ran before its configuration was listed: the re-resolution `{args}` (call {at}): {all:?}"
+        );
+    }
+    assert!(!ran.exists(), "(control) the canary ran with no hook");
+
+    // item 3: no repository accepted, a malformed discovery, a timeout, a hold, a listing refusal
+    for (case, marker) in [
+        ("no repository accepted", Some("disc-once")),
+        ("a malformed discovery", Some("disc-malformed")),
+        ("a discovery past its time", Some("disc-sleep")),
+        ("a hold", None),
+        ("a listing refusal", Some("list-fail")),
+    ] {
+        match marker {
+            Some(marker) => std::fs::write(stand_in.bin.join(marker), "").unwrap(),
+            None => {
+                std::fs::write(&config_path, [&config[..], hook_text.as_bytes()].concat()).unwrap();
+            }
+        }
+        touch();
+        let (code, doc, stderr) = stand_in.doctor_gate(&sub, &home, &judge_arg);
+        let calls = stand_in.calls();
+        let all = names(&calls);
+        if marker == Some("disc-once") {
+            assert!(
+                !stand_in.bin.join("disc-once").exists(),
+                "(control) {case}: the stand-in's discovery was not asked"
+            );
+        }
+        let door_listing = marker == Some("list-fail") || marker.is_none();
+        let started: Vec<&String> = all
+            .iter()
+            .filter(|args| {
+                *args != "version" && *args != DOOR_DISCOVERY && !(door_listing && *args == LISTING)
+            })
+            .collect();
+        assert!(
+            started.is_empty(),
+            "{case}: library repository work ran after no repository was accepted: {all:?}"
+        );
+        assert!(
+            all.iter().filter(|args| *args == DOOR_DISCOVERY).count() == 1
+                && all.iter().filter(|args| *args == LISTING).count() <= 1,
+            "{case}: not exactly one discovery and at most one listing: {all:?}"
+        );
+        assert!(
+            code != 0 && doc.as_ref().and_then(|d| d["ok"].as_bool()) != Some(true),
+            "{case}: the gate gave a ready answer: {stderr}"
+        );
+        assert!(!ran.exists(), "{case}: the canary ran");
+        if let Some(marker) = marker {
+            let _ = std::fs::remove_file(stand_in.bin.join(marker));
+        }
+        std::fs::write(&config_path, &config).unwrap();
+    }
+
+    // item 4: a persistent hook definition exposed before the first and the second library bracket
+    for bracket in ["1", "2"] {
+        std::fs::write(&config_path, &config).unwrap();
+        let _ = std::fs::remove_file(stand_in.bin.join("lib-seen"));
+        std::fs::write(stand_in.bin.join("lib-hook"), bracket).unwrap();
+        touch();
+        let (code, doc, stderr) = stand_in.doctor_gate(&sub, &home, &judge_arg);
+        let all = names(&stand_in.calls());
+        assert!(
+            !stand_in.bin.join("lib-hook").exists(),
+            "(control) the stand-in did not reach library bracket {bracket}: {all:?}"
+        );
+        // (ruling 6 of lane CFGHOOK, A5a: a definition first met during the gate is a hold with
+        // its late words, exit 3 and no document, never a failed link of exit 7)
+        assert!(
+            code == 3
+                && doc.is_none()
+                && stderr.contains(
+                    "error: agent doctor --gate could not complete its repository checks: HOLD: DDF encountered a Git configuration hook during this operation."
+                ),
+            "a hook defined before library bracket {bracket} did not make the gate hold: exit {code}, {stderr}, document: {doc:?}"
+        );
+        assert!(
+            !ran.exists(),
+            "the canary ran with a hook defined before library bracket {bracket}"
+        );
+        // the positive control: plain Git runs the hook the stand-in exposed
+        touch();
+        let _ = Command::new("git")
+            .current_dir(&top)
+            .envs(ISOLATE)
+            .args(["-c", "core.hooksPath=/dev/null", "diff", "--quiet", "HEAD"])
+            .status()
+            .unwrap();
+        assert!(
+            ran.exists(),
+            "(control) plain Git did not run the hook exposed before library bracket {bracket}"
+        );
+        std::fs::remove_file(&ran).unwrap();
+    }
+    std::fs::write(&config_path, &config).unwrap();
 }

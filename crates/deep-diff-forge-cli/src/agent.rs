@@ -471,6 +471,10 @@ fn doctor(args: &[String]) {
         },
         DOCTOR_USAGE,
     );
+    // Lane CFGHOOK of 0.11.2 (Vesper's answer 10, point 1): the refusal mark is cleared once, at
+    // this request's entry, before any check that may start Git; nothing clears it again before
+    // the gate's guard below reads it (point 2).
+    deep_diff_forge_patch::clear_configuration_refusal_met();
     let mut checks = checks();
     let surfaces_agree = checks.iter().all(|c| c.ok);
     // `--gate`: also every link a judged stop depends on, in this directory's repository.
@@ -479,15 +483,47 @@ fn doctor(args: &[String]) {
             eprintln!("error: cannot find the current directory: {e}");
             std::process::exit(exit::IO);
         });
-        checks.extend(
-            crate::hook_run::gate(&cwd, args)
-                .into_iter()
-                .map(|c| Check {
-                    name: c.name,
-                    ok: c.ok,
-                    detail: c.detail,
-                }),
-        );
+        // Lane CFGHOOK of 0.11.2 (Vesper's answers 4 and 5): one discovery, and the door-wide
+        // configuration listing of the repository it found, before the policy, the ledger or any
+        // other repository data is read. A discovery Git failed is a place that is not ready
+        // (no link that needs the repository is checked); a timeout, a hold or a listing that
+        // failed checks nothing.
+        let gate = match crate::hook_run::door(&cwd) {
+            Ok(door) => crate::hook_run::gate(&door, args),
+            Err(refused) => {
+                if let Some(reason) = refused.not_ready() {
+                    crate::hook_run::gate_not_ready(&cwd, reason, args)
+                } else {
+                    eprintln!(
+                        "error: agent doctor --gate could not complete its repository checks: {}",
+                        refused.words()
+                    );
+                    std::process::exit(exit::IO);
+                }
+            }
+        };
+        // Lane CFGHOOK of 0.11.2 (Vesper's answer 10, the final one-shot guard): a hook
+        // definition, an unreadable listing or a refused Git first met during the gate is a hold
+        // with its late words: exit 3, nothing on stdout, one line on stderr. It is read at once
+        // after the gate returns, before the checks are extended, readiness is decided, a refusal
+        // is pending or anything is written (point 3); only those three refusals are kept in the
+        // mark, and an ordinary failed link is not promoted (point 4); the mark is this one-shot
+        // process's own, and no server request reads it (point 5).
+        if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
+            .as_ref()
+            .and_then(crate::hook_run::Hold::met_on_the_way)
+        {
+            eprintln!(
+                "error: agent doctor --gate could not complete its repository checks: HOLD: {}",
+                hold.cause_words()
+            );
+            std::process::exit(exit::IO);
+        }
+        checks.extend(gate.into_iter().map(|c| Check {
+            name: c.name,
+            ok: c.ok,
+            detail: c.detail,
+        }));
     }
     let ok = checks.iter().all(|c| c.ok);
     // A chain not ready is decided before the checks are written (F7.h2); surfaces that disagree

@@ -6,8 +6,8 @@
 
 ```bash
 deep-diff-forge --stdin-patch [MODE] [--require-files] [--require-hunks] [--allow-empty]
-deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--repo PATH] [MODE | --acquisition-json] [--require-files] [--require-hunks]
-deep-diff-forge [--] <old> <new> [MODE] [--require-files] [--require-hunks]
+deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--allow-unaudited-git-minor MAJOR.MINOR] [--repo PATH] [MODE | --acquisition-json] [--require-files] [--require-hunks]
+deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [MODE] [--require-files] [--require-hunks]
 # MODE: --json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]]
 #       | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side
 #       | --outline | --hunks [--address A]... [--path P]...   (both: [--max-bytes N] [--cursor C])
@@ -18,6 +18,10 @@ selects the JSON form of `--rank`, `--diagnostics` and `--cluster` (and is accep
 `--outline` and `--hunks`, which always print JSON). An option that takes one value is
 refused when given twice; here only `--address` and `--path` repeat (and `--allow-repo` and
 `--workload` repeat on their own commands).
+
+Before repository work DDF checks the selected Git version. A refused version, a hook definition in the effective configuration, a malformed configuration listing or failure to complete a required post-command listing stops a one-shot Git read with exit 3. RPC and daemon `review.change` return error 3 for a refused Git version and -32602 for those configuration refusals. MCP `review_change` reports each refusal in a tool result with `isError: true`. None of these refusals returns a review. Council preparation reports its own refusal. See [Git admission](../../SECURITY.md) for the version table and risks.
+
+To admit one exact newer minor for this process, give `--allow-unaudited-git-minor MAJOR.MINOR` once after the Git selection, `rpc`, `mcp`, `daemon start` or `council`. Only a direct file comparison takes it first. The agent commands have no override. After finding a repository, `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` make an initial configuration listing. A refused version, a hook definition at that check or a failed listing gives exit 3 without a document.
 
 | Mode | Output |
 | --- | --- |
@@ -38,8 +42,7 @@ refused when given twice; here only `--address` and `--path` repeat (and `--allo
 | `--max-bytes N` · `--cursor C` | For `--outline` / `--hunks`: the most bytes the answer may take (1 KiB–16 MiB, default 64 KiB), and the `next_cursor` of the previous page (a cursor of another engine, an earlier release's included, exits 2: `invalid cursor: it belongs to another engine…`); required metadata can exceed the budget even when the listing is empty (that page is marked and has no next cursor); for a nonempty listing, a page is over its budget only when its smallest step (for `--outline` one file's entry with its first hunk (a file with no hunks is a step by itself), or one hunk of a file continued; for `--hunks` one hunk's header with its first line, or one line of a hunk continued; with the page's own members) is larger than the budget; it then holds that one step, is marked `over_budget: true`, and, if more items remain, `next_cursor` continues after that step; otherwise it is null. The page prints as one line of JSON, the daemon's page byte for byte. |
 | `--acquisition-json` | Git input only: the `deep-diff-forge.git-acquisition.v0` identity of what Git returned. |
 
-Git selections run Git with a fixed argv and stop it after 120 s (`TimedOut`, exit 3), so a
-stalled filesystem or hook cannot hang the caller. A repository's own content filters (from its
+One-shot Git selections use fixed arguments and a 120 s acquisition deadline. A timeout that ends the read gives `TimedOut` and exit 3. The second-reading fallback and separate configuration-listing allowance are described below. A repository's own content filters (from its
 local or worktree configuration and their includes) never run; the user's global and system
 filters, such as Git LFS, stay on by decision, and nothing else they configure runs
 ([SECURITY.md](../../SECURITY.md#residual-risks-and-non-goals)). A filter name that is not UTF-8
@@ -71,16 +74,10 @@ S3.27.h: a reading under that bound, text with a few stray bytes, is decoded los
 for code evidence beside the binary change, and a file it gives evidence for carries
 `"diff_suppressed": "content"`, as does every such change on a path of a language the readers
 read, whatever its share of odd bytes; nothing of the decoding reaches a document but positions
-and labels). A
-second reading (or `git check-attr`) that the byte budget or the 120 s limit cuts off never
-leaves a binary change silent and never fails the review: the file stays `binary_changed`, and
-the attribute label stands, else it carries `"diff_suppressed": "unread"`. A `git check-attr`
-that fails in another way (its 64 KiB output cap included), or a path that cannot be passed to
-it, counts as an attribute (`"diff_suppressed": "attribute"`). Paths are read again
-in Git's order, each within the budget less every other section as it stands, so a large file
-that does not fit is `unread` and the files after it are still read; once the time limit has
-run out, every binary change not yet read again is `unread`. A binary by content whose text
-form passes the 64 MiB budget is therefore labelled `unread`. A binary section stays
+and labels).
+If the byte budget cuts short a binary file's second reading or the 120 s deadline cuts short that reading or `git check-attr`, the file stays `binary_changed` unless DDF must refuse the read. It keeps an established `"diff_suppressed": "attribute"` label. Otherwise it gets `"diff_suppressed": "unread"`. If DDF cannot pass the path to `git check-attr` or that command fails for another reason, including exceeding its 64 KiB output cap, DDF counts an attribute unless the failure requires refusal. DDF takes paths in Git's order, allowing each the space left by all other sections as they stand. A byte cut leaves later paths eligible. Once time runs out, DDF starts no further second reading and marks the remaining binary changes `unread`.
+
+During patch acquisition, if a Git command that can run a hook times out, DDF gives its required post-command configuration listing a separate one-second allowance, at most once per read. A clear listing preserves the timeout result. If the command completed, its listing uses the time left in the ordinary read, even if the command finished just before the deadline. In either case a hook definition, a malformed listing or failure to complete the listing stops the read without a review. A binary section stays
 unlabelled only when no attribute covers it and Git's second reading of it succeeded, is
 not valid UTF-8 (nor UTF-16 or UTF-32), and is either over the bound above or gives no code
 evidence when read lossily, and its path names no language the readers read. A change Git
@@ -100,7 +97,7 @@ binary.
 ### Compare two files
 
 `deep-diff-forge <old> <new>` reviews two regular files: Git writes the patch with
-`git diff --no-index`, and DDF seals those exact bytes and prints any MODE above. Git runs from
+`git diff --no-index`, and DDF seals those exact bytes and prints any MODE above. A direct file-pair comparison also requires an admitted Git because DDF starts `git diff --no-index`. On the audited Git rows that command is non-event-capable and takes no repository configuration listing. An operator may place `--allow-unaudited-git-minor MAJOR.MINOR` before `--` or the two paths to admit exactly one newer minor with the stated unaudited-minor residual; the admission does not disable any other control. Git runs from
 `/` on the canonical paths, with no attributes file and no CRLF conversion, so neither a
 repository around the files nor the user's attributes can run a filter or change the bytes
 compared. File headers therefore name the canonical path without its leading `/`
@@ -314,15 +311,15 @@ and emits none of these notes.
 deep-diff-forge envelope -- <command…>          # any command as one ddf.result.v1 object
 deep-diff-forge schema [result|exit-codes|signals|diagnostics]  # the envelope's JSON Schema, the registry, the signal vocabulary, or the JSON Schema of diagnostics.v0
 deep-diff-forge explain {<code> [--family engine|council] | signal <label> [--audience agent|person]} [--json]
-deep-diff-forge mcp [--allow-repo PATH]...      # read-only MCP server over stdio; --allow-repo lets review_change read those repositories
-deep-diff-forge rpc [--allow-repo PATH]...      # the daemon's JSON-RPC over stdio, no daemon; --allow-repo as for mcp
+deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...      # read-only MCP server over stdio; --allow-repo lets review_change read those repositories
+deep-diff-forge rpc [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...      # the daemon's JSON-RPC over stdio, no daemon; --allow-repo as for mcp
 deep-diff-forge agent setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # print the MCP registration and the hooks, never written; --hooks with --client claude only (codex: exit 2) (agent-hooks.md)
 deep-diff-forge agent doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # the agent surfaces agree; --gate: every link a judged stop needs
 deep-diff-forge agent hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]  # the hook commands agent setup --hooks prints
 deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]  # the working-tree, staged and selected commit units the check reconstructs, judged with the selected judge and base policy (agent-hooks.md: which, with a session, by default and by an option)
 deep-diff-forge agent verify-branch BASE..HEAD [--json]  # every commit of the range passed by a stop in the project's ledger, else exit 7 (agent-hooks.md)
 deep-diff-forge agent policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe]  # record an acceptance of the policy at C: a local convention any process running as this user can invoke, not authentication (agent-hooks.md)
-deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]
+deep-diff-forge daemon {path|start [--allow-unaudited-git-minor MAJOR.MINOR] [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]
 ```
 
 ## Learning, analysis, deployment and diagnostics
@@ -362,7 +359,7 @@ settings that change what Git writes are in
 ## Review council
 
 ```bash
-deep-diff-forge council {example|prepare|review|gate|status|import|export-tuicr|import-tuicr}
+deep-diff-forge council [--allow-unaudited-git-minor MAJOR.MINOR] {example|prepare|review|gate|status|import|export-tuicr|import-tuicr}
 ```
 
 The eight gates run on Linux only: off Linux `council gate` refuses every gate before a container

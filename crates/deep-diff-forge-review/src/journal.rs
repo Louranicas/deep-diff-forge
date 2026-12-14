@@ -831,7 +831,7 @@ fn check_file(binding: &Binding<'_>, sealed: &Sealed, path: &str) -> Result<()> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         _ => Some(storage::read_bytes(&copy, SOURCE_CAP)?),
     };
-    match (snapshot, binding.session_bytes(path)) {
+    match (snapshot, binding.session_bytes(path)?) {
         (Some(_), Err(e)) => Err(stale(e)),
         (None, Ok(_)) => Err(stale("absent from the sealed snapshot".into())),
         (Some(a), Ok(b)) if a != b => Err(stale(format!(
@@ -853,7 +853,7 @@ fn check_scope(
     for path in files.keys() {
         if sealed.inventory.contains(path) {
             check_file(binding, sealed, path)?;
-        } else if binding.session_bytes(path).is_ok() {
+        } else if binding.session_bytes(path)?.is_ok() {
             return Err(TuicrImportError::StaleFile {
                 path: path.clone(),
                 reason: "the session shows a file outside the run's sealed source inventory".into(),

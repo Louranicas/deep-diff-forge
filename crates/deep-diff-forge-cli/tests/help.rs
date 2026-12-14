@@ -30,10 +30,13 @@ fn listed_commands() -> Vec<String> {
         .lines()
         .take_while(|line| line.starts_with("  deep-diff-forge "))
         .map(|line| {
-            let word = line["  deep-diff-forge ".len()..]
-                .split_whitespace()
-                .next()
-                .unwrap();
+            // (an optional group before the command word, `[...]`, is passed over: the direct
+            // comparison's start-up option, lane CFGHOOK of 0.11.2)
+            let mut rest = &line["  deep-diff-forge ".len()..];
+            while let Some(group) = rest.strip_prefix('[') {
+                rest = group[group.find(']').unwrap() + 1..].trim_start();
+            }
+            let word = rest.split_whitespace().next().unwrap();
             word.trim_start_matches('{').to_owned()
         })
         .collect()
@@ -82,7 +85,11 @@ fn council_help_anywhere_does_not_read_a_run_path() {
     ] {
         let (code, stdout, stderr) = run(args);
         assert_eq!(code, 0, "{args:?}: {stderr}");
-        assert!(stdout.contains("council example"), "{args:?}: {stdout}");
+        // (the synopsis names the start-up option first: lane CFGHOOK, ruling 6, B6)
+        assert!(
+            stdout.contains("council [--allow-unaudited-git-minor MAJOR.MINOR] example | prepare"),
+            "{args:?}: {stdout}"
+        );
     }
 }
 

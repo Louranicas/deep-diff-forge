@@ -185,7 +185,8 @@ fn a_file_git_cannot_open_after_the_checks_is_exit_3_not_an_empty_review() {
                 "-c",
                 "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
                 "sh",
-                "#!/bin/sh\necho \"error: Could not access 'gone'\" >&2\nexit 1\n",
+                // (`git version` answers an admitted line first: lane CFGHOOK of 0.11.2)
+                "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = version ] && { echo 'git version 2.56.1'; exit 0; }; done\necho \"error: Could not access 'gone'\" >&2\nexit 1\n",
             ])
             .arg(&stub)
             .status()
@@ -376,7 +377,7 @@ fn help_after_the_paths_prints_the_direct_comparison_usage() {
     assert_eq!(code, 0);
     assert!(
         stdout.contains(
-            "USAGE:\n  deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]"
+            "USAGE:\n  deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [<--stdin-patch output flags but --allow-empty>]"
         ),
         "{stdout}"
     );
@@ -506,7 +507,7 @@ fn one_existing_path_alone_is_a_comparison_with_one_path_not_an_unknown_command(
     std::os::unix::fs::symlink(dir.0.join("nowhere"), dir.0.join("dangling")).unwrap();
     let said = |first: &str, word: &str| {
         format!(
-            "{first}\nnote: {word} names an existing path, not a command\nusage: deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]\n"
+            "{first}\nnote: {word} names an existing path, not a command\nusage: deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [<--stdin-patch output flags but --allow-empty>]\n"
         )
     };
     let alone = "error: a direct comparison needs two paths";

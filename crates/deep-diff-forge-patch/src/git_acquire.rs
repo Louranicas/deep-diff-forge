@@ -61,6 +61,12 @@
 //! names with `core.attributesFile` is still read (`SECURITY.md`: limit L2a states it for the
 //! repository's configuration; the same holds for the user's and the system's).
 //!
+//! More generally, `GitAcquireOptions::env` is library-caller authority: it is applied after
+//! the shared removal set and can restore any removed variable except `GIT_CONFIG_PARAMETERS`,
+//! which the runner removes again last. DDF's product call sites use that authority only for
+//! product-computed repository pins and fixed isolation; the product's environment-removal
+//! claim does not constrain an arbitrary caller of the published patch library.
+//!
 //! # Configuration trust
 //!
 //! A content filter (`filter.<name>.clean`, `smudge`, `process`) defined in the
@@ -70,14 +76,18 @@
 //! protected scope (`global`, `system`, `command`: `-c` and the caller's
 //! `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, which DDF's own entries are numbered after),
 //! such as Git LFS, is the user's own and runs, so the capture is what the
-//! repository would store. No scope can turn on fsmonitor, hooks, an external
-//! diff, textconv or a transport: those are overridden on the command line,
-//! which takes precedence over every file.
+//! repository would store. Product call sites override fsmonitor, external diff,
+//! textconv and transports. Static filesystem and configuration-hook definitions are
+//! disabled or refused; `SECURITY.md` states the concurrent insert/remove race and
+//! the unaudited-minor residual.
 
 use crate::git_raw::{
     GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath, StructuredDiff,
 };
 use deep_diff_forge_core::DiffSuppression;
+use deep_diff_forge_core::git::{
+    HookScan, LISTING_CONFIG, LISTING_CONFIG_BUDGET, able_to_run_a_hook, hook_scan,
+};
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -167,6 +177,15 @@ pub struct GitAcquireOptions {
     /// What of the caller's environment every Git call starts with (since lane HOOKS-ENV;
     /// [`GitEnvironment::Inherited`] by default, as before).
     pub environment: GitEnvironment,
+    /// A test's seam (lane CFGHOOK of 0.11.2, Vesper's answer 2, item 1, member 6): called with the
+    /// command's directory and arguments, for a Git command that can run a hook: before its
+    /// admission and its listing ([`SeamAt::BeforeAdmission`]; ruling 6 of the lane, C1a: a
+    /// definition present before the second reading, an unreadable listing before it and a refused
+    /// Git at it), right after the configuration listing before it ([`SeamAt::BeforeCommand`]),
+    /// and right after it, before the listing after it ([`SeamAt::AfterCommand`]). The product
+    /// never sets it; only a caller in Rust can.
+    #[doc(hidden)]
+    pub seam: Option<fn(SeamAt, &Path, &[&OsStr])>,
 }
 
 /// What of the caller's environment a Git call starts with, before
@@ -186,6 +205,18 @@ pub enum GitEnvironment {
     Refused(String),
 }
 
+/// Where [`GitAcquireOptions::seam`] is called.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeamAt {
+    /// Before the admission and the listing of a Git command that can run a hook.
+    BeforeAdmission,
+    /// After the listing before a Git command that can run a hook, before that command starts.
+    BeforeCommand,
+    /// After that command ended, before the listing after it.
+    AfterCommand,
+}
+
 /// The default [`GitAcquireOptions::time_limit`].
 pub const DEFAULT_GIT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -198,6 +229,7 @@ impl Default for GitAcquireOptions {
             env: Vec::new(),
             time_limit: DEFAULT_GIT_TIME_LIMIT,
             environment: GitEnvironment::Inherited,
+            seam: None,
         }
     }
 }
@@ -427,19 +459,7 @@ pub(crate) fn repository_filters_off(
         deadline,
         config_env: Vec::new(),
     }
-    .run(
-        "git config",
-        &[
-            OsStr::new("config"),
-            OsStr::new("--list"),
-            OsStr::new("--includes"),
-            OsStr::new("--show-scope"),
-            OsStr::new("--null"),
-            OsStr::new("--name-only"),
-        ],
-        &[0],
-        1024 * 1024,
-    )?;
+    .hook_free_listing()?;
     neutral_filters(&unprotected_filter_names(&listing), first)
 }
 
@@ -467,6 +487,24 @@ pub(crate) fn unprotected_filter_names(listing: &[u8]) -> Vec<Vec<u8>> {
 /// command costs little latency and a slow one little CPU.
 fn next_pause(pause: std::time::Duration) -> std::time::Duration {
     (pause * 2).min(std::time::Duration::from_millis(20))
+}
+
+/// The time the configuration listing after a Git command that can run a hook has when that
+/// command was stopped at the read's deadline (lane CFGHOOK of 0.11.2, ruling 8: Vesper's
+/// answer 16, form B, and answer 17): fixed, its own, and given at most once in a read (see
+/// `Runner::output_reading`).
+pub const POST_TIMEOUT_LISTING_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A listing after a command that can run a hook that did not complete: the refusal
+/// [`GitAcquireError::ConfigurationUnchecked`], kept as [`MET`]'s (ruling 8 of lane CFGHOOK:
+/// Vesper's answer 18: launch, time, output budget, read or wait). Its own refusals (a hook, a
+/// listing not in Git's form) stay as they are.
+fn unchecked(error: GitAcquireError) -> GitAcquireError {
+    if error.refuses_the_read() {
+        error
+    } else {
+        met(GitAcquireError::ConfigurationUnchecked)
+    }
 }
 
 /// The acquisition's deadline: now plus its time limit.
@@ -506,6 +544,15 @@ impl Input<'_> {
             Self::Null => Stdio::null(),
         })
     }
+}
+
+/// The time left before `deadline`, none past it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the git-acquisition clock door: the admission's `git version` is bounded by the time left"
+)]
+fn time_left(deadline: std::time::Instant) -> std::time::Duration {
+    deadline.saturating_duration_since(std::time::Instant::now())
 }
 
 /// What an accepted Git run left behind.
@@ -610,16 +657,161 @@ impl Runner<'_> {
         cmd.envs(deep_diff_forge_core::git::ENV_SET.iter().copied());
         cmd.envs(self.options.env.iter().map(|(k, v)| (k, v)));
         cmd.envs(self.config_env.iter().map(|(k, v)| (k, v)));
+        // Removed again, last (lane CFGHOOK of 0.11.2; Vesper's condition on the inherited source:
+        // "If any command path constructs or mutates its child environment after the removal,
+        // that path must remove the variable last or repeat the removal"): the two overlays above
+        // are applied after the removal, so neither can put `GIT_CONFIG_PARAMETERS` back.
+        cmd.env_remove("GIT_CONFIG_PARAMETERS");
         Ok(cmd)
     }
 
     /// [`Self::run`], keeping the exit code and the first [`STDERR_CAP`] bytes of stderr for a
-    /// caller that must judge them too.
+    /// caller that must judge them too. A command that can run a hook ([`able_to_run_a_hook`]) has
+    /// the configuration listing immediately before it and immediately after it, with the same
+    /// Git, environment, directory and deadline (lane CFGHOOK of 0.11.2; Vesper's answer 2, item 1):
+    /// a hook key before refuses it unstarted; a hook key after discards its answer, whatever it
+    /// was, with words that say a hook may already have run. Neither listing can stop a writer
+    /// that adds a hook after the first and removes it before the second (`SECURITY.md`, L3b).
+    ///
+    /// Every command of that kind gets its listing after it (ruling 8 of the lane: Vesper's
+    /// answers 16 to 18, KI-451). A command stopped at the deadline (the Git process DDF started
+    /// is killed and reaped; a process it started may survive, as `SECURITY.md` states) has its
+    /// listing under [`POST_TIMEOUT_LISTING_ALLOWANCE`] of its own, with the same Git, environment,
+    /// directory and output cap: clear, the command's own timeout is returned; a hook, or a
+    /// listing not in Git's form, is that refusal; a listing that does not complete in the
+    /// allowance is [`GitAcquireError::ConfigurationUnchecked`]. The listing after a command
+    /// that ended in time has the read's deadline; one that does not complete is
+    /// [`GitAcquireError::ConfigurationUnchecked`] too. A listing before a command that never
+    /// started keeps its own error. The allowance is given only after an event-capable command that
+    /// started and ran out of the read's time. If its pre-command listing finishes at or after the
+    /// deadline, the check below prevents that event-capable command from starting, so each read
+    /// can start at most one allowance. A pre-command listing whose spawn races the deadline can
+    /// start and be killed at its first deadline poll; that listing is not event-capable and
+    /// returns no answer.
+    fn output_reading(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        ok_codes: &[i32],
+        budget: usize,
+        input: Input<'_>,
+    ) -> Result<GitOutput, GitAcquireError> {
+        let able = able_to_run_a_hook(args);
+        if able && let Some(seam) = self.options.seam {
+            seam(SeamAt::BeforeAdmission, &self.cwd, args);
+        }
+        // `git version` is the admission's own question; every other command waits for the
+        // admission of this request (lane CFGHOOK of 0.11.2: `deep_diff_forge_core::git_admission`).
+        if args.first().is_none_or(|first| *first != "version") {
+            self.admitted(command)?;
+        }
+        if !able {
+            return self.output_spawned(command, args, ok_codes, budget, input);
+        }
+        // (a listing that runs out of the time is the command's own time running out: it is named
+        // as the command)
+        let named = |error: GitAcquireError| match error {
+            GitAcquireError::TimedOut { limit_ms, .. } => {
+                GitAcquireError::TimedOut { command, limit_ms }
+            }
+            other => other,
+        };
+        self.refuse_hooks(false).map_err(named)?;
+        if let Some(seam) = self.options.seam {
+            seam(SeamAt::BeforeCommand, &self.cwd, args);
+        }
+        // Past the read's deadline the command is not started (it would be killed at once, with
+        // the same error): so no command of a read starts after the one the deadline stopped, and
+        // the read has at most one allowance below.
+        if time_left(self.deadline).is_zero() {
+            return Err(GitAcquireError::TimedOut {
+                command,
+                limit_ms: self.options.time_limit.as_millis(),
+            });
+        }
+        let done = self.output_spawned(command, args, ok_codes, budget, input);
+        if let Some(seam) = self.options.seam {
+            seam(SeamAt::AfterCommand, &self.cwd, args);
+        }
+        // The listing after the command, always (KI-451): after a command stopped at the
+        // deadline, in an allowance of its own; a listing that does not complete refuses the
+        // read, whatever the command did.
+        let listed = if matches!(done, Err(GitAcquireError::TimedOut { .. })) {
+            Runner {
+                options: self.options,
+                cwd: self.cwd.clone(),
+                deadline: deadline_after(POST_TIMEOUT_LISTING_ALLOWANCE),
+                config_env: self.config_env.clone(),
+            }
+            .refuse_hooks(true)
+        } else {
+            self.refuse_hooks(true)
+        };
+        listed.map_err(unchecked)?;
+        done
+    }
+
+    /// The admission of this runner's Git for the current request
+    /// ([`deep_diff_forge_core::git_admission::require`]): refused as
+    /// [`GitAcquireError::GitNotAdmitted`]; `git version` that cannot be run or read is that
+    /// command's failure, named as `command`, the command it was asked before.
+    fn admitted(&self, command: &'static str) -> Result<(), GitAcquireError> {
+        use deep_diff_forge_core::git_admission::{NotAdmitted, require_within};
+        let left = time_left(self.deadline);
+        match require_within(&self.options.git_program, &self.options.env, left) {
+            Ok(_) => Ok(()),
+            Err(NotAdmitted::Refused(refusal)) => {
+                Err(met(GitAcquireError::GitNotAdmitted(refusal)))
+            }
+            Err(NotAdmitted::Launch {
+                timed_out: true, ..
+            }) => Err(GitAcquireError::TimedOut {
+                command,
+                limit_ms: self.options.time_limit.as_millis(),
+            }),
+            Err(NotAdmitted::Launch { detail, .. }) => {
+                Err(GitAcquireError::Spawn { command, detail })
+            }
+        }
+    }
+
+    /// The configuration listing ([`LISTING_CONFIG`]) as this runner runs Git, refused where it
+    /// defines a hook ([`GitAcquireError::ConfigurationHook`], `after` false) or is not in Git's
+    /// form ([`GitAcquireError::ConfigurationUnreadable`]); its bytes otherwise. It can run no
+    /// hook itself ([`able_to_run_a_hook`]).
+    pub(crate) fn hook_free_listing(&self) -> Result<Vec<u8>, GitAcquireError> {
+        self.checked_listing(false)
+    }
+
+    /// [`Self::hook_free_listing`]'s refusal alone; `after`: the listing follows a command.
+    fn refuse_hooks(&self, after: bool) -> Result<(), GitAcquireError> {
+        self.checked_listing(after).map(drop)
+    }
+
+    fn checked_listing(&self, after: bool) -> Result<Vec<u8>, GitAcquireError> {
+        let args: Vec<&OsStr> = LISTING_CONFIG.iter().map(OsStr::new).collect();
+        let listing = self
+            .output_spawned(
+                "git config",
+                &args,
+                &[0],
+                LISTING_CONFIG_BUDGET,
+                Input::Null,
+            )?
+            .stdout;
+        match hook_scan(&listing) {
+            HookScan::Clear => Ok(listing),
+            HookScan::Hook => Err(met(GitAcquireError::ConfigurationHook { after })),
+            HookScan::Unreadable => Err(met(GitAcquireError::ConfigurationUnreadable)),
+        }
+    }
+
+    /// [`Self::output_reading`] without the listings: Git started and waited for.
     #[expect(
         clippy::disallowed_methods,
         reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
     )]
-    fn output_reading(
+    fn output_spawned(
         &self,
         command: &'static str,
         args: &[&OsStr],
@@ -776,6 +968,8 @@ impl Runner<'_> {
     where
         K: KeepRecords + Send + 'static,
     {
+        // (the admission of this request's Git first, as every command but `version` waits for it)
+        self.admitted("git ls-files")?;
         self.index_listing_within(keep, INDEX_RECORD_MOST)
     }
 
@@ -1762,6 +1956,12 @@ pub fn repository_dirs(
         &[0],
         64 * 1024,
     )?;
+    dirs_named(repo, out)
+}
+
+/// The directories `git rev-parse --show-toplevel --absolute-git-dir --git-common-dir` named, run
+/// from `repo`, read from its standard output `out`.
+fn dirs_named(repo: &Path, out: Vec<u8>) -> Result<RepositoryDirs, GitAcquireError> {
     let text = String::from_utf8(out).map_err(|_| GitAcquireError::InvalidSelection {
         detail: "the repository's directories are not UTF-8".to_owned(),
     })?;
@@ -1784,6 +1984,129 @@ pub fn repository_dirs(
         top,
         git_dir: canonical(PathBuf::from(git_dir))?,
         common_dir,
+    })
+}
+
+/// What a door's one bounded repository discovery found ([`repository_discovery`]; lane CFGHOOK
+/// of 0.11.2, Vesper's answers 5 and 6). A refusal is the discovery's error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepositoryDiscovery {
+    /// Git named the repository's directories: the identity for the door's configuration
+    /// listing and the starting top-level path for later repository work there. Shared
+    /// acquisition and judge-patch code can ask Git again from that top level; the re-resolved
+    /// repository is not bound to these directories (stated limit L3b, register KI-438; Vesper's
+    /// answer 7).
+    Repository(RepositoryDirs),
+    /// The admitted Git, with this exact discovery, accepted no repository: it exited 128, wrote
+    /// nothing on its standard output and, under `LC_ALL=C`, exactly one complete no-repository
+    /// message audited for its admitted row (`no_repository_message`). This does not say that
+    /// no `.git` entry exists: an empty or damaged `.git` can give the same answer.
+    NoRepositoryAccepted,
+}
+
+/// The arguments of the discovery: the working tree's top level, the Git directory and the
+/// common directory.
+const DISCOVERY_ARGS: [&str; 4] = [
+    "rev-parse",
+    "--show-toplevel",
+    "--absolute-git-dir",
+    "--git-common-dir",
+];
+
+/// The oldest Git whose two no-repository messages were read for this release: `setup.c` and
+/// `usage.c` at the release tag of every minor from v2.26.0 to v2.56.0, and at v2.53.1, v2.54.1,
+/// v2.55.1 and v2.56.1, of Git's public source carry the same two format strings and the same
+/// report routine. An older Git's answer is not classified.
+const NO_REPOSITORY_READ_FROM: (u32, u32) = (2, 26);
+
+/// Git's whole answer, under `LC_ALL=C`, where its discovery stopped at its ceiling: `die()` of
+/// `setup.c` with the `fatal: ` prefix and one newline (`usage.c`, `vfreportf`).
+const NO_REPOSITORY_PLAIN: &[u8] =
+    b"fatal: not a git repository (or any of the parent directories): .git\n";
+
+/// Git's whole answer, under `LC_ALL=C`, where its discovery stopped at a file-system boundary:
+/// these two fixed parts with the mount point between them.
+const NO_REPOSITORY_AT_MOUNT: (&[u8], &[u8]) = (
+    b"fatal: not a git repository (or any parent up to mount point ",
+    b")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+);
+
+/// Whether `stderr` is byte for byte one of Git's two audited no-repository messages (Vesper's
+/// answer 6, conditions 4 and 5): [`NO_REPOSITORY_PLAIN`], or [`NO_REPOSITORY_AT_MOUNT`] with
+/// every fixed byte present and between them a nonempty absolute path of display-safe text with no
+/// tab. The path is used only to recognize the message: it is never opened or trusted as identity.
+fn no_repository_message(stderr: &[u8]) -> bool {
+    if stderr == NO_REPOSITORY_PLAIN {
+        return true;
+    }
+    let (before, after) = NO_REPOSITORY_AT_MOUNT;
+    let Some(mount) = stderr
+        .strip_prefix(before)
+        .and_then(|rest| rest.strip_suffix(after))
+    else {
+        return false;
+    };
+    std::str::from_utf8(mount).is_ok_and(|mount| {
+        mount.starts_with('/')
+            && !mount.contains('\t')
+            && matches!(
+                deep_diff_forge_core::display_safe(mount),
+                std::borrow::Cow::Borrowed(_)
+            )
+    })
+}
+
+/// Whether the Git `options` run was admitted by an audited row whose no-repository messages were
+/// read ([`NO_REPOSITORY_READ_FROM`]): not a minor admitted only at start-up
+/// (`--allow-unaudited-git-minor`). The admission of this request was decided before the
+/// discovery ran: this reads that decision again and runs nothing.
+fn messages_audited(options: &GitAcquireOptions) -> bool {
+    use deep_diff_forge_core::git_admission::{How, require_within};
+    require_within(
+        &options.git_program,
+        &options.env,
+        std::time::Duration::ZERO,
+    )
+    .is_ok_and(|admitted| {
+        admitted.how != How::Unaudited
+            && (admitted.version.major, admitted.version.minor) >= NO_REPOSITORY_READ_FROM
+    })
+}
+
+/// A door's one bounded repository discovery (lane CFGHOOK of 0.11.2, Vesper's answers 5 and
+/// 6): `git rev-parse` as [`repository_dirs`] runs it, with `LC_ALL=C` set last, classified once.
+/// Exit 0 with a directory response accepted by `dirs_named` yields `Repository`. Exit 128 with
+/// nothing on the standard output and
+/// exactly one audited no-repository message (`no_repository_message`) from an audited row
+/// (`messages_audited`) is [`RepositoryDiscovery::NoRepositoryAccepted`]; everything else is
+/// refused: another status, a signal, a byte on the standard output, any other or changed
+/// message, output over its budget, the time limit.
+///
+/// # Errors
+/// The refusal: the run's own error, or [`GitAcquireError::CommandFailed`] with Git's words.
+pub fn repository_discovery(
+    repo: &Path,
+    options: &GitAcquireOptions,
+) -> Result<RepositoryDiscovery, GitAcquireError> {
+    let runner = Runner {
+        options,
+        cwd: repo.to_path_buf(),
+        deadline: deadline_after(options.time_limit),
+        // the messages are read in the `C` locale: set after the options' own environment
+        config_env: vec![(OsString::from("LC_ALL"), OsString::from("C"))],
+    };
+    let args = DISCOVERY_ARGS.map(OsStr::new);
+    let done = runner.output("git rev-parse", &args, &[0, 128], 64 * 1024)?;
+    if done.code == 0 {
+        return dirs_named(repo, done.stdout).map(RepositoryDiscovery::Repository);
+    }
+    if done.stdout.is_empty() && no_repository_message(&done.stderr) && messages_audited(options) {
+        return Ok(RepositoryDiscovery::NoRepositoryAccepted);
+    }
+    Err(GitAcquireError::CommandFailed {
+        command: "git rev-parse",
+        code: Some(done.code),
+        stderr: String::from_utf8_lossy(&done.stderr).trim().to_owned(),
     })
 }
 
@@ -2682,8 +3005,11 @@ fn look_at_nested(
     let Ok(tracked) = runner.index_listing(Tracked::new(INDEX_KEPT_MOST))? else {
         return Ok(Err(Indirection::NestedUnlooked));
     };
-    let Ok(mut ignore) = CheckIgnore::start(runner) else {
-        return Ok(Err(Indirection::NestedUnlooked));
+    let mut ignore = match CheckIgnore::start(runner) {
+        Ok(ignore) => ignore,
+        // (a refused Git is the caller's refusal, not a directory not looked at)
+        Err(refused) if refused.refuses_the_read() => return Err(refused),
+        Err(_) => return Ok(Err(Indirection::NestedUnlooked)),
     };
     // each directory with its node in `tracked`, if it is a directory of a tracked path
     let mut queue = std::collections::VecDeque::from([(Vec::new(), Some(Tracked::ROOT))]);
@@ -2784,6 +3110,7 @@ impl CheckIgnore {
         reason = "the git-acquisition door: the walk's one check-ignore, hardened by core::git, is reaped when it cannot be used"
     )]
     fn start(runner: &Runner<'_>) -> Result<Self, GitAcquireError> {
+        runner.admitted("git check-ignore")?;
         let mut child = runner
             .command(&[
                 OsStr::new("check-ignore"),
@@ -3219,7 +3546,15 @@ pub fn acquire(
     if top.last() == Some(&b'\n') {
         top.pop();
     }
-    acquire_at(path_from_bytes(top), selection, options, deadline, None)?.map_err(unlooked)
+    acquire_at(
+        path_from_bytes(top),
+        selection,
+        options,
+        deadline,
+        None,
+        None,
+    )?
+    .map_err(unlooked)
 }
 
 /// What [`acquire`] and [`acquire_checked`] return for an [`Indirection`]: only
@@ -3246,7 +3581,7 @@ pub fn acquire_checked(
     selection: &GitSelection,
     options: &GitAcquireOptions,
 ) -> Result<GitAcquisition, GitAcquireError> {
-    checked_at(dirs, selection, options, None)?.map_err(unlooked)
+    checked_at(dirs, selection, options, None, None)?.map_err(unlooked)
 }
 
 /// [`acquire_checked`] with a look at the working tree first (lane C2.10 of 0.11.2, KI-297): what
@@ -3282,17 +3617,91 @@ pub fn acquire_within(
     options: &GitAcquireOptions,
     allowed: &dyn Fn(&Path) -> bool,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
-    checked_at(dirs, selection, options, Some(allowed))
+    checked_at(dirs, selection, options, Some(allowed), None)
 }
 
-/// [`acquire_checked`] and [`acquire_within`]: `GIT_DIR` and `GIT_WORK_TREE` pinned.
-fn checked_at(
+/// The first refusal of this process that says a hook may run or the Git is not admitted
+/// ([`GitAcquireError::ConfigurationHook`], [`GitAcquireError::ConfigurationUnreadable`],
+/// [`GitAcquireError::ConfigurationUnchecked`], [`GitAcquireError::GitNotAdmitted`]), wherever a launcher of this crate met it (lane CFGHOOK of
+/// 0.11.2): the hooks read it after an event, so a refusal that a caller turned into other words
+/// still holds the stop.
+static MET: std::sync::Mutex<Option<GitAcquireError>> = std::sync::Mutex::new(None);
+
+/// Keep `error` as [`MET`]'s, when none is kept yet; `error` as it was.
+fn met(error: GitAcquireError) -> GitAcquireError {
+    let mut kept = MET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if kept.is_none() {
+        *kept = Some(error.clone());
+    }
+    error
+}
+
+/// The first refusal of this process that says a hook may run or the Git is not admitted, if one
+/// was met (kept in `MET`).
+#[must_use]
+pub fn configuration_refusal_met() -> Option<GitAcquireError> {
+    MET.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Forget the refusal kept by [`configuration_refusal_met`] (lane CFGHOOK of 0.11.2; Vesper's
+/// answer 10, point 1): `agent doctor --gate` calls it once at its request's entry, before any
+/// check that may start Git, so what its guard reads after the gate was met by this request.
+pub fn clear_configuration_refusal_met() {
+    *MET.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// The configuration of a checked repository ([`repository_dirs`], [`look_inside`]), listed once
+/// with `GIT_DIR` and `GIT_WORK_TREE` pinned as [`acquire_checked`] pins them (lane CFGHOOK of
+/// 0.11.2, ruling 0, row 4): what [`configuration_listed`] read, for [`acquire_within_listed`].
+#[derive(Debug, Clone)]
+pub struct ConfigurationListed {
+    filters_off: Vec<(OsString, OsString)>,
+}
+
+/// List the configuration of a checked repository before any Git command of its read but its
+/// discovery (lane CFGHOOK of 0.11.2, register KI-429; Vesper's answer 0, item 2.1): a hook
+/// defined in any scope refuses the read here, before a server looks at its submodules or reads
+/// its `HEAD`; the filters its own configuration defines are taken from the same listing, which
+/// [`acquire_within_listed`] then uses instead of listing again.
+///
+/// # Errors
+/// [`GitAcquireError::ConfigurationHook`], [`GitAcquireError::ConfigurationUnreadable`], or any
+/// error of running Git.
+pub fn configuration_listed(
+    dirs: &RepositoryDirs,
+    options: &GitAcquireOptions,
+) -> Result<ConfigurationListed, GitAcquireError> {
+    let pinned = pinned_to(dirs, options);
+    Ok(ConfigurationListed {
+        filters_off: repository_filters_off(
+            &pinned,
+            &dirs.top,
+            deadline_after(options.time_limit),
+        )?,
+    })
+}
+
+/// [`acquire_within`] with the configuration [`configuration_listed`] read for `dirs`.
+///
+/// # Errors
+/// As [`acquire_within`].
+pub fn acquire_within_listed(
     dirs: &RepositoryDirs,
     selection: &GitSelection,
     options: &GitAcquireOptions,
-    allowed: Option<&dyn Fn(&Path) -> bool>,
+    allowed: &dyn Fn(&Path) -> bool,
+    listed: ConfigurationListed,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
-    untracked_only_with_the_working_tree(selection, options)?;
+    checked_at(dirs, selection, options, Some(allowed), Some(listed))
+}
+
+/// `options` with `GIT_DIR` and `GIT_WORK_TREE` pinned to `dirs`.
+fn pinned_to(dirs: &RepositoryDirs, options: &GitAcquireOptions) -> GitAcquireOptions {
     let mut pinned = options.clone();
     pinned.env.extend([
         (
@@ -3304,12 +3713,25 @@ fn checked_at(
             dirs.top.clone().into_os_string(),
         ),
     ]);
+    pinned
+}
+
+/// [`acquire_checked`] and [`acquire_within`]: `GIT_DIR` and `GIT_WORK_TREE` pinned.
+fn checked_at(
+    dirs: &RepositoryDirs,
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+    allowed: Option<&dyn Fn(&Path) -> bool>,
+    listed: Option<ConfigurationListed>,
+) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
+    untracked_only_with_the_working_tree(selection, options)?;
     acquire_at(
         dirs.top.clone(),
         selection,
-        &pinned,
+        &pinned_to(dirs, options),
         deadline_after(options.time_limit),
         allowed.map(|allowed| (allowed, dirs.git_dir.as_path())),
+        listed.map(|listed| listed.filters_off),
     )
 }
 
@@ -3332,19 +3754,25 @@ fn untracked_only_with_the_working_tree(
 type Within<'a> = (&'a dyn Fn(&Path) -> bool, &'a Path);
 
 /// [`acquire`] from the top level `root`, by `deadline`; with `allowed`, the look of
-/// [`acquire_within`] first.
+/// [`acquire_within`] first; with `filters_off`, the configuration [`configuration_listed`] read,
+/// else it is listed here first.
 fn acquire_at(
     root: PathBuf,
     selection: &GitSelection,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
     allowed: Option<Within<'_>>,
+    filters_off: Option<Vec<(OsString, OsString)>>,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
+    let config_env = match filters_off {
+        Some(listed) => listed,
+        None => repository_filters_off(options, &root, deadline)?,
+    };
     let runner = Runner {
         options,
         cwd: root.clone(),
         deadline,
-        config_env: repository_filters_off(options, &root, deadline)?,
+        config_env,
     };
     let head = || -> Result<String, GitAcquireError> {
         match runner.commit_id("HEAD")? {
@@ -3413,7 +3841,7 @@ fn acquire_at(
     } else {
         Vec::new()
     };
-    let diff = read_binary_again(&runner, &diff, &selection_args);
+    let diff = read_binary_again(&runner, &diff, &selection_args)?;
     Ok(Ok(GitAcquisition {
         root,
         selection: selection.clone(),
@@ -3569,11 +3997,18 @@ impl<'a> OnTheWay<'a> {
 /// other outcome with no used text section keeps the known cause or is `unread`: a reading Git
 /// failed or cut, and a valid UTF-8 reading not used for any reason (the parser refused it alone,
 /// it is not one change, it still says binary, or the whole patch with the readings did not parse).
+///
+/// # Errors
+///
+/// A refusal that says a hook may run or that the Git is not admitted, met by `git check-attr`
+/// or by the second reading and its configuration listings
+/// ([`GitAcquireError::refuses_the_read`]): the read gives no answer (review of lane CFGHOOK,
+/// the Claude reviewer's M1: such a refusal marked the file and the answer was returned).
 fn read_binary_again(
     runner: &Runner<'_>,
     first: &StructuredDiff,
     selection: &[OsString],
-) -> StructuredDiff {
+) -> Result<StructuredDiff, GitAcquireError> {
     let mut read = first.clone();
     let mut labelled = first.clone();
     let (mut replaced, mut out_of_time) = (false, false);
@@ -3583,22 +4018,29 @@ fn read_binary_again(
             continue;
         }
         let unread = (DiffSuppression::Unread, None);
-        let (cause, out) =
-            if let Some(Ok(cause)) = (!out_of_time).then(|| suppression(runner, &change)) {
-                match second_reading(runner, &read, &change, selection) {
-                    Ok(Some(out)) => (cause, Some(out)),
-                    no => {
-                        out_of_time = matches!(no, Err(GitAcquireError::TimedOut { .. }));
-                        match cause {
-                            DiffSuppression::Content => unread,
-                            told => (told, None),
-                        }
+        let asked = (!out_of_time).then(|| suppression(runner, &change));
+        if let Some(Err(refused)) = asked
+            .as_ref()
+            .filter(|asked| asked.as_ref().is_err_and(GitAcquireError::refuses_the_read))
+        {
+            return Err(refused.clone());
+        }
+        let (cause, out) = if let Some(Ok(cause)) = asked {
+            match second_reading(runner, &read, &change, selection) {
+                Ok(Some(out)) => (cause, Some(out)),
+                Err(refused) if refused.refuses_the_read() => return Err(refused),
+                no => {
+                    out_of_time = matches!(no, Err(GitAcquireError::TimedOut { .. }));
+                    match cause {
+                        DiffSuppression::Content => unread,
+                        told => (told, None),
                     }
                 }
-            } else {
-                out_of_time = true;
-                unread
-            };
+            }
+        } else {
+            out_of_time = true;
+            unread
+        };
         let utf8 = matches!(&out, Some(out) if std::str::from_utf8(out).is_ok());
         let again = out.and_then(|out| {
             let mut again = StructuredDiff::default();
@@ -3652,9 +4094,9 @@ fn read_binary_again(
     }
     // Patch truth first: the whole patch must still parse to one file per block.
     if replaced && read.capture().is_ok() {
-        read
+        Ok(read)
     } else {
-        labelled
+        Ok(labelled)
     }
 }
 
@@ -3713,6 +4155,8 @@ fn second_reading(
         Err(cut @ (GitAcquireError::TimedOut { .. } | GitAcquireError::BudgetExceeded { .. })) => {
             Err(cut)
         }
+        // (a configuration hook or a refused Git: the caller's, never no reading)
+        Err(refused) if refused.refuses_the_read() => Err(refused),
         Err(_) => Ok(None),
     }
 }
@@ -3849,7 +4293,9 @@ fn wide_encoding(patch: &[u8]) -> [bool; 2] {
 /// Why Git called `change`'s file binary: [`DiffSuppression::Content`] when `git check-attr`
 /// says the path's `diff` attribute is unspecified (or set), else
 /// [`DiffSuppression::Attribute`], also when the path cannot be passed as an argument or
-/// `git check-attr` fails in any way but by the time limit (its 64 KiB output cap included).
+/// `git check-attr` fails in any way but by the time limit (its 64 KiB output cap included) or by
+/// a refusal that says a hook may run or that the Git is not admitted
+/// ([`GitAcquireError::refuses_the_read`], returned as it is).
 /// Attribute raises the label whatever the text reading gives;
 /// content raises it only beside a text reading. A question cut off by the time limit is an
 /// error, not an answer (S3.27.d).
@@ -3869,6 +4315,7 @@ fn suppression(
             Ok(DiffSuppression::Content)
         }
         Err(cut @ GitAcquireError::TimedOut { .. }) => Err(cut),
+        Err(refused) if refused.refuses_the_read() => Err(refused),
         _ => Ok(DiffSuppression::Attribute),
     }
 }
@@ -4240,11 +4687,283 @@ mod runner_tests {
     use deep_diff_forge_testkit::Scratch;
     use std::os::unix::fs::PermissionsExt as _;
 
+    /// A stand-in Git for the discovery: `git version` answers `version`; every other call writes
+    /// `stdout` and `stderr` exactly and exits `status` (a number, or `kill` for a signal, or
+    /// `sleep` to outlast a one-second limit). The discovery is run from its scratch directory.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in Git through a child process"
+    )]
+    fn discovery_stub(
+        version: &str,
+        stdout: &[u8],
+        stderr: &[u8],
+        status: &str,
+    ) -> (Scratch, GitAcquireOptions) {
+        static CASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CASE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = Scratch::new(&format!("discovery-{n}"));
+        std::fs::write(dir.join("out"), stdout).unwrap();
+        std::fs::write(dir.join("err"), stderr).unwrap();
+        let end = match status {
+            "kill" => "kill -9 $$".to_owned(),
+            "sleep" => "exec sleep 5".to_owned(),
+            code => format!("exit {code}"),
+        };
+        let stub = dir.join("git");
+        // (a child writes the stand-in and sets its mode, so this process never holds the
+        // executable open for writing: KI-443, lane TESTS-3)
+        let body = format!(
+            "for a in \"$@\"; do case $a in version) echo '{version}'; exit 0;; esac; done\ncat '{out}'; cat '{err}' >&2; {end}\n",
+            out = dir.join("out").display(),
+            err = dir.join("err").display(),
+        );
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(&stub)
+            .status()
+            .unwrap();
+        assert!(
+            made.success(),
+            "child failed to write or chmod the stand-in Git"
+        );
+        let options = GitAcquireOptions {
+            git_program: stub.into_os_string(),
+            time_limit: std::time::Duration::from_secs(if status == "sleep" { 1 } else { 30 }),
+            ..GitAcquireOptions::default()
+        };
+        (dir, options)
+    }
+
+    /// [`repository_discovery`] with [`discovery_stub`]'s stand-in.
+    fn discovery(
+        version: &str,
+        stdout: &[u8],
+        stderr: &[u8],
+        status: &str,
+    ) -> Result<RepositoryDiscovery, GitAcquireError> {
+        let (dir, options) = discovery_stub(version, stdout, stderr, status);
+        repository_discovery(dir.path(), &options)
+    }
+
+    /// Lane CFGHOOK of 0.11.2, Vesper's answer 6, section 2: `NoRepositoryAccepted` is exit 128,
+    /// nothing on the standard output and byte for byte one of Git's two audited messages, from an
+    /// audited row; the boundary form's path only completes the message. Every prefix, suffix or
+    /// extra byte, an unsafe or relative boundary path, another fatal (dubious ownership, a
+    /// garbage gitfile, an arbitrary one), another status, a signal, a byte on the standard
+    /// output, the time limit and a Git older than the messages read are refused.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of the accepted and the refused answers, read together"
+    )]
+    fn only_an_audited_whole_no_repository_message_is_no_repository_accepted() {
+        const AUDITED: &str = "git version 2.56.1";
+        let plain: &[u8] =
+            b"fatal: not a git repository (or any of the parent directories): .git\n";
+        let mount = |path: &[u8]| {
+            let mut text =
+                b"fatal: not a git repository (or any parent up to mount point ".to_vec();
+            text.extend_from_slice(path);
+            text.extend_from_slice(
+                b")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+            );
+            text
+        };
+        let with = |text: &[u8], more: &[u8]| [text, more].concat();
+        // accepted: the plain form, and the boundary form with a path that is never opened
+        for (case, stderr) in [
+            ("the plain message", plain.to_vec()),
+            ("the boundary message", mount(b"/var/mnt")),
+            (
+                "the boundary message naming a path that does not exist",
+                mount(b"/ddf-never-opened/\xc3\xa9 x"),
+            ),
+        ] {
+            let found = discovery(AUDITED, b"", &stderr, "128");
+            assert!(
+                matches!(found, Ok(RepositoryDiscovery::NoRepositoryAccepted)),
+                "(control) {case} was not NoRepositoryAccepted: {found:?}"
+            );
+        }
+        // refused: every changed message
+        let refused_messages: [(&str, Vec<u8>); 17] = [
+            ("a prefix byte", with(b"x", plain)),
+            ("a suffix byte", with(plain, b"x")),
+            ("an extra line", with(plain, b"fatal: more\n")),
+            ("no final newline", plain[..plain.len() - 1].to_vec()),
+            (
+                "an extra byte inside",
+                b"fatal: not a git repository (or any of the parent directories): .gitx\n".to_vec(),
+            ),
+            (
+                "the older capitalised form",
+                b"fatal: Not a git repository (or any of the parent directories): .git\n".to_vec(),
+            ),
+            ("a relative boundary path", mount(b"var/mnt")),
+            ("an empty boundary path", mount(b"")),
+            ("a boundary path with CR", mount(b"/var/m\rnt")),
+            ("a boundary path with LF", mount(b"/var/m\nnt")),
+            ("a boundary path with NUL", mount(b"/var/m\0nt")),
+            ("a boundary path with ESC", mount(b"/var/m\x1b[2Jnt")),
+            ("a boundary path with a tab", mount(b"/var/m\tnt")),
+            ("a boundary path not UTF-8", mount(b"/var/m\xffnt")),
+            (
+                "dubious ownership",
+                b"fatal: detected dubious ownership in repository at '/r'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory /r\n".to_vec(),
+            ),
+            (
+                "a garbage gitfile",
+                b"fatal: invalid gitfile format: /r/.git\n".to_vec(),
+            ),
+            ("an arbitrary fatal", b"fatal: boom\n".to_vec()),
+        ];
+        for (case, stderr) in refused_messages {
+            let found = discovery(AUDITED, b"", &stderr, "128");
+            assert!(
+                matches!(
+                    found,
+                    Err(GitAcquireError::CommandFailed {
+                        code: Some(128),
+                        ..
+                    })
+                ),
+                "{case}: an exit-128 message that is not an audited whole message was accepted: {found:?}"
+            );
+        }
+        // refused: the whole message with another status, a signal or a byte on the standard output
+        for (case, stdout, status) in [
+            ("exit 1", &b""[..], "1"),
+            ("exit 129", &b""[..], "129"),
+            ("a signal", &b""[..], "kill"),
+            ("a byte on the standard output", &b"/r\n"[..], "128"),
+        ] {
+            let found = discovery(AUDITED, stdout, plain, status);
+            assert!(
+                matches!(found, Err(GitAcquireError::CommandFailed { .. })),
+                "{case}: the whole message with {case} was accepted: {found:?}"
+            );
+        }
+        // refused: the time limit, and a Git older than the messages read
+        let found = discovery(AUDITED, b"", plain, "sleep");
+        assert!(
+            matches!(found, Err(GitAcquireError::TimedOut { .. })),
+            "a discovery past its time limit was accepted: {found:?}"
+        );
+        let found = discovery("git version 2.25.0", b"", plain, "128");
+        assert!(
+            matches!(
+                found,
+                Err(GitAcquireError::CommandFailed {
+                    code: Some(128),
+                    ..
+                })
+            ),
+            "a Git older than the messages read was classified: {found:?}"
+        );
+        assert!(
+            matches!(
+                discovery("git version 2.26.0", b"", plain, "128"),
+                Ok(RepositoryDiscovery::NoRepositoryAccepted)
+            ),
+            "(control) the oldest Git read was not classified"
+        );
+    }
+
+    /// Lane CFGHOOK of 0.11.2, Vesper's condition on the inherited `GIT_CONFIG_PARAMETERS`: an
+    /// environment overlay applied after the removal (the caller's options, the runner's
+    /// configuration environment) does not put the variable back into the child's environment.
+    #[test]
+    fn no_overlay_puts_git_config_parameters_back() {
+        let parameters = (
+            OsString::from("GIT_CONFIG_PARAMETERS"),
+            OsString::from("'hook.p.command'='true' 'hook.p.event'='post-index-change'"),
+        );
+        let options = GitAcquireOptions {
+            env: vec![parameters.clone()],
+            ..GitAcquireOptions::default()
+        };
+        let runner = Runner {
+            options: &options,
+            cwd: PathBuf::from("/"),
+            deadline: deadline_after(std::time::Duration::from_secs(60)),
+            config_env: vec![parameters],
+        };
+        let command = runner.command(&[OsStr::new("status")]).unwrap();
+        let last = command
+            .get_envs()
+            .filter(|(name, _)| *name == "GIT_CONFIG_PARAMETERS")
+            .last()
+            .map(|(_, value)| value);
+        assert_eq!(
+            last,
+            Some(None),
+            "an environment overlay put GIT_CONFIG_PARAMETERS back into Git's environment"
+        );
+        // (lane CARRY of 0.11.3: the same under the hooks' named environment of lane HOOKS-ENV,
+        // whose cleared environment is set before the overlays)
+        let named = GitAcquireOptions {
+            env: options.env.clone(),
+            environment: GitEnvironment::Named(vec![(
+                OsString::from("PATH"),
+                OsString::from("/usr/bin:/bin"),
+            )]),
+            ..GitAcquireOptions::default()
+        };
+        let under_named = Runner {
+            options: &named,
+            cwd: PathBuf::from("/"),
+            deadline: runner.deadline,
+            config_env: runner.config_env.clone(),
+        }
+        .command(&[OsStr::new("status")])
+        .unwrap()
+        .get_envs()
+        .filter(|(name, _)| *name == "GIT_CONFIG_PARAMETERS")
+        .last()
+        .map(|(_, value)| value.map(OsStr::to_os_string));
+        // (a cleared command's removal drops the name from its list: absent, or removed, is right)
+        assert!(
+            !matches!(under_named, Some(Some(_))),
+            "an overlay put GIT_CONFIG_PARAMETERS back into the named environment: {under_named:?}"
+        );
+        // (control) another overlaid name reaches the child
+        let options = GitAcquireOptions {
+            env: vec![(OsString::from("DDF_PROBE"), OsString::from("1"))],
+            ..GitAcquireOptions::default()
+        };
+        let runner = Runner {
+            options: &options,
+            ..runner
+        };
+        assert!(
+            runner
+                .command(&[])
+                .unwrap()
+                .get_envs()
+                .any(|(name, value)| name == "DDF_PROBE" && value == Some(OsStr::new("1"))),
+            "(control) an overlaid name did not reach the child"
+        );
+    }
+
     /// A stand-in Git that ignores its arguments and prints exactly `bytes` bytes.
     fn printing(name: &str, bytes: usize) -> (Scratch, GitAcquireOptions) {
         stub(name, &format!("head -c {bytes} /dev/zero | tr '\\0' x\n"))
     }
 
+    /// A stand-in Git's answers, before its own script, to `git version` (an admitted line) and to
+    /// the configuration listing (one key, of the command scope, no hook): lane CFGHOOK of 0.11.2, every command but
+    /// `version` waits for the admission, and one that can run a hook is listed around.
+    pub(super) const ADMITTED_VERSION: &str = "for a in \"$@\"; do case $a in version) echo 'git version 2.56.1'; exit 0;; config) printf 'command\\0core.hookspath\\0'; exit 0;; esac; done\n";
+
+    /// A stand-in Git that answers `git version` with an admitted line, otherwise runs the shell
+    /// `script` and ignores its arguments.
+    ///
     /// Have a child write a stand-in Git that runs the supplied shell script. This keeps the executable's writable descriptor out of the test process (KI-443).
     #[expect(
         clippy::disallowed_methods,
@@ -4258,7 +4977,7 @@ mod runner_tests {
                 "-c",
                 "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
                 "sh",
-                script,
+                &format!("{ADMITTED_VERSION}{script}"),
             ])
             .arg(&stub)
             .status()
@@ -6292,7 +7011,7 @@ mod index_listing_tests {
                 "-c",
                 "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
                 "sh",
-                script,
+                &format!("{}{script}", super::runner_tests::ADMITTED_VERSION),
             ])
             .arg(&stub)
             .status()

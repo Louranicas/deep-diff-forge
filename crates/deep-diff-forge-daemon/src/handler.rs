@@ -662,6 +662,9 @@ pub fn dispatch(request: &Request, engine: &Engine) -> Result<Value, RpcError> {
         return Err(RpcError::method_not_found(&request.method));
     };
     refuse_unknown_params(spec, &request.params)?;
+    // Each request asks `git version` again before its first Git command (lane CFGHOOK of
+    // 0.11.2, Vesper's answer 1: admission per request at a long-running server).
+    deep_diff_forge_core::git_admission::begin_request();
     // A request that waited out its client's deadline for admission is not started (C9).
     crate::deadline::check()?;
     let wording = engine.wording_of(spec.name);
@@ -931,7 +934,13 @@ const ECHO_BYTES: usize = 1024;
 /// A `review.change` acquisition error as the daemon answers it.
 fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) -> RpcError {
     match e {
-        deep_diff_forge_patch::GitAcquireError::InvalidSelection { .. } => {
+        // The configuration defines a hook, or its listing cannot be read for one, or did not
+        // complete after a command that can run one (lane CFGHOOK of 0.11.2): a refusal of the repository as it stands, as the look inside it is; the
+        // words are fixed and repeat nothing of the configuration.
+        deep_diff_forge_patch::GitAcquireError::InvalidSelection { .. }
+        | deep_diff_forge_patch::GitAcquireError::ConfigurationHook { .. }
+        | deep_diff_forge_patch::GitAcquireError::ConfigurationUnreadable
+        | deep_diff_forge_patch::GitAcquireError::ConfigurationUnchecked => {
             RpcError::invalid_params(e.to_string())
         }
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: the command
@@ -1164,6 +1173,9 @@ fn acquire_change(
             "the repository borrows objects from another (objects/info/alternates), which this server does not read",
         ),
         Foreign::Inside(why) => inside_refusal(&sent, why),
+        Foreign::NotAdmitted(refusal) => {
+            RpcError::new(crate::protocol::GIT_FAILED, refusal.to_string())
+        }
         // (Git's words, and a path Git named with the system's error, are not repeated)
         Foreign::Undiscovered => RpcError::new(
             crate::protocol::GIT_FAILED,
@@ -1177,6 +1189,13 @@ fn acquire_change(
     // (C9), not two (production readiness 2026-11-04).
     crate::deadline::check()?;
     let selection = git_selection_param(params)?;
+    // The effective configuration, listed once, before any Git command of the read but the
+    // discovery: a hook defined in any scope refuses the read (lane CFGHOOK of 0.11.2, register
+    // KI-429); the acquisition uses this listing's filters and lists no more before its first
+    // command.
+    let listed = deep_diff_forge_patch::configuration_listed(&dirs, &options)
+        .map_err(|e| acquire_error(e, wording))?;
+    crate::deadline::check()?;
     // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
     // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8).
     if selection == GitSelection::WorkingTree {
@@ -1188,9 +1207,10 @@ fn acquire_change(
     // the top level is the checked one, under a root. Before the diff, the directories on the way
     // to every path it compares are looked at (lane C2.10 of 0.11.2, KI-297).
     let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
-    let acquisition = deep_diff_forge_patch::acquire_within(&dirs, &selection, &options, &within)
-        .map_err(|e| acquire_error(e, wording))?
-        .map_err(|why| inside_refusal(&sent, why))?;
+    let acquisition =
+        deep_diff_forge_patch::acquire_within_listed(&dirs, &selection, &options, &within, listed)
+            .map_err(|e| acquire_error(e, wording))?
+            .map_err(|why| inside_refusal(&sent, why))?;
     drop(looked);
     crate::deadline::check()?;
     let top = dirs.top;
@@ -1256,6 +1276,8 @@ enum Foreign {
     Borrows,
     /// Git could not name its directories (Git's words are not repeated: review of C1).
     Undiscovered,
+    /// The Git version is not admitted (lane CFGHOOK of 0.11.2): no repository command ran.
+    NotAdmitted(deep_diff_forge_core::git_admission::Refusal),
     /// The look inside its Git directories refused it ([`deep_diff_forge_patch::look_inside`]).
     Inside(deep_diff_forge_patch::Indirection),
 }
@@ -1292,8 +1314,12 @@ fn refuse_foreign_git_dirs(
     ),
     Foreign,
 > {
-    let dirs =
-        deep_diff_forge_patch::repository_dirs(repo, options).map_err(|_| Foreign::Undiscovered)?;
+    let dirs = deep_diff_forge_patch::repository_dirs(repo, options).map_err(|e| match e {
+        deep_diff_forge_patch::GitAcquireError::GitNotAdmitted(refusal) => {
+            Foreign::NotAdmitted(refusal)
+        }
+        _ => Foreign::Undiscovered,
+    })?;
     for (what, dir) in [
         ("top level", &dirs.top),
         ("Git directory", &dirs.git_dir),

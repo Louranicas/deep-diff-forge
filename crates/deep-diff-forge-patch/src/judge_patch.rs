@@ -933,8 +933,13 @@ fn working_tree(
         64 * 1024,
     );
     if let Err(error) = added {
+        // (a configuration hook or a refused Git is returned as it is, and no later Git command
+        // runs: review of lane CFGHOOK, Vesper's answer 9, conditions 1 and 3)
+        if error.refuses_the_read() {
+            return Err(JudgePatchError::Failed(error));
+        }
         let (paths, whole) = match opens {
-            Some(opens) => unreadable_paths(from, scratch, &staging, opens, deadline),
+            Some(opens) => unreadable_paths(from, scratch, &staging, opens, deadline)?,
             None => (Vec::new(), true),
         };
         return Err(if paths.is_empty() {
@@ -1013,12 +1018,16 @@ fn unreadable_paths(
     staging: &Runner,
     opens: Opens<'_>,
     deadline: std::time::Instant,
-) -> (Vec<std::path::PathBuf>, bool) {
+) -> Result<(Vec<std::path::PathBuf>, bool), GitAcquireError> {
     // (lane LIST, KI-344: the untracked listing streamed to a spill, the untracked files and not
     // the nested repositories (`/`). A listing that Git fails, that stops, or whose spill cannot
     // be made or written whole, is read as none, as a listing Git failed or that was over its
     // 64 MiB budget was read before: kept as it is (ruling 0 of the lane, row 5). A spill that
     // cannot be read back makes the search not whole)
+    //
+    // (a refused Git, or a configuration listing that refuses, is the caller's refusal, never an
+    // empty listing: lane CFGHOOK of 0.11.2, Vesper's answer 9, conditions 1 and 3; carried by
+    // lane CARRY of 0.11.3 onto the streamed listing, Vesper's answer 0 of that lane, section 3)
     struct Untracked(Spill);
     impl KeepRaw for Untracked {
         fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
@@ -1028,30 +1037,29 @@ fn unreadable_paths(
             self.0.push(record)
         }
     }
-    let untracked = Spill::new(scratch, "untracked-listing")
-        .ok()
-        .and_then(|spill| {
-            staging
-                .listing_within(
-                    "git ls-files",
-                    &[
-                        OsStr::new("ls-files"),
-                        OsStr::new("--others"),
-                        OsStr::new("--exclude-standard"),
-                        OsStr::new("-z"),
-                    ],
-                    Untracked(spill),
-                    INDEX_RECORD_MOST,
-                )
-                .ok()?
-                .ok()
-        })
-        .and_then(|Untracked(spill)| spill.done().ok());
+    let untracked = match Spill::new(scratch, "untracked-listing") {
+        Err(_) => None,
+        Ok(spill) => match staging.listing_within(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--others"),
+                OsStr::new("--exclude-standard"),
+                OsStr::new("-z"),
+            ],
+            Untracked(spill),
+            INDEX_RECORD_MOST,
+        ) {
+            Err(error) if error.refuses_the_read() => return Err(error),
+            Err(_) | Ok(Err(_)) => None,
+            Ok(Ok(Untracked(spill))) => spill.done().ok(),
+        },
+    };
     let mut spills = Vec::new();
     for spilled in from.indexed.iter().chain(untracked.as_ref()) {
         match spilled.records() {
             Ok(records) => spills.push(records),
-            Err(_) => return (Vec::new(), false),
+            Err(_) => return Ok((Vec::new(), false)),
         }
     }
     let mut paths = SpillPaths {
@@ -1066,7 +1074,7 @@ fn unreadable_paths(
         UNREADABLE_LOOKED,
         deadline,
     );
-    (found, all && !paths.failed)
+    Ok((found, all && !paths.failed))
 }
 
 /// Of `paths` under `root`, the regular files (by `symlink_metadata`: no link is followed, and
@@ -2556,25 +2564,15 @@ impl SubmoduleLook<'_> {
                 continue;
             }
             self.counted(depth)?;
+            // (a hook the submodule's configuration defines refuses, as the repository's does:
+            // lane CFGHOOK of 0.11.2)
             let listing = Runner {
                 options: self.options,
                 cwd: dir.clone(),
                 deadline: self.deadline,
                 config_env: Vec::new(),
             }
-            .run(
-                "git config",
-                &[
-                    OsStr::new("config"),
-                    OsStr::new("--list"),
-                    OsStr::new("--includes"),
-                    OsStr::new("--show-scope"),
-                    OsStr::new("--null"),
-                    OsStr::new("--name-only"),
-                ],
-                &[0],
-                1024 * 1024,
-            )?;
+            .hook_free_listing()?;
             for name in unprotected_filter_names(&listing) {
                 if !names.contains(&name) {
                     names.push(name);

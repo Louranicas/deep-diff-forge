@@ -803,7 +803,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   or the project's accepted policy), with its control characters other than the horizontal tab,
   and its bidi and invisible characters, escaped.
 - **The session cannot move what is judged.** The project and the commit its changes are
-  measured from are fixed by the session's first hook and kept in its state: the directory
+  measured from are fixed when a hook first records the session baseline and kept in its state: the directory
   the client names (`CLAUDE_PROJECT_DIR`), else the one recorded, else the hook input's
   `cwd`; and the commit `HEAD` named there. Before, both were read at every stop from things
   the session itself moves. A `cd` into a nested repository, another repository or a
@@ -815,7 +815,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   policy edit that is merely committed does not judge anything, in the session that makes it or
   after it. A
   linked working tree the session's directory is in is judged as well.
-- **The unit that is judged is a commit, by its own change.** The session's first hook
+- **The unit that is judged is a commit, by its own change.** The hook that first records the session baseline
   records, with the base, the id of every commit that something names then: every ref, the
   `HEAD` of every working tree, and the reflogs of those `HEAD`s and of the stash. A commit
   is the session's when a branch, a tag, the stash, a `HEAD` or one of those reflogs leads
@@ -1310,6 +1310,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   Where the file cannot be made (no room, no permission), the state is kept as before and the
   hooks' files are judged as before 0.11.1. Files a repository already tracks are not
   ignored: untrack them (`git rm -r --cached` of the directory).
+  In the released hook implementation, discovery of stale `.gitignore.<hex>.partial` names lists the state or scratch directory again by its pathname, although removal is through the directory already held open and accepts only that partial-name form. A same-account process that replaces the pathname can cause a matching partial in the held directory to be removed and the current publication to fail; it cannot redirect the removal into the replacement or select another filename. The next release lists through the held directory.
   Every hook that writes a session's state
   holds that session's lock, the first hook of an account too, whatever repository stands
   above the state directory (before 0.11.1 a hook that found no state directory under a `.git`
@@ -1816,9 +1817,9 @@ says when it closed:
   prove that this executable read a supplied standard-input pipe or file. A hostile repository can
   still choose, through
   `.gitattributes`, which of the user's filters reads which file, as any `git status` in it
-  would. Nothing else in any scope runs: fsmonitor, the hooks path, an external diff, a diff
-  driver's `textconv` or `command`, and transports are overridden on the command line or by flag,
-  which no configuration file outranks. Measured with planted global and system files, set
+  would. Fsmonitor, an external diff, a diff driver's `textconv` or `command`, and transports are
+  overridden on the command line or by flag, which no configuration file outranks; hooks, which
+  configuration can also define, are the next item. Measured with planted global and system files, set
   directly and through `include.path` and `includeIf`
   (`protected_config_keeps_its_filters_and_runs_nothing_else`): only the user's filter ran and the
   capture was byte for byte the one taken without the planted programs. The review of an LFS file
@@ -1833,6 +1834,71 @@ says when it closed:
   system's; `an_attributes_file_configuration_names_is_still_read`). The
   product's own call sites set the variable; a library caller can set it otherwise through
   `GitAcquireOptions::env`.
+  More generally, `GitAcquireOptions::env` is library-caller authority: it is applied after the shared removal set and can restore any removed variable except `GIT_CONFIG_PARAMETERS`, which the runner removes again last. DDF's product call sites use that authority only for product-computed repository pins and fixed isolation; the product's environment-removal claim does not constrain an arbitrary caller of the published patch library.
+- **Hooks Git configuration defines (since 0.11.2, lane CFGHOOK, register KI-429, advisory
+  DDF-2026-013 section 20).** Since Git 2.54 a hook can be defined in Git configuration
+  (`hook.<name>.command` with `hook.<name>.event`); `core.hooksPath=/dev/null` turns off filesystem
+  hooks only, and 0.11.1 ran a repository's `post-index-change` command on a working-tree read.
+  On admitted Git 2.55 and 2.56, every answer-producing repository door takes a bounded effective-configuration listing after its audited, non-event-capable repository discovery and before it consumes later repository data or returns an answer. DDF refuses any effective `hook.<name>.command` or `hook.<name>.event` definition found there. It also sets `core.hooksPath=/dev/null` and sets both `hook.<event>.enabled=false` and `hook.<event>.parallel=false` for each of the 28 audited events. Each later Git command classified as able to fire a configuration-hook event is listed immediately before and after; if the post-command listing finds a hook definition, DDF discards the answer and reports that a hook may already have run. Commands in the admitted version's audited non-event-capable set do not receive redundant per-command listings. These checks prevent static definitions and the measured event-name `parallel` route. They cannot prevent or reliably detect a same-account writer that inserts an event-named `.command` after a pre-command listing and removes it before the corresponding post-command listing. The controls cover Git DDF starts, not Git started by an external judge or a replacement executable supplied by the operator.
+  For the three agent commands `verify-branch`, `doctor --gate` and `policy-accept`, the answer-producing repository door invokes the admitted Git's bounded repository discovery once under the door's fixed arguments and environment. The one door discovery selects either a listed `Repository` arm, `NoRepositoryAccepted`, or a refusal. Its `RepositoryDirs` supplies the identity for the door-wide effective-configuration listing and the starting top-level path for later repository work. `NoRepositoryAccepted` and refused discovery results reach no repository-dependent library operation. DDF classifies `NoRepositoryAccepted` only when discovery exits 128, writes no standard output and, under `LC_ALL=C`, writes exactly one of the complete no-repository messages read in upstream Git's source for versions 2.26 through 2.56. Those bytes were observed on upstream Git 2.56.1 only; the Apple admission probe does not test them, and a different message refuses. Git older than 2.26 and a minor admitted only at process start are not classified as `NoRepositoryAccepted`. This classification says that Git accepted no repository; it does not say that no `.git` entry exists, and an empty or damaged `.git` can produce it. That arm takes no configuration listing and reads, answers from and writes no repository data. Every other fatal, changed or malformed message, unsafe filesystem-boundary text, timeout, hold, identity or ownership refusal, permission error, and every failed configuration listing fails closed. `agent doctor --gate` may report such a place as not ready without running repository-dependent checks; `agent verify-branch` and `agent policy-accept` refuse, and policy acceptance writes nothing.
+  In the `Repository` arm, shared review-acquisition and judge-patch code can ask Git to resolve the top-level or common directory again from the top-level path the door found. Those operations remain inside their own effective-configuration listing brackets, so a persistent refused configuration-hook definition is found, but this release does not bind the re-resolved repository identity to the door's original `RepositoryDirs`. A same-account writer or a mount/link replacement between the checks can therefore make a review or `agent doctor --gate` inspect another repository at the same path without a refused hook definition. The answer describes the repository identities reached during that run; it is not a seal that the first identity stayed in place (L3b).
+  DDF removes inherited `GIT_CONFIG_PARAMETERS` before starting Git rather than parsing it or treating its presence as a refusal. Malformed contents that stopped a read in 0.11.1 therefore no longer stop the read, and no setting supplied only through that variable reaches Git started by DDF. Configuration supplied through scopes Git otherwise reads remains subject to the configuration-hook refusal.
+  Server and one-shot acquisition do not list a checked-out submodule's own Git configuration. Their fixed 0.11.2 listing, patch and binary-file second-reading commands use `--ignore-submodules=dirty`; on the admitted Git 2.55 and 2.56 command paths this starts no Git inside the submodule, so those commands neither read its configuration nor run one of its hooks or filters. `--no-optional-locks` is not what prevents that child. On the hooks' path, the scratch-staging `git add --all` can start `git status --porcelain=2` inside a checked-out submodule; the later judge diff is tree-to-tree and starts no such child. Before staging, DDF recursively lists each checked-out submodule's effective configuration, refuses a configuration-hook definition or unreadable listing, and adds command-scope empty `clean`, `smudge` and `process` values plus `required=false` for every unprotected filter-driver name found. The child status inherits those entries. For the audited child-status path, inherited `GIT_OPTIONAL_LOCKS=0` prevents the optional index write and its `post-index-change` event; inherited `core.fsmonitor=false`, `GIT_NO_LAZY_FETCH=1` and `protocol.allow=never` hold the other fixed effects identified in the Git 2.55/2.56 source table. Scratch staging also disables system, global and inherited parent command configuration. Elsewhere, DDF retains C2's stated trust in protected-scope filters: where such a scope remains enabled, its filter can run unless an unprotected definition of the same driver causes that driver to be neutralized. The submodule listing and the filter-name set retain the stated same-account scan/use race. A future command or admitted Git that can start a child with another hook-capable or command-starting effect must add a corresponding control or refuse the read before release.
+  The listing reads every scope
+  Git reads (system, global, local, worktree, their `include.path` and `includeIf`, and a
+  `GIT_CONFIG_COUNT` set), and its refusal names no key, value, scope or file
+  (`a_hook_in_every_scope_is_refused_before_it_can_run`); the 28 events are held against an
+  inventory read from Git's sources at v2.55.0 to v2.56.1
+  (`crates/deep-diff-forge-core/src/git_hook_events.inventory`); the commands classed as able to
+  fire an event, and the listing before and after each, are in `deep_diff_forge_core::git`
+  (`able_to_run_a_hook`). The insert-and-remove race is held as a stated limit by
+  `the_stated_limit_a_hook_present_only_between_the_listings_runs_undetected`, not as a passing
+  property.
+  Every command classed as able to run a hook has its listing after it, also when it ran out of time (KI-451, ruling 8 of lane CFGHOOK). After such a command reached the read's deadline, DDF runs that listing under one separate, fixed one-second allowance (`POST_TIMEOUT_LISTING_ALLOWANCE`) with the same admitted Git, environment, directory and 1 MiB output cap: a clear listing keeps the command's own timeout (for a binary second reading, the documented `unread`); a hook definition, a listing not in Git's form, or a listing that does not complete in the allowance refuses the read with no answer. After such a command that ended in time, a listing that does not complete (it cannot be started, runs out of the read's time, passes its output cap, or cannot be read or waited for) refuses the read with no answer (`ConfigurationUnchecked`); a listing before a command that never started keeps its own error. Members: `a_timed_out_second_reading_with_a_persistent_definition_returns_the_refusal`, `a_timed_out_second_reading_with_a_clear_listing_keeps_unread_within_the_allowance`, `an_allowance_listing_that_is_not_clear_gives_no_answer`, `the_first_command_that_can_run_a_hook_has_the_same_allowance`, `a_no_index_second_reading_that_times_out_has_no_listing`, `a_completed_command_whose_listing_does_not_complete_gives_no_answer`, at the surfaces `a_timed_out_second_reading_with_a_persistent_definition_gives_no_answer_at_any_surface` and `a_completed_second_reading_whose_listing_does_not_complete_gives_no_answer_at_any_surface`, and for the hooks `an_unchecked_listing_holds_late_with_its_own_words` and `the_looks_pass_their_deadline_once_by_at_most_the_listing_allowance`.
+  When an acquisition Git command reaches its deadline, DDF kills and reaps that Git process, not a separate process group. A descendant it started can outlive it, retain the old command's pipes and run while or after the one-second post-timeout configuration listing. Such a same-account descendant can also change the configuration before or during that listing. The listing is one observation: a definition added and removed outside that observation remains inside the stated scan/use race. DDF does not claim to contain or terminate Git's descendants.
+  Each acquisition read can start at most one separate post-timeout listing, whose deadline is one second. In a Stop that looks at several trees, elapsed time in that listing is charged against the same absolute look deadline when DDF decides whether another tree may start: the remaining time is recomputed before every tree, and no new look starts with less than `LOOK_SHARE`. Only the final started look can therefore run beyond the look deadline. Process termination, listing launch and wait work, and scheduler delay are outside the nominal one-second listing deadline; the stop's four-second reserve is operational slack, not an enforced wall-clock bound. A later tree with no look time is counted as not reached and starts no Git or allowance.
+  DDF refuses a Git minor newer than its audited configuration-hook event table before repository access. An operator may explicitly admit one exact newer minor. The admission does not disable any other control: DDF still refuses effective configuration-hook definitions and disables every event in its audited table.
+  An operator-admitted newer Git minor is unaudited. It may add a hook-defining key, change the meaning of an event-disable setting, or add an event that can be inserted after DDF's configuration scan and before Git starts. DDF may then run a configuration hook despite the known-event controls. Do not use this admission where a repository writer is not trusted with the DDF process's account. Upgrade to a DDF release that audits the Git minor to restore the hook-free claim.
+  The admission, asked of `git version` from `/` before the first repository-dependent Git
+  command of each request (`deep_diff_forge_core::git_admission`): an exact stable upstream
+  release below 2.54 is admitted (Git has no configuration hooks there); every 2.54.x is refused,
+  with no override (configuration hooks with no event-wide switch); 2.55.x and 2.56.x are
+  admitted; a newer minor is refused unless the process was started with
+  `--allow-unaudited-git-minor MAJOR.MINOR` naming exactly it (one-shot `--git-*` reads, `rpc`,
+  `mcp`, `daemon start`, `council` and, placed first, the direct comparison of two files take it;
+  the hooks and `agent check` do not, and nothing
+  from a repository, a request, an environment variable or a configuration file can set it): it
+  is then admitted but unaudited; a pre-release, development, malformed, overflowed or
+  control-bearing line is refused, and a version shown in words is sanitized and bounded. Apple's
+  build (`git version X.Y.Z (Apple Git-N)` with a base below 2.54) is admitted only after a
+  capability probe, once per process for its absolute executable and exact line: in two new
+  scratch repositories outside every root, a filesystem `post-index-change` hook must run and the
+  same canary defined as a configuration hook must not. It is a behaviorally checked legacy
+  family, not source-audited Git: a vendor could implement a different configuration-hook path
+  the probe does not exercise; the refusal of every static `hook.*.command` or `.event`
+  definition still applies to it. Every other vendor build is refused. The selected Git
+  executable and its truthful version are operator-trusted.
+  A direct file-pair comparison also requires an admitted Git because DDF starts `git diff --no-index`. On the audited Git rows that command is non-event-capable and takes no repository configuration listing. An operator may place `--allow-unaudited-git-minor MAJOR.MINOR` before `--` or the two paths to admit exactly one newer minor with the stated unaudited-minor residual; the admission does not disable any other control.
+  `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` take that door listing
+  after `git version` and the discovery (`git rev-parse`) and before the range, the ledger, the
+  policy or a commit is read: a hook definition, a refused version, or a listing that is not in
+  Git's form, is over its budget or cannot be had refuses with exit 3 and no document (lane
+  CFGHOOK; members `verify_branch_lists_the_configuration_once_before_the_range_and_refuses_a_hook`,
+  `verify_branch_refuses_a_listing_it_cannot_read`,
+  `doctor_gate_and_policy_accept_list_the_configuration_before_the_policy`). The one discovery and
+  its three results are held by `only_an_audited_whole_no_repository_message_is_no_repository_accepted`,
+  `a_place_git_accepts_as_no_repository_reads_nothing_at_any_door`,
+  `a_door_never_asks_again_after_its_discovery_found_no_repository`,
+  `a_refused_discovery_reads_nothing_and_never_reads_as_no_repository` and
+  `a_late_discovery_or_a_failed_listing_refuses_at_every_door`. DDF classifies `NoRepositoryAccepted` only when discovery exits 128, writes no standard output and, under `LC_ALL=C`, writes exactly one of the complete no-repository messages read in upstream Git's source for versions 2.26 through 2.56. Those bytes were observed on upstream Git 2.56.1 only; the Apple admission probe does not test them, and a different message refuses. Git older than 2.26 and a minor admitted only at process start are not classified as `NoRepositoryAccepted`.
+  `doctor_gate_library_work_runs_only_in_the_repository_arm_inside_its_listings` checks that library work starts only in the Repository arm, from the top level the door found. Each library entry first resolves the top level, then lists the configuration before further non-layout work. The member checks refusal of a persistent definition there. It does not test detection of a repository replaced at the same path.
+  A refused Git version or a configuration-hook definition found at the initial check puts the hook on HOLD before it runs a judge or records session or ledger state. Checking for a definition requires repository discovery and a configuration read. A hold first encountered during later work replaces the answer and leaves earlier work and records in place. For each Stop hook invocation that reaches DDF while the cause stands, DDF returns a blocking decision and records no pass. DDF does not control whether a client invokes another stop, caps retries or overrides repeated blocks. In the measured headless Claude Code 2.1.346 client, the client ended the turn after nine consecutive blocks; DDF recorded no pass and the configuration hook did not run. No shipped client halt response is enabled in 0.11.2. A non-shipping build was measured with Claude Code 2.1.346 headless: `continue:false` ended the turn with `stop_hook_prevented`, but the stop reason was observed only in the hook event and its display to an interactive operator was not verified. Therefore 0.11.2 continues to return a block on every Stop invocation that reaches DDF while the cause stands, subject to the client's own retry or override policy.
+  A hook definition first met during a hook's reading (one in a
+  submodule's configuration, or one that appears after the hook's first look) holds that hook's
+  answer the same way, with words that say a hook may already have run; what the hook recorded
+  before it met it is not undone (by reading `hook_run.rs`: the hold replaces the hook's answer
+  after the event).
+  A held `SessionStart` writes no session state or marker. If the cause is later removed, DDF cannot distinguish that start from a session whose start hook was absent, installed late, failed before recording, or whose state was removed. The first later unheld hook follows the existing missing-start recovery: it records the project and the then-current base with `by_start` false. Commits already present before that record are outside this session's judged range; the hook says so, and the project ledger may still report a commit where its own history proves that it was made after the project was first recorded and has no stop verdict. A repository writer able to introduce a hold, make commits and remove the hold can therefore move the session's recorded base forward. Resolve the hold and start a new session when work from the original session start must be inside the judged range (BASE-1).
 - **A file pair is compared through Git, outside any repository (since 0.6.0).**
   `deep-diff-forge <old> <new>` refuses a path that is itself a symbolic link, a directory or a
   special file, and two files over the 64 MiB budget, then runs `git diff --no-index` with the

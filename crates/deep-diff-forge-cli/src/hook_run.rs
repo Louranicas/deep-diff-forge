@@ -12,7 +12,7 @@
 //! hooks, HR-M-5).
 //!
 //! **One project and one base for a session.** The repository that is judged and the commit
-//! its changes are measured from are fixed by the session's first hook and kept in its state:
+//! its changes are measured from are fixed when a hook first records the session baseline and kept in its state:
 //! the project is the directory the client names (`CLAUDE_PROJECT_DIR`), else the one recorded,
 //! else the hook input's `cwd`; the base is the commit `HEAD` named then. Both used to be read
 //! at every stop from things the session itself moves, its current directory and `HEAD`, so a
@@ -379,16 +379,414 @@ pub(crate) fn run(args: &[String]) {
     }
     let said = hook::parse_input(event, &text)
         .map_err(|reason| Why::new(ReasonClass::InputRefused, reason))
-        .and_then(|input| match event {
-            Event::SessionStart => Ok(session_start(&input, args)),
-            Event::PostTool => Ok(post_tool(&input, args)),
-            Event::Stop => stop(&input, args),
+        .and_then(|input| {
+            // A Git hold (lane CFGHOOK of 0.11.2): looked for before the session's state is
+            // read or anything is written, and after the event, where a launcher met one on
+            // the way ([`deep_diff_forge_patch::configuration_refusal_met`]).
+            if let Some(hold) = held_at(&hold_dirs(&input)) {
+                return Ok(Some(held_output(event, &client, &input, &hold)));
+            }
+            let said = match event {
+                Event::SessionStart => Ok(session_start(&input, args)),
+                Event::PostTool => Ok(post_tool(&input, args)),
+                Event::Stop => stop(&input, args),
+            };
+            match deep_diff_forge_patch::configuration_refusal_met()
+                .as_ref()
+                .and_then(Hold::met_on_the_way)
+            {
+                Some(hold) => Ok(Some(held_output(event, &client, &input, &hold))),
+                None => said,
+            }
         });
     match said {
         Ok(Some(out)) => emitln!("{out}"),
         Ok(None) => {}
         Err(why) => did_not_run(&why.text),
     }
+}
+
+/// Why the hooks hold (lane CFGHOOK of 0.11.2, register KI-429; Vesper's answers 1 to 3): a
+/// cause no stop can repair, which blocks every stop while it stands and is never UNJUDGED nor a
+/// pass. Its cause and its phase are kept apart (Vesper's answer 8, section 3: "Keep the refusal
+/// behavior unchanged, but represent cause and phase separately"); the refusal is the same in
+/// every cause and phase, only its words differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Hold {
+    cause: HoldCause,
+    phase: HoldPhase,
+}
+
+/// What a [`Hold`] stands on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HoldCause {
+    /// The effective Git configuration defines a hook.
+    Definition,
+    /// The configuration listing is not in Git's form: whether it defines a hook is not known.
+    Unreadable,
+    /// The configuration listing after a Git command that can run a hook did not complete
+    /// (ruling 8 of the lane: Vesper's answer 18). Late by its nature: it follows a command that
+    /// started, so it is held in [`HoldPhase::Late`] wherever it is met.
+    Unchecked,
+    /// The Git version is not admitted for hook-free repository reads (its own words in every
+    /// phase).
+    Version(deep_diff_forge_core::git_admission::Refusal),
+}
+
+/// When a [`Hold`] was first met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldPhase {
+    /// Before any answer-producing repository command or judge ran ([`held_at`], a door).
+    Initial,
+    /// During the operation, where a launcher met it ([`Hold::met_on_the_way`]): a hook may
+    /// already have run, the answer is discarded, and earlier work and records may remain.
+    Late,
+}
+
+/// Vesper's words for a stop held by a hook in the configuration, found first (answer 2, item 3;
+/// answer 8, section 3, "Initial definition"), verbatim.
+const HOLD_CONFIGURATION: &str = "HOLD (this stop is blocked): the effective Git configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.";
+
+/// Vesper's words for an unreadable listing found first (answer 8, section 3, "Initial unreadable
+/// listing"), verbatim.
+const HOLD_UNREADABLE: &str = "HOLD (this stop is blocked): DDF could not read Git's configuration listing in the expected form. It cannot tell whether the configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Check the Git installation and configuration, then retry.";
+
+/// Vesper's words for a hook met during the operation (answer 8, section 3, "Late definition"),
+/// verbatim.
+const HOLD_LATE_DEFINITION: &str = "HOLD (this stop is blocked): DDF encountered a Git configuration hook during this operation. A hook may already have run. DDF discarded the answer. Earlier work and records may remain. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.";
+
+/// Vesper's words for an unreadable listing met during the operation (answer 8, section 3, "Late
+/// unreadable listing"), verbatim.
+const HOLD_LATE_UNREADABLE: &str = "HOLD (this stop is blocked): DDF could not read Git's configuration listing in the expected form during this operation. It cannot tell whether the configuration defines a hook, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry.";
+
+/// Vesper's words for a listing after a command that can run a hook that did not complete
+/// (answer 18, section (c)), verbatim. Late in every phase.
+const HOLD_UNCHECKED: &str = "HOLD (this stop is blocked): DDF could not complete Git's configuration listing after a command that can run a hook. DDF cannot establish that the configuration was hook-free after that command, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry.";
+
+/// What the stop's words begin with; the other callers say the cause without it.
+const HOLD_STOP_PREFIX: &str = "HOLD (this stop is blocked): ";
+
+/// What a session's start and a tool's end add to the cause of an initial hold only (Vesper's
+/// answer 8, section 3), verbatim.
+const HOLD_RECORDED_NOTHING: &str = "This hook recorded nothing.";
+
+/// What a session's start and a tool's end add to the cause in both phases (Vesper's answer 8,
+/// sections 3 and 4), verbatim.
+const HOLD_NO_PASS: &str = "DDF recorded no pass. Each later Stop invocation that reaches this hook is blocked while the cause stands; the client may cap or override repeated blocks.";
+
+/// Vesper's words for the second response of a verified halt (answer 3, item 2), verbatim.
+const HALTED: &str = "DDF halted this agent turn because the repository cannot be judged safely: the previously reported Git configuration/version hold still stands. No pass was recorded. An operator must resolve the hold before a later turn can be judged.";
+
+impl Hold {
+    /// The cause of a refusal that says a hook may run or the Git is not admitted.
+    fn cause_of(error: &GitAcquireError) -> Option<HoldCause> {
+        match error {
+            GitAcquireError::ConfigurationHook { .. } => Some(HoldCause::Definition),
+            GitAcquireError::ConfigurationUnreadable => Some(HoldCause::Unreadable),
+            GitAcquireError::ConfigurationUnchecked => Some(HoldCause::Unchecked),
+            GitAcquireError::GitNotAdmitted(refusal) => Some(HoldCause::Version(refusal.clone())),
+            _ => None,
+        }
+    }
+
+    /// The hold a refusal met on the way stands for: phase [`HoldPhase::Late`].
+    pub(crate) fn met_on_the_way(error: &GitAcquireError) -> Option<Self> {
+        Self::cause_of(error).map(|cause| Self {
+            cause,
+            phase: HoldPhase::Late,
+        })
+    }
+
+    /// The hold a refusal found by [`held_at`] or a door stands for: phase
+    /// [`HoldPhase::Initial`], except [`HoldCause::Unchecked`], which is late wherever it is met.
+    fn found_first(error: &GitAcquireError) -> Option<Self> {
+        Self::cause_of(error).map(|cause| {
+            let phase = if cause == HoldCause::Unchecked {
+                HoldPhase::Late
+            } else {
+                HoldPhase::Initial
+            };
+            Self { cause, phase }
+        })
+    }
+
+    /// When it was first met.
+    pub(crate) const fn phase(&self) -> HoldPhase {
+        self.phase
+    }
+
+    /// What a held stop says: for a hook definition and an unreadable listing, Vesper's four
+    /// texts by cause and phase (answer 8, section 3); for a listing after a command that did not
+    /// complete, her one late text (answer 18); for a version, her words for a newer minor
+    /// (answer 2, item 3), for 2.54 the same shape in the lane's words, for another refused line
+    /// the lane's words (for a reader's wording), the same in both phases.
+    pub(crate) fn stop_words(&self) -> String {
+        use deep_diff_forge_core::git_admission::Refusal;
+        match (&self.cause, self.phase) {
+            (HoldCause::Definition, HoldPhase::Initial) => HOLD_CONFIGURATION.to_owned(),
+            (HoldCause::Unreadable, HoldPhase::Initial) => HOLD_UNREADABLE.to_owned(),
+            (HoldCause::Definition, HoldPhase::Late) => HOLD_LATE_DEFINITION.to_owned(),
+            (HoldCause::Unreadable, HoldPhase::Late) => HOLD_LATE_UNREADABLE.to_owned(),
+            (HoldCause::Unchecked, _) => HOLD_UNCHECKED.to_owned(),
+            (HoldCause::Version(Refusal::Newer { major, minor, .. }), _) => format!(
+                "HOLD (this stop is blocked): Git {major}.{minor} is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git {major}.{minor}, or use an audited Git version."
+            ),
+            (HoldCause::Version(Refusal::Gap { shown }), _) => format!(
+                "HOLD (this stop is blocked): Git {shown} implements configuration hooks without an event-wide disable mechanism this DDF release admits. No repository-dependent Git command or judge ran. Use an audited Git version."
+            ),
+            (HoldCause::Version(refusal), _) => format!(
+                "HOLD (this stop is blocked): {refusal}. No repository-dependent Git command or judge ran."
+            ),
+        }
+    }
+
+    /// The cause as every caller but the stop says it: [`Self::stop_words`] without the stop's
+    /// own prefix.
+    pub(crate) fn cause_words(&self) -> String {
+        let words = self.stop_words();
+        words
+            .strip_prefix(HOLD_STOP_PREFIX)
+            .map_or_else(|| words.clone(), str::to_owned)
+    }
+}
+
+/// The clients whose halt response DDF has verified at a real client (Vesper's answer 3, item 2;
+/// ruling 1 of lane CFGHOOK, row 6). With `false`, every stop under a hold is blocked; a client is
+/// switched to `true` only by a commit that cites its real-client receipt. The installer supports
+/// one client, `claude` ([`run`] refuses every other).
+const HALT_VERIFIED: &[(&str, bool)] = &[("claude", false)];
+
+/// THE stop's decision under a [`Hold`] (ruling 0 of lane CFGHOOK, row 6; ruling 1): on a client
+/// whose halt is not verified, a block, at every stop while the cause stands; on a verified one,
+/// a block at the first stop and, at a stop that follows a block (`stop_hook_active`), the halt
+/// (`"continue": false` with Vesper's second-response words), never an allow or a pass beside it.
+/// Nothing is written: the caller returns before the session's state is read.
+pub(crate) fn held_stop(client: &str, stop_hook_active: bool, hold: &Hold) -> String {
+    held_stop_by(HALT_VERIFIED, client, stop_hook_active, hold)
+}
+
+/// [`held_stop`] by the table `verified_halts` (a test gives one with a client switched on).
+fn held_stop_by(
+    verified_halts: &[(&str, bool)],
+    client: &str,
+    stop_hook_active: bool,
+    hold: &Hold,
+) -> String {
+    let verified = verified_halts
+        .iter()
+        .any(|(named, verified)| *named == client && *verified);
+    if verified && stop_hook_active {
+        return json!({"continue": false, "stopReason": HALTED}).to_string();
+    }
+    let reason = hold.stop_words();
+    hook::stop_output(&StopDecision::Block { reason })
+        .unwrap_or_else(|| json!({"decision": "block", "reason": HOLD_CONFIGURATION}).to_string())
+}
+
+/// What a hook says under a [`Hold`]: the stop's decision ([`held_stop`]); at a session's start
+/// and after a tool, a message: "deep-diff-forge: HOLD." (the lane's words), the cause, then
+/// Vesper's words (answer 8, section 3): "This hook recorded nothing." for an initial hold only,
+/// and her two-sentence suffix in both phases.
+fn held_output(event: Event, client: &str, input: &Input, hold: &Hold) -> String {
+    match event {
+        Event::Stop => held_stop(client, input.stop_hook_active, hold),
+        Event::SessionStart | Event::PostTool => {
+            let cause = hold.cause_words();
+            let recorded = match hold.phase() {
+                HoldPhase::Initial => format!(" {HOLD_RECORDED_NOTHING}"),
+                HoldPhase::Late => String::new(),
+            };
+            json!({"systemMessage": format!(
+                "deep-diff-forge: HOLD. {cause}{recorded} {HOLD_NO_PASS}"
+            )})
+            .to_string()
+        }
+    }
+}
+
+/// The directories a hook of `input` reads: the client's project directory and the directory
+/// it works in.
+fn hold_dirs(input: &Input) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = client_project_dir().into_iter().collect();
+    let cwd = PathBuf::from(&input.cwd);
+    if cwd.is_absolute() && !dirs.contains(&cwd) {
+        dirs.push(cwd);
+    }
+    dirs
+}
+
+/// How long [`held_at`] may take for all of its directories.
+const HOLD_LOOK_LIMIT: Duration = Duration::from_secs(20);
+
+/// The [`Hold`] that stands for `dirs`, before anything of a hook is read or written: the Git
+/// version's admission, then for each directory in a repository the effective configuration's
+/// listing (`deep_diff_forge_patch::configuration_listed`), as every Git of the hook will run it.
+/// A directory in no repository, or one Git fails on otherwise, holds nothing here: the hook's
+/// own reading says it.
+pub(crate) fn held_at(dirs: &[PathBuf]) -> Option<Hold> {
+    let options = Deadline::after(HOLD_LOOK_LIMIT).git();
+    for dir in dirs.iter().filter(|dir| dir.is_dir()) {
+        match repository_dirs(dir, &options) {
+            Ok(found) => {
+                if let Err(error) = deep_diff_forge_patch::configuration_listed(&found, &options)
+                    && let Some(hold) = Hold::found_first(&error)
+                {
+                    return Some(hold);
+                }
+            }
+            Err(error) => {
+                if let Some(hold) = Hold::found_first(&error) {
+                    return Some(hold);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Why a door that answers from repository data refused at its discovery or its door-wide
+/// listing ([`door`]).
+pub(crate) enum DoorRefused {
+    /// The version is not admitted, or the listing found a hook definition or was not in Git's
+    /// form.
+    Hold(Hold),
+    /// The configuration could not be listed (over the listing's budget, out of time, Git
+    /// failed), or the discovery ran out of time: Git's words, or the product's.
+    Unlisted(String),
+    /// The discovery failed otherwise (Git refused the place, answered with another error, or in
+    /// a form the door does not take): the words of [`Found::Failed`], `reason` with the
+    /// directory and `words` Git's alone. Vesper's answer 5: not a place with no repository.
+    Undiscovered { reason: String, words: String },
+}
+
+impl DoorRefused {
+    /// What the door says on its error stream, after `error: `, its own name first.
+    pub(crate) fn words(&self) -> String {
+        match self {
+            Self::Hold(hold) => format!("HOLD: {}", hold.cause_words()),
+            Self::Unlisted(why) | Self::Undiscovered { words: why, .. } => format!(
+                "the effective Git configuration could not be listed, so a hook it may define cannot be ruled out: {}",
+                deep_diff_forge_core::display_safe(why)
+            ),
+        }
+    }
+
+    /// Where a door may report the refusal as a failed check of a place that is not ready
+    /// (`agent doctor --gate`, Vesper's answer 5 (b)): the discovery's own failure, never a
+    /// timeout, a hold or a listing that failed after the discovery.
+    pub(crate) fn not_ready(&self) -> Option<&str> {
+        match self {
+            Self::Undiscovered { reason, .. } => Some(reason),
+            Self::Hold(_) | Self::Unlisted(_) => None,
+        }
+    }
+}
+
+/// What one door found at its one discovery: the identity for the door's configuration listing
+/// and the starting top-level path for later repository work. It is made only by `door`; the
+/// door does not repeat the three-option discovery. In the `Repository` arm, shared
+/// acquisition and judge-patch code can ask Git again for the top level or common directory
+/// from that starting path, inside their own configuration listings. Those re-resolved
+/// identities are not bound to the door's original `RepositoryDirs` (L3b, KI-438).
+///
+/// (Lane CFGHOOK of 0.11.2, Vesper's answers 5, 6, 7 and 8.)
+pub(crate) struct Door {
+    dir: PathBuf,
+    found: Discovered,
+}
+
+/// The two results of a door's discovery that are not a refusal.
+enum Discovered {
+    /// Git named the repository and its configuration was listed with no hook: where the door
+    /// works, or why it cannot ([`Found::Tree`], [`Found::Unpaired`], [`Found::Failed`]).
+    Repository(Found),
+    /// `deep_diff_forge_patch::RepositoryDiscovery::NoRepositoryAccepted`: no listing, and no
+    /// repository to read, answer from or write to.
+    NoRepositoryAccepted,
+}
+
+impl Door {
+    /// The working tree the door works in, or why there is none, in the words a place that is
+    /// not one has always had at these doors ([`place_of`]). Only a [`Found::Tree`] has a
+    /// [`Place`]: the result for no repository carries nothing to read from.
+    fn place(&self) -> Result<&Place, String> {
+        match &self.found {
+            Discovered::Repository(Found::Tree(place)) => Ok(place),
+            Discovered::Repository(Found::Failed { reason, .. }) => Err(reason.clone()),
+            Discovered::Repository(Found::Unpaired(unpaired)) => Err(unpaired.reason(&self.dir)),
+            Discovered::Repository(
+                Found::NotARepository | Found::AtBoundary { .. } | Found::Gone,
+            )
+            | Discovered::NoRepositoryAccepted => {
+                Err(format!("{} is not in a Git repository", shown(&self.dir)))
+            }
+        }
+    }
+}
+
+/// The one discovery of an answer-producing repository door that is not a hook and its
+/// door-wide listing (lane CFGHOOK of 0.11.2, Vesper's answers 4, 5 and 6: `agent verify-branch`,
+/// `agent doctor --gate`, `agent policy-accept`): the Git version's admission, the repository's
+/// discovery (`git rev-parse`, in the audited non-event-capable set) made once and classified
+/// once ([`deep_diff_forge_patch::repository_discovery`]), then one bounded effective-configuration
+/// listing of the repository that discovery named, as every later Git of the door runs it, before
+/// any later repository data is read. The [`Door`] it returns is what the door's later work reads
+/// its repository from. Unlike [`held_at`]: A failed discovery or initial listing refuses the
+/// repository arm. A successful no-repository classification returns a door without a
+/// repository or listing.
+pub(crate) fn door(dir: &Path) -> Result<Door, DoorRefused> {
+    use deep_diff_forge_patch::RepositoryDiscovery;
+    // No Git is started on a caller's `GIT_CONFIG_COUNT` set that is not well formed, and its
+    // words are said as they are, as [`find`] says them (ruling 1 of lane HOOKS-ENV of 0.11.3, the
+    // Claude reviewer's finding 5; carried onto this door by lane CARRY)
+    if let GitEnvironment::Refused(words) = hooks_git_environment() {
+        return Err(DoorRefused::Undiscovered {
+            reason: words.clone(),
+            words: words.clone(),
+        });
+    }
+    let mut options = Deadline::after(HOLD_LOOK_LIMIT).git();
+    // (as before the discovery was classified: the listing runs in the `C` locale too)
+    options
+        .env
+        .push((OsString::from("LC_ALL"), OsString::from("C")));
+    let refused = |error: &GitAcquireError| {
+        Hold::found_first(error).map_or_else(
+            || DoorRefused::Unlisted(git_words(error)),
+            DoorRefused::Hold,
+        )
+    };
+    let dirs = match deep_diff_forge_patch::repository_discovery(dir, &options) {
+        Ok(RepositoryDiscovery::Repository(dirs)) => dirs,
+        Ok(RepositoryDiscovery::NoRepositoryAccepted) => {
+            return Ok(Door {
+                dir: dir.to_path_buf(),
+                found: Discovered::NoRepositoryAccepted,
+            });
+        }
+        Err(error)
+            if Hold::found_first(&error).is_some()
+                || matches!(error, GitAcquireError::TimedOut { .. }) =>
+        {
+            return Err(refused(&error));
+        }
+        Err(error) => {
+            let words = git_words(&error);
+            return Err(DoorRefused::Undiscovered {
+                reason: format!(
+                    "Git could not say which repository {} is in: {words}",
+                    shown(dir)
+                ),
+                words,
+            });
+        }
+    };
+    deep_diff_forge_patch::configuration_listed(&dirs, &options)
+        .map_err(|error| refused(&error))?;
+    Ok(Door {
+        dir: dir.to_path_buf(),
+        found: Discovered::Repository(placed(dir, dirs)),
+    })
 }
 
 /// Where a hook works: a working tree's top level, and the hooks' own directory under the
@@ -860,6 +1258,22 @@ impl Scratch {
 /// (`deep-diff-forge/scratch` in the user's state directory).
 const SCRATCH_DIR: &str = "scratch";
 
+/// Where Apple's Git capability probe makes its scratch repositories (lane CFGHOOK of 0.11.2:
+/// `deep_diff_forge_core::git_admission::apple_probe`): the hooks' scratch directory, made as
+/// [`scratch_base_at`] makes it (mode 0700, the user's alone), whatever command runs. The probe
+/// refuses it where it lies inside an allowed root or the current directory
+/// (`deep_diff_forge_core::git_admission`).
+pub(crate) fn probe_scratch() -> Result<PathBuf, String> {
+    let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
+    let base = match state_dir_at(Ok(named), true) {
+        StateDir::Own(dir) => dir,
+        StateDir::NotOwn { dir, .. } => return Err(not_own_words(&dir)),
+        StateDir::None(why) => return Err(why.kept_words()),
+    };
+    existing_scratch_alone(&base, nix::unistd::geteuid().as_raw())?;
+    Ok(base)
+}
+
 /// Where the hooks make their scratch repositories (lane C2.4 of 0.11.2, register KI-011):
 /// `deep-diff-forge/scratch` in the user's state directory, beside the sessions' state
 /// (`deep-diff-forge/hooks`, whose entries `agent check` leaves as they are), a directory of its
@@ -1098,7 +1512,6 @@ fn alone_at(at: &At, euid: u32, mode: bool, what: &str) -> Result<(), String> {
 /// for the mode; ruling 2, the Claude reviewer measured in a user namespace that a directory
 /// another account owns was refused only after its `.gitignore` was written and that account's
 /// stale entry cleared, when the owner was asked after the making).
-#[cfg(test)]
 fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
     let at = At::open(base, false)
         .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
@@ -1153,8 +1566,7 @@ struct Project {
     /// tree's own changes are judged. It is a state of its own, not an empty list: an empty
     /// list says "nothing was there", and every commit would be the session's.
     no_baseline: Option<String>,
-    /// A session-start hook recorded this. Otherwise the base is only where `HEAD` was when
-    /// the session's first hook ran.
+    /// A session-start hook recorded this. Otherwise the base is where `HEAD` was when a later hook recorded it.
     by_start: bool,
     /// What the session's first hook recorded of the refs there were (state v14; lane
     /// HOOKS-2, register KI-401): the snapshot a stop compares the refs with, to name a commit
@@ -11629,7 +12041,7 @@ fn notes_of(state: &mut State, mut beside: Vec<Note>, room: usize) -> Vec<String
         beside.insert(
             0,
             Note {
-                name: "what was committed before this session's first hook".to_owned(),
+                name: "what was committed before the project/base was recorded".to_owned(),
                 text: hook::first_stop(),
                 standing: 0,
             },
@@ -12404,8 +12816,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
     // Where the session's lock cannot be taken in its state directory, this hook keeps no
     // state, and the cause is said first (review of P5c, L1). Where no state of the session
     // was ever kept, no hook of it kept one, its start included: the sentences a stop says of
-    // a session with no record of its start are then false ("when this session's hooks first
-    // ran", a commit of the session's "not this session's", "the session-start hook must be
+    // a session with no record of its start are then false ("when the project/base now kept for
+    // this session was recorded", a commit of the session's "not this session's", "the session-start hook must be
     // installed"), and the cause comes with how to read them.
     if let Some(cause) = turn.unlockable() {
         let never = session.kept.is_none();
@@ -12425,7 +12837,7 @@ fn unlockable_words(cause: &str, never: bool) -> String {
     let cause = deep_diff_forge_core::display_safe(cause);
     if never {
         format!(
-            "deep-diff-forge: this session's lock cannot be taken where its state is kept ({cause}), so no hook of this session has kept its state, its start included. Read what follows with that: \"when this session's hooks first ran\" means this stop; a commit marked \"not this session's\" may be this session's own work; the session-start hook may be installed and have run; and until the cause is repaired a failure that has blocked can block again (what follows says it does not: that needs the state this hook cannot keep), and a commit can be judged again."
+            "deep-diff-forge: this session's lock cannot be taken where its state is kept ({cause}), so no hook of this session has kept its state, its start included. Read what follows with that: \"when the project/base now kept for this session was recorded\" means this stop; a commit marked \"not this session's\" may be this session's own work; the session-start hook may be installed and have run; and until the cause is repaired a failure that has blocked can block again (what follows says it does not: that needs the state this hook cannot keep), and a commit can be judged again."
         )
     } else {
         format!(
@@ -13512,11 +13924,11 @@ fn as_bound(
 /// exists and cannot be read (no commit verifies). The policy name is the one the project's
 /// policy record binds (after its acceptances), else the default one: `verify-branch` is given
 /// none. `HEAD` of the working tree at `dir` decides which acceptances apply, as for a stop there.
-pub(crate) fn accepted_seals(dir: &Path) -> Result<Option<(BTreeSet<String>, String)>, String> {
+pub(crate) fn accepted_seals(door: &Door) -> Result<Option<(BTreeSet<String>, String)>, String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(dir, deadline)?;
+    let place = door.place()?;
     let frontier = crate::ledger::frontier(&place.own).ok();
-    let (projected, name) = as_bound(&place, frontier.as_ref(), deadline);
+    let (projected, name) = as_bound(place, frontier.as_ref(), deadline);
     match &projected.accepted {
         Accepted::None(_) => Ok(None),
         Accepted::Unreadable(why) => Err(format!(
@@ -13796,14 +14208,14 @@ fn judge_reads(program: &Path, path: &Path, deadline: Deadline) -> Result<(), Ac
     reason = "one plan read under one lock, in the order the command shows it"
 )]
 pub(crate) fn policy_accept_plan(
-    dir: &Path,
+    door: &Door,
     commit: &str,
     name: Option<&str>,
     args: &[String],
 ) -> Result<AcceptPlan, AcceptRefused> {
     use deep_diff_forge_core::exit::{INVALID_INPUT, IO};
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(dir, deadline).map_err(|why| (IO, why))?;
+    let place = door.place().map_err(|why| (IO, why))?.clone();
     let deadline = deadline.with_project(&place);
     let held = own_directory(&place.own)
         .and_then(|()| crate::policy_record::lock(&place.own, ACCEPT_LOCK_WAIT))
@@ -14513,52 +14925,71 @@ fn range_line(
 /// own directory, where the project's ledger is (`agent verify-branch`, F11.b). The list Git is
 /// given is written in a scratch directory that is removed again, with the hooks' directory when
 /// this made it.
-pub(crate) fn branch_commits(dir: &Path, range: &str) -> Result<(PathBuf, Vec<String>), String> {
+pub(crate) fn branch_commits(door: &Door, range: &str) -> Result<(PathBuf, Vec<String>), String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(dir, deadline)?;
-    let deadline = deadline.with_project(&place);
+    let place = door.place()?;
+    let deadline = deadline.with_project(place);
     let shown = deep_diff_forge_core::display_safe(range);
     let (from, to) = range
         .split_once("..")
         .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.starts_with('.'))
         .ok_or_else(|| format!("the range {shown} is not A..B"))?;
     let (from, to) = (
-        commit_of(&place, deadline, from)?,
-        commit_of(&place, deadline, to)?,
+        commit_of(place, deadline, from)?,
+        commit_of(place, deadline, to)?,
     );
     let made_own = place.own.symlink_metadata().is_err();
     let ends = (std::slice::from_ref(&to), std::slice::from_ref(&from));
-    let commits = Scratch::new(&place, None)
-        .and_then(|scratch| listed(&place, deadline, &scratch, ends, "branch.list"));
+    let commits = Scratch::new(place, None)
+        .and_then(|scratch| listed(place, deadline, &scratch, ends, "branch.list"));
     if made_own {
         let _ = std::fs::remove_dir(&place.own);
     }
-    Ok((place.own, commits?.into_iter().map(|(id, _)| id).collect()))
+    Ok((
+        place.own.clone(),
+        commits?.into_iter().map(|(id, _)| id).collect(),
+    ))
 }
 
 /// `agent doctor --gate`: every link a judged stop depends on, checked in order in the
 /// repository at `cwd`, each with what was found. A link that cannot be checked because an
 /// earlier one is missing is reported as not ready, never as fine.
-pub(crate) fn gate(cwd: &Path, args: &[String]) -> Vec<GateCheck> {
-    let deadline = Deadline::after(GATE_LIMIT);
-    let place = match find(cwd, deadline) {
-        Found::Tree(place) => Ok(place),
-        Found::NotARepository | Found::AtBoundary { .. } | Found::Gone => {
+///
+/// The repository is the one the door's one discovery found ([`door`]); where it found none,
+/// or Git could not say which ([`DoorRefused::not_ready`]: [`gate_not_ready`]), the links that
+/// need it are not ready and nothing of a repository is read.
+pub(crate) fn gate(door: &Door, args: &[String]) -> Vec<GateCheck> {
+    let place = match &door.found {
+        Discovered::Repository(Found::Tree(place)) => Ok(place),
+        Discovered::Repository(Found::NotARepository | Found::AtBoundary { .. } | Found::Gone)
+        | Discovered::NoRepositoryAccepted => {
             Err("this directory is not in a Git repository".to_owned())
         }
-        Found::Failed { reason, .. } => Err(reason),
-        Found::Unpaired(unpaired) => Err(unpaired.reason(cwd)),
+        Discovered::Repository(Found::Failed { reason, .. }) => Err(reason.clone()),
+        Discovered::Repository(Found::Unpaired(unpaired)) => Err(unpaired.reason(&door.dir)),
     };
+    gate_at(&door.dir, &place, args)
+}
+
+/// `agent doctor --gate` where the door's discovery failed and the failure may be shown as a
+/// place that is not ready (Vesper's answer 5 (b)): the repository link fails with `reason`, and
+/// every link that needs the repository is not ready.
+pub(crate) fn gate_not_ready(cwd: &Path, reason: &str, args: &[String]) -> Vec<GateCheck> {
+    gate_at(cwd, &Err(reason.to_owned()), args)
+}
+
+fn gate_at(cwd: &Path, place: &Result<&Place, String>, args: &[String]) -> Vec<GateCheck> {
+    let deadline = Deadline::after(GATE_LIMIT);
     let mut checks = gate_in(
         cwd,
-        place.as_ref().map_err(String::as_str),
+        place.as_ref().copied().map_err(String::as_str),
         None,
         None,
         args,
         deadline,
     )
     .checks;
-    checks.push(match &place {
+    checks.push(match place {
         Ok(place) => accepted_check(place, args, deadline),
         Err(_) => check(
             "policy_accepted",
@@ -16644,7 +17075,7 @@ mod tests {
             assert_eq!(
                 notes_of(&mut late, Vec::new(), ROOM),
                 [
-                    "1 thing in this project is not judged: what was committed before this session's first hook."
+                    "1 thing in this project is not judged: what was committed before the project/base was recorded."
                 ]
             );
         }
@@ -23858,5 +24289,190 @@ mod tests {
             unseen_difference(cause),
             "the HEAD reflog of this working tree was not read (its `.git` could not be looked at: permission denied): a commit only that reflog names is judged by neither this check nor a stop, and a stop says so as an UNJUDGED unit of its own, which this check does not"
         );
+    }
+
+    /// Ruling 1 of lane CFGHOOK, row 6 (Vesper's answer 3, item 2): with no client's halt
+    /// verified, every stop under a hold is blocked, the first and every one that follows a
+    /// block; with a client switched on, the first blocks and one that follows a block halts with
+    /// her words, with no decision beside it; the next turn's first stop blocks again.
+    #[test]
+    fn a_held_stop_blocks_every_stop_unless_the_clients_halt_is_verified() {
+        use deep_diff_forge_core::git_admission::Refusal;
+        let newer = GitAcquireError::GitNotAdmitted(Refusal::Newer {
+            shown: "2.57.0".to_owned(),
+            major: 2,
+            minor: 57,
+        });
+        let holds = [
+            Hold::found_first(&GitAcquireError::ConfigurationHook { after: false }).unwrap(),
+            Hold::met_on_the_way(&GitAcquireError::ConfigurationHook { after: true }).unwrap(),
+            Hold::found_first(&newer).unwrap(),
+        ];
+        assert_eq!(HALT_VERIFIED, &[("claude", false)], "a client switched on");
+        for hold in &holds {
+            for active in [false, true] {
+                let said: Value = serde_json::from_str(&held_stop("claude", active, hold)).unwrap();
+                assert_eq!(said["decision"], "block", "{hold:?} {active}: {said}");
+                assert_eq!(said["reason"], hold.stop_words().as_str());
+                assert!(said.get("continue").is_none(), "{said}");
+            }
+            let on = [("claude", true)];
+            let first: Value =
+                serde_json::from_str(&held_stop_by(&on, "claude", false, hold)).unwrap();
+            assert_eq!(first["decision"], "block", "{first}");
+            let second: Value =
+                serde_json::from_str(&held_stop_by(&on, "claude", true, hold)).unwrap();
+            assert_eq!(
+                second,
+                json!({"continue": false, "stopReason": HALTED}),
+                "{hold:?}"
+            );
+            let next_turn: Value =
+                serde_json::from_str(&held_stop_by(&on, "claude", false, hold)).unwrap();
+            assert_eq!(next_turn["decision"], "block");
+        }
+        assert_eq!(
+            holds[0].stop_words(),
+            "HOLD (this stop is blocked): the effective Git configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration."
+        );
+        assert_eq!(
+            holds[2].stop_words(),
+            "HOLD (this stop is blocked): Git 2.57 is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git 2.57, or use an audited Git version."
+        );
+    }
+    /// Ruling 8 of lane CFGHOOK (Vesper's answer 18, section (c)): a listing after a command
+    /// that can run a hook that did not complete is a hold of its own cause, late wherever it is
+    /// met: the stop says her words; a session's start and a tool's end say the cause without
+    /// "This hook recorded nothing." and with her no-pass suffix; every stop under it is blocked.
+    #[test]
+    fn an_unchecked_listing_holds_late_with_its_own_words() {
+        let error = GitAcquireError::ConfigurationUnchecked;
+        let found = Hold::found_first(&error).unwrap();
+        let met = Hold::met_on_the_way(&error).unwrap();
+        assert_eq!(found, met, "found first is not late");
+        assert_eq!(found.phase(), HoldPhase::Late);
+        assert_eq!(
+            found.stop_words(),
+            "HOLD (this stop is blocked): DDF could not complete Git's configuration listing after a command that can run a hook. DDF cannot establish that the configuration was hook-free after that command, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry."
+        );
+        assert_ne!(
+            found.stop_words(),
+            Hold::met_on_the_way(&GitAcquireError::ConfigurationUnreadable)
+                .unwrap()
+                .stop_words(),
+            "the late unreadable words were reused"
+        );
+        let input = hook::Input {
+            session: "s".to_owned(),
+            cwd: String::new(),
+            stop_hook_active: false,
+            source: String::new(),
+        };
+        for event in [Event::SessionStart, Event::PostTool] {
+            let said: Value =
+                serde_json::from_str(&held_output(event, "claude", &input, &found)).unwrap();
+            assert_eq!(
+                said["systemMessage"],
+                format!(
+                    "deep-diff-forge: HOLD. {} {HOLD_NO_PASS}",
+                    found.cause_words()
+                ),
+                "{event:?}"
+            );
+            assert!(
+                !said["systemMessage"]
+                    .as_str()
+                    .unwrap()
+                    .contains(HOLD_RECORDED_NOTHING),
+                "{event:?}: an initial hold's words"
+            );
+        }
+        for active in [false, true] {
+            let said: Value = serde_json::from_str(&held_stop("claude", active, &found)).unwrap();
+            assert_eq!(said["decision"], "block", "{active}: {said}");
+            assert_eq!(said["reason"], found.stop_words().as_str());
+        }
+    }
+
+    /// Ruling 8 of lane CFGHOOK (Vesper's answer 17, Q2): the absolute bound of a stop's looks
+    /// at what it only names, on a chosen clock. The looks run in [`LOOK_TIME`] up to one
+    /// absolute deadline (`end`): first the submodules (in at most half of it), then each other
+    /// working tree in the share [`Looks::turn`] gives from what is left of `end` at its turn. A
+    /// look that hangs runs its whole time, is stopped, and then spends the listing allowance
+    /// after it ([`deep_diff_forge_patch::POST_TIMEOUT_LISTING_ALLOWANCE`]); a look that does not
+    /// hang ends at once. For every mix of hanging and quick looks among up to [`OTHER_TREES`]
+    /// trees and several starting times: every look starts before `end`; only the last look
+    /// started can end after `end`, by at most the allowance, which is within [`STOP_RESERVE`];
+    /// a tree whose turn comes with no time is counted as not reached and starts nothing. The
+    /// clock is the member's: `end.left()` before each turn is `end` less the clock
+    /// (`other_trees`), and nothing else of the product is driven here.
+    #[test]
+    fn the_looks_pass_their_deadline_once_by_at_most_the_listing_allowance() {
+        let allowance = deep_diff_forge_patch::POST_TIMEOUT_LISTING_ALLOWANCE;
+        assert!(
+            allowance < STOP_RESERVE,
+            "the allowance does not fit the reserve"
+        );
+        let quick = Duration::from_millis(5);
+        let mut cases = 0_usize;
+        for end in [
+            LOOK_TIME,
+            LOOK_TIME / 2,
+            Duration::from_millis(1500),
+            LOOK_SHARE * 2,
+            LOOK_SHARE,
+        ] {
+            for trees in 0..=OTHER_TREES {
+                // which looks hang: the submodules' (bit 0), then each tree's; every mix for up to
+                // six trees, and for more the mixes of the first six with the rest alike
+                let bits = trees.min(6) + 1;
+                for mix in 0_u32..(1 << bits) {
+                    let hangs = |look: usize| mix & (1 << look.min(bits - 1)) != 0;
+                    let mut now = Duration::ZERO;
+                    let mut ended: Vec<Duration> = Vec::new();
+                    // the submodules, in at most half the looking time
+                    let deadline = end.min(now + LOOK_TIME / 2);
+                    now = if hangs(0) {
+                        deadline + allowance
+                    } else {
+                        now + quick
+                    };
+                    ended.push(now);
+                    let mut looks = Looks::new(trees);
+                    let mut skipped = 0_usize;
+                    for tree in 1..=trees {
+                        let Some(share) = looks.turn(end.saturating_sub(now), false) else {
+                            skipped += 1;
+                            continue;
+                        };
+                        assert!(now < end, "a look started at {now:?}, past {end:?}");
+                        now = if hangs(tree) {
+                            now + share + allowance
+                        } else {
+                            now + quick.min(share)
+                        };
+                        ended.push(now);
+                    }
+                    for (n, at) in ended.iter().enumerate() {
+                        if *at > end {
+                            assert_eq!(
+                                n,
+                                ended.len() - 1,
+                                "a look that was not the last one started ended past the deadline ({end:?}, {trees} trees, mix {mix:b})"
+                            );
+                            assert!(
+                                at.saturating_sub(end) <= allowance,
+                                "{at:?} past {end:?} by more than the allowance"
+                            );
+                        }
+                    }
+                    assert!(now <= end + allowance);
+                    assert_eq!(looks.late.0, skipped, "not reached and not counted");
+                    assert_eq!(ended.len() - 1 + skipped, trees);
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases > 1000, "(control) only {cases} cases were run");
     }
 }

@@ -123,7 +123,8 @@ fn main() {
     if limiter::requested(&raw) {
         limiter::run(&raw);
     }
-    let args = argv_or_exit();
+    let args = admit_unaudited_git_or_exit(argv_or_exit());
+    deep_diff_forge_core::git_admission::set_probe_scratch(hook_run::probe_scratch);
     let command = args.first().map(String::as_str);
     let rest = args.get(1..).unwrap_or_default();
     if command.is_some_and(|command| command_help(command, rest)) {
@@ -204,6 +205,126 @@ fn main() {
         }
     }
 }
+
+/// The start-up option `--allow-unaudited-git-minor MAJOR.MINOR` (lane CFGHOOK of 0.11.2,
+/// Vesper's answers 1 and 2): taken out of `args` and set for the process, for the commands that
+/// take it: a one-shot Git read (`--git-working-tree`, `--git-staged`, `--git-range`), `rpc`,
+/// `mcp`, `daemon start` and `council`; and, placed first, the direct comparison of two files
+/// (Vesper's answer 4, item 2). Any other command (the hooks and `agent check` among them) leaves
+/// it in place, and its own reading refuses it as an unknown option. Given twice, or a value that
+/// is not one exact minor newer than the audited table: exit 2.
+fn admit_unaudited_git_or_exit(mut args: Vec<String>) -> Vec<String> {
+    const OPTION: &str = "--allow-unaudited-git-minor";
+    // The direct comparison of two files (Vesper's answer 4, item 2, choice (i)): the option
+    // first, then `[--] OLD NEW [options]`; taken out and checked before the comparison is
+    // recognised. What follows it must be a direct comparison: `--`, or two words that are not
+    // options of which the first is no command (a misplaced, repeated or command-led occurrence
+    // is a usage error).
+    if args.first().map(String::as_str) == Some(OPTION) {
+        let file_pair = format!(
+            "{OPTION} first is taken only by a direct comparison: {}",
+            file_pair::USAGE
+        );
+        let Some(value) = args.get(1) else {
+            eprintln!("error: {OPTION} needs a value (one exact MAJOR.MINOR, such as 2.57)");
+            std::process::exit(exit::USAGE);
+        };
+        if let Err(words) = deep_diff_forge_core::git_admission::admit_unaudited_minor(value) {
+            eprintln!("error: {words}");
+            std::process::exit(exit::USAGE);
+        }
+        let rest = args.split_off(2);
+        match rest.first().map(String::as_str) {
+            Some("--") => {}
+            Some(OPTION) => {
+                eprintln!("error: {OPTION} is given once");
+                std::process::exit(exit::USAGE);
+            }
+            Some(first)
+                if !first.starts_with('-')
+                    && !COMMAND_WORDS.contains(&first)
+                    && !WITHDRAWN.iter().any(|(withdrawn, _)| *withdrawn == first)
+                    && file_pair::requested(&rest[1..]) => {}
+            _ => {
+                eprintln!("error: {file_pair}");
+                std::process::exit(exit::USAGE);
+            }
+        }
+        return rest;
+    }
+    let takes = match args.first().map(String::as_str) {
+        Some("--git-working-tree" | "--git-staged" | "--git-range" | "rpc" | "mcp" | "council") => {
+            true
+        }
+        Some("daemon") => args.iter().skip(1).any(|arg| arg == "start"),
+        _ => false,
+    };
+    if !takes {
+        return args;
+    }
+    let mut kept = Vec::with_capacity(args.len());
+    let mut given = 0usize;
+    let mut drained = args.drain(..);
+    while let Some(arg) = drained.next() {
+        if arg != OPTION {
+            kept.push(arg);
+            continue;
+        }
+        given += 1;
+        let Some(value) = drained.next() else {
+            eprintln!("error: {OPTION} needs a value (one exact MAJOR.MINOR, such as 2.57)");
+            std::process::exit(exit::USAGE);
+        };
+        if given > 1 {
+            eprintln!("error: {OPTION} is given once");
+            std::process::exit(exit::USAGE);
+        }
+        if let Err(words) = deep_diff_forge_core::git_admission::admit_unaudited_minor(&value) {
+            eprintln!("error: {words}");
+            std::process::exit(exit::USAGE);
+        }
+    }
+    kept
+}
+
+/// The first words `main` reads as a command (a direct comparison is the other form).
+const COMMAND_WORDS: &[&str] = &[
+    "--help",
+    "-h",
+    "help",
+    "--version",
+    "-V",
+    "version",
+    "--self-test",
+    "self-test",
+    "doctor",
+    "findings",
+    "bench",
+    "eval",
+    "deploy",
+    "council",
+    "analyze",
+    "semantic",
+    "highlight",
+    "structural",
+    "review",
+    "daemon",
+    "learn",
+    "--stdin-patch",
+    "--git-working-tree",
+    "--git-staged",
+    "--git-range",
+    "schema",
+    "explain",
+    "envelope",
+    "mcp",
+    "agent",
+    "rpc",
+    "claude-code-contract",
+    "chain-contract",
+    "cluster-contract",
+    "loom-contract",
+];
 
 /// Decode process arguments without `std::env::args`' non-UTF-8 panic. Paths remain UTF-8 at the
 /// current CLI contract; an undecodable argument is therefore an input-read failure, not a bug.
@@ -644,7 +765,7 @@ const CURRENT_MATURITY: deep_diff_forge_core::MaturityLevel =
 
 /// `daemon {path|start|health|status|metrics|stop} [--socket PATH]`: drive the optional
 /// UDS JSON-RPC review daemon.
-const DAEMON_USAGE: &str = "deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]";
+const DAEMON_USAGE: &str = "deep-diff-forge daemon {path|start [--allow-unaudited-git-minor MAJOR.MINOR] [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]";
 
 fn daemon_cmd(opts: &[String]) {
     use deep_diff_forge_daemon::SocketLocation;
@@ -727,6 +848,7 @@ fn daemon_cmd(opts: &[String]) {
                 .into_iter()
                 .map(std::path::PathBuf::from)
                 .collect();
+            deep_diff_forge_core::git_admission::note_roots(&roots);
             let engine = engine_allowing_or_exit(&roots).with_log_format(log_format);
             if let Err(err) = deep_diff_forge_daemon::run_server_with(&location, engine) {
                 eprintln!("error: daemon failed: {err}");
@@ -2266,7 +2388,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "council",
-        "deep-diff-forge council <example|prepare|review|gate|status|import|export-tuicr|import-tuicr>",
+        "deep-diff-forge council [--allow-unaudited-git-minor MAJOR.MINOR] <example|prepare|review|gate|status|import|export-tuicr|import-tuicr>",
         "Run the review council; `council help` has the full usage.",
     ),
     (
@@ -2306,7 +2428,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "--git-working-tree",
-        "deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--repo PATH] [--acquisition-json | <--stdin-patch output flags>]",
+        "deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--allow-unaudited-git-minor MAJOR.MINOR] [--repo PATH] [--acquisition-json | <--stdin-patch output flags>]",
         "Review a change Git returns, sealed over the exact bytes.",
     ),
     (
@@ -2316,12 +2438,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "mcp",
-        "deep-diff-forge mcp [--allow-repo PATH]...",
+        "deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...",
         "Serve the read-only MCP tools over stdio; --allow-repo lets review_change read those repositories.",
     ),
     (
         "rpc",
-        "deep-diff-forge rpc [--allow-repo PATH]...",
+        "deep-diff-forge rpc [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...",
         "Speak the daemon's JSON-RPC over stdio, with no daemon; --allow-repo lets review.change read those repositories.",
     ),
     (
@@ -2510,7 +2632,11 @@ fn engine_allowing_or_exit(roots: &[std::path::PathBuf]) -> deep_diff_forge_daem
 
 /// `rpc`: the daemon's JSON-RPC over stdio, in-process.
 fn run_rpc(args: &[String]) {
-    let roots = allowed_repos_or_exit(args, "deep-diff-forge rpc [--allow-repo PATH]...");
+    let roots = allowed_repos_or_exit(
+        args,
+        "deep-diff-forge rpc [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...",
+    );
+    deep_diff_forge_core::git_admission::note_roots(&roots);
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     let served = if roots.is_empty() {
         rpc::serve(&mut input, &mut output)
@@ -2529,7 +2655,11 @@ fn run_rpc(args: &[String]) {
 
 /// `mcp`: serve the read-only MCP tools over stdio until stdin closes.
 fn run_mcp(args: &[String]) {
-    let roots = allowed_repos_or_exit(args, "deep-diff-forge mcp [--allow-repo PATH]...");
+    let roots = allowed_repos_or_exit(
+        args,
+        "deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...",
+    );
+    deep_diff_forge_core::git_admission::note_roots(&roots);
     // Hold every root now, so a typo fails at start rather than at the first call, and a root
     // removed, renamed or replaced while the server runs is refused, not read again (KI-027).
     let held = deep_diff_forge_daemon::AllowedRoots::hold(&roots).unwrap_or_else(|(root, e)| {

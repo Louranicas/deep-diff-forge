@@ -477,9 +477,10 @@ pub(crate) struct Advice {
 
 /// What a message says was compared: everything since the commit the session began from.
 ///
-/// `base` is that commit's id. `first_seen_now`: this hook is the session's first and is not
-/// its start, so the commit is only where `HEAD` was when it ran, and what the session
-/// committed before is not in the range. `moved`: `HEAD` no longer contains the commit (a
+/// `base` is that commit's id. `first_seen_now`: no session-start hook recorded the session, so
+/// the commit is only where `HEAD` was when a later hook first completed the baseline record (an
+/// earlier hook may have been held and recorded nothing: ruling 6 of lane CFGHOOK of 0.11.2, row
+/// C7, Vesper's answer 11), and what was committed before that record is not in the range. `moved`: `HEAD` no longer contains the commit (a
 /// reset, a rebase, another branch); its tree is still what the working tree is compared with.
 pub(crate) fn range_words(base: &str, first_seen_now: bool, moved: bool) -> String {
     let short = short_id(base, 7);
@@ -488,7 +489,7 @@ pub(crate) fn range_words(base: &str, first_seen_now: bool, moved: bool) -> Stri
     // (second independent review of the hooks, HR2-M-4).
     let mut words = if first_seen_now {
         format!(
-            "changes since commit {short}, which HEAD named when this session's hooks first ran; this includes commits pulled or made by others since then"
+            "changes since commit {short}, which HEAD named when the project/base now kept for this session was recorded; commits already present before that record are outside this session's judged range; this includes commits pulled or made by others since then"
         )
     } else {
         // (a file that was untracked when the session began is in the range too: "since this
@@ -1014,13 +1015,15 @@ pub(crate) fn unjudged_output(reason: &str) -> String {
 
 /// What the first stop of a session adds to whatever it says when no session-start hook
 /// recorded the session: the project and the commit `HEAD` names were recorded by this stop,
-/// or by an advice hook before it, and nothing is known of what the session did before. Such a stop said nothing when the tree was clean, which is how a session that
+/// or by an advice hook before it, and nothing is known of what the session did before (the
+/// session-start hook was absent, installed late, failed before recording, or held: ruling 6 of
+/// lane CFGHOOK of 0.11.2, row C7; Vesper's answer 11 gives the words). Such a stop said nothing when the tree was clean, which is how a session that
 /// committed its work, with no session-start hook installed, still passed in silence (round
 /// 10 of the review of the hooks, after HR-H-2). It is said once: the next stop of the session
 /// finds the state this one wrote.
 pub(crate) fn first_stop() -> String {
     format!(
-        "This session's start was not recorded: its first hook here ran after the session had begun, so work committed before that hook is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict (a session that ended before its stop); otherwise it was not judged. For a session to be judged from its start, the session-start hook must be installed before the session begins ({} prints the settings).",
+        "This session's start was not recorded: the project/base now kept for it was recorded when a later hook first completed the baseline record, so work committed before that record is judged only where the project's ledger has it as made after the project was first recorded and with no stop's verdict; otherwise it was not judged. To have work judged from the session's start, resolve any Git hold and start a new session with the session-start hook installed before the session begins ({} prints the settings).",
         command_named("agent setup --client claude --hooks")
     )
 }

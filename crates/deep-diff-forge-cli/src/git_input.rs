@@ -37,7 +37,7 @@ pub(crate) fn reject_with_stdin(opts: &[String]) {
 fn usage(message: &str) -> ! {
     eprintln!("error: {message}");
     eprintln!(
-        "usage: deep-diff-forge {{--git-working-tree [--include-untracked] | --git-staged | --git-range A..B}} [--repo PATH] [--acquisition-json | --json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster | --layout inline|side-by-side] [--require-files] [--require-hunks]"
+        "usage: deep-diff-forge {{--git-working-tree [--include-untracked] | --git-staged | --git-range A..B}} [--allow-unaudited-git-minor MAJOR.MINOR] [--repo PATH] [--acquisition-json | --json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster | --layout inline|side-by-side] [--require-files] [--require-hunks]"
     );
     std::process::exit(exit::USAGE);
 }
@@ -49,7 +49,15 @@ pub(crate) fn exit_code(err: &GitAcquireError) -> i32 {
         | GitAcquireError::CommandFailed { .. }
         | GitAcquireError::TimedOut { .. }
         | GitAcquireError::NonUtf8Path { .. }
-        | GitAcquireError::FileUnreadable { .. } => exit::IO,
+        | GitAcquireError::FileUnreadable { .. }
+        // a hook the configuration defines, or a listing that cannot be read for one (lane
+        // CFGHOOK of 0.11.2): the repository cannot be read as it stands, as for a Git failure
+        | GitAcquireError::ConfigurationHook { .. }
+        | GitAcquireError::ConfigurationUnreadable
+        // the listing after a command that can run a hook did not complete (ruling 8 of the lane)
+        | GitAcquireError::ConfigurationUnchecked
+        // a Git version not admitted for hook-free reads: as Git that cannot be run
+        | GitAcquireError::GitNotAdmitted(_) => exit::IO,
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: retrying
         // never helps, so it is not `io` (S3.27.f).
         GitAcquireError::Parse(PatchParseError::LossyHeader { .. }) => exit::INVALID_INPUT,

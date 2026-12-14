@@ -1089,9 +1089,17 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
 - **A filter the repository's own configuration defines no longer runs when `GIT_CONFIG` is inherited**
 - **An inherited `GIT_REFERENCE_BACKEND` or `GIT_QUARANTINE_PATH` no longer changes an answer**
 - **Reports differently (lane ENV-2)**: an operator's own setting of one of the three variables no longer applies to the product's reads
+- **Configuration hooks (KI-429, DDF-2026-013 §20).** DDF refuses static configuration-hook definitions in repository reads, sets both switches for 28 audited events and discards answers when the post-command listing detects a definition. A change wholly between listings can escape detection. DDF removes inherited `GIT_CONFIG_PARAMETERS` before starting Git.
+- **Changed behaviour.** An effective `hook.<name>.command` or `hook.<name>.event` alone suffices. One-shot Git selections exit 3, RPC and daemon requests return -32602 and MCP returns a tool error. Remove the definition or scope it away from DDF’s Git configuration. Direct file comparisons on audited Git take no repository listing.
+- **Changed behaviour (KI-451).** In an earlier 0.11.2 candidate, a timed-out second reading of a binary file could skip the required configuration listing and still return a review. When a Git command that can run a hook times out during patch acquisition, DDF now gives its required post-command listing a separate one-second allowance, at most once per read. A clear listing preserves the acquisition's existing timeout handling. For a binary second reading, the acquired file stays `binary_changed` with its attribute label if established, otherwise `unread`; a surface's outer deadline may still refuse the request before returning that review, as the daemon socket does with error 8 after its 30 s client deadline. A hook definition, a malformed listing or failure to complete the listing refuses the read.
+- **Changed behaviour (KI-451), after a completed command.** When an event-capable Git command completes but its ordinary post-command configuration listing fails to launch, times out, exceeds its 1 MiB cap or otherwise does not complete, DDF refuses the read. The command ran and may have run a hook; without a completed clear listing DDF has no evidence on which to return an answer. A malformed completed listing keeps its existing refusal.
+- **Git admission.** Git 2.54.x, unsupported vendor builds, malformed, development and pre-release versions and, by default, minors newer than 2.56 are refused. One-shot selections and direct comparisons exit 3, RPC and daemon requests return error 3 and MCP returns a tool error. Put an admitted Git first on PATH. See SECURITY.md before opting into an unaudited newer minor.
 
 ### The agent hooks and `agent check`
 
+- **Changed behaviour (lane CFGHOOK)**: A refused Git version or a configuration-hook definition found at the initial check puts the hook on HOLD before it runs a judge or records session or ledger state. Checking for a definition requires repository discovery and a configuration read. A hold first encountered during later work replaces the answer and leaves earlier work and records in place. Session start and post-tool report HOLD. For each Stop hook invocation that reaches DDF while the cause stands, DDF returns a blocking decision and records no pass. DDF does not control whether a client invokes another stop, caps retries or overrides repeated blocks. In the measured headless Claude Code 2.1.346 client, the client ended the turn after nine consecutive blocks; DDF recorded no pass and the configuration hook did not run. `agent check` exits 3 without a judgement document. The hooks have no override. Correct the configuration or select an admitted Git for the hook process and retry.
+- **Changed behaviour, refused where 0.11.1 answered (lane CFGHOOK)**: `agent verify-branch`, `agent doctor --gate` and `agent policy-accept` make one initial listing of the effective Git configuration after finding the repository and before reading the range, the ledger, the policy or a commit; a hook definition, a refused Git or a listing that cannot be read exits 3 with no document
+- **Changed (lane CFGHOOK)**: the direct comparison of two files takes `--allow-unaudited-git-minor MAJOR.MINOR` placed first, before `--` or the two paths; it admits exactly that newer minor and disables no other control
 - **A hook whose session lock file was found removed or replaced writes nothing over another hook's state**
 - **A `flock` refusal is no longer taken as a file system without locks whatever its errno.**
 - **Changed from 0.11.1: a hook that cannot save its state now gives FAIL STANDS or no advice where 0.11.1 wrote.**
@@ -1116,6 +1124,7 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
 - **Changed behaviour, refused where 0.11.1 answered:**
 - **Six more inherited Git variables are removed from every Git call the product makes**
 - **The judge is started without the Git variables that widen its arguments**
+- **Stated (KI-434): a ledger record's `verdict_sha256` does not show that the judge's output was accepted.** In records written before KI-434, `seals.verdict_sha256` can be the digest of any duplicate-free JSON output from the judge; its presence does not establish that Deep-Diff Forge accepted the output as a verdict. Stop and branch-verification decisions use the recorded outcome and the accepted-policy rules, not this digest.
 
 ### The review council
 
@@ -1208,6 +1217,15 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
   serde_json's `raw_value` feature, which 0.11.1 and 0.11.2 do not build; the advisory's payload was
   answered or refused (sent alone to the MCP server, which answers no message without an id, it got
   no answer), never a crash, by the published 0.11.1 at every door run (lane DEPS-3)
+- **`serde`, `serde_core` and `serde_derive` 1.0.229 to 1.0.230 (1.0.229 yanked)**: the three
+  1.0.229 releases were yanked on crates.io on 2026-12-08 at 22:55 UTC (the registry's record of each
+  version), after the release tree was prepared. On that tree, both cargo-audit checks and both
+  cargo-deny checks failed when run separately. The review crate's exact pin moves to
+  `=1.0.230`; both lock files move by the three crates' version and checksum lines only. Compared
+  with the build of `4c044fa1`, this build produced identical standard output, standard error and
+  exit status for all 7,715 corpus patches supplied via `--stdin-patch` in each of four forms
+  (`--json`, `--rank --json`, `--diagnostics --json`, `--diagnostics`), giving 0 differences in
+  30,860 paired comparisons (lane DEPS-4)
 
 Full notes: [docs/release-notes/0.11.2.md](docs/release-notes/0.11.2.md)
 

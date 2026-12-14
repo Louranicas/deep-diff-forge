@@ -22,8 +22,7 @@ use deep_diff_forge_core::{display_safe, display_safe_bounded, exit};
 use deep_diff_forge_patch::{GitAcquireOptions, diff_files};
 
 /// The `--help` line for the direct comparison, whose `COMMANDS` key is `<old>`.
-pub(crate) const USAGE: &str =
-    "deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]";
+pub(crate) const USAGE: &str = "deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [<--stdin-patch output flags but --allow-empty>]";
 
 /// The refusal of a direct comparison given fewer than two paths: after `--`, and where the one
 /// word given alone names an existing path ([`one_path`]; before 0.11.3 that said "unknown

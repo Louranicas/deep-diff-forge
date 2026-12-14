@@ -199,7 +199,7 @@ fn spawn_failure(error: nix::errno::Errno) -> ReviewFailure {
         "council: could not re-start the controller without its inherited descriptors: {error}"
     ))
 }
-const HELP: &str = "council example | prepare <request.json> <new-run-dir> | status <run-dir> | review <run-dir> <reviewer-id> <independent|challenge> --execute | gate <run-dir> <format|check|clippy|pedantic|tests|antipatterns|fuzz|mutation> --execute | import <run-dir> <report.json> | export-tuicr <run-dir> --session <tuicr-session.json> [--allow-review-level] [--execute] | import-tuicr <run-dir> --session <tuicr-session.json> [--execute]\n";
+const HELP: &str = "council [--allow-unaudited-git-minor MAJOR.MINOR] example | prepare <request.json> <new-run-dir> | status <run-dir> | review <run-dir> <reviewer-id> <independent|challenge> --execute | gate <run-dir> <format|check|clippy|pedantic|tests|antipatterns|fuzz|mutation> --execute | import <run-dir> <report.json> | export-tuicr <run-dir> --session <tuicr-session.json> [--allow-review-level] [--execute] | import-tuicr <run-dir> --session <tuicr-session.json> [--execute]\n";
 /// The schema of a council result that had none: `deep-diff-forge.council-<command>.v1`, for
 /// `review`, `gate`, `status` and `import`. Before, those results did not say which shape they
 /// were (low-severity finding of the 2026-11-04 assessment), so a consumer could not tell a

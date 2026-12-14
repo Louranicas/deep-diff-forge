@@ -105,6 +105,13 @@ jobs:
       # both with --no-fail-fast (one run reports every failing test binary, not just the first).
       # In PR #131's two runs one hook test of that list and four timing tests of the graph crate
       # failed here only while the whole suite ran at once (the list gives each its run).
+      # Lane CFGHOOK of 0.11.2 (register KI-429): the hook-security members run on an audited
+      # Git (2.55.x or 2.56.x, no override passed), and every runner-native Git is in the
+      # admission table; a runner upgrade to a Git the table does not hold fails here.
+      - name: Git admission (audited Git for the hook-security members; runner-native sentinel)
+        run: |
+          scripts/git_admission_check.sh audited
+          scripts/git_admission_check.sh sentinel
       - name: test on macOS
         run: scripts/test_step.sh
 
@@ -129,6 +136,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      # Lane CFGHOOK of 0.11.2 (register KI-429): the hook-security members run on an audited
+      # Git (2.55.x or 2.56.x, no override passed), and every runner-native Git is in the
+      # admission table; a runner upgrade to a Git the table does not hold fails here.
+      - name: Git admission (audited Git for the hook-security members; runner-native sentinel)
+        run: |
+          scripts/git_admission_check.sh audited
+          scripts/git_admission_check.sh sentinel
       - name: test on Linux arm64
         run: cargo test --workspace --locked --no-fail-fast
       # The release smoke checks the shipped (release) binary; this is the early warning on the
@@ -199,6 +213,13 @@ jobs:
         run: |
           cargo clippy -p deep-diff-forge-patch --no-default-features --all-targets --locked -- -D warnings -W clippy::pedantic
           cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings -W clippy::pedantic
+      # Lane CFGHOOK of 0.11.2 (register KI-429): the hook-security members run on an audited
+      # Git (2.55.x or 2.56.x, no override passed), and every runner-native Git is in the
+      # admission table; a runner upgrade to a Git the table does not hold fails here.
+      - name: Git admission (audited Git for the hook-security members; runner-native sentinel)
+        run: |
+          scripts/git_admission_check.sh audited
+          scripts/git_admission_check.sh sentinel
       - name: test
         # The workspace's tests less those crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE names,
         # then those alone on one thread; both with --no-fail-fast (one run reports every failing

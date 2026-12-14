@@ -780,6 +780,10 @@ fn patch_option_rows<'a>(
 }
 
 /// One admitted invocation for each option of the other commands.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row for each option `--help` documents"
+)]
 fn command_option_rows<'a>(source: &'a str, socket: &'a str) -> Vec<(&'static str, Vec<&'a str>)> {
     let repo = env!("CARGO_MANIFEST_DIR");
     vec![
@@ -869,6 +873,10 @@ fn command_option_rows<'a>(source: &'a str, socket: &'a str) -> Vec<(&'static st
         ),
         ("--corpus", vec!["eval", "--corpus", "/nonexistent"]),
         ("--family", vec!["explain", "7", "--family", "engine"]),
+        (
+            "--allow-unaudited-git-minor",
+            vec!["--allow-unaudited-git-minor", "2.57", source, source],
+        ),
         ("--color", vec!["highlight", source, "--color"]),
         ("--no-color", vec!["highlight", source, "--no-color"]),
         ("--probe", vec!["review", "--probe"]),
