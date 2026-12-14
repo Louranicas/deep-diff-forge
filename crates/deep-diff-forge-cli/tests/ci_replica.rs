@@ -539,239 +539,130 @@ fn the_run_reader_reads_one_line_runs() {
     );
 }
 
-/// KI-413 (lane GATE-3): the supply-chain step pairs of `scripts/ci_local.sh`, one per lock file:
-/// the lock, its `cargo audit` step's label, its `cargo-deny` step's label.
-const SUPPLY_CHAIN_PAIRS: &[(&str, &str, &str)] = &[
-    (
-        "Cargo.lock",
-        "cargo audit (strict advisory gate)",
-        "cargo-deny (bans, licenses, sources, advisories)",
-    ),
-    (
-        "fuzz/Cargo.lock",
-        "cargo audit fuzz lockfile",
-        "cargo-deny fuzz harness",
-    ),
+/// The KI-413 (lane GATE-3) supply-chain block of `scripts/ci_local.sh`, as reviewed: each online
+/// audit immediately before the deny check for the same lock.
+const SUPPLY_CHAIN_BLOCK: &str = concat!(
+    "step \"cargo audit (strict advisory gate)\" cargo audit --deny warnings\n",
+    "step \"cargo-deny (bans, licenses, sources, advisories)\" cargo deny --locked check\n",
+    "step \"cargo audit fuzz lockfile\" cargo audit --deny warnings --file fuzz/Cargo.lock\n",
+    "step \"cargo-deny fuzz harness\" cargo deny --manifest-path fuzz/Cargo.toml --locked check\n",
+);
+
+/// The four step labels of [`SUPPLY_CHAIN_BLOCK`].
+const SUPPLY_CHAIN_LABELS: [&str; 4] = [
+    "cargo audit (strict advisory gate)",
+    "cargo-deny (bans, licenses, sources, advisories)",
+    "cargo audit fuzz lockfile",
+    "cargo-deny fuzz harness",
 ];
 
-/// Options of `cargo audit` (cargo-audit 0.22.2, from its `--help`) treated as no-fetch/offline:
-/// `-n`/`--no-fetch` skips the advisory database's fetch and, measured, the index refresh too;
-/// `--stale` accepts an advisory database that was not refreshed; `--no-yanked` skips the yank
-/// check, and with it the refresh of the index this order relies on. A short-option cluster that
-/// holds `n` counts as `-n`. Not counted: `--db`, `--url` (another database, still fetched).
-const AUDIT_NO_FETCH: &[&str] = &["-n", "--no-fetch", "--stale", "--no-yanked"];
-
-/// Options of `cargo deny` (cargo-deny 0.20.2, from its `--help` and `check --help`) treated as
-/// fetch-disabling: `--offline`; `--frozen` ("Equivalent to specifying both `--locked` and
-/// `--offline`"); `--metadata-path` (cargo-deny then runs no `cargo metadata`, the one step of it
-/// measured to fetch a missing index entry); and `--disable-fetch`, no option of 0.20.2 but one of
-/// the `check` subcommand in earlier releases. An option given as `--name=value` counts as `--name`.
-const DENY_NO_FETCH: &[&str] = &[
-    "--offline",
-    "--frozen",
-    "--metadata-path",
-    "--disable-fetch",
-];
-
-/// Environment names that, set on either step or between the two, change what the pair fetches or
-/// which Cargo home it reads: `CARGO_NET_OFFLINE` (Cargo's offline switch), `CARGO_HOME`, and
-/// `HOME` (the default Cargo home is `$HOME/.cargo`).
-const PAIR_ENVIRONMENT: &[&str] = &["CARGO_NET_OFFLINE", "CARGO_HOME", "HOME"];
-
-/// Whether a line of the script names one of `names` as an environment assignment, an `export`,
-/// an `unset` or an `env` argument (`NAME=…`, `export NAME`, `unset NAME`).
-fn sets_environment<'a>(line: &str, names: &[&'a str]) -> Option<&'a str> {
-    let words: Vec<&str> = line
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '(' | '"' | '\''))
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.iter().enumerate().find_map(|(i, word)| {
-        names.iter().copied().find(|name| {
-            word.strip_prefix(name)
-                .is_some_and(|rest| rest.starts_with('='))
-                || (word == name
-                    && i > 0
-                    && matches!(words[i - 1], "export" | "unset" | "local" | "declare"))
-        })
-    })
-}
-
-/// What `scripts/ci_local.sh` breaks of Vesper's five conditions on the supply-chain pairs
-/// (`gate3-review/vesper-answer-0-plan.md`, section 2), one message per break; empty when it
-/// keeps them all. For each lock: (1) each of its two labelled steps occurs exactly once; (2) the
-/// audit step comes before the deny step; (3) the audit step has no option of [`AUDIT_NO_FETCH`];
-/// (4) the deny step has no option of [`DENY_NO_FETCH`]; (5) neither step, nor any line between
-/// them, sets a name of [`PAIR_ENVIRONMENT`], so both read the same Cargo home with the network
-/// allowed.
-fn supply_chain_breaks(script: &str) -> Vec<String> {
-    let lines: Vec<&str> = script.lines().collect();
-    let at = |label: &str| -> Vec<usize> {
-        let head = format!("step \"{label}\" ");
-        (0..lines.len())
-            .filter(|&i| lines[i].trim_start().starts_with(head.as_str()))
-            .collect()
-    };
-    let words = |i: usize| -> Vec<&str> { lines[i].split_whitespace().collect() };
-    let mut breaks = Vec::new();
-    for &(lock, audit, deny) in SUPPLY_CHAIN_PAIRS {
-        let (audits, denies) = (at(audit), at(deny));
-        for (label, found) in [(audit, &audits), (deny, &denies)] {
-            if found.len() != 1 {
-                breaks.push(format!(
-                    "{lock}: the step \"{label}\" must occur exactly once in scripts/ci_local.sh; it occurs {} times",
-                    found.len()
-                ));
-            }
-        }
-        let (Some(&a), Some(&d)) = (audits.first(), denies.first()) else {
-            continue;
-        };
-        if a > d {
-            breaks.push(format!(
-                "{lock}: \"{audit}\" must run before \"{deny}\": cargo-deny 0.20.2 reads the shared sparse-index cache but does not refresh an existing entry, and the audit's online refresh is what makes the deny step's yank result current (KI-413)"
-            ));
-        }
-        for word in words(a) {
-            let cluster = word.len() > 2
-                && word.starts_with('-')
-                && !word.starts_with("--")
-                && word[1..].chars().all(|c| c.is_ascii_alphabetic())
-                && word.contains('n');
-            if AUDIT_NO_FETCH.contains(&word) || cluster {
-                breaks.push(format!(
-                    "{lock}: \"{audit}\" must not skip its online refresh: `{word}` is a no-fetch/offline option of cargo audit"
-                ));
-            }
-        }
-        for word in words(d) {
-            let option = word.split('=').next().unwrap_or(word);
-            if DENY_NO_FETCH.contains(&option) {
-                breaks.push(format!(
-                    "{lock}: \"{deny}\" must not disable fetching: `{word}` is a fetch-disabling option of cargo deny"
-                ));
-            }
-        }
-        for (i, line) in lines.iter().enumerate().take(a.max(d) + 1).skip(a.min(d)) {
-            if let Some(name) = sets_environment(line, PAIR_ENVIRONMENT) {
-                breaks.push(format!(
-                    "{lock}: \"{audit}\" and \"{deny}\" must use the same effective Cargo home with the network allowed: line {} sets `{name}` ({}); a split Cargo home needs its own freshness evidence",
-                    i + 1,
-                    line.trim()
-                ));
-            }
-        }
-    }
-    breaks
-}
-
-/// KI-413 (lane GATE-3; Vesper's conditions, `gate3-review/vesper-answer-0-plan.md`): the local
-/// gate's cargo-deny steps take a crate's yank state from the shared Cargo sparse-index cache and
-/// do not refresh an entry that is already there, so on 2026-12-13 they passed a lock with yanked
-/// crates while the `cargo audit` steps after them refreshed the cache and failed. Each audit step
-/// now runs before the deny step of the same lock; this holds the five conditions that keep that
-/// order meaningful, for both locks. It does not prove that a refresh succeeded (no file time,
-/// rewrite or progress line is read): that is a stated limit in `EVIDENCE.md`.
-#[test]
-fn each_deny_step_runs_after_an_online_audit_of_its_lock_in_one_cargo_home() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    let script = std::fs::read_to_string(format!("{root}/scripts/ci_local.sh")).unwrap();
-    let breaks = supply_chain_breaks(&script);
-    assert!(
-        breaks.is_empty(),
-        "scripts/ci_local.sh breaks the supply-chain order (KI-413):\n  {}",
-        breaks.join("\n  ")
-    );
-}
-
-/// The reader of [`supply_chain_breaks`] refuses each of the five breaks, planted in a copy of
-/// the real script, with that condition's own words, and the unplanted copy with none.
-#[test]
-fn the_supply_chain_reader_refuses_each_planted_break() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    let script = std::fs::read_to_string(format!("{root}/scripts/ci_local.sh")).unwrap();
-    assert_eq!(
-        supply_chain_breaks(&script),
-        Vec::<String>::new(),
-        "the control"
-    );
-    let audit = "step \"cargo audit (strict advisory gate)\" cargo audit --deny warnings";
-    let deny =
-        "step \"cargo-deny (bans, licenses, sources, advisories)\" cargo deny --locked check";
-    assert!(
-        script.contains(&format!("{audit}\n{deny}\n")),
-        "the reader's plants need the pair as built"
-    );
-    let plant = |from: &str, to: &str| script.replacen(from, to, 1);
-    let plants = [
-        (
-            plant(&format!("{audit}\n{deny}\n"), &format!("{deny}\n{audit}\n")),
-            "must run before",
-        ),
-        (
-            plant(&format!("{deny}\n"), &format!("{deny}\n{deny}\n")),
-            "must occur exactly once",
-        ),
-        (
-            plant(audit, &format!("{audit} -n")),
-            "must not skip its online refresh: `-n`",
-        ),
-        (
-            plant(audit, &audit.replace("--deny", "-qn --deny")),
-            "must not skip its online refresh: `-qn`",
-        ),
-        (
-            plant(deny, &deny.replace("--locked", "--offline")),
-            "must not disable fetching: `--offline`",
-        ),
-        (
-            plant(deny, &deny.replace("--locked", "--frozen")),
-            "must not disable fetching: `--frozen`",
-        ),
-        (
-            plant(
-                deny,
-                &deny.replace("cargo deny", "env CARGO_HOME=/x cargo deny"),
-            ),
-            "sets `CARGO_HOME`",
-        ),
-        (
-            plant(
-                &format!("{deny}\n"),
-                &format!("export CARGO_HOME=/x\n{deny}\n"),
-            ),
-            "sets `CARGO_HOME`",
-        ),
-        (
-            plant(
-                deny,
-                &deny.replace("cargo deny", "env CARGO_NET_OFFLINE=true cargo deny"),
-            ),
-            "sets `CARGO_NET_OFFLINE`",
-        ),
-        (
-            plant(
-                audit,
-                &audit.replace("\" cargo audit", "\" env HOME=/x cargo audit"),
-            ),
-            "sets `HOME`",
-        ),
-        (
-            plant(audit, &format!("{audit} --no-yanked")),
-            "must not skip its online refresh: `--no-yanked`",
-        ),
-        (
-            plant(
-                deny,
-                &deny.replace("--locked", "--locked --metadata-path=m.json"),
-            ),
-            "must not disable fetching: `--metadata-path=m.json`",
-        ),
-    ];
-    for (planted, words) in plants {
-        let breaks = supply_chain_breaks(&planted);
-        assert!(
-            breaks.iter().any(|b| b.contains(words)),
-            "a plant must be refused with \"{words}\"; the reader said {breaks:?}"
+/// What a script text breaks of the pin of
+/// [`the_reviewed_supply_chain_pairs_are_pinned_as_one_block`], one message per failed
+/// assertion; empty when the script contains [`SUPPLY_CHAIN_BLOCK`] exactly once as whole lines
+/// and each quoted label of [`SUPPLY_CHAIN_LABELS`] exactly once.
+fn supply_chain_pin_failures(script: &str) -> Vec<String> {
+    let mut failures = Vec::new();
+    if script.matches(&format!("\n{SUPPLY_CHAIN_BLOCK}")).count() != 1 {
+        failures.push(
+            "scripts/ci_local.sh must contain the reviewed KI-413 supply-chain block exactly once, \
+             byte for byte and in this order; any command, argument, wrapping or adjacency change \
+             requires review"
+                .to_owned(),
         );
     }
+    for label in SUPPLY_CHAIN_LABELS {
+        let count = script.matches(&format!("\"{label}\"")).count();
+        if count != 1 {
+            failures.push(format!(
+                "scripts/ci_local.sh must contain the reviewed KI-413 step label \"{label}\" \
+                 exactly once; found {count}"
+            ));
+        }
+    }
+    failures
+}
+
+/// KI-413 (lane GATE-3): pin the local gate's two supply-chain pairs as one reviewed,
+/// consecutive byte-for-byte block. Each online audit is immediately before the deny check for
+/// the same lock, with the reviewed lock arguments and no intervening line. The deliberate exact
+/// pin makes every command, argument, wrapping, order or adjacency change require review. It does
+/// not interpret shell code or prove the commands' runtime environment or that refresh succeeded;
+/// those limits are stated in `EVIDENCE.md`.
+///
+/// - This is an exact source-text pin, not a shell parser or an execution proof.
+/// - It does not inspect the implementation of `step`, sourced files, shell startup state,
+///   functions, aliases, command lookup through `PATH`, or changes made before the pinned block
+///   runs.
+/// - It does not establish the process's starting `HOME`, `CARGO_HOME`, Cargo
+///   network/registry/index/protocol variables, or other inherited environment.
+/// - It does not inspect user-level `$CARGO_HOME/audit.toml` or other user-level Cargo
+///   configuration. Checkout-local advisory configuration remains covered by the separate existing
+///   member.
+/// - It does not prove that cargo-audit refreshed every relevant index entry, that the registry
+///   response was current, or that cargo-deny consumed the refreshed state.
+/// - It cannot cover a yank published after the audit, an unreported index-update failure, a
+///   changed admitted tool's semantics, or concurrent external mutation of the shared cache.
+#[test]
+fn the_reviewed_supply_chain_pairs_are_pinned_as_one_block() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let script = std::fs::read_to_string(format!("{root}/scripts/ci_local.sh")).unwrap();
+    let failures = supply_chain_pin_failures(&script);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The pin of [`the_reviewed_supply_chain_pairs_are_pinned_as_one_block`] passes a script built
+/// from [`SUPPLY_CHAIN_BLOCK`] and refuses six edits of that script. Five edit the block: `-n` on
+/// a continuation line of the main audit, `--offline` on the main deny, no `--file` on the fuzz
+/// audit, no `--manifest-path` on the fuzz deny, and a `:` line between the main audit and its
+/// deny; each fails only the block assertion. The sixth repeats the fuzz deny step after the
+/// block and fails only that label's assertion.
+#[test]
+fn the_supply_chain_pin_refuses_each_planted_edit() {
+    let green = format!("#!/bin/bash\nset -u\n{SUPPLY_CHAIN_BLOCK}step \"other\" true\n");
+    assert_eq!(supply_chain_pin_failures(&green), Vec::<String>::new());
+    let edit = |old: &str, new: &str| {
+        assert_eq!(green.matches(old).count(), 1, "the plant's text: {old}");
+        green.replacen(old, new, 1)
+    };
+    let block = "scripts/ci_local.sh must contain the reviewed KI-413 supply-chain block exactly \
+                 once, byte for byte and in this order; any command, argument, wrapping or \
+                 adjacency change requires review"
+        .to_owned();
+    for planted in [
+        edit(
+            "cargo audit --deny warnings\n",
+            "cargo audit --deny warnings \\\n  -n\n",
+        ),
+        edit(
+            "cargo deny --locked check\n",
+            "cargo deny --offline --locked check\n",
+        ),
+        edit(" --file fuzz/Cargo.lock\n", "\n"),
+        edit(
+            "cargo deny --manifest-path fuzz/Cargo.toml --locked check\n",
+            "cargo deny --locked check\n",
+        ),
+        edit(
+            "warnings\nstep \"cargo-deny (bans",
+            "warnings\n:\nstep \"cargo-deny (bans",
+        ),
+    ] {
+        assert_eq!(
+            supply_chain_pin_failures(&planted),
+            vec![block.clone()],
+            "{planted}"
+        );
+    }
+    let repeated = format!(
+        "{green}step \"cargo-deny fuzz harness\" cargo deny --manifest-path fuzz/Cargo.toml \
+         --locked check\n"
+    );
+    assert_eq!(
+        supply_chain_pin_failures(&repeated),
+        vec![
+            "scripts/ci_local.sh must contain the reviewed KI-413 step label \
+             \"cargo-deny fuzz harness\" exactly once; found 2"
+                .to_owned()
+        ]
+    );
 }
