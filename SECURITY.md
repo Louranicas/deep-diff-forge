@@ -1310,7 +1310,6 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   Where the file cannot be made (no room, no permission), the state is kept as before and the
   hooks' files are judged as before 0.11.1. Files a repository already tracks are not
   ignored: untrack them (`git rm -r --cached` of the directory).
-  In the released hook implementation, discovery of stale `.gitignore.<hex>.partial` names lists the state or scratch directory again by its pathname, although removal is through the directory already held open and accepts only that partial-name form. A same-account process that replaces the pathname can cause a matching partial in the held directory to be removed and the current publication to fail; it cannot redirect the removal into the replacement or select another filename. The next release lists through the held directory.
   Every hook that writes a session's state
   holds that session's lock, the first hook of an account too, whatever repository stands
   above the state directory (before 0.11.1 a hook that found no state directory under a `.git`

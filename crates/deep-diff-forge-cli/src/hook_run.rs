@@ -682,12 +682,13 @@ impl DoorRefused {
     }
 }
 
-/// What one door found at its one discovery: the identity for the door's configuration listing
-/// and the starting top-level path for later repository work. It is made only by `door`; the
-/// door does not repeat the three-option discovery. In the `Repository` arm, shared
-/// acquisition and judge-patch code can ask Git again for the top level or common directory
-/// from that starting path, inside their own configuration listings. Those re-resolved
-/// identities are not bound to the door's original `RepositoryDirs` (L3b, KI-438).
+/// What one door found at its one discovery: the identity for the door's configuration listing and
+/// the starting top-level path for later repository work. It is made only by `door`; the door does
+/// not repeat the three-option discovery. In the `Repository` arm, `judge_patch::source` can ask
+/// Git again for the top level from that starting path, inside its own configuration listings. That
+/// re-resolved identity is not bound to the door's original `RepositoryDirs` (L3b, KI-438). The
+/// separate one-shot acquisition path may resolve the top level and common directory again, but it
+/// is not this door.
 ///
 /// (Lane CFGHOOK of 0.11.2, Vesper's answers 5, 6, 7 and 8.)
 pub(crate) struct Door {
@@ -4893,18 +4894,18 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 /// fit the platform count, a pair below it not set, or another name beginning `GIT_CONFIG_KEY_` or
 /// `GIT_CONFIG_VALUE_` set) is refused. A malformed set starts no Git. The refusal may name
 /// environment variables and the numeric count. It does not echo the configuration key or its
-/// value. Measured with
-/// `agent check` on an ordinary repository (`each_measured_form_alone_leaves_the_judge_its_patch`,
+/// value. Measured with `agent check` on an ordinary repository
+/// (`each_measured_form_alone_leaves_the_judge_its_patch`,
 /// `every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
-/// `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with a malformed
-/// `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`,
-/// `GIT_ALLOC_LIMIT=1`, or every `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does
-/// not keep, set at once, the judge received the patch it receives without them, and `GIT_TRACE`
-/// and `GIT_TRACE2_EVENT`
-/// wrote no trace; in 0.11.2 the first three stopped the hook before its judge and the trace
-/// variables made its Git write its arguments and the paths of its scratch repositories into the
-/// file they named. An operator who runs the hooks from an environment an agent can set trusts the
-/// kept names as `PATH` is trusted.
+/// `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with
+/// `GIT_GLOB_PATHSPECS=1` and `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`, or every `GIT_*` name
+/// of Git 2.56.1's `environment.h` that the hooks' Git does not keep set at once, the judge
+/// received the patch it receives without them, and `GIT_TRACE` and `GIT_TRACE2_EVENT` wrote no
+/// trace. In released 0.11.2, inherited `GIT_CONFIG_PARAMETERS` was already removed before the
+/// hooks' Git; the glob pair and `GIT_ALLOC_LIMIT=1` could stop the hook before its judge, and the
+/// trace variables could make its Git write its arguments and scratch paths into the file they
+/// named. An operator who runs the hooks from an environment an agent can set trusts the kept names
+/// as `PATH` is trusted.
 const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
 
 /// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of

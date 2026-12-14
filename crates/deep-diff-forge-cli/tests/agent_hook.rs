@@ -23282,10 +23282,11 @@ struct RecordingGit {
 /// The arguments of the door's one discovery and of every configuration listing, as recorded.
 const DOOR_DISCOVERY: &str = "rev-parse --show-toplevel --absolute-git-dir --git-common-dir";
 const LISTING: &str = "config --list --includes --show-scope --null --name-only";
-/// A library entry re-resolution: where shared acquisition and judge-patch code ask Git again
-/// for the top level, from the top level the door found (`git_acquire::acquire`,
-/// `judge_patch::source`). Under `agent doctor --gate` both measured ones are `source`'s: the
-/// probe's patch (`judge_patch_probed`), then the staged patch (`staged_patch`).
+/// A library entry re-resolution: where `judge_patch::source`, the door path, asks Git again for
+/// the top level, from the top level the door found. Under `agent doctor --gate` both measured ones
+/// are `source`'s: the probe's patch (`judge_patch_probed`), then the staged patch
+/// (`staged_patch`). The separate one-shot acquisition path, `git_acquire::acquire`, can resolve
+/// the top level again too; it is not this door's.
 const ENTRY: &str = "rev-parse --show-toplevel";
 
 impl RecordingGit {

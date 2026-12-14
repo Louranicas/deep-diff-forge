@@ -652,8 +652,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (`deep_diff_forge_core::git::hooks_environment`); then what the product sets, `LC_ALL=C` on every
   call among it (before, only the repository's discovery set it). Before, the hooks' Git inherited
   the hook's whole environment less a list of names, and a variable outside the list could stop the
-  hook before its judge (measured on 0.11.2's tip: a malformed `GIT_CONFIG_PARAMETERS`,
-  `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`) or make its Git write its
+  hook before its judge (measured before 0.11.2's CFGHOOK closing: a malformed
+  `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, and
+  `GIT_ALLOC_LIMIT=1`; released 0.11.2 already removed inherited `GIT_CONFIG_PARAMETERS`, while the
+  latter two could still stop the hook before its judge) or make its Git write its
   arguments and the scratch's paths into a file the variable named (`GIT_TRACE`,
   `GIT_TRACE2_EVENT`). Now the judge receives the patch it receives without them, also with every
   `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does not keep set at once, and those
@@ -706,8 +708,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     environment variable names. It does not echo the contents of a configuration key or its value
     (`a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`). Remedy: set
     `GIT_CONFIG_COUNT` with exactly the pairs below it, or unset them all.
-  - `GIT_CONFIG_PARAMETERS` no longer reaches the hooks' Git. Remedy: give such settings by
-    `GIT_CONFIG_COUNT` with its pairs, or in the user's or the system's configuration file.
+  - Inherited `GIT_CONFIG_PARAMETERS` was already removed before the hooks' Git in 0.11.2; the named
+    hook environment retains that boundary. Remedy: give such settings by `GIT_CONFIG_COUNT` with
+    its pairs, or in the user's or the system's configuration file.
   - The hooks' Git no longer inherits trace variables such as `GIT_TRACE` and `GIT_TRACE2_EVENT`.
     To diagnose an individual Git command, run it separately with tracing enabled. To trace the
     hook's Git calls themselves, an operator can temporarily configure `trace2.eventTarget` in their

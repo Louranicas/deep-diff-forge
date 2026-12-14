@@ -601,16 +601,18 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   zeroes in the count are accepted. Use canonical indices in the variable names, starting at 0, and
   set exactly one key and value at every index below the count. A caller using `+1` on 0.11.2 must
   write `1`. A refusal may report the numeric count and environment variable names. It does not
-  echo the contents of a configuration key or its value. Measured with `agent check` on an ordinary repository
-  (`each_measured_form_alone_leaves_the_judge_its_patch`,
+  echo the contents of a configuration key or its value. Measured with `agent check` on an ordinary
+  repository (`each_measured_form_alone_leaves_the_judge_its_patch`,
   `every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
-  `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with a malformed
-  `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`, or
-  every `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does not keep, set at once, the judge received the patch it
-  receives without them, and `GIT_TRACE` and `GIT_TRACE2_EVENT` wrote no trace (a `trace2.eventTarget` in the user's own Git configuration still writes one); in 0.11.2 the first
-  three stopped the hook before its judge and the trace variables made its Git write its arguments and
-  the paths of its scratch repositories into the file they named. An operator who runs the hooks from an
-  environment an agent can set trusts the kept names as `PATH` is trusted. Measured on thirteen
+  `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with
+  `GIT_GLOB_PATHSPECS=1` and `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`, or every `GIT_*` name of
+  Git 2.56.1's `environment.h` that the hooks' Git does not keep set at once, the judge received the
+  patch it receives without them, and `GIT_TRACE` and `GIT_TRACE2_EVENT` wrote no trace (a
+  `trace2.eventTarget` in the user's own Git configuration still writes one). In released 0.11.2,
+  inherited `GIT_CONFIG_PARAMETERS` was already removed before the hooks' Git; the glob pair and
+  `GIT_ALLOC_LIMIT=1` could stop the hook before its judge, and the trace variables could make its
+  Git write its arguments and scratch paths into the file they named. An operator who runs the hooks
+  from an environment an agent can set trusts the kept names as `PATH` is trusted. Measured on thirteen
   commit shapes (a text change, a rename, a mode change, a deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
   path with a space, a path that is not UTF-8, a symlink, CRLF, a 3.6 MiB file): the hook's
   patch is byte-equal to forge-warden's `scripts/make_patch.sh` for each, and forge-warden at
@@ -1150,7 +1152,7 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   `state.damaged` or `hold.claims_unverified`: Reason classes, below), `blocked_turns` (1
   for a unit that blocked the stop), `agent_checks` (`runs` and `failed`: the records of
   `agent check --session` of this session since its last stop record), `ignored_elsewhere` (null: not counted yet, which
-  is never 0), `seals` (null when the judge did not run; described below) and, from 0.11.1,
+  is never 0), `seals` (null when no judge attempt supplied seals; described below) and, from 0.11.1,
   `policy_snapshot_sha256` (the SHA-256 of what the stop took the project's accepted policy
   from: the ledger's first whole baseline record and the accepted policy's digest; a record of
   0.11.0 has none, and is read as before).
