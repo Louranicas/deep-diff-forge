@@ -4669,15 +4669,6 @@ fn no_child_holds_an_inherited_descriptor(family: &str, children: &[&str]) {
             run.status,
             String::from_utf8_lossy(&run.out.stderr)
         );
-        let inheritable: Vec<&String> = run
-            .lines
-            .iter()
-            .filter(|line| line.contains(" inheritable ") || line.ends_with(" unreadable"))
-            .collect();
-        assert!(
-            inheritable.is_empty(),
-            "{place}: a child holds an inheritable descriptor above 2: {inheritable:?}"
-        );
         if how == "marked" {
             assert_eq!(run.identity.len(), 2, "{place}: the markers' identities");
             assert!(run.identity[0].starts_with("pipe:["), "{:?}", run.identity);
@@ -4709,6 +4700,15 @@ fn no_child_holds_an_inherited_descriptor(family: &str, children: &[&str]) {
             }
             assert_eq!(run.marks, "", "{place}: a child wrote into a marker");
         }
+        let inheritable: Vec<&String> = run
+            .lines
+            .iter()
+            .filter(|line| line.contains(" inheritable ") || line.ends_with(" unreadable"))
+            .collect();
+        assert!(
+            inheritable.is_empty(),
+            "{place}: a child holds an inheritable descriptor above 2: {inheritable:?}"
+        );
         assert!(
             !run.lines.iter().any(|line| line.ends_with(" marker")),
             "{place}: a child was given the restart marker: {:?}",
