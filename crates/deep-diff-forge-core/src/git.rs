@@ -50,6 +50,30 @@ macro_rules! shared_git_args {
         /// `.parallel` way; no command-line value removes a `.command` (stated in `SECURITY.md`).
         /// These values come after the caller's `GIT_CONFIG_COUNT` set, which Git reads first (Git
         /// v2.56.1 `config.c` lines 744 to 793), so the caller cannot turn an event back on.
+        ///
+        /// Submodules (lane CFGHOOK of 0.11.2, ruling 6, Vesper's answer 13, verbatim): Server and
+        /// one-shot acquisition do not list a checked-out submodule's own Git configuration. Their
+        /// fixed 0.11.2 listing, patch and binary-file second-reading commands use
+        /// `--ignore-submodules=dirty`; on the admitted Git 2.55 and 2.56 command paths this starts
+        /// no Git inside the submodule, so those commands neither read its configuration nor run
+        /// one of its hooks or filters. `--no-optional-locks` is not what prevents that child. On
+        /// the hooks' path, the scratch-staging `git add --all` can start `git status
+        /// --porcelain=2` inside a checked-out submodule; the later judge diff is tree-to-tree and
+        /// starts no such child. Before staging, DDF recursively lists each checked-out submodule's
+        /// effective configuration, refuses a configuration-hook definition or unreadable listing,
+        /// and adds command-scope empty `clean`, `smudge` and `process` values plus
+        /// `required=false` for every unprotected filter-driver name found. The child status
+        /// inherits those entries. For the audited child-status path, inherited
+        /// `GIT_OPTIONAL_LOCKS=0` prevents the optional index write and its `post-index-change`
+        /// event; inherited `core.fsmonitor=false`, `GIT_NO_LAZY_FETCH=1` and
+        /// `protocol.allow=never` hold the other fixed effects identified in the Git 2.55/2.56
+        /// source table. Scratch staging also disables system, global and inherited parent command
+        /// configuration. Elsewhere, DDF retains C2's stated trust in protected-scope filters:
+        /// where such a scope remains enabled, its filter can run unless an unprotected definition
+        /// of the same driver causes that driver to be neutralized. The submodule listing and the
+        /// filter-name set retain the stated same-account scan/use race. A future command or
+        /// admitted Git that can start a child with another hook-capable or command-starting effect
+        /// must add a corresponding control or refuse the read before release.
         pub const ARGS: &[&str] = &[
             "--no-optional-locks",
             "--no-replace-objects",

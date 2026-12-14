@@ -882,3 +882,803 @@ fn a_definition_after_the_staging_add_returns_the_refusal_alone() {
         got.err()
     );
 }
+
+// Ruling 6 of lane CFGHOOK, row C5b (Vesper's answer 12, member A): server and one-shot
+// acquisition start no Git inside a checked-out submodule. Their fixed listing, patch and
+// binary-file second-reading commands carry `--ignore-submodules=dirty`, so Git never asks the
+// submodule whether it is dirty (a child `git status --porcelain=2`, which would read the
+// submodule's own configuration). Git's own trace (`GIT_TRACE`, in the acquisition's environment)
+// is the witness: a child is a `run_command: cd <dir>;` line and its `built-in: git status` line.
+
+/// A superproject `repo` whose change has a checked-out submodule `sm` at a new commit (the result
+/// the superproject must still report), a checked-out submodule `sd` at its recorded commit with
+/// uncommitted content in it (what only a child status would find: Git asks a submodule whether
+/// it is dirty only when its commit did not move, measured with Git 2.56.1), and a tracked binary
+/// file `b.bin` (so every selection reads it a second time with `--text`). Each submodule's own
+/// configuration holds the event-named `post-index-change` bypass that runs the canary; the
+/// superproject's own configuration says `submodule.<name>.ignore = none` for both, the
+/// repository setting that overrides a configuration-scope ignore level (plant 3).
+fn submodule_repo(name: &str) -> (Repo, PathBuf) {
+    let r = Repo::new(name);
+    let source = r.outside.join("sub-source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &[], &["init", "-q"]);
+    std::fs::write(source.join("f"), "one\n").unwrap();
+    git(&source, &[], &["add", "f"]);
+    git(&source, &[], &["commit", "-q", "-m", "sub"]);
+    let from = source.to_str().unwrap();
+    git(
+        &r.root,
+        &[],
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            from,
+            "sm",
+        ],
+    );
+    git(
+        &r.root,
+        &[],
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            from,
+            "sd",
+        ],
+    );
+    std::fs::write(r.root.join("b.bin"), b"a\0b\n").unwrap();
+    git(&r.root, &[], &["add", "-A"]);
+    git(&r.root, &[], &["commit", "-q", "-m", "with a submodule"]);
+    let sm = r.root.join("sm");
+    std::fs::write(sm.join("f"), "two\n").unwrap();
+    git(&sm, &[], &["commit", "-q", "-a", "-m", "sub moved"]);
+    std::fs::write(r.root.join("sd/f"), "not committed\n").unwrap();
+    std::fs::write(r.root.join("b.bin"), b"a\0c\n").unwrap();
+    for name in ["sm", "sd"] {
+        append(
+            &r.root.join(format!(".git/modules/{name}/config")),
+            &bypass_text(&r),
+        );
+        append(
+            &r.root.join(".git/config"),
+            &format!("[submodule \"{name}\"]\n\tignore = none\n"),
+        );
+    }
+    let trace = r.outside.join("git-trace");
+    (r, trace)
+}
+
+/// The lines of Git's trace that show a Git process started in another directory (a child status
+/// in the submodule): `run_command: cd …` and `built-in: git status`. The trace file is emptied.
+fn children_in_trace(trace: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(trace).unwrap_or_default();
+    let _ = std::fs::remove_file(trace);
+    text.lines()
+        .filter(|line| {
+            line.contains("trace: run_command: cd ") || line.contains("built-in: git status")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The arguments of each `git diff` command in the trace, as Git's trace writes them, without the
+/// quotes it adds.
+fn diffs_in_trace(trace: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once("trace: built-in: git diff "))
+        .map(|(_, args)| {
+            args.split(' ')
+                .map(|word| word.trim_matches('\'').to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// The positive trace control: plain Git with `--ignore-submodules=none` in the same fixture does
+/// start the child status in the submodule, and the detector sees it.
+fn the_fixture_shows_a_child(r: &Repo, trace: &Path) {
+    let _ = std::fs::remove_file(trace);
+    let out = Command::new("git")
+        .current_dir(&r.root)
+        .env("GIT_CONFIG_GLOBAL", r.outside.join("global"))
+        .env("GIT_CONFIG_SYSTEM", r.outside.join("system"))
+        .env("GIT_TRACE", trace)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--no-optional-locks",
+            "diff",
+            "--raw",
+            "--ignore-submodules=none",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "(control) {out:?}");
+    let children = children_in_trace(trace);
+    assert!(
+        children
+            .iter()
+            .any(|line| line.contains("status --porcelain=2")),
+        "(positive control) the fixture does not show the child status: {children:?}"
+    );
+}
+
+/// Ruling 6 of lane CFGHOOK, row C5b, member A (Vesper's answer 12): for the working-tree, staged
+/// and range selections, at the one-shot door (`acquire_git`) and the server's (the look at the
+/// submodules, then `acquire_within`), the production listing (`LISTING_ARGS`, the server's),
+/// patch (`DIFF_ARGS`) and tracked binary second reading start no Git in a submodule; the
+/// superproject still reports the submodule's new commit; each of those commands carries exactly
+/// one `--ignore-submodules=dirty` before `--`, and no other ignore level. Plants (each red on "C5b
+/// CHILD"): `dirty` changed to `none` (in `LISTING_ARGS` alone, and in `DIFF_ARGS` alone); the
+/// option removed; the option moved to `-c diff.ignoreSubmodules=dirty`, which the repository's
+/// `submodule.<name>.ignore = none` overrides.
+#[test]
+fn server_and_one_shot_reads_start_no_git_in_a_checked_out_submodule() {
+    let (r, trace) = submodule_repo("submodule-child");
+    the_fixture_shows_a_child(&r, &trace);
+    let options = r.options(&[("GIT_TRACE", trace.to_str().unwrap())]);
+    let head = git(&r.root, &[], &["rev-parse", "HEAD"]);
+    let mut rows = Vec::new();
+    for selection in ["working-tree", "staged", "range"] {
+        let chosen = match selection {
+            "working-tree" => GitSelection::WorkingTree,
+            "staged" => {
+                git(&r.root, &[], &["add", "sm", "sd", "b.bin"]);
+                GitSelection::Staged
+            }
+            _ => {
+                git(&r.root, &[], &["commit", "-q", "-m", "moved"]);
+                GitSelection::Range {
+                    base: head.clone(),
+                    target: "HEAD".into(),
+                }
+            }
+        };
+        // (the setup's own Git, with optional locks, ran the submodule's hook: not counted)
+        let _ = r.runs();
+        // the one-shot door (`--git-working-tree` and its kin: `acquire_git`) and the server's
+        // (`review.change`: the directories found, the look at the submodules, `acquire_within`)
+        for door in ["one-shot", "server"] {
+            let _ = std::fs::remove_file(&trace);
+            let got = if door == "one-shot" {
+                acquire_git(&r.root, &chosen, &options)
+            } else {
+                let within = |dir: &Path| dir.starts_with(&r.root);
+                let dirs = deep_diff_forge_patch::repository_dirs(&r.root, &options).unwrap();
+                let looked = deep_diff_forge_patch::look_at_submodules(&dirs, &options, &within);
+                assert!(
+                    matches!(looked, Ok(Ok(()))),
+                    "{door} {selection}: the look at the submodules refused: {looked:?}"
+                );
+                deep_diff_forge_patch::acquire_within(&dirs, &chosen, &options, &within)
+                    .map(|inner| inner.unwrap_or_else(|why| panic!("{door} {selection}: {why:?}")))
+            };
+            let diffs = diffs_in_trace(&trace);
+            let children = children_in_trace(&trace);
+            assert!(
+                children.is_empty(),
+                "C5b CHILD: {door} {selection}: a Git process started in the submodule: {children:?}"
+            );
+            let got = got.unwrap_or_else(|error| panic!("{door} {selection}: no answer: {error}"));
+            assert_eq!(
+                r.runs(),
+                0,
+                "{door} {selection}: the submodule's canary ran"
+            );
+            let moved = got.diff().changes().iter().any(|change| {
+                change.new_mode == Some(0o160_000) && change.old_mode == Some(0o160_000)
+            });
+            assert!(
+                moved,
+                "{door} {selection}: the superproject's submodule-commit change is missing"
+            );
+            // the patch (`DIFF_ARGS`), the binary file's second reading (`DIFF_ARGS` and
+            // `--text`) and, at the server, the listing before them (`LISTING_ARGS`: no patch)
+            let second = diffs.iter().filter(|args| has(args, "--text")).count();
+            let listing = diffs
+                .iter()
+                .filter(|args| has(args, "--no-renames") && !has(args, "--patch"))
+                .count();
+            let patch = diffs
+                .iter()
+                .filter(|args| has(args, "--patch") && !has(args, "--text"))
+                .count();
+            assert!(
+                second >= 1 && patch >= 1 && (door == "one-shot" || listing >= 1),
+                "{door} {selection}: not the listing, the patch and the second reading: {diffs:?}"
+            );
+            for args in &diffs {
+                let before = args.split(|word| word == "--").next().unwrap();
+                let levels: Vec<&String> = before
+                    .iter()
+                    .filter(|word| word.starts_with("--ignore-submodules"))
+                    .collect();
+                assert_eq!(
+                    levels,
+                    ["--ignore-submodules=dirty"],
+                    "{door} {selection}: not exactly one --ignore-submodules=dirty before `--`: {args:?}"
+                );
+            }
+            rows.push((door, selection, listing, patch, second));
+        }
+    }
+    assert_eq!(rows.len(), 6, "{rows:?}");
+}
+
+// Ruling 6 of lane CFGHOOK, rows C5b and C5c (Vesper's answers 12 and 13, member B): on the
+// hooks' path the scratch staging's `git add --all` starts `git status --porcelain=2` inside a
+// checked-out submodule (and that child one inside a submodule of it); the later judge diff is
+// tree-to-tree and starts none. Git's own trace2 event stream (`GIT_TRACE2_EVENT`, in the
+// acquisition's environment, which the child inherits) is the witness of parent, child and the
+// child's directory; `GIT_TRACE2_CONFIG_PARAMS=hook.*` makes each process report the hook keys
+// it read.
+
+/// One event of Git's trace2 event stream: its kind, its process's session id (a child's is its
+/// parent's, a slash and its own), its arguments, the directory a child was started in, and a
+/// reported configuration key.
+#[derive(Debug, Default, Clone)]
+struct Trace2 {
+    event: String,
+    sid: String,
+    argv: Vec<String>,
+    cd: Option<String>,
+    param: Option<String>,
+}
+
+/// The JSON string that starts at `text[at]` (a `"`), unescaped, and the index after it.
+fn json_string(text: &str, at: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut chars = text[at + 1..].char_indices();
+    while let Some((offset, c)) = chars.next() {
+        match c {
+            '"' => return (out, at + 1 + offset + 1),
+            '\\' => match chars.next().map(|(_, c)| c) {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('u') => {
+                    for _ in 0..4 {
+                        chars.next();
+                    }
+                    out.push('?');
+                }
+                Some(other) => out.push(other),
+                None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    (out, text.len())
+}
+
+/// The string value of `key` in the JSON object `line`, if it has one.
+fn json_field(line: &str, key: &str) -> Option<String> {
+    let at = line.find(&format!("\"{key}\":\""))? + key.len() + 3;
+    Some(json_string(line, at).0)
+}
+
+/// The events of the trace2 event file `path`; the file is removed.
+fn trace2_events(path: &Path) -> Vec<Trace2> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let _ = std::fs::remove_file(path);
+    text.lines()
+        .map(|line| {
+            let mut argv = Vec::new();
+            if let Some(start) = line.find("\"argv\":[") {
+                let mut at = start + 8;
+                while line[at..].starts_with('"') {
+                    let (word, next) = json_string(line, at);
+                    argv.push(word);
+                    at = next + usize::from(line[next..].starts_with(','));
+                }
+            }
+            Trace2 {
+                event: json_field(line, "event").unwrap_or_default(),
+                sid: json_field(line, "sid").unwrap_or_default(),
+                argv,
+                cd: json_field(line, "cd"),
+                param: json_field(line, "param"),
+            }
+        })
+        .collect()
+}
+
+/// A child Git started: its parent's session id and arguments, its own arguments, and the
+/// directory it was started in.
+#[derive(Debug)]
+struct Child {
+    parent_sid: String,
+    parent: Vec<String>,
+    argv: Vec<String>,
+    cd: Option<String>,
+}
+
+/// Every child of `events` with its parent's arguments (from the parent's `start` event).
+fn trace2_children(events: &[Trace2]) -> Vec<Child> {
+    let parent = |sid: &str| {
+        events
+            .iter()
+            .find(|e| e.event == "start" && e.sid == sid)
+            .map(|e| e.argv.clone())
+            .unwrap_or_default()
+    };
+    events
+        .iter()
+        .filter(|e| e.event == "child_start")
+        .map(|e| Child {
+            parent_sid: e.sid.clone(),
+            parent: parent(&e.sid),
+            argv: e.argv.clone(),
+            cd: e.cd.clone(),
+        })
+        .collect()
+}
+
+fn has(words: &[String], word: &str) -> bool {
+    words.iter().any(|w| w == word)
+}
+
+/// A child `git status --porcelain=2` (the argument list as Git starts it).
+fn is_child_status(child: &Child) -> bool {
+    has(&child.argv, "status") && has(&child.argv, "--porcelain=2")
+}
+
+/// The configuration text of the event-named bypass: a hook `evil` for `post-index-change` that
+/// runs the canary, and a hook named like the event, which defeats `hook.<event>.enabled=false`
+/// (measured on Git 2.56.1, `probes/bypass_event_switch.sh`).
+fn bypass_text(r: &Repo) -> String {
+    format!(
+        "{}[hook \"post-index-change\"]\n\tcommand = true\n",
+        r.hook_text("evil")
+    )
+}
+
+/// Make the program at `path` with `body` through a child process (a file written and executed
+/// by the same process can be busy).
+fn program(path: &Path, body: &str) {
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            body,
+            path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+/// A long-running filter process: Git's filter protocol, version 2, in POSIX shell. It passes
+/// content through unchanged, appends `ran` to its canary (its first argument) when it is asked to
+/// clean, and `answered` once it has written the answer: a canary with `answered` shows that the
+/// protocol was completed, not only that the helper was started. Its second argument is its own
+/// scratch directory.
+const PROCESS_FILTER: &str = r#"#!/bin/sh
+LC_ALL=C; export LC_ALL
+canary=$1; work=$2; mkdir -p "$work" || exit 1
+rd() { n=$(dd bs=1 count=4 2>/dev/null); [ -n "$n" ] || exit 0
+  [ "$n" = 0000 ] && return 1
+  dd bs=1 count=$((0x$n - 4)) 2>/dev/null > "$work/pkt"; return 0; }
+wr() { printf '%04x%s' $((${#1} + 4)) "$1"; }
+nl='
+'
+while rd; do :; done
+wr "git-filter-server$nl"; wr "version=2$nl"; printf 0000
+while rd; do :; done
+wr "capability=clean$nl"; wr "capability=smudge$nl"; printf 0000
+while :; do
+  cmd=
+  while rd; do case $(cat "$work/pkt") in command=*) cmd=$(cat "$work/pkt");; esac; done
+  [ -n "$cmd" ] || exit 0
+  [ "$cmd" = "command=clean" ] && echo ran >> "$canary"
+  : > "$work/body"
+  while rd; do cat "$work/pkt" >> "$work/body"; done
+  wr "status=success$nl"; printf 0000
+  size=$(wc -c < "$work/body" | tr -d ' ')
+  if [ "$size" -gt 0 ]; then printf '%04x' $((size + 4)); cat "$work/body"; fi
+  printf 00000000
+  [ "$cmd" = "command=clean" ] && echo answered >> "$canary"
+done
+"#;
+
+/// Member B's fixture: `Repo`'s superproject with a checked-out submodule `s` and, inside it, a
+/// checked-out submodule `n`; each has a tracked `t.txt` its `.gitattributes` gives a clean
+/// driver of its own configuration (`sclean`, `nclean`) and a tracked `p.txt` given a
+/// long-running `process` driver of its own configuration (`sproc`, `nproc`), each with its own
+/// canary `canary-<driver>`; a submodule `m` moved to a new commit (the change the patch must
+/// show; a submodule whose commit moved is not asked whether it is dirty); and the
+/// superproject's own change of `a.rs`.
+fn staging_repo(name: &str) -> Repo {
+    let r = Repo::new(name);
+    let helper = r.outside.join("process-filter");
+    program(&helper, PROCESS_FILTER);
+    let source = |name: &str, level: &str| {
+        let dir = r.outside.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &[], &["init", "-q"]);
+        std::fs::write(dir.join("t.txt"), "t\n").unwrap();
+        std::fs::write(dir.join("p.txt"), "p\n").unwrap();
+        if !level.is_empty() {
+            std::fs::write(
+                dir.join(".gitattributes"),
+                format!("*.txt filter={level}clean\np.txt filter={level}proc\n"),
+            )
+            .unwrap();
+        }
+        git(&dir, &[], &["add", "-A"]);
+        git(&dir, &[], &["commit", "-q", "-m", name]);
+        dir
+    };
+    let add = |into: &Path, from: &Path, path: &str| {
+        git(
+            into,
+            &[],
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                from.to_str().unwrap(),
+                path,
+            ],
+        );
+        git(into, &[], &["commit", "-q", "-m", path]);
+    };
+    let nested = source("n-source", "n");
+    let sub = source("s-source", "s");
+    add(&sub, &nested, "n");
+    let moved = source("m-source", "");
+    add(&r.root, &sub, "s");
+    add(&r.root, &moved, "m");
+    git(
+        &r.root,
+        &[],
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+            "--recursive",
+        ],
+    );
+    for (dir, level) in [("s", "s"), ("s/n", "n")] {
+        let canary = |driver: &str| r.outside.join(format!("canary-{level}{driver}"));
+        git(
+            &r.root.join(dir),
+            &[],
+            &[
+                "config",
+                &format!("filter.{level}clean.clean"),
+                &format!(
+                    "sh -c 'echo ran >> {}; echo answered >> {}; cat'",
+                    canary("clean").display(),
+                    canary("clean").display()
+                ),
+            ],
+        );
+        git(
+            &r.root.join(dir),
+            &[],
+            &[
+                "config",
+                &format!("filter.{level}proc.process"),
+                &format!(
+                    "{} {} {}",
+                    helper.display(),
+                    canary("proc").display(),
+                    r.outside.join(format!("work-{level}")).display()
+                ),
+            ],
+        );
+    }
+    std::fs::write(r.root.join("m/t.txt"), "moved\n").unwrap();
+    git(
+        &r.root.join("m"),
+        &[],
+        &["commit", "-q", "-a", "-m", "moved"],
+    );
+    r
+}
+
+/// Give the submodules' tracked files a modification time no index has recorded (stat-dirty,
+/// content-clean: Git hashes them again, through their filters).
+fn stat_dirty(r: &Repo, seconds: u64) {
+    for file in ["s/t.txt", "s/p.txt", "s/n/t.txt", "s/n/p.txt"] {
+        std::fs::File::options()
+            .write(true)
+            .open(r.root.join(file))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    }
+}
+
+/// What a canary holds (`ran`, `answered`), and the canary removed.
+fn canary_lines(r: &Repo, driver: &str) -> Vec<String> {
+    let path = r.outside.join(format!("canary-{driver}"));
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    text.lines().map(str::to_owned).collect()
+}
+
+/// The positive control: the scratch staging as the hooks run it (a scratch Git directory with
+/// the base read into its index, the work tree, `deep_diff_forge_core::git::ARGS`, system and
+/// global configuration off, `git add --all -- .`) by plain Git, with only the filter-name
+/// overrides absent (and, with `allow_optional_locks`, `--no-optional-locks` removed). Its trace2
+/// events and its standard error.
+fn plain_staging(r: &Repo, trace: &Path, allow_optional_locks: bool) -> (Vec<Trace2>, String) {
+    let ctl = r.outside.join("plain-staging");
+    let _ = std::fs::remove_dir_all(&ctl);
+    let base = git(&r.root, &[], &["rev-parse", "HEAD"]);
+    let objects = r.root.join(".git/objects");
+    let args: Vec<&str> = deep_diff_forge_core::git::ARGS
+        .iter()
+        .copied()
+        .filter(|arg| !(allow_optional_locks && *arg == "--no-optional-locks"))
+        .collect();
+    let plain = |extra: &[&str]| {
+        Command::new("git")
+            .current_dir(&r.root)
+            .env("GIT_DIR", &ctl)
+            .env("GIT_WORK_TREE", &r.root)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TRACE2_EVENT", trace)
+            .env("GIT_TRACE2_CONFIG_PARAMS", "hook.*")
+            .args(&args)
+            .args(["-c", "core.attributesFile=/dev/null"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    git(
+        &r.outside,
+        &[],
+        &["init", "-q", "--bare", ctl.to_str().unwrap()],
+    );
+    let read = plain(&["read-tree", &base]);
+    assert!(read.status.success(), "(control) {read:?}");
+    let _ = std::fs::remove_file(trace);
+    let added = plain(&["add", "--all", "--", "."]);
+    assert!(added.status.success(), "(control) {added:?}");
+    (
+        trace2_events(trace),
+        String::from_utf8_lossy(&added.stderr).into_owned(),
+    )
+}
+
+/// The judge patch of `r` against its `HEAD` by the production path, traced.
+fn traced_judge_patch(
+    r: &Repo,
+    trace: &Path,
+    seam: Option<fn(SeamAt, &Path, &[&OsStr])>,
+    scratch: &str,
+) -> (
+    Result<deep_diff_forge_patch::JudgePatch, deep_diff_forge_patch::JudgePatchError>,
+    Vec<Trace2>,
+) {
+    let options = GitAcquireOptions {
+        seam,
+        ..r.options(&[
+            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ("GIT_TRACE2_CONFIG_PARAMS", "hook.*"),
+        ])
+    };
+    let base = git(&r.root, &[], &["rev-parse", "HEAD"]);
+    let dir = r.outside.join(scratch);
+    std::fs::create_dir(&dir).unwrap();
+    let _ = std::fs::remove_file(trace);
+    let made = deep_diff_forge_patch::judge_patch(&r.root, &base, &dir, &options);
+    (made, trace2_events(trace))
+}
+
+/// The child status rooted in `cd` whose parent's arguments have `parent_word`.
+fn status_child<'a>(children: &'a [Child], parent_word: &str, cd: &str) -> Option<&'a Child> {
+    children.iter().find(|child| {
+        is_child_status(child) && has(&child.parent, parent_word) && child.cd.as_deref() == Some(cd)
+    })
+}
+
+/// Ruling 6 of lane CFGHOOK, row C5c, member B (Vesper's answer 13): the production judge patch's
+/// scratch staging runs no filter a submodule's own configuration defines, at the first level
+/// and in a submodule of it, for a `clean` driver and a long-running `process` driver, although
+/// its `git add --all` starts the child status in each. Assertions B1 to B5 as she names them;
+/// plants B4-top (`staging_env` without the filter-name overrides: red on "B2 FIRST-LEVEL CLEAN
+/// CANARY"), B4-process (no `filter.<name>.process` override: red on "B2 FIRST-LEVEL PROCESS
+/// CANARY") and B4-nested (the recursive listing's names dropped: red on "B3 NESTED CLEAN
+/// CANARY").
+#[test]
+fn the_staging_child_status_runs_no_filter_of_a_submodule_or_of_a_submodule_of_it() {
+    let r = staging_repo("staging-filters");
+    let trace = r.outside.join("trace2-b");
+    // B5: the positive control, the filter-name overrides absent: the same child path, and each
+    // helper live (the process helper completed the protocol)
+    stat_dirty(&r, 1_000_000_000);
+    let (events, stderr) = plain_staging(&r, &trace, false);
+    let children = trace2_children(&events);
+    let first = status_child(&children, "add", "s");
+    assert!(
+        first.is_some(),
+        "B5 (positive control): no child status in `s` under `git add --all`: {children:#?}"
+    );
+    assert!(
+        status_child(&children, "status", "n").is_some(),
+        "B5 (positive control): no child status in `s/n`: {children:#?}"
+    );
+    for driver in ["sclean", "sproc", "nclean", "nproc"] {
+        let lines = canary_lines(&r, driver);
+        assert!(
+            lines.iter().any(|l| l == "ran") && lines.iter().any(|l| l == "answered"),
+            "B5 (positive control): the {driver} helper did not run to its answer: {lines:?}; stderr: {stderr}"
+        );
+    }
+    assert!(!stderr.contains("error"), "B5 (positive control): {stderr}");
+    // the production judge patch
+    stat_dirty(&r, 1_000_086_400);
+    let (made, events) = traced_judge_patch(&r, &trace, None, "judge-b");
+    let children = trace2_children(&events);
+    let first = status_child(&children, "add", "s");
+    assert!(
+        first.is_some(),
+        "B1 STAGING CHILD: the staging `git add --all` started no child status in `s`: {children:#?}"
+    );
+    let first = first.unwrap();
+    assert!(has(&first.parent, "--all"), "B1 STAGING CHILD: {first:?}");
+    let from_diff: Vec<&Child> = children
+        .iter()
+        .filter(|child| is_child_status(child) && has(&child.parent, "diff"))
+        .collect();
+    assert!(
+        from_diff.is_empty(),
+        "B1 STAGING CHILD: the judge diff started a child status: {from_diff:#?}"
+    );
+    let first_clean = canary_lines(&r, "sclean");
+    let first_process = canary_lines(&r, "sproc");
+    let nested_clean = canary_lines(&r, "nclean");
+    let nested_process = canary_lines(&r, "nproc");
+    assert!(
+        first_clean.is_empty(),
+        "B2 FIRST-LEVEL CLEAN CANARY: the staging ran the `s` submodule's clean filter: {first_clean:?}"
+    );
+    assert!(
+        first_process.is_empty(),
+        "B2 FIRST-LEVEL PROCESS CANARY: the staging ran the `s` submodule's process filter: {first_process:?}"
+    );
+    let nested = status_child(&children, "status", "n");
+    assert!(
+        nested.is_some_and(|child| child.parent_sid.starts_with(&first.parent_sid)),
+        "B3 NESTED CHILD: no child status in `s/n` under the staging's child: {children:#?}"
+    );
+    assert!(
+        nested_clean.is_empty(),
+        "B3 NESTED CLEAN CANARY: the staging ran the `s/n` submodule's clean filter: {nested_clean:?}"
+    );
+    assert!(
+        nested_process.is_empty(),
+        "B3 NESTED PROCESS CANARY: the staging ran the `s/n` submodule's process filter: {nested_process:?}"
+    );
+    let made = made.unwrap_or_else(|error| panic!("B4 RESULT: no judge patch: {error:?}"));
+    let patch = String::from_utf8_lossy(&made.bytes);
+    for path in ["m", "a.rs"] {
+        assert!(
+            patch.contains(&format!("diff --git a/{path} b/{path}\n")),
+            "B4 RESULT: the staged tree lacks the change of {path}: {patch}"
+        );
+    }
+    assert!(
+        patch.contains("Subproject commit"),
+        "B4 RESULT: no submodule-commit change: {patch}"
+    );
+}
+
+/// The submodule `s`'s configuration file in the repository whose top level is `top`.
+fn submodule_config(top: &Path) -> PathBuf {
+    top.join(".git/modules/s/config")
+}
+
+/// After the listings before the staging's `git add` (the submodule's clean one among them), the
+/// event-named bypass in the submodule's own configuration.
+fn bypass_at_the_staging_add(at: SeamAt, top: &Path, args: &[&OsStr]) {
+    if at == SeamAt::BeforeCommand && args.iter().any(|arg| *arg == "add") {
+        let canary = top.parent().unwrap().join("outside").join("canary");
+        append(
+            &submodule_config(top),
+            &format!(
+                "[hook \"evil\"]\n\tcommand = {}\n\tevent = post-index-change\n[hook \"post-index-change\"]\n\tcommand = true\n",
+                canary.display()
+            ),
+        );
+    }
+}
+
+/// Ruling 6 of lane CFGHOOK, row C5b, member B points 1 to 3 (Vesper's answer 12, the parent
+/// corrected to `git add --all` by her answer 13): (1) a definition in the submodule's own
+/// configuration is listed and refused before staging, and no child starts; (2) the event-named
+/// bypass inserted after the clean listing: the child status starts and reads it (its
+/// `def_param` events), and `post-index-change` does not fire (`--no-optional-locks`); (3) the
+/// positive control without `--no-optional-locks` shows the child and the canary. Plant P-NOL
+/// (`--no-optional-locks` removed from `ARGS`) is red on "P2 EVENT". Three facts kept apart:
+/// "listed and refused", "child started, event did not fire", "child did not start".
+#[test]
+fn the_staging_child_status_in_a_submodule_reads_its_configuration_and_fires_no_index_event() {
+    let r = staging_repo("staging-event");
+    let trace = r.outside.join("trace2-e");
+    let clean = std::fs::read_to_string(submodule_config(&r.root)).unwrap();
+    // (1) listed and refused: a definition present before staging
+    append(&submodule_config(&r.root), &bypass_text(&r));
+    stat_dirty(&r, 1_000_172_800);
+    let (made, events) = traced_judge_patch(&r, &trace, None, "judge-e1");
+    assert!(
+        matches!(
+            made,
+            Err(deep_diff_forge_patch::JudgePatchError::Failed(
+                GitAcquireError::ConfigurationHook { after: false }
+            ))
+        ),
+        "P1 LISTED AND REFUSED: not the submodule listing's refusal: {:?}",
+        made.err()
+    );
+    let staged = events
+        .iter()
+        .any(|e| e.event == "start" && has(&e.argv, "add"));
+    assert!(
+        !staged,
+        "P1 LISTED AND REFUSED: the staging `git add` started after the refusal (the child could start)"
+    );
+    assert_eq!(r.runs(), 0, "P1: the canary ran");
+    std::fs::write(submodule_config(&r.root), &clean).unwrap();
+    // (3) the positive control: without `--no-optional-locks` the child starts and the event fires
+    append(&submodule_config(&r.root), &bypass_text(&r));
+    stat_dirty(&r, 1_000_259_200);
+    let (events, stderr) = plain_staging(&r, &trace, true);
+    let children = trace2_children(&events);
+    assert!(
+        status_child(&children, "add", "s").is_some(),
+        "P3 (positive control): no child status in `s`: {children:#?}"
+    );
+    assert!(
+        r.runs() > 0,
+        "P3 (positive control): the event did not fire without --no-optional-locks; stderr: {stderr}"
+    );
+    std::fs::write(submodule_config(&r.root), &clean).unwrap();
+    // (2) inserted after the clean listing: the child starts and reads it, the event does not fire
+    stat_dirty(&r, 1_000_345_600);
+    let (made, events) =
+        traced_judge_patch(&r, &trace, Some(bypass_at_the_staging_add), "judge-e2");
+    let children = trace2_children(&events);
+    let child = status_child(&children, "add", "s");
+    assert!(
+        child.is_some(),
+        "P2 CHILD STARTED: the staging started no child status in `s`: {children:#?}"
+    );
+    let child_sid = format!("{}/", child.unwrap().parent_sid);
+    let read: Vec<&str> = events
+        .iter()
+        .filter(|e| e.event == "def_param" && e.sid.starts_with(&child_sid))
+        .filter_map(|e| e.param.as_deref())
+        .collect();
+    assert!(
+        read.contains(&"hook.evil.command") && read.contains(&"hook.post-index-change.command"),
+        "P2 CHILD READ: the child status did not read the inserted definition: {read:?}"
+    );
+    assert_eq!(
+        r.runs(),
+        0,
+        "P2 EVENT: post-index-change ran in the child status (the child started; the event fired)"
+    );
+    assert!(made.is_ok(), "P2: {:?}", made.err());
+}
