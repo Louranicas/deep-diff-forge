@@ -1232,6 +1232,10 @@ mod tests {
     /// alone with a recording stand-in Git first on PATH, whose log stays empty. On Linux, without
     /// the test seam, the same read starts the stand-in (the control).
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables"
+    )]
     fn the_git_door_refuses_off_linux() {
         use crate::child_programs_testing::{
             calls, is_rerun_of, make_stand_ins, off_linux, rerun_alone,
