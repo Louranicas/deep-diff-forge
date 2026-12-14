@@ -14,7 +14,8 @@ fn record(flags: &str) -> Vec<u8> {
     format!("pos:\t0\n{flags}\nmnt_id:\t15\nino:\t42\n").into_bytes()
 }
 /// [`inheritable_from`] in [`Mode::EntryStrict`] over `names` with `records(number)` as each
-/// record, under `bounds`, the clock standing still.
+/// record, under `bounds`, the clock standing still, no held descriptor named (the members of
+/// the self-evidence check name theirs).
 fn reading(
     names: &[&str],
     records: impl Fn(RawFd) -> std::io::Result<Vec<u8>>,
@@ -31,6 +32,7 @@ fn reading_in(
 ) -> Result<Vec<RawFd>, Uncertain> {
     inheritable_from(
         mode,
+        &[],
         names.iter().map(|name| Ok(name.as_bytes().to_vec())),
         |number, _| records(number),
         bounds,
@@ -164,6 +166,7 @@ fn an_entry_or_record_error_refuses_and_is_not_read_again() {
     assert_eq!(
         inheritable_from(
             Mode::EntryStrict,
+            &[],
             entries,
             |_, _| Ok(record("flags:\t02")),
             &BOUNDS,
@@ -247,6 +250,7 @@ fn every_bound_refuses_when_exceeded_and_never_returns_part() {
     let mut clock = Duration::ZERO;
     let late = inheritable_from(
         Mode::EntryStrict,
+        &[],
         ["3", "4"].iter().map(|name| Ok(name.as_bytes().to_vec())),
         |_, _| Ok(record("flags:\t02")),
         &bounds,
@@ -279,6 +283,93 @@ fn the_errors_name_no_descriptor() {
             for word in ["pipe", "socket", "anon_inode", "/", "inode"] {
                 assert!(!shown.contains(word), "{shown}: {word}");
             }
+        }
+    }
+}
+
+/// Lane GDOOR ruling 1, N1 (the reviewer's note; Vesper's answer 2, section 2, item 4): the
+/// record phase's own time check, through the reading's clock seam: the clock stays within the
+/// bound through the final name and passes it only once a record has been read; the reading is
+/// [`Uncertain::Bound`], never the list.
+#[test]
+fn the_time_bound_is_checked_after_a_record_is_read() {
+    let read = std::rc::Rc::new(std::cell::Cell::new(false));
+    let records_read = read.clone();
+    let bounds = Bounds {
+        time: Duration::from_secs(1),
+        ..BOUNDS
+    };
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        read.set(false);
+        let records_read = records_read.clone();
+        let found = inheritable_from(
+            mode,
+            &[],
+            ["3"].iter().map(|name| Ok(name.as_bytes().to_vec())),
+            |_, _| {
+                records_read.set(true);
+                Ok(record("flags:\t02"))
+            },
+            &bounds,
+            &mut || {
+                if read.get() {
+                    Duration::from_millis(1001)
+                } else {
+                    Duration::ZERO
+                }
+            },
+        );
+        assert!(read.get(), "{mode:?}: no record was read");
+        assert_eq!(
+            found,
+            Err(Uncertain::Bound),
+            "{mode:?}: the time bound passed after a record was read"
+        );
+    }
+}
+
+/// Lane GDOOR ruling 1, M1 (Vesper's answer 2, section 1b), on given tables: every held number
+/// must be listed, 0 to 2 included; a listing without one, or an empty one, is
+/// [`Uncertain::Entry`] in both modes; with all of them listed the reading goes on and returns an
+/// inheritable control, never a held number.
+#[test]
+fn every_held_number_must_be_listed_also_below_3() {
+    let records = |number: RawFd| {
+        Ok(record(if number == 9 {
+            "flags:\t02"
+        } else {
+            "flags:\t02000002"
+        }))
+    };
+    let held = [0, 5, 6];
+    let read = |mode: Mode, names: &[&str]| {
+        inheritable_from(
+            mode,
+            &held,
+            names.iter().map(|name| Ok(name.as_bytes().to_vec())),
+            |number, _| records(number),
+            &BOUNDS,
+            &mut || Duration::ZERO,
+        )
+    };
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        assert_eq!(
+            read(mode, &[".", "..", "0", "1", "2", "5", "6", "9"]),
+            Ok(vec![9]),
+            "{mode:?}: every held number listed"
+        );
+        for names in [
+            &[][..],
+            &[".", ".."][..],
+            &[".", "..", "1", "2", "5", "6", "9"][..],
+            &[".", "..", "0", "1", "2", "6", "9"][..],
+            &[".", "..", "0", "1", "2", "5", "9"][..],
+        ] {
+            assert_eq!(
+                read(mode, names),
+                Err(Uncertain::Entry),
+                "{mode:?}: the listing {names:?} lacks a held number"
+            );
         }
     }
 }
@@ -884,5 +975,174 @@ fn concurrent_readings_without_churn_find_the_control_and_omit_nothing() {
     }
     let (readings, omitted) = readings_beside(None);
     assert_eq!((readings, omitted), (400, 0), "unchurned readings");
+    ran();
+}
+
+// ---- lane GDOOR ruling 1: the calling thread's table (Vesper's answer 2, sections 1 and 2) ----
+
+/// The listing's name of `number`.
+fn named(names: &[std::io::Result<Vec<u8>>], number: RawFd) -> bool {
+    names
+        .iter()
+        .any(|name| matches!(name, Ok(name) if *name == number.to_string().into_bytes()))
+}
+
+/// Her member 1: the real reader given a completed empty listing (no name at all, or `.` and `..`
+/// only) is [`Uncertain::Entry`] in both modes.
+#[test]
+fn an_empty_listing_is_no_view_of_the_table() {
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        for keep_dots in [false, true] {
+            testing::give_listing(move |names, _| {
+                names.clear();
+                if keep_dots {
+                    names.push(Ok(b".".to_vec()));
+                    names.push(Ok(b"..".to_vec()));
+                }
+            });
+            assert_eq!(
+                inheritable(mode),
+                Err(Uncertain::Entry),
+                "an empty listing (dots kept: {keep_dots}), {mode:?}"
+            );
+        }
+    }
+}
+
+/// Her member 2: the real reader given its completed listing without one of its three held
+/// descriptors (each in turn) is [`Uncertain::Entry`] in both modes.
+#[test]
+fn a_listing_without_a_held_descriptor_is_no_view_of_the_table() {
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        for which in 0..3 {
+            let removed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = removed.clone();
+            testing::give_listing(move |names, held| {
+                let number = held[which];
+                seen.set(named(names, number));
+                names.retain(|name| {
+                    !matches!(name, Ok(name) if *name == number.to_string().into_bytes())
+                });
+            });
+            assert_eq!(
+                inheritable(mode),
+                Err(Uncertain::Entry),
+                "the listing without held descriptor {which}, {mode:?}"
+            );
+            assert!(
+                removed.get(),
+                "held descriptor {which} was not listed before it was removed, {mode:?}"
+            );
+        }
+    }
+}
+
+/// Her member 3: with its three held descriptors listed (each checked in the listing) beside a
+/// stable inheritable control, the real reader returns the control and none of the three, in
+/// both modes.
+#[test]
+fn the_held_descriptors_listed_beside_a_control_return_the_control() {
+    const NAME: &str =
+        "descriptors::tests::the_held_descriptors_listed_beside_a_control_return_the_control";
+    if !clean(NAME) {
+        return;
+    }
+    let (read, write) = inheritable_pipe();
+    let mut control = vec![read.as_raw_fd(), write.as_raw_fd()];
+    control.sort_unstable();
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        let listed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = listed.clone();
+        testing::give_listing(move |names, held| {
+            seen.set(Some((held, held.map(|number| named(names, number)))));
+        });
+        let mut found = inheritable(mode).unwrap();
+        found.sort_unstable();
+        let (held, present) = listed.get().expect("the listing was not given to the seam");
+        assert_eq!(present, [true; 3], "{mode:?}: the held descriptors {held:?} listed");
+        assert_eq!(found, control, "{mode:?}: the control");
+        assert!(
+            held.iter().all(|number| !found.contains(number)),
+            "{mode:?}: a held descriptor was returned"
+        );
+    }
+    drop((read, write));
+    ran();
+}
+
+/// Her member 4: the real reader opens `/proc/thread-self` and, with the main thread alive, finds
+/// a stable inheritable control in both modes, on the thread the harness runs it on and on a
+/// second thread.
+#[test]
+fn the_real_reader_reads_the_calling_thread_s_table() {
+    const NAME: &str = "descriptors::tests::the_real_reader_reads_the_calling_thread_s_table";
+    if !clean(NAME) {
+        return;
+    }
+    let (read, write) = inheritable_pipe();
+    let mut control = vec![read.as_raw_fd(), write.as_raw_fd()];
+    control.sort_unstable();
+    let on_this_thread = |control: &[RawFd]| {
+        for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+            let mut found = inheritable(mode).unwrap();
+            found.sort_unstable();
+            assert_eq!(found, control, "{mode:?}: the control");
+            assert_eq!(
+                testing::take_opened(),
+                Some("/proc/thread-self"),
+                "{mode:?}: the directory the reading opened"
+            );
+        }
+    };
+    on_this_thread(&control);
+    let second = control.clone();
+    std::thread::spawn(move || on_this_thread(&second))
+        .join()
+        .unwrap();
+    drop((read, write));
+    ran();
+}
+
+/// Lane GDOOR ruling 1, L3 (the reviewer's low; Vesper's answer 2, section 2, item 3): the real
+/// listing's entry bound, through the reading's bounds seam: with the entries the clean table
+/// lists as the bound the reading completes and finds the control; with one fewer, the listing's
+/// `entries + 1` sentinel makes it [`Uncertain::Bound`], never a truncated success, in both modes.
+#[test]
+fn the_real_listing_s_entry_bound_refuses_and_never_returns_part() {
+    const NAME: &str =
+        "descriptors::tests::the_real_listing_s_entry_bound_refuses_and_never_returns_part";
+    if !clean(NAME) {
+        return;
+    }
+    let pipes: Vec<(OwnedFd, OwnedFd)> = (0..4).map(|_| inheritable_pipe()).collect();
+    let mut control: Vec<RawFd> = pipes
+        .iter()
+        .flat_map(|(read, write)| [read.as_raw_fd(), write.as_raw_fd()])
+        .collect();
+    control.sort_unstable();
+    let count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen = count.clone();
+    testing::give_listing(move |names, _| seen.set(names.len()));
+    let mut found = inheritable(Mode::EntryStrict).unwrap();
+    found.sort_unstable();
+    assert_eq!(found, control, "the unbounded reading");
+    let entries = count.get();
+    assert!(entries >= 13, "the clean listing holds {entries} entries");
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        testing::give_bounds(Bounds { entries, ..BOUNDS });
+        let mut found = inheritable(mode).unwrap();
+        found.sort_unstable();
+        assert_eq!(found, control, "{mode:?}: the listing at its bound");
+        testing::give_bounds(Bounds {
+            entries: entries - 1,
+            ..BOUNDS
+        });
+        assert_eq!(
+            inheritable(mode),
+            Err(Uncertain::Bound),
+            "{mode:?}: the real listing one entry over its bound"
+        );
+    }
+    drop(pipes);
     ran();
 }

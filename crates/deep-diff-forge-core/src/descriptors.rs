@@ -3,14 +3,24 @@
 //! 2, and her ruling on KI-460: "one parser, one error model and one set of bounds", shared by
 //! every caller that starts a child).
 //!
-//! [`inheritable`] is one complete reading of this process's table on Linux: `/proc/self/fd` read
-//! to its end through a held directory handle, then the `flags` field of each listed descriptor
-//! above 2 in its `/proc/self/fdinfo` record, opened relative to a second held handle, never
-//! through a path resolved again for each entry. A descriptor is inheritable when the typed
-//! `O_CLOEXEC` bit is clear in its unique, parsed record. Every entry, name, open, read, parse or
-//! bound error is an [`Uncertain`], never absence, and no error is retried: an error never
-//! shortens the list. Nothing of a descriptor but its number leaves this module: no target,
-//! identity or kind. A system without a readable `/proc` gets [`Uncertain::Directory`].
+//! [`inheritable`] is one complete reading of the calling thread's descriptor table on Linux:
+//! `/proc/thread-self/fd` read to its end through a held directory handle, then the `flags` field
+//! of each listed descriptor above 2 in its `/proc/thread-self/fdinfo` record, opened relative to
+//! a second held handle, never through a path resolved again for each entry. A descriptor is
+//! inheritable when the typed `O_CLOEXEC` bit is clear in its unique, parsed record. Every entry,
+//! name, open, read, parse or bound error is an [`Uncertain`], never absence, and no error is
+//! retried: an error never shortens the list. Nothing of a descriptor but its number leaves this
+//! module: no target, identity or kind. `/proc/thread-self` names the calling thread's own table
+//! also after the thread-group leader has exited, when `/proc/self/fd` lists nothing (register
+//! KI-462; Vesper's answer 2 on lane GDOOR, section 1). It is a Linux 3.17 or later procfs
+//! interface: where it, its `fd` or its `fdinfo` is absent, hidden or unreadable the reading is
+//! [`Uncertain::Directory`], with no other path tried.
+//!
+//! A completed listing must name each of the reading's own three held descriptors (the
+//! `/proc/thread-self` handle and the `fd` and `fdinfo` handles below it), whatever their numbers,
+//! 0 to 2 included; a listing that is empty, holds only `.` and `..`, or lacks any of the three is
+//! [`Uncertain::Entry`], in both modes, and is not listed again. The three are close-on-exec and
+//! are never returned.
 //!
 //! The one exception is the caller's to choose, by [`Mode`] (Vesper's answer 1 on lane PDOOR's
 //! question, section 1): in [`Mode::ConcurrentSpawn`], the reading at a library boundary before a
@@ -46,9 +56,11 @@ use std::time::Duration;
 /// Why a reading did not complete. It carries no descriptor number, target, identity or kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Uncertain {
-    /// `/proc/self`, `/proc/self/fd` or `/proc/self/fdinfo` could not be opened.
+    /// `/proc/thread-self`, `/proc/thread-self/fd` or `/proc/thread-self/fdinfo` could not be
+    /// opened.
     Directory,
-    /// The directory listing returned an error for an entry.
+    /// The directory listing returned an error for an entry, or the completed listing lacks one of
+    /// the reading's own three held descriptors (an empty listing among them).
     Entry,
     /// An entry's name is not a decimal descriptor number, does not fit one, or is listed twice.
     Name,
@@ -102,6 +114,10 @@ pub struct Bounds {
     pub time: Duration,
 }
 
+/// The procfs directory of the calling thread that every reading opens and holds (Linux 3.17 or
+/// later); there is no other.
+const PROCFS: &str = "/proc/thread-self";
+
 /// The bounds of every reading.
 pub const BOUNDS: Bounds = Bounds {
     entries: 16_384,
@@ -113,10 +129,13 @@ pub const BOUNDS: Bounds = Bounds {
 /// The inheritable descriptors above 2 from one complete reading of `names` (the directory's
 /// entries, in its order, as read) and `record` (the `fdinfo` record of one listed descriptor,
 /// at most the bytes it is given plus one), under `bounds`, with `elapsed` the time since the
-/// reading began, by the rule of `mode`. Every listed name is read before any record. Pure:
-/// [`inheritable`] gives it the process's own table.
+/// reading began, by the rule of `mode`. Every listed name is read before any record; then every
+/// number of `held` (the reading's own held descriptors) must have been listed, else
+/// [`Uncertain::Entry`]. Pure: [`inheritable`] gives it the calling thread's own table and its
+/// three held descriptors.
 fn inheritable_from<N, R>(
     mode: Mode,
+    held: &[RawFd],
     names: N,
     mut record: R,
     bounds: &Bounds,
@@ -142,6 +161,11 @@ where
             return Err(Uncertain::Name);
         }
         listed.push(number);
+    }
+    // The self-evidence check: a view of the calling thread's live table lists the reading's own
+    // held descriptors; one that does not (an empty listing among them) is no view of it.
+    if held.iter().any(|number| !listed.contains(number)) {
+        return Err(Uncertain::Entry);
     }
     let mut total = 0usize;
     let mut found = Vec::new();
@@ -215,8 +239,9 @@ fn flags(record: &[u8]) -> Result<OFlag, Uncertain> {
     Ok(OFlag::from_bits_retain(bits))
 }
 
-/// The inheritable descriptors above 2 this process holds now, from one complete reading of its
-/// own table under [`BOUNDS`], by the rule of `mode` (see the module).
+/// The inheritable descriptors above 2 the calling thread's descriptor table holds now, from one
+/// complete reading of `/proc/thread-self` under [`BOUNDS`], by the rule of `mode` (see the
+/// module).
 ///
 /// # Errors
 /// [`Uncertain`] for every error of the reading but the one `mode` names; it is never retried.
@@ -233,9 +258,21 @@ pub fn inheritable(mode: Mode) -> Result<Vec<RawFd>, Uncertain> {
     #[cfg(not(test))]
     let fault: Option<Uncertain> = None;
     let start = std::time::Instant::now();
+    let bounds = if fault == Some(Uncertain::Bound) {
+        Bounds {
+            entries: 0,
+            ..BOUNDS
+        }
+    } else {
+        BOUNDS
+    };
+    #[cfg(test)]
+    let bounds = testing::bounds().unwrap_or(bounds);
     let directory = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    #[cfg(test)]
+    testing::opened(PROCFS);
     let proc_self =
-        open("/proc/self", directory, Permissions::empty()).map_err(|_| Uncertain::Directory)?;
+        open(PROCFS, directory, Permissions::empty()).map_err(|_| Uncertain::Directory)?;
     let fd = if fault == Some(Uncertain::Directory) {
         "fd-injected-missing"
     } else {
@@ -255,12 +292,17 @@ pub fn inheritable(mode: Mode) -> Result<Vec<RawFd>, Uncertain> {
         Permissions::empty(),
     )
     .map_err(|_| Uncertain::Directory)?;
+    let held = [
+        std::os::fd::AsRawFd::as_raw_fd(&proc_self),
+        std::os::fd::AsRawFd::as_raw_fd(&listing),
+        std::os::fd::AsRawFd::as_raw_fd(&records),
+    ];
     let mut listing = nix::dir::Dir::from_fd(listing).map_err(|_| Uncertain::Directory)?;
     // Every name is read to the end first, while the listing is held: the records opened later are
     // not in it, and every listed descriptor is still open while its record is read.
     let mut names: Vec<std::io::Result<Vec<u8>>> = listing
         .iter()
-        .take(BOUNDS.entries.saturating_add(1))
+        .take(bounds.entries.saturating_add(1))
         .map(|entry| {
             entry
                 .map(|entry| entry.file_name().to_bytes().to_vec())
@@ -272,6 +314,8 @@ pub fn inheritable(mode: Mode) -> Result<Vec<RawFd>, Uncertain> {
         Some(Uncertain::Name) => names.push(Ok(b"3x".to_vec())),
         _ => {}
     }
+    #[cfg(test)]
+    testing::listing(&mut names, held);
     #[cfg(test)]
     testing::after_listing();
     #[cfg(test)]
@@ -306,15 +350,7 @@ pub fn inheritable(mode: Mode) -> Result<Vec<RawFd>, Uncertain> {
         }
         Ok(bytes)
     };
-    let bounds = if fault == Some(Uncertain::Bound) {
-        Bounds {
-            entries: 0,
-            ..BOUNDS
-        }
-    } else {
-        BOUNDS
-    };
-    let found = inheritable_from(mode, names, record, &bounds, &mut || start.elapsed());
+    let found = inheritable_from(mode, &held, names, record, &bounds, &mut || start.elapsed());
     #[cfg(test)]
     testing::end_step();
     drop(listing);
@@ -404,12 +440,48 @@ mod testing {
         Read,
     }
     type Step = Box<dyn FnMut(Option<super::RawFd>)>;
+    /// A change a test makes to a reading's completed listing, given the reading's three held
+    /// descriptors.
+    type Listing = Box<dyn FnOnce(&mut Vec<std::io::Result<Vec<u8>>>, [super::RawFd; 3])>;
     thread_local! {
+        static LISTING: RefCell<Option<Listing>> = const { RefCell::new(None) };
+        static BOUNDS: Cell<Option<super::Bounds>> = const { Cell::new(None) };
+        static OPENED: Cell<Option<&'static str>> = const { Cell::new(None) };
         static FAULT: Cell<Option<Uncertain>> = const { Cell::new(None) };
         static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static OTHER: Cell<Option<Point>> = const { Cell::new(None) };
         static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
         static OMITTED: Cell<usize> = const { Cell::new(0) };
+    }
+    /// Give this thread's next reading `change`, made to its completed listing (with its three
+    /// held descriptors) before the listing is judged.
+    pub(super) fn give_listing(
+        change: impl FnOnce(&mut Vec<std::io::Result<Vec<u8>>>, [super::RawFd; 3]) + 'static,
+    ) {
+        LISTING.set(Some(Box::new(change)));
+    }
+    /// The reading's listing is complete: the change a test gave, taken and made.
+    pub(super) fn listing(names: &mut Vec<std::io::Result<Vec<u8>>>, held: [super::RawFd; 3]) {
+        if let Some(change) = LISTING.with_borrow_mut(Option::take) {
+            change(names, held);
+        }
+    }
+    /// Give this thread's next reading `bounds` in place of [`super::BOUNDS`], its listing's
+    /// entry sentinel included.
+    pub(super) fn give_bounds(bounds: super::Bounds) {
+        BOUNDS.set(Some(bounds));
+    }
+    /// The bounds a test gave this thread's next reading, taken.
+    pub(super) fn bounds() -> Option<super::Bounds> {
+        BOUNDS.take()
+    }
+    /// The reading opens `path` as its procfs directory.
+    pub(super) fn opened(path: &'static str) {
+        OPENED.set(Some(path));
+    }
+    /// The procfs directory this thread's last reading opened, taken.
+    pub(super) fn take_opened() -> Option<&'static str> {
+        OPENED.take()
     }
     /// The real error this thread's next reading gives its first record, taken.
     pub(super) fn other_error() -> Option<Point> {
