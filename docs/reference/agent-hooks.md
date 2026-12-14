@@ -969,7 +969,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `state.damaged` or `hold.claims_unverified`: Reason classes, below), `blocked_turns` (1
   for a unit that blocked the stop), `agent_checks` (`runs` and `failed`: the records of
   `agent check --session` of this session since its last stop record), `ignored_elsewhere` (null: not counted yet, which
-  is never 0), `seals` (null when the judge did not run; described below) and, from 0.11.1,
+  is never 0), `seals` (null when no judge attempt supplied seals; described below) and, from 0.11.1,
   `policy_snapshot_sha256` (the SHA-256 of what the stop took the project's accepted policy
   from: the ledger's first whole baseline record and the accepted policy's digest; a record of
   0.11.0 has none, and is read as before).
