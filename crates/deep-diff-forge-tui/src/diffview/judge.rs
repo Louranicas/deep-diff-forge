@@ -1885,7 +1885,7 @@ mod tests {
     }
 
     /// On Linux, populate two synthetic views with 524,288 entries each and check their entry and
-    /// view counts. Require a process VmHWM rise of at least 48 MiB for this corroborating run. A
+    /// view counts. Require a process `VmHWM` rise of at least 48 MiB for this corroborating run. A
     /// smaller rise is inconclusive even if both views were populated. There is no upper RSS
     /// assertion. The growth test checks capacities and the external instrument measures requested
     /// bytes separately. Other platforms skip the measurement. Run it alone: `cargo test --release
