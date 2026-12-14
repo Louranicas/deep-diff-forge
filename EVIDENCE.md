@@ -2341,3 +2341,27 @@ both sizes and the one without it parsed both.
 
 **Not measured for 0.11.2** are an independent rescore, the owner's final release build, a
 complete four-shard diff-mutation result at the release tip, and a Codex client session.
+
+## The order of the local gate's supply-chain steps (0.11.3, KI-413)
+
+On 2026-12-13 the integration gate's two `cargo-deny` steps passed a lock that held three yanked
+crates (`serde`, `serde_core` and `serde_derive` 1.0.229), while its two `cargo audit` steps, which
+ran after them, refused it. Measured by lane GATE-3 on 2026-12-14, with cargo-deny 0.20.2 and
+cargo-audit 0.22.2, each run in a private Cargo home whose sparse-index cache recorded 1.0.229 as
+not yanked under an ETag the server never sent (a cache fetched before the yank):
+`cargo deny --locked check` passed the lock of `4c044fa1` and left the cache as it was;
+`cargo audit --deny warnings` refreshed the cache and refused the lock; the same `cargo deny`
+command then refused it with three `error[yanked]`. `cargo deny fetch`, `cargo deny fetch index`,
+`cargo fetch --locked` and `cargo audit -n` left the cache as it was. Since then
+`scripts/ci_local.sh` runs each `cargo audit` step immediately before the `cargo-deny` step of the
+same lock; in that order, on the same stale cache, both `cargo-deny` steps refused the lock, and on
+the current lock all four steps passed. The test `ci_replica.rs`
+`each_deny_step_runs_after_an_online_audit_of_its_lock_in_one_cargo_home` holds the order, that each
+of the four steps occurs once, that the audit steps have no no-fetch option and the deny steps no
+fetch-disabling one, and that the two steps of a lock share one Cargo home. The owner's release run
+runs the same script.
+
+The local gate's cargo-deny yank result is derived from the shared Cargo sparse-index cache after the
+matching `cargo audit` command, without `-n`, has attempted an online refresh in the same run; the gate
+does not independently prove that revalidation completed, and a yank published after that audit or an
+index-update failure the tool does not report is outside this result.
