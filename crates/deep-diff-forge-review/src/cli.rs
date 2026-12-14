@@ -177,13 +177,12 @@ fn restarted(starter: &std::ffi::OsStr) -> Result<()> {
         "council: DDF_COUNCIL_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller the council re-started itself): unset it",
     )?;
     let inherited = door_reading()?;
-    require(
-        inherited.is_empty(),
-        format!(
-            "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them"
-        ),
-    )
+    // No number, target or kind in the words (Vesper's answer 1, section 3, for the doors' pair).
+    require(inherited.is_empty(), STAYED_OPEN.to_owned())
 }
+/// The restarted controller's refusal when its own complete reading finds an inheritable
+/// descriptor above 2 (lane GDOOR; the words are the lane's, put to Vesper with the review).
+const STAYED_OPEN: &str = "council: an inherited descriptor outside standard input, output and error stayed open after the controller restarted itself; no program was started";
 fn spawn_failure(error: impl std::fmt::Display) -> ReviewFailure {
     ReviewFailure(format!(
         "council: could not re-start the controller without its inherited descriptors: {error}"
@@ -563,8 +562,8 @@ mod door_tests {
 
     /// The marker is trusted only when it is exactly the decimal process id of the live parent
     /// that waits; another value, however it parses, is the stray-marker refusal, before any
-    /// reading. With the right value: admitted on a clean table; refused with the numbers that
-    /// stayed open on a table that holds an inheritable pipe (a non-empty restarted reading); the
+    /// reading. With the right value: admitted on a clean table; refused with words that name no
+    /// descriptor on a table that holds an inheritable pipe (a non-empty restarted reading); the
     /// one uncertainty line on every fault of the reading.
     #[test]
     fn the_restarted_check_trusts_only_the_waiting_parent_and_a_clean_table() {
@@ -590,20 +589,11 @@ mod door_tests {
         }
         assert!(restarted(OsStr::new(&parent)).is_ok(), "the waiting parent");
         let (read, write) = nix::unistd::pipe().unwrap();
-        let numbers = {
-            use std::os::fd::AsRawFd as _;
-            let mut numbers = [read.as_raw_fd(), write.as_raw_fd()];
-            numbers.sort_unstable();
-            numbers
-        };
         match restarted(OsStr::new(&parent)) {
-            Err(ReviewFailure(words)) => assert_eq!(
-                words,
-                format!(
-                    "council: descriptors {numbers:?} stayed open after the controller re-started itself without them; no program is started with them"
-                ),
-                "a non-empty restarted reading"
-            ),
+            Err(ReviewFailure(words)) => {
+                assert_eq!(words, super::STAYED_OPEN, "a non-empty restarted reading");
+                assert!(!words.bytes().any(|b| b.is_ascii_digit()), "{words}");
+            }
             Ok(()) => panic!("a non-empty restarted reading was admitted"),
         }
         drop((read, write));
