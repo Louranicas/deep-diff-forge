@@ -177,18 +177,24 @@ fn a_file_git_cannot_open_after_the_checks_is_exit_3_not_an_empty_review() {
     let bin = dir.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let stub = bin.join("git");
-    std::fs::write(
-        &stub,
-        "#!/bin/sh\necho \"error: Could not access 'gone'\" >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Written and made executable by a child process: a file this process had open for writing
+    // can still be busy when another test thread forks (ETXTBSY).
+    assert!(
+        Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                "#!/bin/sh\necho \"error: Could not access 'gone'\" >&2\nexit 1\n",
+            ])
+            .arg(&stub)
+            .status()
+            .unwrap()
+            .success()
+    );
     let env = [ISOLATE[0], ISOLATE[1], ("PATH", bin.to_str().unwrap())];
     let cwd = Scratch::new("file-pair-cwd");
-    let (code, stdout, stderr) = (0..100)
-        .map(|_| ddf_in(cwd.path(), &env, &[&old, &new, "--json"]))
-        .find(|(_, _, stderr)| !stderr.contains("os error 26"))
-        .unwrap();
+    let (code, stdout, stderr) = ddf_in(cwd.path(), &env, &[&old, &new, "--json"]);
     assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
     assert_eq!(
         stderr,

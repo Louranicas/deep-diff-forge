@@ -19,6 +19,27 @@ struct Dir(
     #[expect(dead_code, reason = "held for its Drop, which removes the directory")] Scratch,
 );
 
+/// A program at `path` with the text `body`, written and made executable by a child process: a
+/// file this process had open for writing can still be busy when another test thread forks
+/// (ETXTBSY).
+fn program(path: &Path, body: &str) {
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            body,
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "child failed to write or chmod {}",
+        path.display()
+    );
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .current_dir(dir)
@@ -806,12 +827,7 @@ fn a_root_replaced_during_a_call_is_read_as_stated() {
         away = base.join("root.away").display(),
         swap = swap.display(),
     );
-    std::fs::write(stand_in.join("git"), script).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(stand_in.join("git"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-    }
+    program(&stand_in.join("git"), &script);
     let path = format!(
         "{}:{}",
         stand_in.display(),
@@ -1412,14 +1428,10 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
         "reference-transaction",
         "post-checkout",
     ] {
-        let path = outside.join(hook);
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\necho {hook} >> {}\n", ran.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        program(
+            &outside.join(hook),
+            &format!("#!/bin/sh\necho {hook} >> {}\n", ran.display()),
+        );
     }
     let answered = |what: &str, layout: &dyn Fn(&Path)| {
         let r = two_commits(&format!("passes-{}", what.replace(' ', "-")));
@@ -3509,22 +3521,16 @@ fn a_path_replaced_after_the_look_is_read_as_stated() {
     // (the swap is made when the acquisition's first Git command, its filter listing, has
     // answered: since lane C2 of 0.11.2, C2.2, no command of the acquisition finds the
     // repository again, and every one is given the checked Git directory and top level as paths)
-    std::fs::write(
+    program(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\n[ -n \"$SWAP\" ] && [ ! -L {inside} ] && case \" $* \" in\n  *\" config --list \"*) {real} \"$@\"; rc=$?; mv {inside} {parked} && ln -s {outside} {inside}; exit $rc;;\n  *\" --no-index \"*|*\" --text \"*) ;;\n  *\" diff \"*\"--raw\"*) {real} \"$@\"; rc=$?; rm {inside} && mv {parked} {inside}; exit $rc;;\nesac\nexec {real} \"$@\"\n",
             real = real.trim(),
             inside = swapped.0.display(),
             parked = parked.display(),
             outside = outside.0.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &wrapper,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    );
     let root = swapped.0.to_str().unwrap();
     let serve = |swap: bool| -> String {
         let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
@@ -3617,20 +3623,14 @@ fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize
     )
     .unwrap();
     let wrapper = bin.join("git");
-    std::fs::write(
+    program(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s %s\\n' \"GIT_DIR=${{GIT_DIR-unset}}\" \"$*\" >> {log}\nexec {real} \"$@\"\n",
             log = log.display(),
             real = real.trim()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &wrapper,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    );
     let mut args = vec!["mcp".to_owned()];
     for root in roots {
         args.extend(["--allow-repo".to_owned(), root.display().to_string()]);

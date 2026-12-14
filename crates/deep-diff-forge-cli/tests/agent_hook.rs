@@ -2096,7 +2096,11 @@ fn a_judge_inside_the_repository_it_would_judge_is_not_run() {
     let (script, _, _) = judge(&scratch, &verdict("pass", "size", "", ""));
     let inside = root.join("tools");
     std::fs::create_dir(&inside).unwrap();
-    std::fs::copy(&script, inside.join("forge-warden")).unwrap();
+    // Have a child write this judge even though the test expects DDF to refuse it (KI-443).
+    write_program(
+        &inside.join("forge-warden"),
+        &std::fs::read_to_string(&script).unwrap(),
+    );
     let (_, stdout, _) = hook_on_path("stop", &[&inside], &event);
     let said = system_message(&stdout);
     assert!(
@@ -2111,7 +2115,7 @@ fn a_judge_inside_the_repository_it_would_judge_is_not_run() {
     );
     // nor one inside the Git directory
     let hidden = root.join(".git/forge-warden");
-    std::fs::copy(&script, &hidden).unwrap();
+    write_program(&hidden, &std::fs::read_to_string(&script).unwrap());
     let (_, stdout, _) = hook("stop", &["--judge", hidden.to_str().unwrap()], &event);
     assert!(
         system_message(&stdout).contains("is inside the repository it would judge"),
@@ -21078,7 +21082,8 @@ fn a_stop_whose_judge_cannot_be_had_says_why_it_asked_nothing_of_the_commits_it_
                 gone.to_owned(),
             ),
             "judge-inside" => {
-                std::fs::copy(&script, &inside).unwrap();
+                // Have a child write this judge even though the test expects DDF to refuse it (KI-443).
+                write_program(&inside, &std::fs::read_to_string(&script).unwrap());
                 // (its words go on "is inside the repository it would judge" after the path,
                 // which a message's cut can take)
                 (
