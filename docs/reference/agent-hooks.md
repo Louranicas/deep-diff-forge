@@ -1104,9 +1104,9 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
 
   On Linux, an agent hook may transparently restart once before it reads its event or changes hook state. If it cannot establish the required complete, clean descriptor reading, it retains exit 0 and returns the event-appropriate did-not-run or UNJUDGED document with exactly one of these fixed reasons:
 
-  1. `an inherited descriptor outside standard input, output and error remained open after the hook's one permitted restart`
+  1. `the restarted hook found an inheritable descriptor outside standard input, output and error`
   2. `inherited descriptors could not be checked completely`
-  3. `the hook could not restart without its inherited descriptors`
+  3. `the hook could not complete restart or supervision`
   4. `DDF_RESTARTED_BY does not name this hook's waiting controller; unset it`
 
   These reasons contain no descriptor number, target, identity, raw operating-system error or caller-controlled marker value.

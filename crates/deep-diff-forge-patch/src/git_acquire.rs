@@ -2759,12 +2759,12 @@ struct CheckIgnore {
 /// pattern, or the path asked): more refuses as not looked at.
 const IGNORE_FIELD_MOST: usize = 64 * 1024;
 
-/// Vesper's line D5a (answer 0 on lane PDOOR's plan, section 5), verbatim: a direct library
-/// call's last reading before a Git start found an inheritable descriptor above 2.
-pub(crate) const DESCRIPTOR_FOUND: &str = "patch: a direct library call holds an inherited descriptor outside standard input, output and error; no Git was started";
-/// Her line D5b: that reading did not complete.
+/// Vesper's line D5a (her answer 4 on lane PDOOR's three readers, section 2, verbatim): a direct
+/// library call's last reading before a Git start found an inheritable descriptor above 2.
+pub(crate) const DESCRIPTOR_FOUND: &str = "patch: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started";
+/// Her line D5b (there, with "completely"): that reading did not complete.
 pub(crate) const DESCRIPTORS_UNCHECKED: &str =
-    "patch: inherited descriptors could not be checked; no Git was started";
+    "patch: inherited descriptors could not be checked completely; the requested Git process was not started";
 
 /// The one start of every Git this crate runs (lane PDOOR, KI-460; Vesper's answer 0 on its plan,
 /// section 9): the last fail-closed reading of this process's descriptors
@@ -6182,11 +6182,11 @@ mod descriptor_boundary_tests {
     fn the_refusal_lines_are_hers() {
         assert_eq!(
             DESCRIPTOR_FOUND,
-            "patch: a direct library call holds an inherited descriptor outside standard input, output and error; no Git was started"
+            "patch: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started"
         );
         assert_eq!(
             DESCRIPTORS_UNCHECKED,
-            "patch: inherited descriptors could not be checked; no Git was started"
+            "patch: inherited descriptors could not be checked completely; the requested Git process was not started"
         );
     }
 

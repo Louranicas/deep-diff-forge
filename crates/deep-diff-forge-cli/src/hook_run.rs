@@ -4539,12 +4539,12 @@ pub(crate) fn prepared(program: &Path, started: Started) -> Result<std::process:
 }
 
 /// The middle of the preparer's refusal when its reading finds a descriptor above 2 that is open
-/// across `exec` (Vesper's answer 2 on lane PDOOR's door, section 1 (a), verbatim; the subject and
-/// the noun are her answer 0, section 5: `hooks: …; no judge was started`, `agent: …; no program
-/// was started`).
+/// across `exec` (Vesper's answer 4 on lane PDOOR's three readers, section 2, lines W1 and W3,
+/// verbatim: `hooks: …; the requested judge was not started`, `agent: …; the requested program
+/// was not started`).
 pub(crate) const PREPARER_FOUND: &str =
-    "this process holds an inherited descriptor outside standard input, output and error";
-/// The middle when that reading does not complete (her answer 2, section 1 (a) and (d), verbatim).
+    "this process holds an inheritable descriptor outside standard input, output and error";
+/// The middle when that reading does not complete (her answer 4, section 2, lines W2 and W4).
 pub(crate) const PREPARER_UNCHECKED: &str = "inherited descriptors could not be checked completely";
 
 impl Started {
@@ -4555,10 +4555,10 @@ impl Started {
             Self::Ranker | Self::SealHelper => ("agent", "program"),
         }
     }
-    /// The refusal with `middle`: `{subject}: {middle}; no {noun} was started`.
+    /// The refusal with `middle`: `{subject}: {middle}; the requested {noun} was not started`.
     pub(crate) fn refusal(self, middle: &str) -> String {
         let (subject, noun) = self.subject_and_noun();
-        format!("{subject}: {middle}; no {noun} was started")
+        format!("{subject}: {middle}; the requested {noun} was not started")
     }
 }
 
@@ -21560,20 +21560,20 @@ mod preparer_tests {
     fn the_preparer_lines_are_hers() {
         assert_eq!(
             Started::Judge.refusal(PREPARER_FOUND),
-            "hooks: this process holds an inherited descriptor outside standard input, output and error; no judge was started"
+            "hooks: this process holds an inheritable descriptor outside standard input, output and error; the requested judge was not started"
         );
         assert_eq!(
             Started::Judge.refusal(PREPARER_UNCHECKED),
-            "hooks: inherited descriptors could not be checked completely; no judge was started"
+            "hooks: inherited descriptors could not be checked completely; the requested judge was not started"
         );
         for started in [Started::Ranker, Started::SealHelper] {
             assert_eq!(
                 started.refusal(PREPARER_FOUND),
-                "agent: this process holds an inherited descriptor outside standard input, output and error; no program was started"
+                "agent: this process holds an inheritable descriptor outside standard input, output and error; the requested program was not started"
             );
             assert_eq!(
                 started.refusal(PREPARER_UNCHECKED),
-                "agent: inherited descriptors could not be checked completely; no program was started"
+                "agent: inherited descriptors could not be checked completely; the requested program was not started"
             );
         }
     }

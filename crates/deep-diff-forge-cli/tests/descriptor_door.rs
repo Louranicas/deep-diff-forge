@@ -33,7 +33,7 @@ const MARKER: &str = "DDF_RESTARTED_BY";
 const C4: &str = "deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started";
 const H4: &str = "DDF_RESTARTED_BY does not name this hook's waiting controller; unset it";
 /// Her line C2 and reason H2 (answer 1, section 4), verbatim.
-const C2: &str = "deep-diff-forge: inherited descriptors could not be checked completely; no program was started";
+const C2: &str = "deep-diff-forge: inherited descriptors could not be checked completely; command dispatch refused";
 const H2: &str = "inherited descriptors could not be checked completely";
 
 /// A repository with one committed file changed in the work tree, a recording `git` first on

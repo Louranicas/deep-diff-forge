@@ -140,9 +140,9 @@ another), `mode_changed` (only the mode changed, such as the executable bit), `b
 
 On Linux, a child-producing command may transparently restart once to close inherited descriptors. If it cannot establish the required complete, clean descriptor reading, it writes exactly one of the following lines to standard error, writes nothing to standard output and exits 3 (`check_environment`):
 
-1. `deep-diff-forge: an inherited descriptor outside standard input, output and error remained open after the one permitted restart; no program was started`
-2. `deep-diff-forge: inherited descriptors could not be checked completely; no program was started`
-3. `deep-diff-forge: the command could not restart without its inherited descriptors; no program was started`
+1. `deep-diff-forge: the restarted process found an inheritable descriptor outside standard input, output and error and refused the command`
+2. `deep-diff-forge: inherited descriptors could not be checked completely; command dispatch refused`
+3. `deep-diff-forge: the command could not complete restart or supervision`
 4. `deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started`
 
 Exit 6 on the terminal's side is a terminal that fails once a command uses it: the cockpit

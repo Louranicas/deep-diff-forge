@@ -503,12 +503,12 @@ fn launcher(program: impl AsRef<OsStr>) -> std::process::Command {
 }
 
 /// The admission's descriptor refusal when a reading finds a descriptor above 2 that is open across
-/// `exec` (lane PDOOR, KI-460; Vesper's answer 2 on the lane's door, section 1 (b), verbatim).
-pub const DESCRIPTOR_FOUND: &str = "git admission: this process holds an inherited descriptor outside standard input, output and error; no Git was started";
-/// The admission's refusal when that reading does not complete (her answer 2, section 1 (b) and
-/// (d), verbatim).
+/// `exec` (lane PDOOR, KI-460; Vesper's answer 4 on the lane's three readers, section 2, line W5,
+/// verbatim).
+pub const DESCRIPTOR_FOUND: &str = "git admission: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started";
+/// The admission's refusal when that reading does not complete (her line W6 there, verbatim).
 pub const DESCRIPTORS_UNCHECKED: &str =
-    "git admission: inherited descriptors could not be checked completely; no Git was started";
+    "git admission: inherited descriptors could not be checked completely; the requested Git process was not started";
 
 /// The admission's descriptor reading (lane PDOOR, KI-460; Vesper's answer 0 on its plan,
 /// section 9), at every [`require`] and [`require_within`] call and again in [`bounded`],
@@ -1108,11 +1108,11 @@ mod descriptor_boundary_tests {
     fn the_admission_lines_are_hers() {
         assert_eq!(
             DESCRIPTOR_FOUND,
-            "git admission: this process holds an inherited descriptor outside standard input, output and error; no Git was started"
+            "git admission: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started"
         );
         assert_eq!(
             DESCRIPTORS_UNCHECKED,
-            "git admission: inherited descriptors could not be checked completely; no Git was started"
+            "git admission: inherited descriptors could not be checked completely; the requested Git process was not started"
         );
     }
 

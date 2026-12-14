@@ -3331,15 +3331,15 @@ const PDOOR_SECURITY: &str = r"**Patch and agent child descriptors.** On Linux, 
 const PDOOR_D8: &str = r"On Linux, every child-producing command requires a complete bounded reading of `/proc/self/fd` and its descriptor metadata before any Git, judge or helper program starts; if procfs is absent, hidden, malformed, changes incompatibly during the reading or cannot be read, DDF starts no program and exits with `check_environment`. Proved child-free commands do not require procfs.";
 const PDOOR_LIBRARY_POINTER: &str = r"See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.";
 const PDOOR_DOOR_LINES: [&str; 4] = [
-    r"deep-diff-forge: an inherited descriptor outside standard input, output and error remained open after the one permitted restart; no program was started",
-    r"deep-diff-forge: inherited descriptors could not be checked completely; no program was started",
-    r"deep-diff-forge: the command could not restart without its inherited descriptors; no program was started",
+    r"deep-diff-forge: the restarted process found an inheritable descriptor outside standard input, output and error and refused the command",
+    r"deep-diff-forge: inherited descriptors could not be checked completely; command dispatch refused",
+    r"deep-diff-forge: the command could not complete restart or supervision",
     r"deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started",
 ];
 const PDOOR_HOOK_REASONS: [&str; 4] = [
-    r"an inherited descriptor outside standard input, output and error remained open after the hook's one permitted restart",
+    r"the restarted hook found an inheritable descriptor outside standard input, output and error",
     r"inherited descriptors could not be checked completely",
-    r"the hook could not restart without its inherited descriptors",
+    r"the hook could not complete restart or supervision",
     r"DDF_RESTARTED_BY does not name this hook's waiting controller; unset it",
 ];
 /// The SECURITY paragraph "Patch and agent child descriptors." as placed: her paragraph, the D8
