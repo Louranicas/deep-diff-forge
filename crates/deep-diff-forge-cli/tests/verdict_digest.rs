@@ -1,14 +1,14 @@
 //! A stop record's verdict digest is evidence of a verdict deep-diff-forge accepted, and says so
-//! (register KI-434; Vesper, answers 0 and 1). Before, the ledger's `seals.verdict_sha256` was
-//! the SHA-256 of any judge output that parsed as JSON (`{}`, `[]`, a document sealed to other
-//! inputs, one whose claims name another commit pair) before deep-diff-forge decided whether it
-//! was a verdict. Now a commit's record carries the digest only of the exact collected output
-//! the base verdict validator accepted for the run's exit, policy, patch and ranker and, in
-//! bound mode, whose claims name the commit pair; `seals.verdict_sha256_status` says which:
-//! `accepted` (with the digest), `no_accepted_verdict` (with null), `omitted_for_tree`. A record
-//! with no status is legacy and unqualified; a new pair that disagrees refuses the ledger where
-//! it must be whole (`agent verify-branch`). The stop's decisions are unchanged: they read the
-//! recorded outcome, never the digest.
+//! (register KI-434; Vesper, answers 0 and 1). Before, the ledger's `seals.verdict_sha256` was the
+//! SHA-256 of the selected commit run’s collected stdout when it passed the UTF-8, duplicate-key
+//! and JSON checks (`{}`, `[]`, a document sealed to other inputs, one whose claims name another
+//! commit pair) before deep-diff-forge decided whether it was a verdict. Now a commit's record
+//! carries the digest only of the exact collected output the base verdict validator accepted for
+//! the run's exit, policy, patch and ranker and, in bound mode, whose claims name the commit pair;
+//! `seals.verdict_sha256_status` says which: `accepted` (with the digest), `no_accepted_verdict`
+//! (with null), `omitted_for_tree`. A record with no status is legacy and unqualified; a new pair
+//! that disagrees refuses the ledger where it must be whole (`agent verify-branch`). The stop's
+//! decisions are unchanged: they read the recorded outcome, never the digest.
 //!
 //! The invariant every member holds, in Vesper's words: "a ledger digest is emitted only from
 //! the final accepted token corresponding to the same policy, patch, ranker, exit and, when
@@ -500,11 +500,10 @@ fn an_accepted_verdict_records_the_digest_of_the_exact_bytes_printed() {
     }
 }
 
-/// Vesper, answer 0, member 3: parsed JSON that is no verdict for the run (`{}`, `[]`, an unknown
-/// schema, a missing member, a duplicate key, a wrong policy, patch or ranker seal, a document
-/// whose verdict is not the exit's, a rule of a wrong shape), and a judge killed after it printed
-/// a whole document, record no digest; each stop's decision is the one it was before (exit 7
-/// holds the stop as a FAIL with no rule, S3.21; exits 0 and 8 are UNJUDGED).
+/// Vesper, answer 0, member 3. Rejected documents, output rejected before parsing for a duplicate
+/// key and a whole document followed by a fatal signal all leave the digest null. Exit 7 still
+/// blocks without a named rule for these rejected documents. Rejected documents at exits 0 and 8
+/// and the signal case are UNJUDGED.
 #[test]
 fn output_that_is_not_an_accepted_verdict_records_no_digest() {
     let scratch = Scratch::new("verdict-digest-unaccepted");

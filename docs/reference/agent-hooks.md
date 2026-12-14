@@ -1140,9 +1140,9 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   from: the ledger's first whole baseline record and the accepted policy's digest; a record of
   0.11.0 has none, and is read as before).
 
-  `seals` records SHA-256 evidence for the policy and ranker attempt and, for a commit, its patch. A commit's `verdict_sha256_status` qualifies `verdict_sha256`: `accepted` accompanies the SHA-256 of the exact collected stdout bytes Deep-Diff Forge accepted as the verdict for that run's exit and bound inputs, while `no_accepted_verdict` accompanies null. A tree uses `omitted_for_tree` and has null patch and verdict digests. When `seals` is null, no verdict-digest status is written.
+  When present, `seals` records the policy and ranker digests for the attempt and, for a commit, the patch digest. On a commit, `verdict_sha256_status` is `accepted` when deep-diff-forge accepted the exact collected stdout as the verdict for the run’s exit, policy, patch and ranker and, in bound mode, the commit and its parent. In that case `verdict_sha256` is the SHA-256 of those bytes. Otherwise the status is `no_accepted_verdict` and the digest is null. On a tree the status is `omitted_for_tree` and both patch and verdict digests are null. When `seals` is null there is no status.
 
-  A record with no `verdict_sha256_status` is legacy and unqualified: its digest alone proves no acceptance. A newly written status/digest pair that disagrees is damaged and is refused where ledger wholeness is required; older binaries ignore the additive qualifier and cannot detect that damage. Stop-frontier decisions continue to use the recorded outcome rather than digest presence.
+  A `seals` object without `verdict_sha256_status` is read in the legacy format. Its verdict digest alone establishes no acceptance. Where the ledger must be whole, this build refuses an unknown status or one inconsistent with the unit or digest. Older builds ignore the status and therefore cannot detect an otherwise well-formed inconsistency confined to the status/digest qualification. The stop's frontier still uses the recorded outcome.
 
   A unit judged under two
   policies (from 0.11.1) has one record for each, each with that run's seals and both with the
@@ -1207,11 +1207,10 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   ledger with a line that is not a record of this build, a record of a newer build, a last
   line that is not whole, more than 64 MiB, or anything but a regular file at its name is
   refused whole. What makes a line a record of this build is checked as follows, and a record
-  that fails a check refuses the ledger instead of being passed over: every member this build
-  writes for the record's kind is there and of its type; a session key, a commit id and a
+  that fails a check refuses the ledger instead of being passed over: every required member for the record’s kind is present and has its expected type; a session key, a commit id and a
   tree's digest have their form; a stop's `unit`, `outcome` and `class` are ones this build
   writes; the counters are numbers in their range; a member the build does not write is
-  passed over. For a newly qualified record, Deep-Diff Forge checks that the unit, verdict-digest status and digest agree when ledger wholeness is required; it does not recompute the digest because the judge output is not stored in the ledger. A legacy record remains unqualified. The ledger has no checksum, so damage that
+  passed over. When a status is present, `deep-diff-forge` checks it against the unit and verdict digest. An accepted digest must have 64 lowercase hexadecimal digits. The policy and ranker digests must be strings. The patch digest must be a string for a commit and null for a tree. These three strings receive no digest-format check, and what they claim to digest is not checked or recomputed. The ledger does not store the judge's output, so the reader cannot recompute the verdict digest. A verdict digest without a status is checked only as a string or null for a commit and must be null for a tree. The ledger has no checksum, so damage that
   leaves a line whole by these checks is not seen: a record whose commit id is changed to
   another full id reads as that other commit's record, and the first commit loses it (a fail
   so damaged no longer speaks against its commit). A stop's members must also agree as a
