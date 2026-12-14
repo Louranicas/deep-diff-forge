@@ -1681,6 +1681,7 @@ says when it closed:
   (`hook.<name>.command` with `hook.<name>.event`); `core.hooksPath=/dev/null` turns off filesystem
   hooks only, and 0.11.1 ran a repository's `post-index-change` command on a working-tree read.
   On admitted Git 2.55 and 2.56, every answer-producing repository door takes a bounded effective-configuration listing after its audited, non-event-capable repository discovery and before it consumes later repository data or returns an answer. DDF refuses any effective `hook.<name>.command` or `hook.<name>.event` definition found there. It also sets `core.hooksPath=/dev/null` and sets both `hook.<event>.enabled=false` and `hook.<event>.parallel=false` for each of the 28 audited events. Each later Git command classified as able to fire a configuration-hook event is listed immediately before and after; if the post-command listing finds a hook definition, DDF discards the answer and reports that a hook may already have run. Commands in the admitted version's audited non-event-capable set do not receive redundant per-command listings. These checks prevent static definitions and the measured event-name `parallel` route. They cannot prevent or reliably detect a same-account writer that inserts an event-named `.command` after a pre-command listing and removes it before the corresponding post-command listing. The controls cover Git DDF starts, not Git started by an external judge or a replacement executable supplied by the operator.
+  An answer-producing repository door invokes the admitted Git's bounded repository discovery once under the door's fixed arguments and environment. The result supplies the identity used for the effective-configuration listing and every later repository operation. DDF classifies `NoRepositoryAccepted` only when discovery exits 128, writes no standard output and, under `LC_ALL=C`, writes exactly one complete no-repository message audited for that admitted Git row. This classification says that Git accepted no repository; it does not say that no `.git` entry exists, and an empty or damaged `.git` can produce it. That arm takes no configuration listing and reads, answers from and writes no repository data. Every other fatal, changed or malformed message, unsafe filesystem-boundary text, timeout, hold, identity or ownership refusal, permission error, and every failed configuration listing fails closed. `agent doctor --gate` may report such a place as not ready without running repository-dependent checks; `agent verify-branch` and `agent policy-accept` refuse, and policy acceptance writes nothing.
   DDF removes inherited `GIT_CONFIG_PARAMETERS` before starting Git. The listing reads every scope
   Git reads (system, global, local, worktree, their `include.path` and `includeIf`, and a
   `GIT_CONFIG_COUNT` set), and its refusal names no key, value, scope or file
@@ -1719,7 +1720,15 @@ says when it closed:
   Git's form, is over its budget or cannot be had refuses with exit 3 and no document (lane
   CFGHOOK; members `verify_branch_lists_the_configuration_once_before_the_range_and_refuses_a_hook`,
   `verify_branch_refuses_a_listing_it_cannot_read`,
-  `doctor_gate_and_policy_accept_list_the_configuration_before_the_policy`).
+  `doctor_gate_and_policy_accept_list_the_configuration_before_the_policy`). The one discovery and
+  its three results are held by `only_an_audited_whole_no_repository_message_is_no_repository_accepted`,
+  `a_place_git_accepts_as_no_repository_reads_nothing_at_any_door`,
+  `a_door_never_asks_again_after_its_discovery_found_no_repository`,
+  `a_refused_discovery_reads_nothing_and_never_reads_as_no_repository` and
+  `a_late_discovery_or_a_failed_listing_refuses_at_every_door`; the two messages were read in
+  Git's `setup.c` and `usage.c` at the release tag of every minor from v2.26.0 to v2.56.0 (and
+  v2.53.1, v2.54.1, v2.55.1 and v2.56.1), and a Git older than 2.26 or a minor admitted only at start-up is not
+  classified.
   Under a refused version or a hook definition, a hook start, a stop and `agent check` read no
   repository and write nothing: a stop is blocked with fixed words, never UNJUDGED nor a pass;
   `agent check` exits 3. A non-repairable Git hold blocks the first stop attempt. On a client whose halt response DDF has verified, the repeated stop attempt ends the agent turn and shows the hold to the operator; it does not pass the stop. On other clients DDF continues to block while the cause stands. No client's halt response is verified in 0.11.2, so every stop is
