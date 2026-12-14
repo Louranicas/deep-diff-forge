@@ -14333,10 +14333,25 @@ impl From<String> for CheckFailed {
     }
 }
 
+/// What `agent check` says when the admitted ranker exited 0 but its input pipe was closed before
+/// every byte of the patch was written (register KI-432; Vesper, answer 0 of lane INPUT, Q1). Not
+/// "did not read": a closed pipe does not say how much the ranker read.
+const RANKER_CLOSED_EARLY: &str =
+    "the admitted ranker closed its input before deep-diff-forge could write the whole patch";
+
+/// What `agent check` says when the admitted ranker's rank document does not name the patch it was
+/// given: its `input_sha256` is missing, malformed or another patch's (Q2 of the same answer).
+const RANKER_OTHER_PATCH: &str = "the admitted ranker's rank document is not for this patch";
+
+/// The clause that follows a finished ranker's failure, or its early close, when it wrote standard
+/// error: what it wrote is never repeated (Q3 of the same answer).
+const RANKER_STDERR_NOT_REPEATED: &str = "; the admitted ranker also wrote standard error, which is not repeated because it may quote the patch";
+
 /// The labels this binary raises on `patch` that the ranker `ranker` does not, by path: what
 /// is advice only, not judged by the ranker the policy admits (F3.f, N-06). The ranker is run as
 /// the judge is (`--stdin-patch --rank --json`), under the same bounds; one that runs out of
-/// time, fails or prints no rank document gives the reason, never an empty list.
+/// time, fails, closes its input early, prints no rank document or a rank document for another
+/// patch gives the reason, never an empty list.
 #[expect(
     clippy::disallowed_methods,
     reason = "the admitted-ranker door: agent check runs the ranker the policy admits, under the judge's bounds"
@@ -14354,18 +14369,36 @@ fn advice_beyond(
     let limits = Limits::within(deadline.left().min(JUDGE_TIME), JUDGE_STDOUT, JUDGE_STDERR);
     let done = run_bounded(&mut command, patch, limits)
         .map_err(|stopped| format!("the admitted ranker gave no ranking: {stopped}"))?;
+    // The ranker's standard error is never repeated, even escaped: it may quote the patch. Only
+    // that it wrote some is said, on a finished run that failed or closed its input early
+    // (Vesper, answer 0 of lane INPUT, Q3).
+    let wrote_stderr = if done.stderr.is_empty() {
+        ""
+    } else {
+        RANKER_STDERR_NOT_REPEATED
+    };
     if !done.status.success() {
         return Err(format!(
-            "the admitted ranker exited {}",
+            "the admitted ranker exited {}{wrote_stderr}",
             done.status
                 .code()
                 .map_or_else(|| "on a signal".to_owned(), |c| c.to_string())
         ));
     }
+    // (after the status, which a ranker that failed keeps: register KI-432, Q1 of the same answer)
+    if !done.input_written {
+        return Err(format!("{RANKER_CLOSED_EARLY}{wrote_stderr}"));
+    }
     let unread = || "the admitted ranker printed no rank document".to_owned();
     let document: Value = serde_json::from_slice(&done.stdout).map_err(|_| unread())?;
     if document["schema"] != "deep-diff-forge.rank.v0" {
         return Err(unread());
+    }
+    // The document is about this patch only when its input seal names these exact bytes: a
+    // missing, malformed or other digest is not advice for this unit (Q2 of the same answer).
+    let seal = deep_diff_forge_core::sha256_hex(patch);
+    if document["input_sha256"].as_str() != Some(seal.as_str()) {
+        return Err(RANKER_OTHER_PATCH.to_owned());
     }
     let mut theirs = BTreeSet::new();
     for file in document["ranked"].as_array().ok_or_else(unread)? {

@@ -1026,8 +1026,17 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   --rank --json`, under the judge's bounds: the time left, at most 30 seconds, and its output
   caps) and lists in `advice_only` each label this binary raises that it does not ("advice
   only, not judged by the pinned ranker: LABEL in PATH"). A ranker that runs out of time,
-  exits other than 0 or prints no rank document leaves `advice_only` null and says why in
-  `advice_unread`: what is advice only is then not known, which is never an empty list.
+  exits other than 0, closes its input before the whole patch is written to it, prints no rank
+  document or prints a rank document for another patch leaves `advice_only` null and says why in
+  `advice_unread`: what is advice only is then not known, which is never an empty list (from
+  0.11.3, lane INPUT: the early close and the other patch). What the ranker writes on its standard
+  error is never repeated, as it may quote the patch: a ranker that finished, failed or closed its
+  input early and wrote some is followed only by "; the admitted ranker also wrote standard error,
+  which is not repeated because it may quote the patch".
+  Advice from another admitted ranker is used only when its rank document's `input_sha256` names
+  the exact unit patch. An observed early pipe close also makes the advice unknown. Complete
+  delivery to a pipe is not proof that the ranker read or used the patch; the policy's executable
+  pin remains the semantic trust boundary.
   **What it says about a stop.** `stop.same_inputs` is `true` only with a session whose base
   was read, a registered `Stop` hook that runs this binary (by its own path, or by an absolute
   path that resolves to it; a program named by a bare word is compared as written with this

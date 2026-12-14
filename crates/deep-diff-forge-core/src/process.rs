@@ -97,11 +97,11 @@ pub struct Finished {
     pub stdout: Vec<u8>,
     /// The first [`Limits::stderr_bytes`] of standard error.
     pub stderr: Vec<u8>,
-    /// Whether the complete input supplied reached the child's input pipe: `true` when the input
-    /// was empty or was written whole, `false` only when the child closed its input before all of
-    /// it was written (a broken pipe: the child chose not to read it, which is not a failure of
-    /// the run). A caller whose contract needs the child to have read the whole input decides in
-    /// its own context (Vesper, answer 5).
+    /// `false` means the pipe writer observed a broken pipe before it could write every supplied
+    /// byte. `true` means only that every byte was accepted by the pipe; it does not prove that the
+    /// child read, parsed or used those bytes. A child may close without reading and still yield
+    /// `true` when the bytes have already fit in pipe buffering. Buffer capacity and timing are
+    /// platform-dependent.
     pub input_written: bool,
 }
 

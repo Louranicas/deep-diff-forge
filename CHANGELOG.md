@@ -6,6 +6,30 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed behaviour (lane INPUT, KI-432: the admitted ranker's advice needs its patch)
+
+<!-- wording for Astra (lane INPUT): this entry is the implementer's draft -->
+
+- **An admitted ranker's advice is used only for the patch it was given.** `agent check` runs the
+  ranker the policy admits on the unit's patch for its `advice_only` list. Until now a ranker that
+  exited 0 and printed a valid `rank.v0` document gave advice whether or not it had been written the
+  whole patch and whatever patch its document named. Now its rank document's `input_sha256` must be
+  the SHA-256 of the exact unit patch; when it is missing, malformed or another value,
+  `advice_only` is null and `advice_unread` says "the admitted ranker's rank document is not for
+  this patch". A ranker that predates the field, or prints it for other input, now gives no advice.
+- **A ranker that closes its input early gives no advice.** When the ranker exits 0 after its
+  input pipe was closed before deep-diff-forge wrote the whole patch, `advice_only` is null and
+  `advice_unread` says "the admitted ranker closed its input before deep-diff-forge could write the
+  whole patch". A ranker that exits other than 0 is still reported by its exit ("the admitted
+  ranker exited N"). Complete delivery to a pipe does not prove the ranker read or used the patch:
+  a patch that fits in the pipe's buffer is written whole even when the ranker reads none of it.
+- **That the ranker wrote standard error is said; what it wrote is not.** When a finished ranker
+  that failed or closed its input early wrote standard error, `advice_unread` now ends with "; the
+  admitted ranker also wrote standard error, which is not repeated because it may quote the
+  patch". Its standard error is still never repeated.
+- The documentation of `deep_diff_forge_core::process::Finished::input_written` now says what
+  `true` does not prove.
+
 ### Fixed (KI-424, collecting a judge's output after exit)
 
 - Previously a delayed hook could discard a complete FAIL after the judge exited 7 and report UNJUDGED. DDF now checks once more for exit before stopping a judge at its runtime limit. When it observes exit, it starts a separate collection allowance of up to 250 ms. A complete, accepted FAIL can then block the stop even if the previous deadline has passed.
