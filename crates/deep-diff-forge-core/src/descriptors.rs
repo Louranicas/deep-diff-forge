@@ -577,6 +577,7 @@ fn bound_image() -> Result<std::os::fd::OwnedFd, RestartError> {
             ),
         inode_equal: true,
         compared,
+        layout: image::layout(&mut file, len, bounds).unwrap_or_default(),
     });
     let _ = compared;
     Ok(kept)
@@ -734,12 +735,13 @@ mod testing {
             .into_bytes()
     }
     /// What this thread's last bound image showed: the `maps` device against the handle's (a
-    /// record only), the inode, and the bytes compared.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    /// record only), the inode, the bytes compared and the executable's load layout.
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub(super) struct ImageRecord {
         pub(super) device_equal: bool,
         pub(super) inode_equal: bool,
         pub(super) compared: u64,
+        pub(super) layout: String,
     }
     pub(super) fn record_image(record: ImageRecord) {
         IMAGE.set(Some(record));

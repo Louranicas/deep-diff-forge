@@ -1425,10 +1425,14 @@ fn a_direct_restart_binds_the_running_image_and_starts_its_held_descriptor() {
         "the restart started {spawned:?}, not its held descriptor of the image"
     );
     let image = image.expect("the bound image's record");
-    assert!(image.inode_equal && image.compared > 0, "{image:?}");
+    assert!(
+        image.inode_equal && image.compared > 0 && !image.layout.is_empty(),
+        "{image:?}"
+    );
     record_line(&format!(
-        "GDOOR-L-DIRECT: device-equal={} inode-equal={} comparison=equal restarts=1",
-        image.device_equal, image.inode_equal
+        "GDOOR-L-DIRECT: device-equal={} inode-equal={} comparison=equal compared-bytes={} \
+         layout={} restarts=1 answer={RAN}",
+        image.device_equal, image.inode_equal, image.compared, image.layout
     ));
     drop((read, write, left, right));
     ran();
@@ -1633,10 +1637,11 @@ const BIAS: u64 = 0x5555_0000_0000;
 type Loads = Vec<(u32, u32, u64, u64, u64, u64)>;
 
 /// A given ELF image: its file, the program-header entries (type, flags, offset, address, file
-/// size, memory size) and the header fields to change.
+/// size, memory size) and the file offset of its program-header table.
 struct Given {
     file: Vec<u8>,
     loads: Loads,
+    table: usize,
 }
 
 impl Given {
@@ -1655,7 +1660,19 @@ impl Given {
                 (1, 4, 0x3000, 0x3000, 0x400, 0x400),
                 (1, 6, 0x3800, 0x4800, 0x200, 0x400),
             ],
+            table: 64,
         }
+    }
+    /// The shape of one non-writable segment (lane GDOOR ruling 2, Vesper's answer 4): read and
+    /// executable at file offset 0, holding the ELF header, the program-header table, the text
+    /// with the anchor and later read-only bytes (to 0x3400); writable at 0x3800 (loaded at 0x4800).
+    fn one_segment() -> Self {
+        let mut given = Self::new();
+        given.loads = vec![
+            (1, 5, 0, 0, 0x3400, 0x3400),
+            (1, 6, 0x3800, 0x4800, 0x200, 0x400),
+        ];
+        given
     }
     /// The file with its header and program headers written.
     fn bytes(&self, change: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
@@ -1666,11 +1683,11 @@ impl Given {
         file[6] = 1;
         file[16..18].copy_from_slice(&3_u16.to_le_bytes());
         file[20..24].copy_from_slice(&1_u32.to_le_bytes());
-        file[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        file[32..40].copy_from_slice(&(self.table as u64).to_le_bytes());
         file[54..56].copy_from_slice(&56_u16.to_le_bytes());
         file[56..58].copy_from_slice(&u16::try_from(self.loads.len()).unwrap().to_le_bytes());
         for (index, (kind, flags, offset, vaddr, filesz, memsz)) in self.loads.iter().enumerate() {
-            let at = 64 + index * 56;
+            let at = self.table + index * 56;
             file[at..at + 4].copy_from_slice(&kind.to_le_bytes());
             file[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
             file[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
@@ -1827,7 +1844,7 @@ fn the_image_proof_refuses_every_malformed_image() {
             with(&|loads| loads[1].1 = 7),
         ),
         (
-            "no other non-writable segment",
+            "no compared segment holds the headers",
             with(&|loads| {
                 loads[0].1 = 6;
                 loads[2].1 = 6;
@@ -1927,6 +1944,82 @@ fn the_image_proof_compares_every_read_only_segment_and_refuses_every_shortfall(
         Ok(0x800 + 0x2000 + 0x400),
         "a differing writable byte"
     );
+}
+
+/// Lane GDOOR ruling 2, Vesper's answer 4 (her required members on given bytes): one read-only
+/// executable segment at file offset 0 that holds the ELF header, the whole program-header table,
+/// the anchor's text and later read-only bytes is proved, its writable segment free to differ;
+/// a differing late read-only, ELF-header, program-header or anchor-text byte is each unproven
+/// on its own named assertion; a sole non-writable segment at a nonzero offset, or one that ends
+/// before or inside the program-header table, is unproven; and so is an executable segment at
+/// offset 0 that does not reach the anchor.
+#[test]
+fn the_image_proof_takes_one_read_only_executable_segment_that_holds_the_headers() {
+    let bounds = image::IMAGE_BOUNDS;
+    let given = Given::one_segment();
+    let good = given.bytes(|_| {});
+    let memory = || live(&good, &given.loads);
+    assert_eq!(
+        prove_given(&good, memory(), None, None, &bounds, Duration::ZERO),
+        Ok(0x3400),
+        "the one read-only executable segment that holds the headers"
+    );
+    let mut relocated = memory();
+    relocated[0x4810] ^= 0xff;
+    assert_eq!(
+        prove_given(&good, relocated, None, None, &bounds, Duration::ZERO),
+        Ok(0x3400),
+        "the one segment's image with a differing writable byte"
+    );
+    // The late byte first: a proof that compares only the anchor's page admits it alone.
+    for (case, at) in [
+        ("a late read-only byte differs", 0x3300),
+        ("an ELF-header byte differs", 0x08),
+        ("a program-header byte differs", 0x70),
+        ("an anchor-text byte differs", 0x1100),
+    ] {
+        let mut differs = memory();
+        differs[at] ^= 1;
+        assert_eq!(
+            prove_given(&good, differs, None, None, &bounds, Duration::ZERO),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
+    let shaped = |loads: Loads, table: usize| {
+        let mut given = Given::one_segment();
+        given.loads = loads;
+        given.table = table;
+        let file = given.bytes(|_| {});
+        let memory = live(&file, &given.loads);
+        (file, memory)
+    };
+    let writable = (1, 6, 0x3800, 0x4800, 0x200, 0x400);
+    let refused = [
+        (
+            "a sole non-writable segment at a nonzero offset",
+            shaped(vec![(1, 5, 0x1000, 0x1000, 0x2400, 0x2400), writable], 64),
+        ),
+        (
+            "a sole non-writable segment that ends before the program-header table",
+            shaped(vec![(1, 5, 0, 0, 0x3400, 0x3400), writable], 0x3500),
+        ),
+        (
+            "a sole non-writable segment that ends inside the program-header table",
+            shaped(vec![(1, 5, 0, 0, 0x3400, 0x3400), writable], 0x33c0),
+        ),
+        (
+            "the anchor outside every compared executable segment",
+            shaped(vec![(1, 5, 0, 0, 0x1080, 0x1080), writable], 64),
+        ),
+    ];
+    for (case, (file, memory)) in refused {
+        assert_eq!(
+            prove_given(&file, memory, None, None, &bounds, Duration::ZERO),
+            Err(image::Unproven),
+            "{case}"
+        );
+    }
 }
 
 /// 3b step 2 on given `maps`: the one private, executable, file-backed mapping that holds the

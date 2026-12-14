@@ -6,7 +6,10 @@
 //! read by a small, bounded parser that never panics; and every loadable segment the program does
 //! not write (`PT_LOAD` without `PF_W`) is compared byte for byte, in bounded chunks, between the
 //! file and the live process. Writable segments are not compared: relocation and the program's own
-//! writes make their live bytes differ from the file.
+//! writes make their live bytes differ from the file. One compared segment that begins at file
+//! offset 0 must hold the whole ELF header and program-header table, and the executable segment
+//! that holds the anchor must be compared; no number of segments or bytes is required beyond that
+//! (lane GDOOR ruling 2, Vesper's answer 4: a linker may give one read-only executable segment).
 //!
 //! Everything here is pure over its inputs ([`At`] sources, a clock): the reading of procfs and
 //! the handles are the caller's ([`super::bound_image`]), so each rule has its own member on given
@@ -203,11 +206,17 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     })
 }
 
-/// The executable's type and its loadable segments, from its ELF header and program-header
-/// table: the native class (64-bit only) and byte order, version 1, `ET_EXEC` or `ET_DYN`, a
-/// table inside the file and inside `bounds`, segments that each lie inside the file, are no larger
-/// in the file than in memory, rise in address without overlapping, and at least one executable.
-fn parse(file: &mut impl At, len: u64, bounds: &ImageBounds) -> Result<(u16, Vec<Load>), Unproven> {
+/// The executable's type, its loadable segments and the end of its headers (the ELF header and
+/// the program-header table: `e_phoff + e_phnum * e_phentsize`, or the header's own 64 bytes if
+/// that is less), from its ELF header and program-header table: the native class (64-bit only)
+/// and byte order, version 1, `ET_EXEC` or `ET_DYN`, a table inside the file and inside `bounds`,
+/// segments that each lie inside the file, are no larger in the file than in memory, rise in
+/// address without overlapping, and at least one executable.
+fn parse(
+    file: &mut impl At,
+    len: u64,
+    bounds: &ImageBounds,
+) -> Result<(u16, Vec<Load>, u64), Unproven> {
     if !cfg!(target_pointer_width = "64") {
         return Err(Unproven);
     }
@@ -269,7 +278,7 @@ fn parse(file: &mut impl At, len: u64, bounds: &ImageBounds) -> Result<(u16, Vec
         loads.push(load);
     }
     if loads.iter().any(|load| load.flags & PF_X != 0) {
-        Ok((kind, loads))
+        Ok((kind, loads, table_end.max(HEADER as u64)))
     } else {
         Err(Unproven)
     }
@@ -278,9 +287,10 @@ fn parse(file: &mut impl At, len: u64, bounds: &ImageBounds) -> Result<(u16, Vec
 /// The proof: the executable `file` (`len` bytes) is the file behind `mapping`, the one that holds
 /// `anchor`, in the live process `mem`. Its load bias comes from the executable segment that
 /// corresponds to `mapping` (exactly one; `0` for `ET_EXEC`), which must hold `anchor`; then every
-/// segment without `PF_W` is compared exactly, the anchor's and at least one other among them, no
-/// more than `bounds.image_bytes` in all, `elapsed` checked after each chunk. Returns the bytes
-/// compared.
+/// nonempty segment without `PF_W` is compared exactly, no more than `bounds.image_bytes` in all,
+/// `elapsed` checked after each chunk. Among the compared segments must be the anchor's and one
+/// that begins at file offset 0 and holds the whole of the headers (Vesper's answer 4, conditions 1
+/// to 5: no minimum count of segments or bytes). Returns the bytes compared.
 pub(super) fn prove(
     mapping: &Mapping,
     anchor: u64,
@@ -290,7 +300,7 @@ pub(super) fn prove(
     bounds: &ImageBounds,
     elapsed: &mut dyn FnMut() -> Duration,
 ) -> Result<u64, Unproven> {
-    let (kind, loads) = parse(file, len, bounds)?;
+    let (kind, loads, headers) = parse(file, len, bounds)?;
     let span = mapping.end.checked_sub(mapping.start).ok_or(Unproven)?;
     let mapped_end = mapping.offset.checked_add(span).ok_or(Unproven)?;
     let mut bias = None;
@@ -328,7 +338,9 @@ pub(super) fn prove(
         total = total.checked_add(load.filesz).ok_or(Unproven)?;
     }
     if !compared.iter().any(|(index, _)| *index == anchor_load)
-        || compared.len() < 2
+        || !compared
+            .iter()
+            .any(|(_, load)| load.offset == 0 && load.filesz >= headers)
         || total == 0
         || total > bounds.image_bytes
     {
@@ -359,4 +371,36 @@ pub(super) fn prove(
         }
     }
     Ok(total)
+}
+
+/// The executable's load layout as one line (a test's record only, read on the hosted runners:
+/// lane GDOOR ruling 2): its type, then each `PT_LOAD` as index, `R`/`W`/`X`, file offset and file
+/// size, then the indexes compared and the end of the headers. `None` where [`parse`] refuses.
+#[cfg(test)]
+pub(super) fn layout(file: &mut impl At, len: u64, bounds: &ImageBounds) -> Option<String> {
+    use std::fmt::Write as _;
+    let (kind, loads, headers) = parse(file, len, bounds).ok()?;
+    let mut line = String::from(if kind == ET_EXEC { "ET_EXEC" } else { "ET_DYN" });
+    let mut compared = Vec::new();
+    for (index, load) in loads.iter().enumerate() {
+        let read = if load.flags & 4 == 0 { '-' } else { 'R' };
+        let write = if load.flags & PF_W == 0 { '-' } else { 'W' };
+        let run = if load.flags & PF_X == 0 { '-' } else { 'X' };
+        write!(
+            line,
+            " [{index}]{read}{write}{run}@{:#x}+{:#x}",
+            load.offset, load.filesz
+        )
+        .ok()?;
+        if load.flags & PF_W == 0 && load.filesz > 0 {
+            compared.push(index.to_string());
+        }
+    }
+    write!(
+        line,
+        " compared=[{}] headers-end={headers:#x}",
+        compared.join(",")
+    )
+    .ok()?;
+    Some(line)
 }
