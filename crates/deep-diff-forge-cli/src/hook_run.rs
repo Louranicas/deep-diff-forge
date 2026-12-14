@@ -576,10 +576,14 @@ impl DoorRefused {
     }
 }
 
-/// What one door found at its one discovery (lane CFGHOOK of 0.11.2, Vesper's answers 5 and 6):
-/// the sole identity of the repository for the door's configuration listing and for every later
-/// repository read, answer or write at that door. It is made only by [`door`]: no function the
-/// door calls asks Git again which repository the directory is in.
+/// What one door found at its one discovery (lane CFGHOOK of 0.11.2, Vesper's answers 5, 6 and
+/// 7): the identity for the door's configuration listing and the starting top-level path for
+/// every later repository read, answer or write at that door. It is made only by [`door`]: no
+/// function the door calls asks Git again which repository the directory it was asked in belongs
+/// to. In the `Repository` arm, shared acquisition and judge-patch code can ask Git again for the
+/// top level or the common directory from the top level found here, inside their own
+/// configuration listings; that repository is not bound to the one found here (stated limit L3b,
+/// register KI-438).
 pub(crate) struct Door {
     dir: PathBuf,
     found: Discovered,

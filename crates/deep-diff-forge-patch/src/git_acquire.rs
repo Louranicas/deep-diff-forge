@@ -1743,8 +1743,11 @@ fn dirs_named(repo: &Path, out: Vec<u8>) -> Result<RepositoryDirs, GitAcquireErr
 /// of 0.11.2, Vesper's answers 5 and 6). A refusal is the discovery's error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepositoryDiscovery {
-    /// Git named the repository's directories: the sole identity of the repository for the
-    /// door's configuration listing and every later repository operation there.
+    /// Git named the repository's directories: the identity for the door's configuration
+    /// listing and the starting top-level path for later repository work there. Shared
+    /// acquisition and judge-patch code can ask Git again from that top level; the re-resolved
+    /// repository is not bound to these directories (stated limit L3b, register KI-438; Vesper's
+    /// answer 7).
     Repository(RepositoryDirs),
     /// The admitted Git, with this exact discovery, accepted no repository: it exited 128, wrote
     /// nothing on its standard output and, under `LC_ALL=C`, exactly one complete no-repository
