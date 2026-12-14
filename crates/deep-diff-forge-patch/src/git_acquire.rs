@@ -715,7 +715,8 @@ impl Runner<'_> {
         }
     }
 
-    /// [`Self::output_reading`] without the listings: Git started and waited for.
+    /// [`Self::output_reading`] without the listings: Git started ([`checked_start`]) and waited
+    /// for.
     #[expect(
         clippy::disallowed_methods,
         reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
@@ -748,7 +749,7 @@ impl Runner<'_> {
             command,
             detail: e.to_string(),
         };
-        let mut child = cmd.spawn().map_err(spawn_err)?;
+        let mut child = checked_start(command, &mut cmd)?;
         let stderr = child.stderr.take();
         // Drain stderr concurrently so a chatty Git cannot deadlock on a full pipe.
         let stderr_reader = std::thread::spawn(move || {
@@ -916,7 +917,7 @@ impl Runner<'_> {
             command,
             detail: e.to_string(),
         };
-        let mut child = cmd.spawn().map_err(spawn_err)?;
+        let mut child = checked_start(command, &mut cmd)?;
         let stderr = child.stderr.take();
         let stderr_reader = std::thread::spawn(move || {
             let mut kept = Vec::new();
@@ -2758,6 +2759,75 @@ struct CheckIgnore {
 /// pattern, or the path asked): more refuses as not looked at.
 const IGNORE_FIELD_MOST: usize = 64 * 1024;
 
+/// Vesper's line D5a (answer 0 on lane PDOOR's plan, section 5), verbatim: a direct library
+/// call's last reading before a Git start found an inheritable descriptor above 2.
+pub(crate) const DESCRIPTOR_FOUND: &str = "patch: a direct library call holds an inherited descriptor outside standard input, output and error; no Git was started";
+/// Her line D5b: that reading did not complete.
+pub(crate) const DESCRIPTORS_UNCHECKED: &str =
+    "patch: inherited descriptors could not be checked; no Git was started";
+
+/// The one start of every Git this crate runs (lane PDOOR, KI-460; Vesper's answer 0 on its plan,
+/// section 9): the last fail-closed reading of this process's descriptors
+/// ([`Mode::ConcurrentSpawn`](deep_diff_forge_core::descriptors::Mode::ConcurrentSpawn): another
+/// thread of an embedding process may close one during it), immediately before `command` starts.
+/// It refuses, as [`GitAcquireError::Spawn`] with her fixed words and no descriptor's number, when
+/// the reading finds a descriptor above 2 that is open across `exec` or does not complete. Off
+/// Linux it reads nothing (no door is claimed there).
+fn checked_start(
+    command: &'static str,
+    cmd: &mut std::process::Command,
+) -> Result<std::process::Child, GitAcquireError> {
+    descriptors_checked().map_err(|detail| GitAcquireError::Spawn {
+        command,
+        detail: detail.to_owned(),
+    })?;
+    cmd.spawn().map_err(|e| GitAcquireError::Spawn {
+        command,
+        detail: e.to_string(),
+    })
+}
+
+/// The reading of [`checked_start`]: none, or her line.
+fn descriptors_checked() -> Result<(), &'static str> {
+    #[cfg(test)]
+    if let Some(words) = descriptor_testing::reached() {
+        return Err(words);
+    }
+    #[cfg(target_os = "linux")]
+    match deep_diff_forge_core::descriptors::inheritable(
+        deep_diff_forge_core::descriptors::Mode::ConcurrentSpawn,
+    ) {
+        Ok(found) if found.is_empty() => {}
+        Ok(_) => return Err(DESCRIPTOR_FOUND),
+        Err(_) => return Err(DESCRIPTORS_UNCHECKED),
+    }
+    Ok(())
+}
+
+/// A test's view of [`descriptors_checked`]: how many readings this thread made, and a refusal
+/// the next one answers with.
+#[cfg(test)]
+pub(crate) mod descriptor_testing {
+    use std::cell::Cell;
+    thread_local! {
+        static READINGS: Cell<usize> = const { Cell::new(0) };
+        static ANSWER: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+    /// Count a reading; the answer set for it, taken.
+    pub(super) fn reached() -> Option<&'static str> {
+        READINGS.set(READINGS.get() + 1);
+        ANSWER.take()
+    }
+    /// The readings this thread made since the last call, taken.
+    pub(crate) fn readings() -> usize {
+        READINGS.take()
+    }
+    /// The next reading on this thread answers `words`.
+    pub(crate) fn answer(words: &'static str) {
+        ANSWER.set(Some(words));
+    }
+}
+
 impl CheckIgnore {
     #[expect(
         clippy::disallowed_methods,
@@ -2765,24 +2835,20 @@ impl CheckIgnore {
     )]
     fn start(runner: &Runner<'_>) -> Result<Self, GitAcquireError> {
         runner.admitted("git check-ignore")?;
-        let mut child = runner
-            .command(&[
-                OsStr::new("check-ignore"),
-                OsStr::new("--no-index"),
-                OsStr::new("--stdin"),
-                OsStr::new("-z"),
-                OsStr::new("-v"),
-                OsStr::new("--non-matching"),
-            ])
+        let mut command = runner.command(&[
+            OsStr::new("check-ignore"),
+            OsStr::new("--no-index"),
+            OsStr::new("--stdin"),
+            OsStr::new("-z"),
+            OsStr::new("-v"),
+            OsStr::new("--non-matching"),
+        ]);
+        command
             .env("GIT_FLUSH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| GitAcquireError::Spawn {
-                command: "git check-ignore",
-                detail: e.to_string(),
-            })?;
+            .stderr(Stdio::null());
+        let mut child = checked_start("git check-ignore", &mut command)?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -5972,5 +6038,178 @@ mod index_listing_tests {
             assert_eq!(done.unwrap(), Err(why), "{name}");
             assert!(took < wait, "{name}: not stopped at once: {took:?}");
         }
+    }
+}
+
+/// Lane PDOOR (KI-460; Vesper's answer 0 on its plan, sections 5, 9 and 10, notes 2 and 5): every
+/// Git this crate starts goes through [`checked_start`]: each of its three callers makes one
+/// reading immediately before its spawn, and a refused reading is [`GitAcquireError::Spawn`] with
+/// her fixed words, no number, and no Git started. Each caller has its own member (and its own
+/// bypass plant, in a scratch clone).
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod descriptor_boundary_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+
+    /// A stand-in Git that answers `git version` as an admitted upstream Git and notes every other
+    /// call in `called`, and a runner for it in its scratch directory.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes the stand-in Git from a child (no ETXTBSY) and waits for it"
+    )]
+    fn stand_in(name: &str) -> (Scratch, GitAcquireOptions) {
+        let dir = Scratch::new(&format!("pdoor-boundary-{name}"));
+        let stub = dir.path().join("git");
+        let called = dir.path().join("called");
+        let made = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(&stub)
+            .arg(format!(
+                "#!/bin/sh\ncase \"$*\" in *version*) echo 'git version 2.50.1'; exit 0;; esac\necho \"$*\" >> '{}'\nexit 0\n",
+                called.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut child| child.wait());
+        assert!(made.is_ok_and(|status| status.success()));
+        let options = GitAcquireOptions {
+            git_program: stub.into_os_string(),
+            time_limit: std::time::Duration::from_secs(30),
+            ..GitAcquireOptions::default()
+        };
+        (dir, options)
+    }
+
+    fn runner<'a>(options: &'a GitAcquireOptions, dir: &Scratch) -> Runner<'a> {
+        Runner {
+            options,
+            cwd: dir.path().to_path_buf(),
+            deadline: deadline_after(options.time_limit),
+            config_env: Vec::new(),
+        }
+    }
+
+    fn called(dir: &Scratch) -> String {
+        called_in(dir.path())
+    }
+
+    fn called_in(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("called")).unwrap_or_default()
+    }
+
+    /// Her two lines refuse with no Git started; a clean reading lets the Git start; one reading
+    /// each time, immediately before the start.
+    fn each_answer(
+        name: &str,
+        command: &str,
+        mut start: impl FnMut(&Runner<'_>) -> Result<(), GitAcquireError>,
+    ) {
+        for words in [DESCRIPTOR_FOUND, DESCRIPTORS_UNCHECKED] {
+            let (dir, options) = stand_in(name);
+            let runner = runner(&options, &dir);
+            descriptor_testing::readings();
+            descriptor_testing::answer(words);
+            match start(&runner) {
+                Err(GitAcquireError::Spawn {
+                    command: named,
+                    detail,
+                }) => {
+                    assert_eq!(named, command, "{name}");
+                    assert_eq!(detail, words, "{name}");
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+            assert_eq!(descriptor_testing::readings(), 1, "{name}: one reading");
+            assert_eq!(
+                called(&dir),
+                "",
+                "{name}: a Git was started after the refusal"
+            );
+            assert!(!words.bytes().any(|b| b.is_ascii_digit()), "{words}");
+        }
+        let (dir, options) = stand_in(name);
+        let runner = runner(&options, &dir);
+        descriptor_testing::readings();
+        let _ = start(&runner);
+        assert_eq!(
+            descriptor_testing::readings(),
+            1,
+            "{name}: the clean start's reading"
+        );
+        assert_ne!(called(&dir), "", "{name}: the clean start started no Git");
+    }
+
+    #[test]
+    fn output_spawned_reads_before_its_git() {
+        deep_diff_forge_testkit::clean_rerun!(output_spawned_reads_before_its_git);
+        each_answer("output", "git status", |runner| {
+            runner
+                .output_spawned("git status", &[OsStr::new("status")], &[0], 4096, None)
+                .map(|_| ())
+        });
+    }
+
+    #[test]
+    fn index_listing_within_reads_before_its_git() {
+        deep_diff_forge_testkit::clean_rerun!(index_listing_within_reads_before_its_git);
+        each_answer("listing", "git ls-files", |runner| {
+            runner
+                .index_listing_within(Gitlinks::new(1), 64)
+                .map(|_| ())
+        });
+    }
+
+    #[test]
+    fn check_ignore_reads_before_its_git() {
+        deep_diff_forge_testkit::clean_rerun!(check_ignore_reads_before_its_git);
+        each_answer("check-ignore", "git check-ignore", |runner| {
+            // kept until the stand-in has noted its start: dropping it reaps the child at once
+            CheckIgnore::start(runner).map(|started| {
+                let deadline = deadline_after(std::time::Duration::from_secs(10));
+                while called_in(&runner.cwd).is_empty()
+                    && time_left(deadline) > std::time::Duration::ZERO
+                {
+                    std::thread::yield_now();
+                }
+                drop(started);
+            })
+        });
+    }
+
+    /// Her lines, verbatim (`ruling-texts/D5a`, `D5b`, without their code ticks).
+    #[test]
+    fn the_refusal_lines_are_hers() {
+        assert_eq!(
+            DESCRIPTOR_FOUND,
+            "patch: a direct library call holds an inherited descriptor outside standard input, output and error; no Git was started"
+        );
+        assert_eq!(
+            DESCRIPTORS_UNCHECKED,
+            "patch: inherited descriptors could not be checked; no Git was started"
+        );
+    }
+
+    /// The real reading, not the seam: an inheritable pipe refuses with her line D5a and no Git
+    /// starts; after its close the same start runs.
+    #[test]
+    fn a_real_inheritable_pipe_refuses_the_start() {
+        deep_diff_forge_testkit::clean_rerun!(a_real_inheritable_pipe_refuses_the_start);
+        let (dir, options) = stand_in("real");
+        let runner = runner(&options, &dir);
+        let (read, write) = nix::unistd::pipe().unwrap();
+        match runner
+            .output_spawned("git status", &[OsStr::new("status")], &[0], 4096, None)
+            .map(|_| ())
+        {
+            Err(GitAcquireError::Spawn { detail, .. }) => assert_eq!(detail, DESCRIPTOR_FOUND),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(called(&dir), "");
+        drop((read, write));
+        runner
+            .output_spawned("git status", &[OsStr::new("status")], &[0], 4096, None)
+            .unwrap();
+        assert_ne!(called(&dir), "");
     }
 }
