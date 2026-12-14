@@ -16,22 +16,21 @@ use std::collections::HashMap;
 /// The address of a removed line and of its added pair.
 pub(crate) type Pair = (usize, usize);
 
-/// Keep up to 524,288 stable results for pairs with different text. Each needs two patch
-/// lines, so a patch within the parser's 1,000,000-line limit cannot fill the table.
-/// A library caller can supply a larger review directly. On the measured 64-bit build
-/// an entry occupies 24 bytes. With one control byte per bucket and 1,048,576 buckets
-/// at the limit, the table occupies about 25 MiB. Further pairs can still hit the thread memo.
+/// Keep up to 524,288 stable results for pairs with different text in each view. Each needs two
+/// patch lines, so a patch within the parser's 1,000,000-line limit cannot fill the table. A
+/// library caller can supply a larger review directly. On the measured 64-bit build an entry
+/// occupies 24 bytes. With one control byte per bucket and 1,048,576 buckets at the limit, the
+/// table occupies about 25 MiB. Further pairs can still hit the thread memo.
 pub(crate) const KEPT_PAIRS: usize = 1 << 19;
 
 /// The most views kept at once (Vesper's answer 0: a two-state wrap or layout alternation and
 /// the three-theme cycle).
 pub(crate) const MAX_KEPT_VIEWS: usize = 4;
 
-/// The most entries of all views together: two parser-maximum views.
+/// All views together may hold twice the per-view entry limit, or 1,048,576 entries.
 pub(crate) const KEPT_ENTRIES: usize = 2 * KEPT_PAIRS;
 
-/// The most bytes the views' arrays may allocate together, a table's growth included: the old
-/// array and its replacement are both counted while the table grows (Vesper's answer 1).
+/// Maximum requested bytes for the views' backing arrays, counting both arrays during growth.
 pub(crate) const KEPT_TABLE_BYTES: usize = 63 * 1024 * 1024;
 
 /// The bounds of a [`Tables`].
@@ -43,7 +42,7 @@ pub(crate) struct Limits {
     pub(crate) per_view: usize,
     /// The most entries of all views together.
     pub(crate) entries: usize,
-    /// The most bytes the views' arrays allocate together, a growth included.
+    /// Maximum requested array bytes, including growth.
     pub(crate) table_bytes: usize,
 }
 
@@ -69,7 +68,7 @@ pub(crate) struct Tables<K, V> {
     /// The review the views belong to.
     review: Option<u64>,
     views: Vec<View<K, V>>,
-    /// Raised on every use of a view: the order of use, no wall clock.
+    /// Logical use counter, incremented with saturation on each use of a view.
     clock: u64,
 }
 
@@ -206,7 +205,7 @@ impl<K: PartialEq + Copy, V: Copy> Tables<K, V> {
         self.views[at].answers.insert(pair, answer);
     }
 
-    /// The bytes the views' arrays allocate now, from their capacities.
+    /// Estimated requested array bytes for the current capacities.
     pub(crate) fn array_bytes(&self) -> Option<usize> {
         self.views.iter().try_fold(0_usize, |sum, view| {
             sum.checked_add(array_bytes_of::<V>(view.answers.capacity())?)
@@ -272,10 +271,10 @@ impl<K: PartialEq + Copy, V: Copy> Tables<K, V> {
     }
 }
 
-/// The capacity a full table of `capacity` grows to on one more entry, by the standard
-/// library's hash table (hashbrown's `capacity_to_buckets` and `bucket_mask_to_capacity`: at
-/// least one bucket in eight empty, buckets a power of two, small tables of 4, 8 or 16 buckets);
-/// held by `the_growth_rule_is_the_standard_librarys`, which fails when a toolchain changes it.
+/// The capacity a full table of `capacity` grows to on one more entry, by the standard library's
+/// hash table (hashbrown's `capacity_to_buckets` and `bucket_mask_to_capacity`: at least one bucket
+/// in eight empty, buckets a power of two, small tables of 4, 8 or 16 buckets); checked by
+/// `the_growth_rule_is_the_standard_librarys` through the released per-view limit.
 pub(crate) fn next_capacity(capacity: usize) -> Option<usize> {
     let wanted = capacity.checked_add(1)?;
     let buckets = if wanted < 15 {
@@ -294,10 +293,10 @@ pub(crate) fn next_capacity(capacity: usize) -> Option<usize> {
     })
 }
 
-/// The bytes a table of `capacity` entries of `V` allocates: its buckets' entries rounded up to
-/// 16 bytes, one control byte per bucket and one group of 16 control bytes more (hashbrown's
-/// `calculate_layout_for`; measured with a counting allocator by the lane: 26,214,416 bytes at
-/// capacity 917,504 for a one-byte `V`).
+/// The predicted backing-array request for a table of capacity `capacity` with values of type `V`
+/// on the measured build: its buckets' entries rounded up to 16 bytes, one control byte per bucket
+/// and one group of 16 control bytes more (hashbrown's `calculate_layout_for`; measured with a
+/// counting allocator by the lane: 26,214,416 bytes at capacity 917,504 for a one-byte `V`).
 pub(crate) fn array_bytes_of<V>(capacity: usize) -> Option<usize> {
     if capacity == 0 {
         return Some(0);
@@ -338,13 +337,12 @@ mod tests {
         }
     }
 
-    /// Vesper's answer 1, layer 2: the growth rule this file predicts is the standard library's.
-    /// Every growth of a table to [`KEPT_PAIRS`] entries is predicted exactly, and at every growth
-    /// of two parser-maximum views kept under the released limits the steady sum is the sum of the
-    /// tables' actual capacities and the transient sum (the steady sum and the replacement array)
-    /// is under the byte ceiling, so both views stay whole. When this member fails, the formula no
-    /// longer holds for the toolchain: a new external counting-allocator receipt is owed, and the
-    /// constants are reviewed again.
+    /// Check the predicted capacity sequence through 524,288 synthetic entries per view. For two
+    /// views, compare the steady byte estimate with the sum calculated from their capacities and
+    /// check the transient estimate at all 36 noninitial growths. The external counting allocator
+    /// checks requested bytes separately. This member fails when the table's growth rule changes; a
+    /// change of the table's byte layout is not seen here and is measured only by the external
+    /// counting-allocator receipt.
     #[test]
     fn the_growth_rule_is_the_standard_librarys() {
         let mut map: HashMap<Pair, A> = HashMap::new();
@@ -381,7 +379,7 @@ mod tests {
         assert_eq!(full + half + full, 65_536_048);
         assert!(
             full + half + full <= KEPT_TABLE_BYTES,
-            "two parser-maximum views cannot grow under the byte ceiling"
+            "two views at the per-view entry limit cannot grow under the byte ceiling"
         );
         let mut tables: Tables<u8, A> = Tables::default();
         let mut boundaries = 0;
@@ -419,7 +417,7 @@ mod tests {
         assert_eq!(
             (tables.entries_of(&1), tables.entries_of(&2), boundaries),
             (Some(KEPT_PAIRS), Some(KEPT_PAIRS), 36),
-            "two parser-maximum views are not both kept whole"
+            "two views at the per-view entry limit are not both kept whole"
         );
         assert_eq!(tables.array_bytes(), Some(2 * 26_214_416));
     }
@@ -475,8 +473,8 @@ mod tests {
         assert_eq!(tables.capacity_of(&3), Some(7));
     }
 
-    /// Vesper's member 6: no bound is passed by one entry; the next is not kept or drops a whole
-    /// other view; cycling many views does not grow what is kept.
+    /// Check that a new entry is declined or other views are evicted as needed to stay within the
+    /// limits, including during a cycle of 200 widths and three themes.
     #[test]
     fn no_bound_is_passed() {
         // One view: its own bound.

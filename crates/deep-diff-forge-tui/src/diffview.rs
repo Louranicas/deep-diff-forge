@@ -4164,14 +4164,14 @@ mod tests {
 
     /// Lane TUI-W4, Vesper's member 9: over a walk of views with returns (after another palette,
     /// width, wrap and layout, and after four other views), each frame of the tip under the
-    /// released limits against the frame of the landed store (one view, as at `c9feefa1`), a
-    /// frame budget that runs out part-way. A first visit, and a return to an evicted view, is the
-    /// landed frame byte for byte. On a return, the document is the same (its rows, total and
-    /// first row's place) and every row both frames show is the row a fresh frame with no budget
-    /// shows at that place in the document; where the footers differ, the tip's counts fewer pairs
-    /// than the landed one, and the rows differ only by those the footer gave back. The fixture's
-    /// cut pairs complete as "differ" (no note): a cut pair completing with a note is not in this
-    /// member.
+    /// released limits against the frame of the landed store (one view, as at `c9feefa1`), a frame
+    /// budget that runs out part-way. In this walk, each first visit and each return to an evicted
+    /// view is the landed frame byte for byte. On a return, the document is the same (its rows,
+    /// total and first row's place) and every row both frames show is the row a fresh frame with no
+    /// budget shows at that place in the document; where the footers differ, the tip's counts fewer
+    /// pairs than the landed one, and the rows differ only by those the footer gave back. The
+    /// fixture's cut pairs complete as "differ" (no note): a cut pair completing with a note is not
+    /// in this member.
     #[test]
     fn a_revisit_differs_from_the_landed_frame_only_in_its_footer() {
         #[derive(Clone, Copy, PartialEq)]
@@ -4908,11 +4908,11 @@ mod tests {
         );
     }
 
-    /// One visit of a view: its whole document and its windows.
+    /// One visit consists of a frame requested at height 100,000 followed by the sampled windows.
     type Visit = (WindowFrame, Vec<WindowFrame>);
 
-    /// One visit of a view: one frame at a height past the document (the whole document), then
-    /// a frame for each height and scroll position.
+    /// Request up to 100,000 rows at offset zero, then sample each height and scroll position. Read
+    /// the answers the view keeps right after that frame, before the windows.
     fn visit(
         app: &ReviewApp,
         palette: &Palette,
@@ -4933,8 +4933,8 @@ mod tests {
         ((whole, windows), kept)
     }
 
-    /// The visits A, B, C, A of one width and layout: B and C are other palettes, and each change
-    /// of palette empties the memo, so only the kept answers can answer the return to A.
+    /// Visit Dark, Midnight, Mono and Dark with the same geometry. A memo lookup requires the same
+    /// palette, and storing a result under a different palette replaces the memo.
     fn returns_within_four_views(
         app: &ReviewApp,
         width: usize,
@@ -5029,11 +5029,11 @@ mod tests {
     }
 
     /// Lane TUI-W4, Vesper's answer 3, B: the floor's review, budgets and drawing path, visited
-    /// within the kept answers' reach (A, B, C, A: three palettes of one width and layout, for
-    /// two widths and three layouts). The first visits are the landed store's frames (one view)
-    /// byte for byte, and the landed store's return to A is its first visit; the tip's return
-    /// keeps the rules of [`assert_a_return_keeps_its_rules`], and some return reuses retained
-    /// work.
+    /// within the kept answers' reach (A, B, C, A: three palettes of one width and layout, for two
+    /// widths and three combinations of layout and wrap). The first visits are the landed store's
+    /// frames (one view) byte for byte, and the landed store's return to A is its first visit; the
+    /// tip's return keeps the rules of [`assert_a_return_keeps_its_rules`], and some return reuses
+    /// retained work.
     #[test]
     fn a_return_within_four_views_keeps_the_landed_first_visits() {
         let windows: (&[usize], &[usize]) = (&[3, 25], &[0, 1, 8, 55, 1000]);
@@ -5086,11 +5086,11 @@ mod tests {
         );
     }
 
-    /// Lane TUI-W4, Vesper's answer 3, B: the visits of
-    /// [`a_return_within_four_views_keeps_the_landed_first_visits`] on every patch of the corpus
-    /// list `DDF_TUIW_CORPUS` names, at one width, inline, under a frame budget that runs out
-    /// part-way (`(usize::MAX, 3000)`): the first visits are the landed store's frames, the landed
-    /// store's return is its first visit, and the tip's return keeps the rules. Run it in release: `DDF_TUIW_CORPUS=… cargo test --release -p
+    /// For each readable patch accepted by the parser from `DDF_TUIW_CORPUS`, sample the three
+    /// palettes and return at width 100 inline with test budgets `(usize::MAX, 3000)`. Compare the
+    /// first visits with the one-view control, require its return to equal its first visit, and
+    /// apply `assert_a_return_keeps_its_rules` to the four-view return. At least one return must
+    /// reduce the displayed count. Run it in release: `DDF_TUIW_CORPUS=… cargo test --release -p
     /// deep-diff-forge-tui --lib -- --ignored --exact
     /// diffview::tests::a_return_within_four_views_keeps_the_landed_first_visits_on_a_corpus
     /// --nocapture`.

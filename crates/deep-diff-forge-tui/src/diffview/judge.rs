@@ -1861,9 +1861,8 @@ mod tests {
         assert_eq!(Kept::len(), 300);
     }
 
-    /// Vesper's answer 1: the objects of the kept answers with four views (their `Document`
-    /// and `Palette` keys and maps, the list, the counters) take under 1 MiB beside the arrays'
-    /// 63 MiB, so the whole store stays under 64 MiB.
+    /// Check that the counted objects for four views take less than 1 MiB. Together with the 63 MiB
+    /// backing-array allowance this bounds the counted store below 64 MiB.
     #[test]
     fn the_kept_objects_are_under_one_mib() {
         let objects = Tables::<KeptView, StableVerdict>::object_bytes();
@@ -1885,17 +1884,12 @@ mod tests {
         line.split_whitespace().nth(1).unwrap().parse().unwrap()
     }
 
-    /// Lane TUI-W4, Vesper's answer 2 (iii), corroboration only: two parser-maximum views kept
-    /// through their last growth raise this process's resident high-water mark by at least
-    /// 48 MiB (the two views' arrays are 50 MiB; anything less means the arrangement did not
-    /// run as stated, and the run is inconclusive, not green). It prints the rise and asserts no
-    /// upper bound (Vesper's answer 3, A). Resident memory is the whole process's and the
-    /// allocator's, so this proves no part of the kept answers' byte formula; that is the
-    /// external counting-allocator receipt's, and `the_growth_rule_is_the_standard_librarys`
-    /// fails when the formula drifts. Linux only, as Vesper asks: it reads `/proc/self/status`
-    /// (this one ignored member is the exception to the rule against Linux-only names in new
-    /// tests); elsewhere it says so and proves nothing. Run it alone: `cargo test --release -p
-    /// deep-diff-forge-tui --lib -- --ignored --exact
+    /// On Linux, populate two synthetic views with 524,288 entries each and check their entry and
+    /// view counts. Require a process VmHWM rise of at least 48 MiB for this corroborating run. A
+    /// smaller rise is inconclusive even if both views were populated. There is no upper RSS
+    /// assertion. The growth test checks capacities and the external instrument measures requested
+    /// bytes separately. Other platforms skip the measurement. Run it alone: `cargo test --release
+    /// -p deep-diff-forge-tui --lib -- --ignored --exact
     /// diffview::judge::tests::the_kept_answers_high_water_mark --test-threads=1 --nocapture`.
     #[test]
     #[ignore = "Linux only; reads the process's resident high-water mark; run alone"]
@@ -1927,7 +1921,7 @@ mod tests {
             assert_eq!(
                 ran,
                 (2 * KEPT_PAIRS, 2),
-                "INCONCLUSIVE: the parser-maximum arrangement did not run"
+                "INCONCLUSIVE: two views did not reach the per-view entry limit"
             );
             assert!(
                 rise >= MIN_RISE_KIB,
@@ -1936,8 +1930,8 @@ mod tests {
         }
     }
 
-    /// Lane TUI-W fix round, row 3: the document's kept answers are bounded: past [`KEPT_PAIRS`]
-    /// a pair is not kept; another document empties them.
+    /// After one view reaches `KEPT_PAIRS`, it declines further pairs. Starting a different review
+    /// drops the previous review's tables.
     #[test]
     fn the_kept_answers_are_bounded() {
         let doc = Document {
@@ -3081,9 +3075,10 @@ mod tests {
         ran
     }
 
-    /// Lane TUI-W4, Vesper's member 4: a frame of another review drops every view of the first
-    /// at once, before it asks or keeps anything: a frame that judges nothing, a frame of equal
-    /// texts only and a frame the memo answers wholly. A return to the first review is cold.
+    /// Lane TUI-W4, Vesper's member 4: a frame of another review drops every view of the first at
+    /// once, before it asks or keeps anything: a frame that judges nothing, a frame of equal texts
+    /// only and a frame the memo answers wholly. With the separate memo cleared, returning to the
+    /// first review requires fresh comparisons.
     #[test]
     fn another_review_drops_every_view_before_its_frame_asks() {
         let pairs = stable_pairs();
