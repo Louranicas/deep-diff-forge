@@ -54,9 +54,9 @@ PRIMITIVES = [
     ("Command::new", re.compile(r"\bCommand::new\b")),
     ("thread::spawn", re.compile(r"\bthread::spawn\s*\(")),
     ("spawn", re.compile(r"(?<!thread::)\bspawn\s*\(")),
-    ("output", re.compile(r"\.output\s*\(\s*\)")),
-    ("status", re.compile(r"\.status\s*\(\s*\)")),
-    ("exec", re.compile(r"\.exec\s*\(")),
+    ("output", re.compile(r"\.output\s*\(\s*\)|::output\s*\(")),
+    ("status", re.compile(r"\.status\s*\(\s*\)|::status\s*\(")),
+    ("exec", re.compile(r"(?:\.|::)exec\s*\(")),
     ("posix_spawn", re.compile(r"\bposix_spawnp?\b")),
     ("fork", re.compile(r"(?<![.\w])(?:v?fork)\s*\(")),
     ("exec-function", re.compile(r"\b(?:execv|execve|execvp|execvpe|execl|execlp|execle|fexecve)\b")),
@@ -68,10 +68,16 @@ PRIMITIVES = [
     ("restart_ended", re.compile(r"\brestart_ended\s*\(")),
 ]
 DEFINITION = re.compile(r"\bfn\s+$")
+# An import that renames a process primitive would hide its later uses from the patterns above.
+RENAMED = re.compile(
+    r"\b(?:Command|CommandExt|spawn|output|status|exec|posix_spawnp?|v?fork|execv\w*|execl\w*|fexecve"
+    r"|system|popen|syscall|run_bounded|checked_start|supervise|output_spawned|restart_ended)\s+as\s+(?!_\b)\w+"
+)
 
 
-def strip(src):
-    """`src` with comments, string and character literal contents blanked; newlines kept."""
+def strip(src, keep_use=False):
+    """`src` with comments, string and character literal contents blanked; newlines kept; `use`
+    items blanked too unless `keep_use`."""
     out, i, n = [], 0, len(src)
     while i < n:
         c = src[i]
@@ -118,6 +124,8 @@ def strip(src):
         out.append(c)
         i += 1
     clean = "".join(out)
+    if keep_use:
+        return clean
     return re.sub(r"\buse\s+[^;]*;", lambda m: re.sub(r"[^\n]", " ", m.group(0)), clean)
 
 
@@ -215,6 +223,17 @@ def candidates(root):
     return found
 
 
+def renamed_imports(root):
+    """`file: text` of every `use` item that renames a process primitive."""
+    root = pathlib.Path(root)
+    found = []
+    for path in production_files(root):
+        for item in re.findall(r"\buse\s+[^;]*;", strip(path.read_text(encoding="utf-8"), keep_use=True)):
+            for m in RENAMED.finditer(item):
+                found.append(f"{path.relative_to(root).as_posix()}: {m.group(0)}")
+    return found
+
+
 def members(root):
     names = set()
     for path in pathlib.Path(root).glob("crates/*/**/*.rs"):
@@ -297,6 +316,8 @@ def check(root, manifest_text=None):
             errors.append(f"{key[0]} fn {key[1]}: {key[2]} occurs {found[key]} times, the manifest says {listed[key]}")
     for key in sorted(set(listed) - set(found), key=str):
         errors.append(f"manifest row with no candidate (moved or removed): {key}")
+    for item in renamed_imports(root):
+        errors.append(f"an import renames a process primitive (its uses would not be found): {item}")
     for wrong in testkit_dependents(root):
         errors.append(f"{TESTKIT} is a non-test dependency of {wrong}")
     return errors
@@ -369,6 +390,14 @@ class ProcessStartControls(unittest.TestCase):
         errors = self.errors(moved)
         self.assertTrue(any("unlisted" in e and "fn elsewhere" in e for e in errors), errors)
         self.assertTrue(any("no candidate" in e for e in errors), errors)
+
+    def test_a_path_call_and_a_renamed_import_fail(self):
+        self.assert_unlisted(self.BASE + "fn e() { let _ = std::os::unix::process::CommandExt::exec(&mut c); }\n", "exec")
+        self.assert_unlisted(self.BASE + "fn o() { let _ = std::process::Command::output(&mut c); }\n", "output")
+        renamed = "use nix::unistd::fork as split;\n" + self.BASE
+        self.assertTrue(any("renames a process primitive" in e for e in self.errors(renamed)))
+        renamed = "use std::process::{Command as Cmd, Stdio};\n" + self.BASE
+        self.assertTrue(any("renames a process primitive" in e for e in self.errors(renamed)))
 
     def test_a_wrapper_hidden_start_and_a_second_start_fail(self):
         self.assert_unlisted(self.BASE + "fn hidden() { let _ = run_bounded(&mut c, b\"\", l); }\n", "run_bounded")
