@@ -101,22 +101,22 @@ fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
 /// No program the council starts is given it (lane CN closing, row 6).
 pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
 /// The descriptor door of `review`, `gate`, `export-tuicr` and `import-tuicr`, reached on Linux
-/// only: on another system the dispatch has refused them (KI-454, lane MACX). Its limit, in
-/// Vesper's words (lane MACX, answer 0, Q5): On Linux, `council review`, `gate`, `export-tuicr`,
-/// and `import-tuicr` enumerate `/proc/self/fd` and restart the controller with close actions for
-/// descriptors whose directory entry and metadata lookup both succeed. A directory-entry or
-/// metadata error is treated as absence; this release has not proved that such an error cannot
-/// omit a live descriptor on Linux. `prepare`, `status`, and `import` start hardened Git outside
-/// that descriptor door, so Git may inherit a non-close-on-exec controller descriptor. The descriptors a controller opens itself are close-on-exec (Rust's
-/// standard library opens each so); the ones it was started with may not be, and would reach every
-/// program it starts. Closing or marking one in place needs a descriptor made from a number, which
-/// is `unsafe`, forbidden in this workspace. So a controller that holds any re-starts itself
-/// through `posix_spawn` with a close action for each, waits, and exits as the re-started one
-/// exited. The closing runs in the child between fork and exec, before the child has a thread or
-/// opens a file: race-free whatever this controller's threads do. Returns the re-started
-/// controller's exit status (128 plus the signal that ended it), or `None` where this controller
-/// holds no inherited descriptor and goes on. The re-started controller finds none and goes on;
-/// one that still finds one refuses rather than re-starting again.
+/// only: on another system the dispatch has refused them (KI-454, lane MACX). On Linux the
+/// controller lists `/dev/fd` and checks the metadata of entries numbered above 2. It skips an
+/// entry on a directory-entry or metadata error; such an error could omit a live descriptor.
+/// `prepare`, `status`, and `import` start hardened Git outside this door; when their controller
+/// holds a non-close-on-exec descriptor, those commands pass that descriptor to Git.
+///
+/// The descriptors a controller opens itself are close-on-exec (Rust's standard library opens
+/// each so); the ones it was started with may not be, and would reach every program it starts.
+/// Closing or marking one in place needs a descriptor made from a number, which is `unsafe`,
+/// forbidden in this workspace. So a controller that holds any re-starts itself through
+/// `posix_spawn` with a close action for each, waits, and exits as the re-started one exited. The
+/// closing runs in the child between fork and exec, before the child has a thread or opens a file:
+/// race-free whatever this controller's threads do. Returns the re-started controller's exit status
+/// (128 plus the signal that ended it), or `None` where this controller holds no inherited
+/// descriptor and goes on. The re-started controller finds none and goes on; one that still finds
+/// one refuses rather than re-starting again.
 #[expect(
     clippy::disallowed_methods,
     reason = "the descriptor door: reads the re-start marker, re-starts the controller and waits for it"
@@ -487,7 +487,13 @@ mod child_programs_tests {
         let bin = scratch.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         make_stand_ins(&bin);
-        rerun_alone(MEMBER, &bin, &[]);
+        // A caller's re-start marker that cannot name a decimal parent: if the descriptor door runs
+        // before the platform refusal, it answers in its own words and this member falls.
+        rerun_alone(
+            MEMBER,
+            &bin,
+            &[("DDF_COUNCIL_RESTARTED_BY", "not-a-controller".into())],
+        );
         for name in STAND_INS {
             assert_eq!(
                 calls(&bin, name),

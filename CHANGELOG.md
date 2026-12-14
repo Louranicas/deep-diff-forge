@@ -24,8 +24,7 @@ did not read until `--accept-unread` names its kind (a list of shape labels alon
 trigger the unread-file refusal; a deletion does not count as unread; a matching selected label can
 still cause exit 7 in either case); the hooks' scratch repository is in the user's state directory, and a state directory
 inside the judged tree stops the hooks; a server refuses a root replaced since it started (restart
-it); 0.11.1's view cursors are refused; the scorer fingerprint moves; the council's gates run on
-Linux only. The other council subcommands may start a program and are supported only on Linux in 0.11.2. The hook state is still v13 and the ledger's form is unchanged. Known issues and stated
+it); 0.11.1's view cursors are refused; the scorer fingerprint moves; the council requires Linux for all operations except help and `council example`. The hook state is still v13 and the ledger's form is unchanged. Known issues and stated
 limits are under [Known issues and stated limits](docs/release-notes/0.11.2.md#known-issues-and-stated-limits).
 
 The release binary is built on the owner's machine for Linux x86_64. The owner signs
