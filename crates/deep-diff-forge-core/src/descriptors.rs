@@ -14,7 +14,10 @@
 //! also after the thread-group leader has exited, when `/proc/self/fd` lists nothing (register
 //! KI-462; Vesper's answer 2 on lane GDOOR, section 1). It is a Linux 3.17 or later procfs
 //! interface: where it, its `fd` or its `fdinfo` is absent, hidden or unreadable the reading is
-//! [`Uncertain::Directory`], with no other path tried.
+//! [`Uncertain::Directory`], with no other path tried. The held `/proc/thread-self` handle must be
+//! of a procfs: `fstatfs` on it must report `PROC_SUPER_MAGIC` before anything below it is read;
+//! another filesystem mounted at `/proc` is [`Uncertain::Directory`] too (Vesper's answer 3 on
+//! lane PDOOR, section 4, N5).
 //!
 //! A completed listing must name each of the reading's own three held descriptors (the
 //! `/proc/thread-self` handle and the `fd` and `fdinfo` handles below it), whatever their numbers,
@@ -239,6 +242,22 @@ fn flags(record: &[u8]) -> Result<OFlag, Uncertain> {
     Ok(OFlag::from_bits_retain(bits))
 }
 
+/// `held`, an open `/proc/thread-self` handle, is of a procfs: `fstatfs` on it reports
+/// `PROC_SUPER_MAGIC` (in a test, the type its seam gives); anything else, its error included, is
+/// [`Uncertain::Directory`].
+fn procfs(held: &impl std::os::fd::AsFd) -> Result<(), Uncertain> {
+    let kind = nix::sys::statfs::fstatfs(held)
+        .map_err(|_| Uncertain::Directory)?
+        .filesystem_type();
+    #[cfg(test)]
+    let kind = testing::filesystem_type().unwrap_or(kind);
+    if kind == nix::sys::statfs::PROC_SUPER_MAGIC {
+        Ok(())
+    } else {
+        Err(Uncertain::Directory)
+    }
+}
+
 /// The bounds of one reading: [`BOUNDS`], or a test's (its `Bound` fault allows no entry; its
 /// bounds seam gives its own).
 fn reading_bounds(fault: Option<Uncertain>) -> Bounds {
@@ -280,6 +299,7 @@ pub fn inheritable(mode: Mode) -> Result<Vec<RawFd>, Uncertain> {
     testing::opened(PROCFS);
     let proc_self =
         open(PROCFS, directory, Permissions::empty()).map_err(|_| Uncertain::Directory)?;
+    procfs(&proc_self)?;
     let fd = if fault == Some(Uncertain::Directory) {
         "fd-injected-missing"
     } else {
@@ -459,6 +479,15 @@ mod testing {
         static OTHER: Cell<Option<Point>> = const { Cell::new(None) };
         static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
         static OMITTED: Cell<usize> = const { Cell::new(0) };
+        static KIND: Cell<Option<nix::sys::statfs::FsType>> = const { Cell::new(None) };
+    }
+    /// Give this thread's next reading `kind` as the filesystem type of its held procfs handle.
+    pub(super) fn give_filesystem_type(kind: nix::sys::statfs::FsType) {
+        KIND.set(Some(kind));
+    }
+    /// The type a test gave (taken), else `None`.
+    pub(super) fn filesystem_type() -> Option<nix::sys::statfs::FsType> {
+        KIND.take()
     }
     /// Give this thread's next reading `change`, made to its completed listing (with its three
     /// held descriptors) before the listing is judged.

@@ -1149,3 +1149,137 @@ fn the_real_listing_s_entry_bound_refuses_and_never_returns_part() {
     drop(pipes);
     ran();
 }
+
+/// Lane GDOOR ruling 1, Part N5 (Vesper's answer 3 on lane PDOOR, section 4): a held
+/// `/proc/thread-self` handle whose filesystem type is not procfs is no view of the table, in both
+/// modes, through the type seam; the seam is used by one reading only.
+#[test]
+fn a_proc_handle_that_is_not_procfs_is_no_view_of_the_table() {
+    for mode in [Mode::EntryStrict, Mode::ConcurrentSpawn] {
+        testing::give_filesystem_type(nix::sys::statfs::TMPFS_MAGIC);
+        assert_eq!(
+            inheritable(mode),
+            Err(Uncertain::Directory),
+            "{mode:?}: a tmpfs type at the held procfs handle"
+        );
+        // The seam is used once: the next reading of this thread meets the real procfs (its
+        // other answers depend on the harness's other threads, so only this one is asserted).
+        assert_ne!(
+            inheritable(Mode::ConcurrentSpawn),
+            Err(Uncertain::Directory),
+            "{mode:?}: the real reading after it"
+        );
+    }
+}
+
+/// Lane GDOOR ruling 1, Part N5, the real negative control (where `bwrap` can make a mount
+/// namespace): this test binary is run again under `bwrap` with a tmpfs at `/proc` holding a fake
+/// `thread-self` whose `fd` lists 0 to 63 and whose `fdinfo` records all say close-on-exec (a clean
+/// table that names the reading's own held numbers); the reading there must be
+/// [`Uncertain::Directory`]. Where `bwrap` is missing or cannot start, it prints why and proves
+/// nothing.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: reads its re-run variable and starts bwrap under a deadline"
+)]
+fn a_tmpfs_mounted_at_proc_gives_no_reading() {
+    // A scratch directory beside this test binary (on disk), removed at the end.
+    struct Removed(std::path::PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    const CHILD: &str = "DDF_GDOOR_N5_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        println!(
+            "N5-CHILD: /proc type {:?}; tmpfs {}; reading {:?}",
+            nix::sys::statfs::statfs("/proc").map(|s| s.filesystem_type()),
+            nix::sys::statfs::statfs("/proc")
+                .is_ok_and(|s| s.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC),
+            inheritable(Mode::EntryStrict)
+        );
+        return;
+    }
+    let scratch = Removed(
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("gdoor-n5-{}", std::process::id())),
+    );
+    std::fs::create_dir(&scratch.0).unwrap();
+    let record = scratch.0.join("record");
+    std::fs::write(&record, "pos:\t0\nflags:\t02000002\nmnt_id:\t1\nino:\t1\n").unwrap();
+    let mut args: Vec<std::ffi::OsString> = [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/proc",
+        "--dir",
+        "/proc/thread-self/fd",
+        "--dir",
+        "/proc/thread-self/fdinfo",
+    ]
+    .iter()
+    .map(Into::into)
+    .collect();
+    for number in 0..64 {
+        args.extend([
+            "--symlink".into(),
+            "/dev/null".into(),
+            format!("/proc/thread-self/fd/{number}").into(),
+        ]);
+        args.extend([
+            "--ro-bind".into(),
+            record.clone().into_os_string(),
+            format!("/proc/thread-self/fdinfo/{number}").into(),
+        ]);
+    }
+    args.extend([
+        std::env::current_exe().unwrap().into_os_string(),
+        "--exact".into(),
+        "descriptors::tests::a_tmpfs_mounted_at_proc_gives_no_reading".into(),
+        "--nocapture".into(),
+        "--test-threads=1".into(),
+    ]);
+    let mut command = std::process::Command::new("bwrap");
+    command.args(&args).env(CHILD, "1");
+    let limits = crate::process::Limits {
+        time: Duration::from_secs(60),
+        stdout_bytes: 1 << 20,
+        stderr_bytes: 1 << 20,
+    };
+    let done = match crate::process::run_bounded(&mut command, &[], limits) {
+        Ok(done) => done,
+        Err(error) => {
+            println!("N5-CONTROL: not run: bwrap could not be started: {error}");
+            return;
+        }
+    };
+    let out = String::from_utf8_lossy(&done.stdout);
+    // libtest prints the test's name on the same line before the child's own words.
+    let line = out
+        .lines()
+        .find_map(|line| line.split_once("N5-CHILD:").map(|(_, words)| words));
+    let Some(line) = line else {
+        println!(
+            "N5-CONTROL: not run: bwrap did not run the test (exit {:?}; stdout {}; stderr {})",
+            done.status.code(),
+            out.trim(),
+            String::from_utf8_lossy(&done.stderr).trim()
+        );
+        return;
+    };
+    println!("N5-CONTROL: ran under bwrap: {line}");
+    assert!(
+        line.contains("; tmpfs true;"),
+        "the control's /proc is not a tmpfs: {line}"
+    );
+    assert!(
+        line.ends_with("reading Err(Directory)"),
+        "a tmpfs at /proc gave a reading: {line}"
+    );
+}
