@@ -1811,7 +1811,10 @@ says when it closed:
   nothing; `GIT_CONFIG_PARAMETERS` does not reach the hooks' Git; and a filter there such as Git LFS
   defines what the repository stores:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
-  `git add` would never record. A hostile repository can still choose, through
+  `git add` would never record. Deep-Diff-Forge treats the Git executable selected by `PATH` as
+  trusted. Checks on Git's output can bind an answer to bytes or an item count, but they do not
+  prove that this executable read a supplied standard-input pipe or file. A hostile repository can
+  still choose, through
   `.gitattributes`, which of the user's filters reads which file, as any `git status` in it
   would. Nothing else in any scope runs: fsmonitor, the hooks path, an external diff, a diff
   driver's `textconv` or `command`, and transports are overridden on the command line or by flag,
@@ -1829,9 +1832,7 @@ says when it closed:
   too (limit L2a states it for the repository's configuration; the same holds for the user's and the
   system's; `an_attributes_file_configuration_names_is_still_read`). The
   product's own call sites set the variable; a library caller can set it otherwise through
-  `GitAcquireOptions::env`. Deep-Diff-Forge treats the Git executable selected by `PATH` as
-  trusted. Checks on Git's output can bind an answer to bytes or an item count, but they do not
-  prove that this executable read a supplied standard-input pipe or file.
+  `GitAcquireOptions::env`.
 - **A file pair is compared through Git, outside any repository (since 0.6.0).**
   `deep-diff-forge <old> <new>` refuses a path that is itself a symbolic link, a directory or a
   special file, and two files over the 64 MiB budget, then runs `git diff --no-index` with the
