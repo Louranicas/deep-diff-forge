@@ -47,8 +47,8 @@
 //! and modes, not that commit's.
 
 use crate::git_acquire::{
-    Runner, deadline_after, index_record, neutral_filters, path_from_bytes, repository_filters_off,
-    unprotected_filter_names,
+    AllowanceScope, Runner, deadline_after, index_record, neutral_filters, path_from_bytes,
+    repository_filters_off, unprotected_filter_names,
 };
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
@@ -321,12 +321,14 @@ fn source(
     base: &str,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<Source, JudgePatchError> {
     let probe = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline,
         config_env: Vec::new(),
+        scope: scope.clone(),
     };
     let root = path_answer(
         &probe,
@@ -334,13 +336,14 @@ fn source(
         &[OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
         &[0],
     )?;
-    let filters = repository_filters_off(options, &root, deadline)?;
+    let filters = repository_filters_off(options, &root, deadline, scope)?;
     let inside = Runner {
         options,
         cwd: root.clone(),
         deadline,
         // The repository's own filters stay off for everything that is read from it.
         config_env: filters,
+        scope: scope.clone(),
     };
     let base = match inside.commit_id(base) {
         Ok(Some(id)) => id,
@@ -370,7 +373,7 @@ fn source(
         Err(other) => return Err(other.into()),
     };
     Ok(Source {
-        submodule_filters: submodule_filters(&root, options, deadline)?,
+        submodule_filters: submodule_filters(&root, options, deadline, scope)?,
         root,
         base,
         store: store(&inside)?,
@@ -395,6 +398,7 @@ fn empty_repository(
     scratch: &Path,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<std::path::PathBuf, GitAcquireError> {
     let repository = scratch.join("judge.git");
     let outside = Runner {
@@ -402,6 +406,7 @@ fn empty_repository(
         cwd: scratch.to_path_buf(),
         deadline,
         config_env: isolated(),
+        scope: scope.clone(),
     };
     let object_format = OsString::from(format!("--object-format={}", from.object_format));
     outside.run(
@@ -499,11 +504,13 @@ fn submodule_filters(
     top: &Path,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<Vec<Vec<u8>>, GitAcquireError> {
     let mut look = SubmoduleLook {
         options,
         deadline,
         left: SUBMODULES_CAP,
+        scope: scope.clone(),
     };
     let mut names = Vec::new();
     look.filters(top, 1, &mut names)?;
@@ -539,12 +546,14 @@ fn working_tree(
     repository: &Path,
     (options, opens): (&GitAcquireOptions, Option<Opens<'_>>),
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<(String, Vec<std::path::PathBuf>), JudgePatchError> {
     let staging = Runner {
         options,
         cwd: from.root.clone(),
         deadline,
         config_env: staging_env(from, repository)?,
+        scope: scope.clone(),
     };
     staging.run(
         "git read-tree",
@@ -783,12 +792,14 @@ fn diff_outside(
     repository: &Path,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<Vec<u8>, GitAcquireError> {
     let outside = Runner {
         options,
         cwd: scratch.to_path_buf(),
         deadline,
         config_env: isolated(),
+        scope: scope.clone(),
     };
     let mut git_dir = OsString::from("--git-dir=");
     git_dir.push(repository.as_os_str());
@@ -871,10 +882,26 @@ fn made(
     opens: Option<Opens<'_>>,
 ) -> Result<JudgePatch, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
-    let from = source(repo, base, options, deadline)?;
-    let repository = empty_repository(&from.store, scratch, options, deadline)?;
-    let (tree, nested) = working_tree(&from, scratch, &repository, (options, opens), deadline)?;
-    let bytes = diff_outside(&from.base, &tree, scratch, &repository, options, deadline)?;
+    let scope = AllowanceScope::new();
+    let from = source(repo, base, options, deadline, &scope)?;
+    let repository = empty_repository(&from.store, scratch, options, deadline, &scope)?;
+    let (tree, nested) = working_tree(
+        &from,
+        scratch,
+        &repository,
+        (options, opens),
+        deadline,
+        &scope,
+    )?;
+    let bytes = diff_outside(
+        &from.base,
+        &tree,
+        scratch,
+        &repository,
+        options,
+        deadline,
+        &scope,
+    )?;
     Ok(JudgePatch {
         bytes,
         base: from.base,
@@ -908,8 +935,9 @@ pub fn staged_patch(
     options: &GitAcquireOptions,
 ) -> Result<Vec<u8>, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
-    let from = source(repo, base, options, deadline)?;
-    let repository = empty_repository(&from.store, scratch, options, deadline)?;
+    let scope = AllowanceScope::new();
+    let from = source(repo, base, options, deadline, &scope)?;
+    let repository = empty_repository(&from.store, scratch, options, deadline, &scope)?;
     // The repository's own filters stay off here too: the listing of intent-to-add entries
     // compares the index with the working tree, and Git ran the repository's clean filter on a
     // tracked file whose time had changed (measured on 0.11.1 and the base of lane C1, round 2).
@@ -917,7 +945,8 @@ pub fn staged_patch(
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: repository_filters_off(options, &from.root, deadline)?,
+        config_env: repository_filters_off(options, &from.root, deadline, &scope)?,
+        scope: scope.clone(),
     };
     let entries = inside.run(
         "git ls-files",
@@ -986,6 +1015,7 @@ pub fn staged_patch(
         cwd: from.root.clone(),
         deadline,
         config_env: staging_env(&from, &repository)?,
+        scope: scope.clone(),
     };
     staging.run_reading(
         "git update-index",
@@ -1006,6 +1036,7 @@ pub fn staged_patch(
         &repository,
         options,
         deadline,
+        &scope,
     )?)
 }
 
@@ -1026,11 +1057,13 @@ pub fn commit_patch(
     options: &GitAcquireOptions,
 ) -> Result<Vec<u8>, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
+    let scope = AllowanceScope::new();
     let inside = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline,
         config_env: Vec::new(),
+        scope: scope.clone(),
     };
     let resolved = |rev: &str| match inside.commit_id(rev) {
         Ok(Some(id)) => Ok(id),
@@ -1039,7 +1072,7 @@ pub fn commit_patch(
     };
     let from = from.map(resolved).transpose()?.unwrap_or_default();
     let to = resolved(to)?;
-    let repository = empty_repository(&store(&inside)?, scratch, options, deadline)?;
+    let repository = empty_repository(&store(&inside)?, scratch, options, deadline, &scope)?;
     Ok(diff_outside(
         &from,
         &to,
@@ -1047,6 +1080,7 @@ pub fn commit_patch(
         &repository,
         options,
         deadline,
+        &scope,
     )?)
 }
 
@@ -1079,6 +1113,7 @@ pub fn ref_tips(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let count = OsString::from(format!("--count={}", limit.saturating_add(1)));
     let listing = runner.run(
@@ -1137,6 +1172,7 @@ pub fn has_commits_beyond(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let tip = runner
         .commit_id(tip)?
@@ -1188,6 +1224,7 @@ pub fn worktrees(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let listing = runner.run(
         "git worktree list",
@@ -1250,11 +1287,13 @@ pub fn has_uncommitted_changes(
     options: &GitAcquireOptions,
 ) -> Result<bool, GitAcquireError> {
     let deadline = deadline_after(options.time_limit);
+    let scope = AllowanceScope::new();
     let runner = Runner {
         options,
         cwd: tree.to_path_buf(),
         deadline,
-        config_env: repository_filters_off(options, tree, deadline)?,
+        config_env: repository_filters_off(options, tree, deadline, &scope)?,
+        scope: scope.clone(),
     };
     let status = runner.run(
         "git status",
@@ -1273,7 +1312,7 @@ pub fn has_uncommitted_changes(
         return Ok(true);
     }
     // (the index's gitlinks say which submodules there are, `.gitmodules` or not: C2-CL-H1)
-    Ok(!dirty_submodules(tree, options)?.is_empty())
+    Ok(!dirty_submodules_in(tree, options, &scope)?.is_empty())
 }
 
 /// Which refs [`named_commits`] reads.
@@ -1325,6 +1364,7 @@ pub fn named_commits(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let mut found = std::collections::BTreeSet::new();
     let mut refs: Vec<&OsStr> = vec![
@@ -1397,6 +1437,7 @@ pub fn named_commits(
             cwd: place.path,
             deadline: runner.deadline,
             config_env: Vec::new(),
+            scope: runner.scope.clone(),
         };
         found.extend(reflog(&there, "HEAD")?);
     }
@@ -1449,6 +1490,7 @@ pub fn commits_beyond(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let listing = runner.run_reading(
         "git rev-list",
@@ -1494,6 +1536,7 @@ pub fn merge_base(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let named = |rev: &str| {
         runner
@@ -1537,10 +1580,22 @@ pub fn dirty_submodules(
     top: &Path,
     options: &GitAcquireOptions,
 ) -> Result<Vec<String>, GitAcquireError> {
+    dirty_submodules_in(top, options, &AllowanceScope::new())
+}
+
+/// [`dirty_submodules`] as a helper read of a look whose listing extension is `scope`
+/// ([`has_uncommitted_changes`]: its status and this walk share one; KI-468, Vesper's answer 7a,
+/// section 2).
+fn dirty_submodules_in(
+    top: &Path,
+    options: &GitAcquireOptions,
+    scope: &AllowanceScope,
+) -> Result<Vec<String>, GitAcquireError> {
     let mut look = SubmoduleLook {
         options,
         deadline: deadline_after(options.time_limit),
         left: SUBMODULES_CAP,
+        scope: scope.clone(),
     };
     let mut dirty = Vec::new();
     for path in look.gitlinks(top)? {
@@ -1566,6 +1621,7 @@ pub fn has_gitlinks(top: &Path, options: &GitAcquireOptions) -> Result<bool, Git
         options,
         deadline: deadline_after(options.time_limit),
         left: SUBMODULES_CAP,
+        scope: AllowanceScope::new(),
     };
     Ok(!look.gitlinks(top)?.is_empty())
 }
@@ -1580,6 +1636,8 @@ struct SubmoduleLook<'a> {
     options: &'a GitAcquireOptions,
     deadline: std::time::Instant,
     left: usize,
+    /// The look's one listing extension (KI-468; Vesper's answer 7a, section 2).
+    scope: AllowanceScope,
 }
 
 impl SubmoduleLook<'_> {
@@ -1597,6 +1655,7 @@ impl SubmoduleLook<'_> {
             cwd: top.to_path_buf(),
             deadline: self.deadline,
             config_env: Vec::new(),
+            scope: self.scope.clone(),
         }
         .run(
             "git ls-files",
@@ -1650,6 +1709,7 @@ impl SubmoduleLook<'_> {
                 cwd: dir.clone(),
                 deadline: self.deadline,
                 config_env: Vec::new(),
+                scope: self.scope.clone(),
             }
             .hook_free_listing()?;
             for name in unprotected_filter_names(&listing) {
@@ -1686,7 +1746,8 @@ impl SubmoduleLook<'_> {
             options: self.options,
             cwd: dir.to_path_buf(),
             deadline: self.deadline,
-            config_env: repository_filters_off(self.options, dir, self.deadline)?,
+            config_env: repository_filters_off(self.options, dir, self.deadline, &self.scope)?,
+            scope: self.scope.clone(),
         }
         .run(
             "git status",
@@ -1736,6 +1797,7 @@ pub fn head_state(repo: &Path, options: &GitAcquireOptions) -> Result<HeadState,
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     if let Some(id) = runner.commit_id("HEAD")? {
         return Ok(HeadState::Commit(id));
@@ -1770,6 +1832,7 @@ pub fn head_contains(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let commit = runner
         .commit_id(commit)?
@@ -1812,6 +1875,7 @@ pub fn file_at_commit(
         cwd: repo.to_path_buf(),
         deadline,
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let commit = runner
         .commit_id(commit)?
@@ -2009,6 +2073,7 @@ mod gitlink_mode_tests {
             options: &options,
             deadline: deadline_after(std::time::Duration::from_secs(30)),
             left: SUBMODULES_CAP,
+            scope: AllowanceScope::new(),
         };
         assert_eq!(
             look.gitlinks(&top).unwrap(),

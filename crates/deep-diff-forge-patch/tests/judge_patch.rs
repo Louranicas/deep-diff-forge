@@ -2416,3 +2416,169 @@ fn a_link_at_the_info_directory_is_refused() {
         "(control)"
     );
 }
+
+/// A repository with `count` clean checked-out submodules (`vendor/0`, ...), committed.
+fn with_clean_submodules(scratch: &Scratch, count: usize) -> PathBuf {
+    let inner = scratch.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("s.rs"), "fn s() {}\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "inner"]);
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    for at in 0..count {
+        git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                inner.to_str().unwrap(),
+                &format!("vendor/{at}"),
+            ],
+        );
+    }
+    git(&root, &["commit", "--quiet", "-m", "submodules"]);
+    root
+}
+
+/// KI-468 (lane CARRY of 0.11.3, CARRY 9; the Claude reviewer's report 1 on `b4d3abf7`, M1
+/// item 1, as a member): a look with less than a second left goes on looking. With a time limit
+/// of 999, 900, 500 or 250 ms, `dirty_submodules` and `has_uncommitted_changes` on a repository
+/// with three clean checked-out submodules answer "none" and "no changes", as at `e1b48866`;
+/// before this lane's CARRY 9 they were the read's timeout after 10 to 33 ms (the reviewer's
+/// measurement), because the extension was spent when it was granted. A timeout is accepted
+/// only once the whole limit has passed (a loaded machine), never before it: a listing that
+/// completes before the read's deadline consumes nothing (Vesper's answer 7a, section 1). Plant
+/// "marks the scope at grant" falls here.
+#[test]
+fn a_look_with_less_than_a_second_answers_or_times_out_only_after_its_limit() {
+    let scratch = Scratch::new("ki468-subsecond");
+    let root = with_clean_submodules(&scratch, 3);
+    assert_eq!(
+        deep_diff_forge_patch::dirty_submodules(&root, &options()),
+        Ok(Vec::new()),
+        "(control) the default limit"
+    );
+    for ms in [999_u64, 900, 500, 250] {
+        let limit = std::time::Duration::from_millis(ms);
+        let short = GitAcquireOptions {
+            time_limit: limit,
+            ..options()
+        };
+        let started = std::time::Instant::now();
+        let dirty = deep_diff_forge_patch::dirty_submodules(&root, &short);
+        let took = started.elapsed();
+        match dirty {
+            Ok(dirty) => assert_eq!(dirty, Vec::<String>::new(), "{ms} ms: dirty_submodules"),
+            Err(GitAcquireError::TimedOut { .. }) => assert!(
+                took >= limit,
+                "KI468 {ms} ms: dirty_submodules timed out after {took:?}, before its limit"
+            ),
+            Err(other) => panic!("{ms} ms: dirty_submodules: {other:?}"),
+        }
+        let started = std::time::Instant::now();
+        let whole = deep_diff_forge_patch::has_uncommitted_changes(&root, &short);
+        let took = started.elapsed();
+        match whole {
+            Ok(changed) => assert!(!changed, "{ms} ms: has_uncommitted_changes"),
+            Err(GitAcquireError::TimedOut { .. }) => assert!(
+                took >= limit,
+                "KI468 {ms} ms: has_uncommitted_changes timed out after {took:?}, before its limit"
+            ),
+            Err(other) => panic!("{ms} ms: has_uncommitted_changes: {other:?}"),
+        }
+    }
+}
+
+thread_local! {
+    /// [`share_seam`]'s state on this thread: until when it waits after the first `git status`
+    /// ends (once), and how many `git status` started.
+    static SHARE: std::cell::RefCell<(Option<std::time::Instant>, usize)> =
+        const { std::cell::RefCell::new((None, 0)) };
+}
+
+/// Counts each `git status` that starts; after the first one that ends, waits until the
+/// instant the member set (past the look's first deadline), before the listing after it.
+fn share_seam(at: deep_diff_forge_patch::SeamAt, _cwd: &Path, args: &[&OsStr]) {
+    if !args.iter().any(|arg| *arg == "status") {
+        return;
+    }
+    SHARE.with(|share| {
+        let mut share = share.borrow_mut();
+        match at {
+            deep_diff_forge_patch::SeamAt::BeforeCommand => share.1 += 1,
+            deep_diff_forge_patch::SeamAt::AfterCommand => {
+                if let Some(until) = share.0.take() {
+                    std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+                }
+            }
+            deep_diff_forge_patch::SeamAt::BeforeAdmission => {}
+        }
+    });
+}
+
+/// KI-468, the shared scope (Vesper's answer 7a, section 2: "`has_uncommitted_changes` and
+/// `dirty_submodules` within one other-tree look must share one allowance scope"; the Claude
+/// reviewer's note N2 on `b4d3abf7`). The look's first keyed read, its `git status`, ends; the
+/// seam holds it past that read's deadline, so the listing after it completes after the
+/// deadline and consumes the look's extension. The look's second keyed read, the submodule
+/// walk, has a deadline of its own with all its time left: its `git status` of the submodule
+/// does not start, and the look is the timeout. The control, the same look with nothing held:
+/// both statuses start and the answer is "no changes". Plant "the walk with a scope of its own"
+/// falls here.
+#[test]
+fn one_look_s_status_and_submodule_walk_share_one_extension() {
+    let scratch = Scratch::new("ki468-shared-scope");
+    let root = with_clean_submodules(&scratch, 1);
+    let limit = std::time::Duration::from_secs(2);
+    let held = GitAcquireOptions {
+        time_limit: limit,
+        seam: Some(share_seam),
+        ..options()
+    };
+    SHARE.with(|share| *share.borrow_mut() = (None, 0));
+    assert_eq!(
+        deep_diff_forge_patch::has_uncommitted_changes(&root, &held),
+        Ok(false),
+        "(control) the look with nothing held"
+    );
+    assert_eq!(
+        SHARE.with(|share| share.borrow().1),
+        2,
+        "(control) the look's two statuses did not start"
+    );
+    let started = std::time::Instant::now();
+    SHARE.with(|share| {
+        *share.borrow_mut() = (
+            Some(started + limit + std::time::Duration::from_millis(200)),
+            0,
+        );
+    });
+    let answer = deep_diff_forge_patch::has_uncommitted_changes(&root, &held);
+    let statuses = SHARE.with(|share| share.borrow().1);
+    assert_eq!(
+        statuses, 1,
+        "KI468 shared scope: the submodule walk started a status after the look's extension was consumed"
+    );
+    assert_eq!(
+        answer,
+        Err(GitAcquireError::TimedOut {
+            command: "git status",
+            limit_ms: 2000
+        }),
+        "KI468 shared scope: the look's answer"
+    );
+    assert!(
+        started.elapsed() < limit + limit + deep_diff_forge_patch::POST_TIMEOUT_LISTING_ALLOWANCE,
+        "KI468 shared scope: the look ran on: {:?}",
+        started.elapsed()
+    );
+}

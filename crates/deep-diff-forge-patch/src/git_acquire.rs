@@ -325,6 +325,9 @@ pub(crate) struct Runner<'a> {
     /// reads at command-line precedence (see [`neutral_filters`]), or [`diff_files`]'s
     /// `GIT_ATTR_NOSYSTEM` (which every call has from `ENV_SET` too since 0.11.2).
     pub(crate) config_env: Vec<(OsString, OsString)>,
+    /// The top-level look's one listing extension, shared by every runner the look makes
+    /// (KI-468; Vesper's answer 7a, section 2).
+    pub(crate) scope: AllowanceScope,
 }
 
 /// The configuration that turns off every content filter the repository's own configuration
@@ -422,6 +425,7 @@ pub(crate) fn repository_filters_off(
     options: &GitAcquireOptions,
     root: &Path,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<Vec<(OsString, OsString)>, GitAcquireError> {
     let first = caller_config_count(options)?;
     let listing = Runner {
@@ -429,6 +433,7 @@ pub(crate) fn repository_filters_off(
         cwd: root.to_path_buf(),
         deadline,
         config_env: Vec::new(),
+        scope: scope.clone(),
     }
     .hook_free_listing()?;
     neutral_filters(&unprotected_filter_names(&listing), first)
@@ -462,42 +467,39 @@ fn next_pause(pause: std::time::Duration) -> std::time::Duration {
 
 /// The time the configuration listing after a Git command that can run a hook has when that
 /// command was stopped at the read's deadline (lane CFGHOOK of 0.11.2, ruling 8: Vesper's
-/// answer 16, form B, and answer 17): fixed, its own, and given at most once in a read (see
-/// `Runner::output_reading`). The same fixed time is the listing's when that command ended in
-/// time and less than it is left of the read (register KI-468; lane POSTL of 0.11.2: Vesper's
-/// answer 6, section 2), at most once in a read (see `Runner::output_reading`).
+/// answer 16, form B, and answer 17): fixed and its own. The same fixed time is the listing's
+/// when that command ended in time and less than it is left of the read (register KI-468; lane
+/// POSTL of 0.11.2: Vesper's answers 6 and 7a). One listing per top-level acquisition look may
+/// complete at or after the ordinary deadline (see `AllowanceScope`).
 pub const POST_TIMEOUT_LISTING_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The reads that took the allowance of a listing after a command that ended in time
-/// ([`Runner::output_reading`]; KI-468, Vesper's answer 6, section 2, item 3), each by its
-/// deadline: every runner of one read is given the same deadline (a copy of the one
-/// [`deadline_after`] made for the read), and a read is out of ordinary time once it took it. An
-/// entry whose deadline has passed is dropped: past it no command of the read starts.
-static IN_TIME_ALLOWANCE_TAKEN: std::sync::Mutex<Vec<std::time::Instant>> =
-    std::sync::Mutex::new(Vec::new());
+/// One top-level acquisition look's one-second listing extension (register KI-468; lane POSTL of
+/// 0.11.2: Vesper's answer 7a, sections 1 and 2): made once by the public function a caller calls
+/// and carried into every [`Runner`] that call makes, its helper reads' runners among them
+/// (`has_uncommitted_changes`' status and `dirty_submodules`' walk share one), never by a
+/// deadline. It is consumed when a listing after a command that can run a hook completes, clear,
+/// at or after its runner's ordinary deadline (in [`Runner::output_reading`]); from then on no
+/// command that can run a hook starts in the look ([`Runner::out_of_ordinary_time`]). A listing
+/// that completes before that deadline consumes nothing. The state is one atomic flag: reading
+/// or setting it cannot fail.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AllowanceScope(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-/// Whether the read with `deadline` took the allowance of a listing after a command that ended
-/// in time; a lock that cannot be had says yes (no later command of the read starts).
-fn in_time_allowance_taken(deadline: std::time::Instant) -> bool {
-    IN_TIME_ALLOWANCE_TAKEN
-        .lock()
-        .map_or(true, |taken| taken.contains(&deadline))
-}
-
-/// Take the read's one allowance of a listing after a command that ended in time: `false` when
-/// the read with `deadline` took it before (or the lock cannot be had: the listing then keeps the
-/// read's deadline).
-fn take_in_time_allowance(deadline: std::time::Instant) -> bool {
-    let Ok(mut taken) = IN_TIME_ALLOWANCE_TAKEN.lock() else {
-        return false;
-    };
-    let now = deadline_after(std::time::Duration::ZERO);
-    taken.retain(|at| *at > now);
-    if taken.contains(&deadline) {
-        return false;
+impl AllowanceScope {
+    /// A new look's scope, its extension not consumed.
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
-    taken.push(deadline);
-    true
+
+    /// Whether a listing of the look completed at or after its ordinary deadline.
+    pub(crate) fn consumed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A listing of the look completed at or after its ordinary deadline.
+    fn consume(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A listing after a command that can run a hook that did not complete: the refusal
@@ -638,11 +640,13 @@ impl Runner<'_> {
     ///
     /// The listing after a command that ended in time has the read's deadline when at least
     /// [`POST_TIMEOUT_LISTING_ALLOWANCE`] of it is left; with less, that one listing has the
-    /// allowance from its own start instead, once in a read, and the read is then out of ordinary
-    /// time: no later command of it that can run a hook starts, it is the read's timeout
-    /// ([`Self::out_of_ordinary_time`]). Before, the read's deadline could cut that listing, and a
-    /// command that had ended in time gave [`GitAcquireError::ConfigurationUnchecked`] (register
-    /// KI-468; lane POSTL of 0.11.2: Vesper's answer 6, section 2).
+    /// allowance from its own start instead. A listing that completes before the read's deadline
+    /// consumes nothing; one that completes at or after it consumes the look's one extension
+    /// ([`AllowanceScope`]), and from then on no command of the look that can run a hook starts:
+    /// it is the read's timeout ([`Self::out_of_ordinary_time`]). Before, the read's deadline
+    /// could cut that listing, and a command that had ended in time gave
+    /// [`GitAcquireError::ConfigurationUnchecked`] (register KI-468; lane POSTL of 0.11.2:
+    /// Vesper's answers 6, section 2, and 7a).
     fn output_reading(
         &self,
         command: &'static str,
@@ -691,13 +695,17 @@ impl Runner<'_> {
         }
         // The listing after the command, always (KI-451): after a command stopped at the
         // deadline, in an allowance of its own; after one that ended in time with less than the
-        // allowance left of the read, in the same allowance, once in a read (KI-468); else under
-        // the read's deadline. One listing, given the deadline chosen here, never a listing cut by
-        // the read's deadline and run again. A listing that does not complete refuses the read,
-        // whatever the command did.
+        // allowance left of the read, in the same allowance (KI-468); else under the read's
+        // deadline. One listing, given the deadline chosen here, never a listing cut by the read's
+        // deadline and run again. A listing that does not complete refuses the read, whatever the
+        // command did. Choosing that deadline consumes nothing: the look's extension
+        // ([`AllowanceScope`]) is consumed when the listing completes, clear, at or after the
+        // read's own deadline, as the clock reads right after it returns and before the command's
+        // result is returned (Vesper's answer 7a, section 1); after a command stopped at the
+        // deadline that is always so. A listing that refuses returns no answer and consumes
+        // nothing.
         let deadline = if matches!(done, Err(GitAcquireError::TimedOut { .. }))
-            || (time_left(self.deadline) < POST_TIMEOUT_LISTING_ALLOWANCE
-                && take_in_time_allowance(self.deadline))
+            || time_left(self.deadline) < POST_TIMEOUT_LISTING_ALLOWANCE
         {
             deadline_after(POST_TIMEOUT_LISTING_ALLOWANCE)
         } else {
@@ -708,18 +716,22 @@ impl Runner<'_> {
             cwd: self.cwd.clone(),
             deadline,
             config_env: self.config_env.clone(),
+            scope: self.scope.clone(),
         }
         .refuse_hooks(true)
         .map_err(unchecked)?;
+        if time_left(self.deadline).is_zero() {
+            self.scope.consume();
+        }
         done
     }
 
-    /// The read's timeout, with nothing started, for a command that can run a hook in a read that
-    /// took the allowance of a listing after a command that ended in time (KI-468; Vesper's answer
-    /// 6, section 2, item 3: "start no later event-capable Git command"), in
-    /// [`Self::output_reading`] before the listing before it.
+    /// The read's timeout, with nothing started, for a command that can run a hook in a look
+    /// whose extension is consumed (KI-468; Vesper's answer 6, section 2, item 3: "start no later
+    /// event-capable Git command"; answer 7a, section 2: "no later hook-capable command from
+    /// either helper read starts"), in [`Self::output_reading`] before the listing before it.
     fn out_of_ordinary_time(&self, command: &'static str) -> Result<(), GitAcquireError> {
-        if in_time_allowance_taken(self.deadline) {
+        if self.scope.consumed() {
             return Err(GitAcquireError::TimedOut {
                 command,
                 limit_ms: self.options.time_limit.as_millis(),
@@ -1811,6 +1823,7 @@ pub fn git_version(cwd: &Path, options: &GitAcquireOptions) -> Result<String, Gi
         cwd: cwd.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let out = runner.run("git version", &[OsStr::new("version")], &[0], 4096)?;
     Ok(String::from_utf8_lossy(&out).trim().to_owned())
@@ -1829,6 +1842,7 @@ pub fn repository_dirs(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let out = runner.run(
         "git rev-parse",
@@ -1979,6 +1993,7 @@ pub fn repository_discovery(
         deadline: deadline_after(options.time_limit),
         // the messages are read in the `C` locale: set after the options' own environment
         config_env: vec![(OsString::from("LC_ALL"), OsString::from("C"))],
+        scope: AllowanceScope::new(),
     };
     let args = DISCOVERY_ARGS.map(OsStr::new);
     let done = runner.output("git rev-parse", &args, &[0, 128], 64 * 1024)?;
@@ -2236,6 +2251,7 @@ pub fn look_at_submodules(
         cwd: dirs.top.clone(),
         deadline,
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     }
     .index_listing(Gitlinks::under(INDEX_KEPT_MOST, &dirs.top))?
     else {
@@ -3111,11 +3127,13 @@ pub fn acquire(
 ) -> Result<GitAcquisition, GitAcquireError> {
     untracked_only_with_the_working_tree(selection, options)?;
     let deadline = deadline_after(options.time_limit);
+    let scope = AllowanceScope::new();
     let probe = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline,
         config_env: Vec::new(),
+        scope: scope.clone(),
     };
     let mut top = probe.run(
         "git rev-parse",
@@ -3131,6 +3149,7 @@ pub fn acquire(
         selection,
         options,
         deadline,
+        &scope,
         None,
         None,
     )?
@@ -3262,6 +3281,7 @@ pub fn configuration_listed(
             &pinned,
             &dirs.top,
             deadline_after(options.time_limit),
+            &AllowanceScope::new(),
         )?,
     })
 }
@@ -3310,6 +3330,7 @@ fn checked_at(
         selection,
         &pinned_to(dirs, options),
         deadline_after(options.time_limit),
+        &AllowanceScope::new(),
         allowed.map(|allowed| (allowed, dirs.git_dir.as_path())),
         listed.map(|listed| listed.filters_off),
     )
@@ -3341,18 +3362,20 @@ fn acquire_at(
     selection: &GitSelection,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
     allowed: Option<Within<'_>>,
     filters_off: Option<Vec<(OsString, OsString)>>,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
     let config_env = match filters_off {
         Some(listed) => listed,
-        None => repository_filters_off(options, &root, deadline)?,
+        None => repository_filters_off(options, &root, deadline, scope)?,
     };
     let runner = Runner {
         options,
         cwd: root.clone(),
         deadline,
         config_env,
+        scope: scope.clone(),
     };
     let head = || -> Result<String, GitAcquireError> {
         match runner.commit_id("HEAD")? {
@@ -3996,6 +4019,7 @@ pub fn diff_files(
         cwd: PathBuf::from("/"),
         deadline: deadline_after(options.time_limit),
         config_env: vec![(OsString::from("GIT_ATTR_NOSYSTEM"), OsString::from("1"))],
+        scope: AllowanceScope::new(),
     };
     let from_root = |path: &Path| {
         path.strip_prefix("/")
@@ -4455,6 +4479,7 @@ mod runner_tests {
             cwd: PathBuf::from("/"),
             deadline: deadline_after(std::time::Duration::from_secs(60)),
             config_env: vec![parameters],
+            scope: AllowanceScope::new(),
         };
         let command = runner.command(&[OsStr::new("status")]);
         let last = command
@@ -5039,6 +5064,7 @@ mod runner_tests {
             cwd: top.clone(),
             deadline: ample(),
             config_env: Vec::new(),
+            scope: AllowanceScope::new(),
         };
         let all = |_: &Path| true;
         let git_dir = top.join(".git");
@@ -5164,6 +5190,7 @@ mod runner_tests {
             cwd: dir.path().to_path_buf(),
             deadline: deadline_after(options.time_limit),
             config_env: Vec::new(),
+            scope: AllowanceScope::new(),
         };
         // A sibling test that forks while the stub is still open for writing can make the
         // first exec fail with ETXTBSY; retry that harness race (see tests/git_acquire.rs).
@@ -5202,6 +5229,7 @@ mod runner_tests {
             cwd: dir.path().to_path_buf(),
             deadline: deadline_after(options.time_limit),
             config_env: Vec::new(),
+            scope: AllowanceScope::new(),
         };
         let mut failed = runner.run("stub", &[], &[0], 100);
         for _ in 0..100 {
@@ -5241,6 +5269,7 @@ mod runner_tests {
                 cwd: dir.path().to_path_buf(),
                 deadline: deadline_after(options.time_limit),
                 config_env,
+                scope: AllowanceScope::new(),
             };
             let mut seen = runner.run("stub", &[], &[0], 100);
             for _ in 0..100 {
@@ -5876,6 +5905,7 @@ mod index_listing_tests {
             cwd: dir.to_path_buf(),
             deadline: deadline_after(options.time_limit),
             config_env: Vec::new(),
+            scope: AllowanceScope::new(),
         };
         let started = std::time::Instant::now();
         // (a stand-in Git written just now can be busy for a moment: ETXTBSY)
@@ -5928,6 +5958,7 @@ mod index_listing_tests {
             cwd: dir.path().to_path_buf(),
             deadline: deadline_after(options.time_limit),
             config_env: Vec::new(),
+            scope: AllowanceScope::new(),
         };
         let done = runner.index_listing(Slow(std::sync::Arc::clone(&seen)));
         assert!(
@@ -6181,6 +6212,7 @@ exit 0
         options: GitAcquireOptions,
         dir: Scratch,
         deadline: std::time::Instant,
+        scope: AllowanceScope,
     }
 
     impl Read {
@@ -6206,25 +6238,39 @@ exit 0
                 options,
                 dir,
                 deadline,
+                scope: AllowanceScope::new(),
             }
         }
 
-        fn runner(&self) -> Runner<'_> {
+        /// A runner of the same look with its own `deadline`: a helper read of the look, as
+        /// `dirty_submodules`' walk is of `has_uncommitted_changes`' (Vesper's answer 7a,
+        /// section 2).
+        fn runner_until(&self, deadline: std::time::Instant) -> Runner<'_> {
             Runner {
                 options: &self.options,
                 cwd: self.dir.path().to_path_buf(),
-                deadline: self.deadline,
+                deadline,
                 config_env: Vec::new(),
+                scope: self.scope.clone(),
             }
         }
 
         /// The submodule look's `git status` through [`Runner::output_reading`]: `Ok` is the
         /// command's own answer (the stand-in's one record), timed.
         fn status(&self) -> (Result<(), GitAcquireError>, std::time::Duration) {
+            self.status_until(self.deadline)
+        }
+
+        /// [`Self::status`] by a runner of the same look until `deadline`
+        /// ([`Self::runner_until`]).
+        fn status_until(
+            &self,
+            deadline: std::time::Instant,
+        ) -> (Result<(), GitAcquireError>, std::time::Duration) {
             let args: Vec<&OsStr> = STATUS.iter().map(OsStr::new).collect();
             let started = deadline_after(std::time::Duration::ZERO);
             let done = self
-                .runner()
+                .runner_until(deadline)
                 .run("git status", &args, &[0], 4096)
                 .map(|out| assert_eq!(out, b"x\0", "(control) the stand-in's answer"));
             let took = deadline_after(std::time::Duration::ZERO).saturating_duration_since(started);
@@ -6361,63 +6407,144 @@ exit 0
         );
         assert_eq!(read.status().0, Ok(()), "KI468 M5");
         assert!(
-            !in_time_allowance_taken(read.deadline),
-            "KI468 M5: the allowance was taken with more than a second left"
+            !read.scope.consumed(),
+            "KI468 M5: the extension was consumed with more than a second left"
         );
         AFTER.with(|after| *after.borrow_mut() = None);
         assert_eq!(read.status().0, Ok(()), "KI468 M5: the next status");
         assert_eq!(read.calls().0, 2, "KI468 M5: the next status did not start");
     }
 
-    /// Member 6: a read that took the allowance (0.9 s left; its listing ends in 0.05 s, with
-    /// time of the read still left) starts no later command that can run a hook: the next status
-    /// is the read's timeout and starts nothing, though the read's deadline has not passed; and
-    /// the whole read ends within its time and the allowance. Plants 4 (an allowance for every
-    /// command) and 5 (a later command allowed) fall on the command count.
+    /// Member 6, case 1 (Vesper's answer 7a, section 1: "Member 6 must become two cases"): 0.9 s
+    /// of the read left, a clear listing of 0.05 s. The listing has the one-second deadline and
+    /// completes before the read's: it consumes no extension, and the read's next status starts
+    /// and answers. Her plant "marks the scope at grant rather than use" falls here.
     #[test]
-    fn a_read_that_took_the_allowance_starts_no_later_command_that_can_run_a_hook() {
+    fn a_listing_that_completes_before_the_deadline_consumes_no_extension() {
         let read = Read::new(
-            "m6",
+            "m6a",
             Some(std::time::Duration::from_millis(900)),
             vec![("list-sleep", "0.05")],
         );
+        assert_eq!(read.status().0, Ok(()), "KI468 M6 case 1: the first status");
+        assert!(
+            !read.scope.consumed(),
+            "KI468 M6 case 1: a listing that completed before the read's deadline consumed the extension"
+        );
+        AFTER.with(|after| *after.borrow_mut() = None);
+        assert_eq!(read.status().0, Ok(()), "KI468 M6 case 1: the next status");
+        assert_eq!(
+            read.calls(),
+            (2, 3),
+            "KI468 M6 case 1: the next status and its two listings did not start"
+        );
+    }
+
+    /// Member 6, case 2: 0.3 s of the read left, a clear listing of 0.6 s that completes after
+    /// the read's deadline: it consumes the look's extension. The read's next status is the
+    /// look's timeout and starts nothing, nor does a status of a helper read of the same look
+    /// with its own time left; the read ends within its time and the one allowance. Her plant
+    /// "fails to mark after an at-or-past completion" falls here.
+    #[test]
+    fn a_listing_that_completes_past_the_deadline_consumes_the_extension() {
+        let read = Read::new(
+            "m6b",
+            Some(std::time::Duration::from_millis(300)),
+            vec![("list-sleep", "0.6")],
+        );
         let (answer, first) = read.status();
-        assert_eq!(answer, Ok(()), "KI468 M6: the first status");
+        assert_eq!(answer, Ok(()), "KI468 M6 case 2: the first status");
+        assert!(
+            read.scope.consumed(),
+            "KI468 M6 case 2: the listing completed past the read's deadline and consumed nothing"
+        );
         let (next, second) = read.status();
+        assert_eq!(next, Err(TIMED_OUT), "KI468 M6 case 2: the next status");
+        let (helper, _) = read.status_until(deadline_after(LIMIT));
+        assert_eq!(
+            helper,
+            Err(TIMED_OUT),
+            "KI468 M6 case 2: the status of a helper read of the look"
+        );
         assert_eq!(
             read.calls(),
             (1, 1),
-            "KI468 M6: a later command that can run a hook started after the allowance"
-        );
-        assert_eq!(next, Err(TIMED_OUT), "KI468 M6: the next status");
-        assert!(
-            in_time_allowance_taken(read.deadline),
-            "KI468 M6: the read did not record its allowance"
+            "KI468 M6 case 2: a later command that can run a hook, or its listing, started after the extension was consumed"
         );
         assert!(
             first + second < LIMIT + POST_TIMEOUT_LISTING_ALLOWANCE,
-            "KI468 M6: the read ran past its time and the one allowance: {first:?} + {second:?}"
+            "KI468 M6 case 2: the read ran past its time and the one allowance: {first:?} + {second:?}"
+        );
+    }
+
+    /// The shared scope (Vesper's answer 7a, section 2), by runners: the first keyed read of a
+    /// look consumes the extension; the second keyed read of the same look, with all of its own
+    /// time left, attempts a command that can run a hook and starts zero commands. Unrelated
+    /// looks have distinct scopes: a read of another look with the same stand-in starts and
+    /// answers. (Through `has_uncommitted_changes` and `dirty_submodules` with Git:
+    /// `judge_patch`'s member
+    /// `one_look_s_status_and_submodule_walk_share_one_extension`.)
+    #[test]
+    fn the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing() {
+        let read = Read::new(
+            "m6s",
+            Some(std::time::Duration::from_millis(300)),
+            vec![("list-sleep", "0.6")],
+        );
+        assert_eq!(read.status().0, Ok(()), "(control) the first keyed read");
+        assert!(
+            read.scope.consumed(),
+            "(control) the extension was not consumed"
+        );
+        AFTER.with(|after| *after.borrow_mut() = None);
+        let before = read.calls();
+        let second = read.status_until(deadline_after(LIMIT)).0;
+        assert_eq!(
+            second,
+            Err(TIMED_OUT),
+            "KI468 shared scope: the second keyed read's status"
+        );
+        assert_eq!(
+            read.calls(),
+            before,
+            "KI468 shared scope: the second keyed read started a command"
+        );
+        let unrelated = Runner {
+            options: &read.options,
+            cwd: read.dir.path().to_path_buf(),
+            deadline: deadline_after(LIMIT),
+            config_env: Vec::new(),
+            scope: AllowanceScope::new(),
+        };
+        let args: Vec<&OsStr> = STATUS.iter().map(OsStr::new).collect();
+        assert_eq!(
+            unrelated.run("git status", &args, &[0], 4096),
+            Ok(b"x\0".to_vec()),
+            "KI468 shared scope: a read of another look"
         );
     }
 
     /// The control of member 6 (Vesper's answer 6, section 3, member 5: "non-event-capable
-    /// controls unchanged"): in a read that took the allowance with time still left, a command
-    /// that cannot run a hook (`git ls-files`) starts and answers under the read's deadline.
+    /// controls unchanged"): in a look whose extension is consumed, a command that cannot run a
+    /// hook (`git ls-files`) of a helper read with its own time left starts and answers.
     #[test]
     fn out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook() {
         let read = Read::new(
             "m6-control",
-            Some(std::time::Duration::from_millis(900)),
-            vec![("list-sleep", "0.05")],
+            Some(std::time::Duration::from_millis(300)),
+            vec![("list-sleep", "0.6")],
         );
         assert_eq!(read.status().0, Ok(()), "(control) the first status");
         assert!(
-            in_time_allowance_taken(read.deadline),
-            "(control) no allowance taken"
+            read.scope.consumed(),
+            "(control) the extension was not consumed"
         );
-        let listed = read
-            .runner()
-            .run("git ls-files", &[OsStr::new("ls-files")], &[0], 4096);
+        let listed = read.runner_until(deadline_after(LIMIT)).run(
+            "git ls-files",
+            &[OsStr::new("ls-files")],
+            &[0],
+            4096,
+        );
         assert_eq!(listed, Ok(Vec::new()), "KI468 M6 control: git ls-files");
         let text = std::fs::read_to_string(read.dir.path().join("calls")).unwrap();
         assert!(
