@@ -15905,7 +15905,7 @@ mod tests {
             )
         );
         let halt = made.run.4.clone().expect("the run made again was stopped");
-        let (judged, _) = bound_answer(
+        let (judged, accepted) = bound_answer(
             Judged::Unjudged {
                 reason: JUDGE_STOPPED.to_owned(),
                 class: ReasonClass::TimeJudgeStopped,
@@ -15913,6 +15913,10 @@ mod tests {
             (None, None),
             None,
             made.refused.clone(),
+        );
+        assert!(
+            accepted.is_none(),
+            "a run stopped by time was given an accepted verdict"
         );
         let (full, brief) = shown_halt(judged, &halt, Asked::Commit, (made.time, made.left));
         let Judged::Unjudged { reason, .. } = full else {

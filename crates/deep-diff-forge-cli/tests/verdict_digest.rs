@@ -31,11 +31,12 @@ const ISOLATE: [(&str, &str); 2] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
 ];
 
-/// The stand-in judge. Its directory holds `mode` and `code`, and optionally `bound` (`match`
-/// or `liar`: it takes bound mode, and claims the pair it was asked about or another head) and
-/// `admit` (the name of the one ranker it admits: every other is refused with exit 4, after a
-/// whole document sealed to that ranker is printed). It writes a verdict document of
-/// forge-warden's form for the patch, sealed to its inputs (a FAIL of the rule `no-secrets` for
+/// The stand-in judge. Its directory holds `mode` and `code`, and optionally `bound` (`match` or
+/// `liar`: it takes bound mode, and claims the pair it was asked about or another head) and `admit`
+/// (the name of the one ranker it admits: every other is refused with exit 4, after a whole
+/// document sealed to that ranker is printed) and `refuse` (when it is given `--repo` it refuses
+/// bound mode: it logs `BOUND-REFUSED` and exits 4, printing nothing). It writes a verdict document
+/// of forge-warden's form for the patch, sealed to its inputs (a FAIL of the rule `no-secrets` for
 /// code 7, a HOLD of it for 8, else a pass), then prints, by `mode`:
 /// - `whole`: it; `ws`: it with harmless whitespace added (another digest, the same meaning);
 /// - `partial`: its first 200 bytes; `empty`: `{}`; `array`: `[]`;
@@ -46,7 +47,8 @@ const ISOLATE: [(&str, &str); 2] = [
 /// - `signal`: it, and then the judge kills itself (no exit code).
 ///
 /// What it printed for a stop's change is kept in `last.<n>` (`n` counts the runs on a change)
-/// and logged with the ranker it was given to `judge.log` (`ASKED`). A patch that is not a stop's
+/// and logged with the ranker it was given to `judge.log` (`ASKED`), with whether it was given
+/// `--repo` (`RUN <n> repo=<yes|no>`). A patch that is not a stop's
 /// change (the probe a session's start asks about) is passed whole. The digest is the system's
 /// `sha256sum`, or `shasum -a 256` where there is none.
 const JUDGE: &str = r#"#!/bin/sh
@@ -57,6 +59,7 @@ if [ "$1" = check ] && [ "$2" = --help ]; then
 fi
 policy=; patch=; ranker=; repo=; base=; head=
 while [ $# -gt 0 ]; do case "$1" in --policy) policy="$2";; --patch) patch="$2";; --ranker) ranker="$2";; --repo) repo="$2";; --base) base="$2";; --head) head="$2";; esac; shift; done
+if [ -n "$repo" ] && [ -e "$here/refuse" ]; then echo "BOUND-REFUSED" >> "$here/judge.log"; echo "bound mode refused" >&2; exit 4; fi
 mode=$(cat "$here/mode"); code=$(cat "$here/code")
 change=no
 case "$patch" in */change.patch) change=yes ;; *) mode=whole; code=0 ;; esac
@@ -98,6 +101,7 @@ esac
 if [ "$change" = yes ]; then
   n=$(cat "$here/runs" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$here/runs"
   cp "$doc" "$here/last.$n"
+  echo "RUN $n repo=$([ -n "$repo" ] && echo yes || echo no)" >> "$here/judge.log"
   echo "ASKED $n $(basename "$ranker") exit $code" >> "$here/judge.log"
 fi
 cat "$doc"; rm -f "$doc"
@@ -185,6 +189,12 @@ impl Case {
     /// head (`liar`).
     fn bound(self, claims: &str) -> Self {
         std::fs::write(self.dir.join("bound"), claims).unwrap();
+        self
+    }
+
+    /// The judge refuses bound mode (exit 4 when it is given `--repo`).
+    fn refuse_bound(self) -> Self {
+        std::fs::write(self.dir.join("refuse"), "").unwrap();
         self
     }
 
@@ -800,5 +810,61 @@ fn in_bound_mode_a_verdict_about_another_pair_records_no_digest() {
             }
             case.invariant();
         }
+    }
+}
+
+/// The Claude reviewer's M1 (ruling 1): after the judge refused bound mode, the stop runs it again
+/// without `--repo`, and that run's verdict has no claims to check. A whole FAIL at 7 records
+/// `accepted` with the SHA-256 of the bytes the run made again printed, and blocks naming
+/// `no-secrets`; `{}` at 7 records null and `no_accepted_verdict`. The control: the judge
+/// logged the refusal, and the run that printed was given no `--repo`.
+#[test]
+fn after_a_refused_bound_mode_the_run_made_again_records_its_own_accepted_digest() {
+    let scratch = Scratch::new("verdict-digest-refused-bound");
+    for mode in ["whole", "empty"] {
+        let case = Case::new(&scratch, &format!("refused-{mode}"), mode, "7")
+            .bound("match")
+            .refuse_bound();
+        let (decision, id) = case.change_and_stop(true);
+        // the control: bound mode was asked for and refused, then the judge ran without --repo
+        let log = case.log();
+        assert_eq!(
+            log.lines().filter(|l| *l == "BOUND-REFUSED").count(),
+            1,
+            "{mode}: bound mode was not asked for and refused once: {log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "RUN 1 repo=no") && !log.contains("repo=yes"),
+            "{mode}: the run made again was given --repo: {log}"
+        );
+        assert_eq!(decision["decision"], "block", "{mode}: {decision}");
+        let record = case.record(&id);
+        assert_eq!(record["outcome"], "fail", "{mode}: {record}");
+        let (digest, status) = (
+            &record["seals"]["verdict_sha256"],
+            &record["seals"]["verdict_sha256_status"],
+        );
+        if mode == "whole" {
+            assert!(words(&decision).contains("no-secrets"), "{decision}");
+            assert_eq!(
+                (digest.as_str(), status.as_str()),
+                (
+                    Some(sha256_hex(&case.printed(1)).as_str()),
+                    Some("accepted")
+                ),
+                "the run made again after a refused bound mode lost its accepted verdict digest: {record}"
+            );
+        } else {
+            assert!(
+                !words(&decision).contains("no-secrets"),
+                "{mode}: {decision}"
+            );
+            assert_eq!(
+                (digest, status.as_str()),
+                (&Value::Null, Some("no_accepted_verdict")),
+                "an unaccepted JSON value was given an accepted verdict digest after a refused bound mode: {record}"
+            );
+        }
+        case.invariant();
     }
 }
