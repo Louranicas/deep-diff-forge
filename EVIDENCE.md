@@ -2341,3 +2341,55 @@ both sizes and the one without it parsed both.
 
 **Not measured for 0.11.2** are an independent rescore, the owner's final release build, a
 complete four-shard diff-mutation result at the release tip, and a Codex client session.
+
+## The order of the local gate's supply-chain steps (0.11.3, KI-413)
+
+On 2026-12-13 the integration gate's two deny checks passed and its two later audits failed. Both
+lockfiles included the yanked 1.0.229 releases of `serde`, `serde_core` and `serde_derive`.
+
+On 2026-12-14 GATE-3 compared two orders using cargo-deny 0.20.2 and cargo-audit 0.22.2 with the
+lockfiles from `4c044fa1`. Each sequence used its own private Cargo home shared by all four
+commands. We simulated stale entries by clearing the yank flag for those three releases and setting
+synthetic all-zero ETags. With both deny checks first, both passed and both audits failed. The first
+audit changed all three tracked sparse-index entries. Repeating the deny checks after the audits
+produced three `error[yanked]` diagnostics per check.
+
+In `scripts/ci_local.sh` each audit now runs immediately before the deny check for the same
+lockfile. Starting again with the simulated stale entries, all four commands failed in this order.
+Each deny check reported all three yanks. The main audit had already updated the three entries
+before the fuzz audit ran, so this run did not isolate the fuzz audit's contribution. With the
+lockfiles from `403318a4` and the cache as copied, all four commands passed.
+
+In separate measurements `cargo deny --locked fetch`, `cargo deny --locked fetch index`, `cargo
+fetch --locked` and `cargo audit --deny warnings -n` each left the three tracked entries unchanged.
+
+The `ci_replica.rs` test `the_reviewed_supply_chain_pairs_are_pinned_as_one_block` pins the four
+reviewed supply-chain command lines as one consecutive byte-for-byte block and requires each
+expected step label to occur exactly once. The pin fixes the reviewed order, adjacency, command
+spelling and lock arguments; any change to them requires the member and this evidence to be reviewed
+together. It does not interpret shell code or establish the effective Cargo home, crates.io index
+selection, network access, tool behaviour or a successful refresh. The owner's `ddf-release.sh`
+invokes the same local gate.
+
+The exact pin does prove that the reviewed script still presents the same four commands, lock
+arguments, order and adjacency.
+
+- This is an exact source-text pin, not a shell parser or an execution proof.
+- It does not inspect the implementation of `step`, sourced files, shell startup state, functions,
+  aliases, command lookup through `PATH`, or changes made before the pinned block runs.
+- It does not establish that the four pinned lines run as commands: a line ending in `\` directly
+  above the block, a heredoc, a conditional or an `exit` before it can keep them from running while
+  the pinned text is unchanged.
+- It does not establish the process's starting `HOME`, `CARGO_HOME`, Cargo
+  network/registry/index/protocol variables, or other inherited environment.
+- It does not inspect user-level `$CARGO_HOME/audit.toml` or other user-level Cargo configuration.
+  Checkout-local advisory configuration remains covered by the separate existing member.
+- It does not prove that cargo-audit refreshed every relevant index entry, that the registry
+  response was current, or that cargo-deny consumed the refreshed state.
+- It cannot cover a yank published after the audit, an unreported index-update failure, a changed
+  admitted tool's semantics, or concurrent external mutation of the shared cache.
+
+The local gate's cargo-deny yank result is derived from the shared Cargo sparse-index cache after
+the matching `cargo audit` command, without `-n`, has attempted an online refresh in the same run;
+the gate does not independently prove that revalidation completed, and a yank published after that
+audit or an index-update failure the tool does not report is outside this result.

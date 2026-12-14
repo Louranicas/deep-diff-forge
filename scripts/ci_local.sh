@@ -307,10 +307,13 @@ step "hostile daemon soak smoke" env DDF_SOAK_SECONDS=10 python3 scripts/securit
 step "privacy probe failure regressions" python3 scripts/security/test_privacy_probe.py
 step "learning privacy probe" python3 scripts/security/privacy_probe.py
 step "python SDK against the built binary" bash -c "cargo build -q --locked -p deep-diff-forge-cli && python3 -I sdk/python/test_deep_diff_forge.py"
-step "cargo-deny (bans, licenses, sources, advisories)" cargo deny --locked check
-step "cargo-deny fuzz harness" cargo deny --manifest-path fuzz/Cargo.toml --locked check
+# Keep each online audit before its deny check: cargo-deny 0.20.2 reads the shared sparse-index cache but
+# does not refresh an existing entry. Do not add audit `-n`, deny `--offline`, or split their Cargo homes
+# without replacing this freshness evidence.
 step "cargo audit (strict advisory gate)" cargo audit --deny warnings
+step "cargo-deny (bans, licenses, sources, advisories)" cargo deny --locked check
 step "cargo audit fuzz lockfile" cargo audit --deny warnings --file fuzz/Cargo.lock
+step "cargo-deny fuzz harness" cargo deny --manifest-path fuzz/Cargo.toml --locked check
 step "SPDX SBOM gate (regenerate + verify against committed baseline)" sbom_gate
 why="DDF_GATE_FULL=1" status=0
 [ "${DDF_GATE_FULL:-}" = 1 ] || { why=$(release_self_test_why); status=$?; }
