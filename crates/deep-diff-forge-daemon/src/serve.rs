@@ -1284,13 +1284,15 @@ pub fn run_server(location: &SocketLocation) -> std::io::Result<()> {
     run_server_with(location, Engine::new())
 }
 
-/// [`run_server`] with a configured engine (for example one allowed to read repositories).
+/// [`run_server`] with a configured engine (for example one allowed to read repositories). A
+/// socket's clients run in directories of their own, so `review.change` refuses a relative
+/// `repo` here ([`Engine::absolute_repos_only`]).
 ///
 /// # Errors
 ///
 /// Returns an I/O error from binding or accepting connections.
 pub fn run_server_with(location: &SocketLocation, engine: Engine) -> std::io::Result<()> {
-    serve_bound(location, location.bind()?, engine)
+    serve_bound(location, location.bind()?, engine.absolute_repos_only())
 }
 
 /// The log line a stop's drain writes: none when nothing was in progress, else whether the
@@ -2929,6 +2931,56 @@ mod tests {
     fn padded_health(id: u32, bytes: usize) -> String {
         let head = format!(r#"{{"id":{id},"method":"daemon.health""#);
         format!("{head}{}}}", " ".repeat(bytes - head.len() - 1))
+    }
+
+    /// A relative `repo` names a directory of the client, whose working directory the daemon
+    /// does not know: it is refused before anything is resolved, and an absolute one is judged
+    /// as before. Before, it was resolved against the daemon's own working directory, and a
+    /// client in one repository was answered, with success, with the change of the repository
+    /// the daemon was started in (end-to-end survey 2026-12-17, daemon F1).
+    #[test]
+    fn a_relative_repo_on_the_socket_is_refused_not_read_from_the_daemons_directory() {
+        use crate::protocol::INVALID_PARAMS;
+        let (_scratch, sock) = scratch_socket_with_parent("relative-repo", 0o700);
+        // The checkout that holds this crate, the daemon's own working directory, is the root,
+        // so a relative path resolves under it.
+        let checkout = std::fs::canonicalize("../..").unwrap();
+        let engine = Engine::new()
+            .allowing_repos(std::slice::from_ref(&checkout))
+            .unwrap();
+        let server_loc = SocketLocation::at(sock.clone());
+        let server = thread::spawn(move || run_server_with(&server_loc, engine));
+        wait_for_socket(&sock);
+        let at = SocketLocation::at(sock.clone());
+        let ask = |repo: &str| -> Value {
+            let line = format!(
+                r#"{{"id":1,"method":"review.change","params":{{"repo":"{repo}","selection":"staged","view":"rank"}}}}"#
+            );
+            serde_json::from_str(&request(&at, &line).unwrap()).unwrap()
+        };
+        for repo in [".", "src", "./", "crates/deep-diff-forge-daemon"] {
+            let answer = ask(repo);
+            assert_eq!(answer["error"]["code"], INVALID_PARAMS, "{repo}: {answer}");
+            assert!(
+                answer["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("send an absolute path"),
+                "{repo}: {answer}"
+            );
+        }
+        // An absolute path outside the root is refused as before, not as relative.
+        let outside = ask("/");
+        assert_eq!(outside["error"]["code"], INVALID_PARAMS, "{outside}");
+        assert!(
+            outside["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("does not resolve to a path under"),
+            "{outside}"
+        );
+        request(&at, r#"{"id":2,"method":"daemon.shutdown"}"#).expect("stop");
+        assert!(joined(server).is_ok());
     }
 
     /// Expert circle 2026-11-03, C3: the request bytes being read across connections stay

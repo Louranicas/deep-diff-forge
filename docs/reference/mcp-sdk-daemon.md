@@ -184,6 +184,10 @@ server on an owner-private Unix domain socket.
   canonical path and Git top level are both at or under a root named with
   `daemon start --allow-repo PATH` (also `rpc` and `mcp`). Without one it reads nothing.
   Symlinks are resolved first, and Git is stopped after 30 s. A Git failure is error 3.
+  On the daemon socket `repo` must be an absolute path: the daemon cannot see its client's
+  working directory, so a relative `repo` is refused with error -32602 ("send an absolute
+  path"). `rpc` and `mcp` run in the directory their client started them in, and resolve a
+  relative one there.
   A root is the directory its path named when the server started (since 0.11.2): each root is
   resolved and held at start, and a request under a root whose path no longer names that
   directory (removed and made again, renamed, or replaced by a link) is refused with "the root

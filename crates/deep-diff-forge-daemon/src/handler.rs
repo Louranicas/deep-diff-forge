@@ -227,6 +227,8 @@ pub struct Engine {
     wording: Wording,
     /// The smallest `max_bytes` a view accepts ([`crate::views::Bounds::least`]).
     view_least: usize,
+    /// `review.change` refuses a relative `repo` ([`Self::absolute_repos_only`]).
+    absolute_repos_only: bool,
 }
 
 /// How an error worded from a [`deep_diff_forge_patch::PatchParseError`] reads: as released (the
@@ -286,6 +288,7 @@ impl Engine {
             write_limit: crate::serve::RESPONSE_WRITE_LIMIT,
             wording: Wording::Released,
             view_least: crate::views::MIN_MAX_BYTES,
+            absolute_repos_only: false,
         }
     }
 
@@ -306,6 +309,15 @@ impl Engine {
     #[must_use]
     pub const fn without_input_in_errors(mut self) -> Self {
         self.wording = Wording::WithoutInput;
+        self
+    }
+
+    /// Refuse a relative `repo` in `review.change`: the socket daemon's working directory is not
+    /// its client's, so a relative path would name the daemon's directory, not the client's. An
+    /// `rpc` or `mcp` server runs in the directory its client chose, and resolves one there.
+    #[must_use]
+    pub const fn absolute_repos_only(mut self) -> Self {
+        self.absolute_repos_only = true;
         self
     }
 
@@ -833,7 +845,26 @@ fn sealed(
 
 /// `review.change` on `engine`: its allowed roots and the smallest `max_bytes` its views take.
 fn change_request(params: &Value, engine: &Engine, wording: Wording) -> Result<Value, RpcError> {
+    if engine.absolute_repos_only && !engine.allowed_repos.is_empty() {
+        refuse_relative_repo(params)?;
+    }
     review_change_within(params, &engine.allowed_repos, wording, engine.view_least)
+}
+
+/// The refusal of a relative `repo` on an engine built [`Engine::absolute_repos_only`] (the
+/// socket's): it was resolved against the daemon's working directory, and a client in one
+/// repository was answered with the change of the one the daemon was started in (end-to-end
+/// survey 2026-12-17, daemon F1). A missing or non-string `repo` is refused as before.
+fn refuse_relative_repo(params: &Value) -> Result<(), RpcError> {
+    match optional_param(params, "repo") {
+        Some(Value::String(repo)) if !std::path::Path::new(repo).is_absolute() => {
+            let sent = deep_diff_forge_core::display_safe_bounded(repo, ECHO_BYTES);
+            Err(RpcError::invalid_params(format!(
+                "repo {sent}: the daemon cannot see its client's working directory, so a relative path is not resolved; send an absolute path"
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `review.outline`: the outline of the sealed patch, one page.

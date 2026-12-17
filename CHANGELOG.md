@@ -6,6 +6,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed (a relative `repo` on the daemon socket)
+
+- The socket daemon resolved a relative `repo` in `review.change` against its own working directory, so a client in one repository that sent `repo: "."` was answered, with success, with the change of the repository the daemon was started in. The socket now refuses a relative `repo` with error -32602 and asks for an absolute path; `rpc` and `mcp`, which run in the directory their client chose, resolve one as before.
+
 ### Fixed (`review.change` error classes match the command line's exits)
 
 - A change the acquisition refuses (an unmerged index, Git's output over the byte budget, a patch that does not match its raw records, a refused side) is now answered with `PATCH_PARSE_FAILED` (4), as the command line exits 4 for it. Before, the daemon's catch-all answered each as `GIT_FAILED` (3, `io`), so a client retried what retrying never mends (measured: `staged` during a merge conflict, and a 69 MB staged file). Git that ran out of time, a path that is not UTF-8 and an unreadable side stay 3. The mapping has no catch-all, so a new error is classed when it is made.
