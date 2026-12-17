@@ -291,8 +291,8 @@ error. Domain codes:
 | --- | --- | --- | --- |
 | `1` | `SESSION_NOT_FOUND` | No such session | — |
 | `2` | `PROTOCOL_UNSUPPORTED` | Protocol version not supported (valid: integer `0..=3`) | — |
-| `3` | `GIT_FAILED` | Git failed (`review.change`), or a raw patch header that is not UTF-8 (`patch parse failed: header line N is not UTF-8 …`) | `3` (`io`) |
-| `4` | `PATCH_PARSE_FAILED` | Patch parse failed, or a non-UTF-8 file name in Git output (`review.change`) | `4` (`invalid_input`) |
+| `3` | `GIT_FAILED` | Git failed or ran out of time (`review.change`), or a raw patch header that is not UTF-8 (`patch parse failed: header line N is not UTF-8 …`) | `3` (`io`) |
+| `4` | `PATCH_PARSE_FAILED` | Patch parse failed, or a non-UTF-8 file name in Git output, or a change the acquisition refuses: an unmerged index, Git's output over the byte budget, a patch that does not match its raw records (`review.change`) | `4` (`invalid_input`) |
 | `7` | `INPUT_CONTRACT_REFUSED` | Input contract refused (`refused: …`, from `require_files` / `require_hunks`) | `7` (`input_contract_refused`) |
 | `8` | `RESOURCE_EXHAUSTED` | Resource budget exceeded: session over retained-payload budget (128 MiB), no free session id, response over 80 MiB, findings over 8 MiB, daemon busy (no admission within 30 s), read budget full (160 MiB), request past client 30 s execution deadline, daemon shutting down, or a non-control method on a control slot ("connection limit") | — |
 

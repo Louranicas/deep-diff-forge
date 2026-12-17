@@ -970,7 +970,25 @@ fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) ->
             crate::protocol::GIT_FAILED,
             format!("could not run `{command}` (the system's words are not repeated to a client)"),
         ),
-        other => RpcError::new(crate::protocol::GIT_FAILED, other.to_string()),
+        // Each arm as the command line's `git_input::exit_code`: Git that ran out of time, a path
+        // the review model cannot name and an unreadable side are 3 (`io`); a change the
+        // acquisition refuses (an unmerged index, output over the budget, a patch that does not
+        // match its raw records) is the change's own, 4, which retrying never mends. No catch-all:
+        // a new error is classed here when it is made.
+        io @ (deep_diff_forge_patch::GitAcquireError::TimedOut { .. }
+        | deep_diff_forge_patch::GitAcquireError::NonUtf8Path { .. }
+        | deep_diff_forge_patch::GitAcquireError::FileUnreadable { .. }) => {
+            RpcError::new(crate::protocol::GIT_FAILED, io.to_string())
+        }
+        refused @ (deep_diff_forge_patch::GitAcquireError::BudgetExceeded { .. }
+        | deep_diff_forge_patch::GitAcquireError::MalformedRaw { .. }
+        | deep_diff_forge_patch::GitAcquireError::UnsupportedStatus { .. }
+        | deep_diff_forge_patch::GitAcquireError::CountMismatch { .. }
+        | deep_diff_forge_patch::GitAcquireError::IdentityMismatch { .. }
+        | deep_diff_forge_patch::GitAcquireError::ParsedFileCountMismatch { .. }
+        | deep_diff_forge_patch::GitAcquireError::FileRefused { .. }) => {
+            RpcError::new(PATCH_PARSE_FAILED, refused.to_string())
+        }
     }
 }
 
@@ -2001,6 +2019,71 @@ mod tests {
             worded.message
         );
         assert!(!worded.message.contains(marker), "{}", worded.message);
+    }
+
+    /// A change the acquisition refuses (an unmerged index, Git's output over the byte budget, a
+    /// patch that does not match its raw records) is the change's own: the command line's exit 4
+    /// (`git_input::exit_code`), never 3 (`io`, retry). Before, the catch-all answered each as
+    /// `GIT_FAILED`, so a client retried a merge conflict. Git that ran out of time, a path that is
+    /// not UTF-8 and an unreadable side stay 3, as on the command line.
+    #[test]
+    fn a_change_the_acquisition_refuses_is_not_a_git_failure() {
+        use deep_diff_forge_patch::GitAcquireError as E;
+        let refused = [
+            E::UnsupportedStatus {
+                record: 0,
+                status: 'U',
+            },
+            E::BudgetExceeded { limit_bytes: 1 },
+            E::MalformedRaw {
+                offset: 0,
+                detail: "x".to_owned(),
+            },
+            E::CountMismatch {
+                records: 1,
+                expected_blocks: 1,
+                blocks: 0,
+            },
+            E::IdentityMismatch {
+                record: 0,
+                detail: "x".to_owned(),
+            },
+            E::ParsedFileCountMismatch {
+                blocks: 1,
+                files: 0,
+            },
+            E::FileRefused {
+                side: "new",
+                detail: "x".to_owned(),
+            },
+        ];
+        for e in refused {
+            let shown = format!("{e:?}");
+            assert_eq!(
+                acquire_error(e, Wording::Released).code,
+                PATCH_PARSE_FAILED,
+                "{shown}"
+            );
+        }
+        let failed = [
+            E::TimedOut {
+                command: "git diff",
+                limit_ms: 1,
+            },
+            E::NonUtf8Path { record: 0 },
+            E::FileUnreadable {
+                side: "old",
+                detail: "x".to_owned(),
+            },
+        ];
+        for e in failed {
+            let shown = format!("{e:?}");
+            assert_eq!(
+                acquire_error(e, Wording::Released).code,
+                crate::protocol::GIT_FAILED,
+                "{shown}"
+            );
+        }
     }
 
     #[test]

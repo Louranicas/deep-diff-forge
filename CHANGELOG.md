@@ -6,6 +6,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed (`review.change` error classes match the command line's exits)
+
+- A change the acquisition refuses (an unmerged index, Git's output over the byte budget, a patch that does not match its raw records, a refused side) is now answered with `PATCH_PARSE_FAILED` (4), as the command line exits 4 for it. Before, the daemon's catch-all answered each as `GIT_FAILED` (3, `io`), so a client retried what retrying never mends (measured: `staged` during a merge conflict, and a 69 MB staged file). Git that ran out of time, a path that is not UTF-8 and an unreadable side stay 3. The mapping has no catch-all, so a new error is classed when it is made.
+
 ### Fixed (a staged review in a pre-commit hook under `git commit -a`)
 
 - `--git-staged` (and a staged `review_change`) reads the repository's own index. Under `git commit -a` or `git commit <path>`, Git hands a pre-commit hook another index (`index.lock`, `next-index-*.lock`), and that index is what the commit records: the review named other content than the commit held, exit 0 (measured: a process spawn in an unstaged file was committed and not judged; with nothing staged before, an empty review). A staged read now refuses, exit 2, an inherited `GIT_INDEX_FILE` that names a file in the repository's Git directory other than its index, and names `git diff --cached | deep-diff-forge --stdin-patch` as the read that follows the index Git named. A plain `git commit` still answers.
