@@ -4,7 +4,8 @@
 //! `refused: <text> (<tag>)`. An input refusal ([`refuse`], [`refuse_input`]) exits before anything
 //! is written. A verdict refusal is decided before its document is written ([`pending`]), so a
 //! reader that closes stdout ([`stdout_closed`], the only handler of a broken stdout) still gets
-//! exit 7 and the reason; [`finish`] writes the reasons after the document.
+//! exit 7 and the reason; [`finish`] writes the reasons after the document. A bug found before
+//! the document is written ([`pending_bug`], exit 101) is kept the same way, and wins.
 
 use deep_diff_forge_core::exit::{self, REFUSALS, Refusal, Stdout};
 use std::fmt::Arguments;
@@ -12,6 +13,9 @@ use std::sync::{Mutex, PoisonError};
 
 /// The reason lines of the verdict refusals decided for this process, in registry order.
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The error line of a bug decided for this process before its document is written.
+static BUG: Mutex<Option<String>> = Mutex::new(None);
 
 /// The reason line of `class`.
 fn line(class: &Refusal, text: Arguments<'_>) -> String {
@@ -79,16 +83,28 @@ pub fn pending_with(reasons: &[(&Refusal, String, Vec<String>)]) {
         lines.into_iter().map(|(_, line)| line).collect();
 }
 
-/// After the document: exit 7 with the pending reasons, or return when none is pending.
+/// Record, before the document is written, that this run ends as a bug: `line` on stderr and
+/// exit 101, whatever is pending and whether or not the document could be written (`agent
+/// doctor` whose surfaces disagree: before, a reader that closed stdout turned it into exit 0).
+pub fn pending_bug(line: String) {
+    *BUG.lock().unwrap_or_else(PoisonError::into_inner) = Some(line);
+}
+
+/// After the document: exit 101 with a pending bug, exit 7 with the pending reasons, or return
+/// when neither is pending.
 pub fn finish() {
+    if let Some(bug) = BUG.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        eprintln!("{bug}");
+        std::process::exit(exit::PANIC);
+    }
     let lines = std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner));
     if !lines.is_empty() {
         exit_with(&lines);
     }
 }
 
-/// A write to stdout failed. A pending refusal wins over any write error, a reader that has gone
-/// or a full disk (F3 of the 0.10.0 tree review): its reason lines, exit 7. With none pending, a
+/// A write to stdout failed. A pending bug or refusal wins over any write error, a reader that has
+/// gone or a full disk (F3 of the 0.10.0 tree review): its lines, exit 101 or 7. With none pending, a
 /// reader that has gone is [`stdout_closed`] (exit 0) and any other error exits 3.
 pub fn stdout_failed(err: &std::io::Error) -> ! {
     finish();
@@ -99,8 +115,8 @@ pub fn stdout_failed(err: &std::io::Error) -> ! {
     std::process::exit(exit::IO);
 }
 
-/// The reader of stdout has gone (`BrokenPipe`): exit 7 with the pending reasons, or 0 when none
-/// is pending (`… | head` of a passing command is a success).
+/// The reader of stdout has gone (`BrokenPipe`): exit 101 or 7 with what is pending, or 0 when
+/// nothing is pending (`… | head` of a passing command is a success).
 pub fn stdout_closed() -> ! {
     finish();
     std::process::exit(exit::SUCCESS);
@@ -143,5 +159,48 @@ mod tests {
                 "refused: 1 of 2 findings were refused or over the limit (--require-all)"
             ]
         );
+    }
+
+    /// Set by [`a_pending_bug_survives_a_closed_reader`] for its child half.
+    const BUG_CHILD_ENV: &str = "DDF_TEST_PENDING_BUG_CHILD";
+
+    /// The child half of [`a_pending_bug_survives_a_closed_reader`]: a bug recorded, then a write
+    /// to a reader that has gone. Ignored, and a no-op unless the parent sets its variable, since
+    /// it ends the process.
+    #[test]
+    #[ignore = "spawned as a child process by a_pending_bug_survives_a_closed_reader"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the child half runs only when its parent names it in the environment"
+    )]
+    fn pending_bug_child() {
+        if std::env::var_os(BUG_CHILD_ENV).is_none() {
+            return;
+        }
+        pending_bug("error: the agent surfaces disagree; report this as a bug".to_owned());
+        stdout_failed(&std::io::ErrorKind::BrokenPipe.into());
+    }
+
+    /// A bug decided before the document is written keeps its exit 101 and its line when the
+    /// reader has gone. Before, `agent doctor` reached its 101 only after a successful write.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: spawns itself as the child that exits through the door"
+    )]
+    fn a_pending_bug_survives_a_closed_reader() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "refusal::tests::pending_bug_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(BUG_CHILD_ENV, "1")
+            .output()
+            .expect("spawn the child half");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(exit::PANIC), "{stderr}");
+        assert!(stderr.contains("the agent surfaces disagree"), "{stderr}");
     }
 }

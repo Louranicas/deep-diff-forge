@@ -491,8 +491,13 @@ fn doctor(args: &[String]) {
     }
     let ok = checks.iter().all(|c| c.ok);
     // A chain not ready is decided before the checks are written (F7.h2); surfaces that disagree
-    // are a bug (exit 101), not a refusal.
-    if surfaces_agree && !ok {
+    // are a bug (exit 101), not a refusal, and are decided there too, so a reader that closes
+    // stdout cannot turn them into exit 0 (end-to-end survey 2026-12-17, gates F1).
+    if !surfaces_agree {
+        crate::refusal::pending_bug(
+            "error: the agent surfaces disagree; report this as a bug".to_owned(),
+        );
+    } else if !ok {
         eprintln!(
             "error: the chain is not ready: {}",
             not_ready_words(&checks)
@@ -522,10 +527,6 @@ fn doctor(args: &[String]) {
                 display_safe(&c.detail).replace('\t', "\\x09")
             );
         }
-    }
-    if !surfaces_agree {
-        eprintln!("error: the agent surfaces disagree; report this as a bug");
-        std::process::exit(exit::PANIC);
     }
     crate::refusal::finish();
 }

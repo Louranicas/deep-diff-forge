@@ -2090,6 +2090,27 @@ const BROKEN_PIPE_SITES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// F7.h2 for the one doctor outcome that is not a refusal: an exit a command decides is decided
+/// before its document is written, so a reader that closes stdout cannot turn it into exit 0.
+/// Before, `agent doctor` with surfaces that disagree wrote its checks first and reached its
+/// exit 101 only if the write succeeded: a closed reader exited 0 and a full disk 3, with no
+/// stderr line (end-to-end survey 2026-12-17, gates F1).
+#[test]
+fn agent_doctor_decides_its_bug_exit_before_writing() {
+    let source = repo_text("crates/deep-diff-forge-cli/src/agent.rs");
+    let body = &source[source.find("\nfn doctor(").expect("fn doctor")..];
+    let body = &body[..body.find("\n}\n").expect("end of fn doctor")];
+    let first_write = body.find("emitln!").expect("doctor writes its checks");
+    assert!(
+        !body[first_write..].contains("std::process::exit("),
+        "agent.rs fn doctor exits after its first write: a closed stdout turns that exit into 0"
+    );
+    assert!(
+        body[..first_write].contains("crate::refusal::pending_bug("),
+        "agent.rs fn doctor no longer records its bug exit before its first write"
+    );
+}
+
 /// F7.h2: a closed stdout is handled in one place, `refusal::stdout_closed`, which keeps a
 /// pending verdict refusal. `BrokenPipe` is named in production code only in `refusal.rs` and at
 /// the listed sites, none of which writes a verdict: before, `emit` turned it into exit 0 whatever

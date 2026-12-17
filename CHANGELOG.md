@@ -6,6 +6,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed (`agent doctor` keeps its exit 101 when the reader has gone)
+
+- `agent doctor` with surfaces that disagree wrote its checks first and reached its exit 101 only if the write succeeded: a reader that closed stdout (`agent doctor --json | head`) turned it into exit 0, and a full disk into exit 3, with no stderr line, in the one state doctor exists to find. The bug is now decided before the checks are written, through the refusal door (`refusal::pending_bug`), and exits 101 with its line whatever happens to stdout.
+
 ### Fixed (a relative `repo` on the daemon socket)
 
 - The socket daemon resolved a relative `repo` in `review.change` against its own working directory, so a client in one repository that sent `repo: "."` was answered, with success, with the change of the repository the daemon was started in. The socket now refuses a relative `repo` with error -32602 and asks for an absolute path; `rpc` and `mcp`, which run in the directory their client chose, resolve one as before.
