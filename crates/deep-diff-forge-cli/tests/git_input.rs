@@ -403,6 +403,32 @@ fn a_staged_review_in_a_hook_given_another_index_is_refused_not_answered_from_th
 /// A plain `git commit` also names the index to its hook (`.git/index`, relative to the working
 /// tree's top), and that is the repository's own: the review is answered, both staged files and
 /// nothing else.
+/// An inherited `GIT_INDEX_FILE` that names an index outside the repository's Git directory is
+/// not a commit hook's: the staged read is answered from the repository's own index, not refused
+/// and not read from the index named.
+#[test]
+fn a_staged_review_given_another_repositorys_index_is_answered_from_its_own() {
+    let own = repo("own-index", false);
+    let other = repo("other-index", false);
+    std::fs::write(own.0.join("café.txt"), b"staged\n").unwrap();
+    git(&own.0, &["add", "café.txt"]);
+    std::fs::write(other.0.join("other.txt"), b"other\n").unwrap();
+    git(&other.0, &["add", "other.txt"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .envs(ISOLATE)
+        .env("GIT_INDEX_FILE", other.0.join(".git/index"))
+        .args(["--git-staged", "--repo", own.arg(), "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let doc = json(&String::from_utf8_lossy(&out.stdout));
+    let files = doc["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1, "{doc}");
+    assert!(doc.to_string().contains("café.txt"), "{doc}");
+    assert!(!doc.to_string().contains("other.txt"), "{doc}");
+}
+
 #[test]
 fn a_staged_review_in_a_hook_given_the_repositorys_own_index_is_answered() {
     let r = hooked_repo("plain");

@@ -8,11 +8,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Fixed (the 30 s Git limit of `review_change` is per stage)
 
-- The MCP `review_change` description, the daemon reference, the API table and SECURITY.md said Git is stopped after 30 s. Each stage of the Git work (finding the repository, the submodule look, reading the change) has its own 30 s, and MCP may read the change again to fit `max_bytes`: one call was measured at 60 s with no Git stopped. The words now say so; the limits are unchanged.
+- The MCP `review_change` description, the daemon reference, the API table and SECURITY.md said Git is stopped after 30 s. Each stage of the read (finding the repository, the look at its files, the submodule look, Git's read of the change) has its own 30 s, and MCP may read the change several times to fit `max_bytes`: one call was measured at 60 s with no Git stopped. The words now say so; the limits are unchanged.
 
 ### Fixed (`agent doctor` keeps its exit 101 when the reader has gone)
 
-- `agent doctor` with surfaces that disagree wrote its checks first and reached its exit 101 only if the write succeeded: a reader that closed stdout (`agent doctor --json | head`) turned it into exit 0, and a full disk into exit 3, with no stderr line, in the one state doctor exists to find. The bug is now decided before the checks are written, through the refusal door (`refusal::pending_bug`), and exits 101 with its line whatever happens to stdout.
+- `agent doctor` with surfaces that disagree wrote its checks first and reached its exit 101 only if the write succeeded: a reader that had already gone (`agent doctor --json | true`) turned it into exit 0 with no stderr line, and a full disk into exit 3 with only the write error, in the one state doctor exists to find. The bug is now decided before the checks are written, through the refusal door (`refusal::pending_bug`), and exits 101 with its line whatever happens to stdout.
 
 ### Fixed (a relative `repo` on the daemon socket)
 
@@ -24,7 +24,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Fixed (a staged review in a pre-commit hook under `git commit -a`)
 
-- `--git-staged` (and a staged `review_change`) reads the repository's own index. Under `git commit -a` or `git commit <path>`, Git hands a pre-commit hook another index (`index.lock`, `next-index-*.lock`), and that index is what the commit records: the review named other content than the commit held, exit 0 (measured: a process spawn in an unstaged file was committed and not judged; with nothing staged before, an empty review). A staged read now refuses, exit 2, an inherited `GIT_INDEX_FILE` that names a file in the repository's Git directory other than its index, and names `git diff --cached | deep-diff-forge --stdin-patch` as the read that follows the index Git named. A plain `git commit` still answers.
+- `--git-staged`, and a staged `review_change` of an `rpc` or `mcp` server started in the hook's environment, reads the repository's own index. Under `git commit -a` or `git commit <path>`, Git hands a pre-commit hook another index (`index.lock`, `next-index-*.lock`), and that index is what the commit records: the review named other content than the commit held, exit 0 (measured: a process spawn in an unstaged file was committed and not judged; with nothing staged before, an empty review). A staged read now refuses, exit 2, an inherited `GIT_INDEX_FILE` that names a file in the repository's Git directory other than its index, and names `git diff --cached | deep-diff-forge --stdin-patch` as the read that follows the index Git named. A plain `git commit` still answers, and so does a `GIT_INDEX_FILE` outside the repository's Git directory. The daemon socket cannot see its client's environment, so a hook that asks the socket for a staged review is still answered from the repository's index.
 
 ### Changed behaviour (KI-432, advice from another admitted ranker)
 

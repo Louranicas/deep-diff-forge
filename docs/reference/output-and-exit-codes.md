@@ -155,7 +155,7 @@ refusal is pending: every verdict refusal (`findings verify --require-findings` 
 reason lines on stderr even when the reader has gone or stdout cannot be written (`>/dev/full`).
 `agent doctor` whose surfaces disagree is decided the same way and exits 101 with its stderr
 line in either case (before, a reader that had gone turned it into exit 0, and `>/dev/full`
-into exit 3).
+into exit 3 with only the write error).
 A diagnostic that cannot be written (`2>/dev/full`) leaves the exit code as it is; before 0.10.0 it exited 101. A daemon socket path longer
 than the system's `sun_path` holds with its NUL (107 bytes on Linux, 103 on macOS; until 0.11.1 Linux's 107 on
 every system) is a usage error (exit 2) of `daemon path` and `daemon start` since 0.10.0, and fails `deploy

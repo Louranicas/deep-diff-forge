@@ -1028,7 +1028,7 @@ const NOT_REPEATED: &str =
     "Git's own words are not repeated to a client: run the command in the repository to see them";
 
 /// `review.change`: acquire a change from Git in an allowed repository, seal it, and answer with
-/// the chosen view. Git runs with the acquisition crate's fixed argv and a 30 s limit; nothing
+/// the chosen view. Git runs with the acquisition crate's fixed argv and 30 s for each stage; nothing
 /// is written by DDF (Git, for a working-tree selection, can refresh the timestamp cache of the
 /// repository's index, as a plain `git diff` does). A repository outside every allowed root is
 /// refused before Git reads content; Git finds it once, no higher than its root.
@@ -1855,7 +1855,7 @@ mod tests {
         refused(&root, &params);
     }
 
-    /// `review.change` stops Git after 30 s and reads untracked files only when asked.
+    /// `review.change` gives each stage of the read 30 s and reads untracked files only when asked.
     #[test]
     fn review_change_options_bound_git() {
         assert_eq!(REVIEW_CHANGE_GIT_LIMIT, std::time::Duration::from_secs(30));

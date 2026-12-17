@@ -181,8 +181,9 @@ not implemented security boundaries.
 The stdio servers (`mcp`, `rpc`) serve the process that started them. With `--allow-repo ROOT`
 they read every repository under the roots, for any of their clients' requests; without a root
 they read none. There is no deadline per request over stdio (the daemon socket has one); each
-stage of a `review_change`'s Git work (finding the repository, the submodule look, reading the
-change) is limited to 30 s, shared by that stage's Git calls, so one call can run longer. A patch's text, and a repository's, is data
+stage of a `review_change`'s read (finding the repository, the look at its files, the submodule
+look, Git's read of the change) is limited to 30 s, shared by that stage's Git calls, and MCP
+may read the change several times to fit `max_bytes`, so one call can run much longer. A patch's text, and a repository's, is data
 that reaches the client and its model; `structuredContent` decoded from the wire keeps its raw
 control characters (row 12 below). The user's own Git filters run, unless the repository's configuration names the same driver (row 9). The server's nine
 tools are read-only (`readOnlyHint`; `tools/list` of `mcp` names them).
@@ -290,7 +291,7 @@ Stated limits by row:
 - **L4a** (row 4): the roots are the only grant: any client of the server reads every change
   under them.
 - **L4b** (row 4): over stdio a request has no deadline of its own; each stage of a
-  `review_change`'s Git work has 30 s, shared by its Git calls.
+  `review_change`'s read has 30 s, shared by its Git calls.
 - **L5a** (row 5): a confined agent that can write under a root can use rows 2 and 3 to have the
   server read or run what the agent itself cannot.
 - **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git,

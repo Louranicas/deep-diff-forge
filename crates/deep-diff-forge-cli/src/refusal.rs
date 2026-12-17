@@ -164,8 +164,8 @@ mod tests {
     /// Set by [`a_pending_bug_survives_a_closed_reader`] for its child half.
     const BUG_CHILD_ENV: &str = "DDF_TEST_PENDING_BUG_CHILD";
 
-    /// The child half of [`a_pending_bug_survives_a_closed_reader`]: a bug recorded, then a write
-    /// to a reader that has gone. Ignored, and a no-op unless the parent sets its variable, since
+    /// The child half of [`a_pending_bug_survives_a_closed_reader`]: a refusal and a bug recorded,
+    /// then a write to a reader that has gone. Ignored, and a no-op unless the parent sets its variable, since
     /// it ends the process.
     #[test]
     #[ignore = "spawned as a child process by a_pending_bug_survives_a_closed_reader"]
@@ -177,12 +177,17 @@ mod tests {
         if std::env::var_os(BUG_CHILD_ENV).is_none() {
             return;
         }
+        pending(&[(
+            exit::refusal("chain_not_ready"),
+            "1 checks failed".to_owned(),
+        )]);
         pending_bug("error: the agent surfaces disagree; report this as a bug".to_owned());
         stdout_failed(&std::io::ErrorKind::BrokenPipe.into());
     }
 
     /// A bug decided before the document is written keeps its exit 101 and its line when the
-    /// reader has gone. Before, `agent doctor` reached its 101 only after a successful write.
+    /// reader has gone, and wins over a pending refusal. Before, `agent doctor` reached its 101
+    /// only after a successful write.
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -202,5 +207,6 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(exit::PANIC), "{stderr}");
         assert!(stderr.contains("the agent surfaces disagree"), "{stderr}");
+        assert!(!stderr.contains("refused:"), "{stderr}");
     }
 }
