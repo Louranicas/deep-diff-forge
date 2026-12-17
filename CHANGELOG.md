@@ -6,6 +6,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed (the 30 s Git limit of `review_change` is per stage)
+
+- The MCP `review_change` description, the daemon reference, the API table and SECURITY.md said Git is stopped after 30 s. Each stage of the Git work (finding the repository, the submodule look, reading the change) has its own 30 s, and MCP may read the change again to fit `max_bytes`: one call was measured at 60 s with no Git stopped. The words now say so; the limits are unchanged.
+
 ### Fixed (`agent doctor` keeps its exit 101 when the reader has gone)
 
 - `agent doctor` with surfaces that disagree wrote its checks first and reached its exit 101 only if the write succeeded: a reader that closed stdout (`agent doctor --json | head`) turned it into exit 0, and a full disk into exit 3, with no stderr line, in the one state doctor exists to find. The bug is now decided before the checks are written, through the refusal door (`refusal::pending_bug`), and exits 101 with its line whatever happens to stdout.
