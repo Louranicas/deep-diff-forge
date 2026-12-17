@@ -182,6 +182,11 @@ deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --
 deep-diff-forge --git-staged --rank --json --require-files --require-hunks --fail-on security,check_suppressed
 ```
 
+`--git-staged` reads the repository's own index. In a pre-commit hook under `git commit -a` or
+`git commit <path>`, Git hands the hook another index, which is what the commit records, and
+`--git-staged` exits `2` naming it; there, pipe the index Git named:
+`git diff --cached | deep-diff-forge --stdin-patch --rank --json --require-files --require-hunks`.
+
 ### Findings, Evaluation & Agent Gates
 
 - **`findings verify`**: `deep-diff-forge findings verify --findings FILE [--require-all] [--require-findings] [--require-files] [--require-hunks] < change.patch` — exits `7` with `require_findings` (empty findings file) and/or `require_all` (any finding refused or over the 10,000 limit), printing `deep-diff-forge.findings.v0` first.

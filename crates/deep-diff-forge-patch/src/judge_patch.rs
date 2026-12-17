@@ -484,7 +484,7 @@ fn path_answer(
 }
 
 /// Where Git keeps `name` for the repository `inside` runs in, as an absolute path.
-fn git_path(inside: &Runner, name: &str) -> Result<std::path::PathBuf, GitAcquireError> {
+pub(crate) fn git_path(inside: &Runner, name: &str) -> Result<std::path::PathBuf, GitAcquireError> {
     path_answer(
         inside,
         "git rev-parse",

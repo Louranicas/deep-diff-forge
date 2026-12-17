@@ -54,7 +54,10 @@
 //!
 //! Repository-redirecting variables (`GIT_DIR`, `GIT_WORK_TREE`,
 //! `GIT_INDEX_FILE`, …) and diff-shaping ones (`GIT_EXTERNAL_DIFF`,
-//! `GIT_DIFF_OPTS`) are removed so the named repository is the one read. `GIT_ATTR_NOSYSTEM=1`
+//! `GIT_DIFF_OPTS`) are removed so the named repository is the one read. A staged read refuses
+//! an inherited `GIT_INDEX_FILE` that names another index in that repository's Git directory (a
+//! pre-commit hook under `git commit -a` or `git commit <path>`), since that index, not the
+//! repository's, is what the commit records. `GIT_ATTR_NOSYSTEM=1`
 //! is set on every call (`deep_diff_forge_core::git::ENV_SET`, since 0.11.2), so Git does not
 //! read its implicit system attributes file; an inherited value of it is replaced (a caller's
 //! own [`GitAcquireOptions::env`] is applied after it). An attributes file that configuration
@@ -89,7 +92,9 @@ pub enum GitSelection {
     /// Working tree (staged and unstaged changes) against `HEAD`; against the
     /// empty tree when `HEAD` is unborn.
     WorkingTree,
-    /// Index (staged changes only) against `HEAD`.
+    /// Index (staged changes only) against `HEAD`. The repository's own index: where the
+    /// caller's Git names another index file in the repository's Git directory
+    /// (`GIT_INDEX_FILE`, as a pre-commit hook gets under `git commit -a`), the read is refused.
     Staged,
     /// Commit `base` against commit `target` (`base..target`).
     Range {
@@ -3313,6 +3318,66 @@ fn checked_at(
     )
 }
 
+/// The index file the caller's own Git reads: an inherited, non-empty `GIT_INDEX_FILE`. DDF's
+/// Git never reads it ([`deep_diff_forge_core::git::ENV_REMOVED`]); [`refuse_another_index`]
+/// only compares it with the repository's.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the git-index-file door: a staged read refuses an index the caller's Git names instead"
+)]
+fn caller_index_file(options: &GitAcquireOptions) -> Option<PathBuf> {
+    match options.environment {
+        GitEnvironment::Inherited => std::env::var_os("GIT_INDEX_FILE")
+            .filter(|named| !named.is_empty())
+            .map(PathBuf::from),
+        GitEnvironment::Named(_) | GitEnvironment::Refused(_) => None,
+    }
+}
+
+/// A staged read compares the repository's own index (`GIT_INDEX_FILE` is removed from DDF's
+/// Git). Git hands a pre-commit hook another index under `git commit -a` and
+/// `git commit <path>` (`index.lock`, `next-index-*.lock` in the repository's Git directory), and
+/// that one is what the commit records: answered from the repository's index, the review named
+/// other content than the commit holds, exit 0 (a spawn in an unstaged file was committed and
+/// never judged). An inherited `GIT_INDEX_FILE` that names a file in the repository's Git
+/// directory other than its index is refused; a relative one is read from this process's working
+/// directory, as the caller's Git reads it. One that names the repository's own index (a plain
+/// `git commit` hands its hook `.git/index`), or a file elsewhere (another repository's), is not
+/// this read's concern.
+fn refuse_another_index(
+    runner: &Runner,
+    options: &GitAcquireOptions,
+) -> Result<(), GitAcquireError> {
+    let Some(named) = caller_index_file(options) else {
+        return Ok(());
+    };
+    let named_at = std::env::current_dir().map_or_else(|_| named.clone(), |cwd| cwd.join(&named));
+    let own = crate::judge_patch::git_path(runner, "index")?;
+    // (the directory resolved, the file by name: `index.lock` may be gone by the time it is read)
+    let resolved = |path: &Path| -> Option<PathBuf> {
+        Some(
+            std::fs::canonicalize(path.parent()?)
+                .ok()?
+                .join(path.file_name()?),
+        )
+    };
+    let (Some(named_at), Some(own)) = (resolved(&named_at), resolved(&own)) else {
+        return Ok(());
+    };
+    if named_at == own || named_at.parent() != own.parent() {
+        return Ok(());
+    }
+    Err(GitAcquireError::InvalidSelection {
+        detail: format!(
+            "the caller's Git names another index (GIT_INDEX_FILE={}), as Git does for a \
+             pre-commit hook under `git commit -a` or `git commit <path>`: that index is what the \
+             commit records, and a staged selection reads the repository's own index; pipe \
+             `git diff --cached` to --stdin-patch, which reads the index Git named",
+            named.display()
+        ),
+    })
+}
+
 /// Untracked files are captured only with the working tree.
 fn untracked_only_with_the_working_tree(
     selection: &GitSelection,
@@ -3366,6 +3431,7 @@ fn acquire_at(
                 (base.clone(), None, vec![OsString::from(base)])
             }
             GitSelection::Staged => {
+                refuse_another_index(&runner, options)?;
                 let base = head()?;
                 (
                     base.clone(),

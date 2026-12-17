@@ -325,3 +325,92 @@ fn a_changed_file_whose_name_is_not_utf8_exits_4() {
     assert!(stdout.is_empty(), "{stdout}");
     assert!(stderr.contains("is not UTF-8"), "{stderr}");
 }
+
+/// A repository with `a.txt` and `b.rs` committed, then a change to `a.txt` staged and a change
+/// to `b.rs` left unstaged, and a pre-commit hook that runs `--git-staged --json` and records
+/// its exit code, standard output and standard error in `.git/ddf-*`.
+fn hooked_repo(name: &str) -> Repo {
+    let scratch = Scratch::new(&format!("cli-git-hook-{name}"));
+    let r = Repo(scratch.path().to_owned(), scratch);
+    git(&r.0, &["init", "-q"]);
+    std::fs::write(r.0.join("a.txt"), b"a\n").unwrap();
+    std::fs::write(r.0.join("b.rs"), b"fn main() {}\n").unwrap();
+    git(&r.0, &["add", "-A"]);
+    git(&r.0, &["commit", "-q", "-m", "base"]);
+    std::fs::write(r.0.join("a.txt"), b"a\nmore\n").unwrap();
+    git(&r.0, &["add", "a.txt"]);
+    std::fs::write(
+        r.0.join("b.rs"),
+        b"fn main() { std::process::Command::new(\"sh\").spawn().ok(); }\n",
+    )
+    .unwrap();
+    let hook = r.0.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    write_program(
+        &hook,
+        &format!(
+            "#!/bin/sh\n'{}' --git-staged --json >.git/ddf-out 2>.git/ddf-err\necho $? >.git/ddf-code\n",
+            env!("CARGO_BIN_EXE_deep-diff-forge")
+        ),
+    );
+    r
+}
+
+/// Write an executable script through a child process (a file this process had open for
+/// writing can still be busy when another test thread forks: ETXTBSY, KI-443).
+fn write_program(path: &Path, body: &str) {
+    use std::io::Write as _;
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+}
+
+/// What the hook recorded: exit code, standard output, standard error.
+fn hook_answer(r: &Repo) -> (String, String, String) {
+    let read = |name: &str| std::fs::read_to_string(r.0.join(".git").join(name)).unwrap();
+    (
+        read("ddf-code").trim().to_owned(),
+        read("ddf-out"),
+        read("ddf-err"),
+    )
+}
+
+/// `git commit -a` hands its pre-commit hook a temporary index (`GIT_INDEX_FILE`), and that index
+/// is what the commit records. `--git-staged` reads the repository's own index, so in that hook it
+/// reviewed `a.txt` alone, exit 0, while the commit also recorded the process spawn in `b.rs`. It
+/// is refused instead, as a selection this process cannot read, and names the pipe that can.
+#[test]
+fn a_staged_review_in_a_hook_given_another_index_is_refused_not_answered_from_the_repositorys() {
+    let r = hooked_repo("commit-all");
+    git(&r.0, &["commit", "-q", "-a", "-m", "all"]);
+    let (code, stdout, stderr) = hook_answer(&r);
+    assert_eq!(code, "2", "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("GIT_INDEX_FILE"), "{stderr}");
+    assert!(stderr.contains("git diff --cached"), "{stderr}");
+}
+
+/// A plain `git commit` also names the index to its hook (`.git/index`, relative to the working
+/// tree's top), and that is the repository's own: the review is answered, both staged files and
+/// nothing else.
+#[test]
+fn a_staged_review_in_a_hook_given_the_repositorys_own_index_is_answered() {
+    let r = hooked_repo("plain");
+    git(&r.0, &["add", "b.rs"]);
+    git(&r.0, &["commit", "-q", "-m", "plain"]);
+    let (code, stdout, stderr) = hook_answer(&r);
+    assert_eq!(code, "0", "stderr: {stderr}");
+    let doc = json(&stdout);
+    let files = doc["files"].as_array().expect("files");
+    assert_eq!(files.len(), 2, "{doc}");
+}

@@ -6,6 +6,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed (a staged review in a pre-commit hook under `git commit -a`)
+
+- `--git-staged` (and a staged `review_change`) reads the repository's own index. Under `git commit -a` or `git commit <path>`, Git hands a pre-commit hook another index (`index.lock`, `next-index-*.lock`), and that index is what the commit records: the review named other content than the commit held, exit 0 (measured: a process spawn in an unstaged file was committed and not judged; with nothing staged before, an empty review). A staged read now refuses, exit 2, an inherited `GIT_INDEX_FILE` that names a file in the repository's Git directory other than its index, and names `git diff --cached | deep-diff-forge --stdin-patch` as the read that follows the index Git named. A plain `git commit` still answers.
+
 ### Changed behaviour (KI-432, advice from another admitted ranker)
 
 - When policy admits a ranker other than this binary, `agent check` compares its labels with this binary's labels after judging the unit. The new checks affect advice only. The unit keeps its judged outcome. If the comparison cannot be made, `advice_only` is `null` and `advice_unread` gives the reason. An empty list means the comparison found no additional labels.
