@@ -12,7 +12,7 @@ description = "Renderer-neutral projections (inline, side-by-side) of the Deep-D
 
 [dependencies]
 unicode-width = "=0.2.3"
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 deep-diff-forge-core.workspace = true
 
 [dev-dependencies]
