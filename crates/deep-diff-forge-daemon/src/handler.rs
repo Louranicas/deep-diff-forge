@@ -3304,39 +3304,100 @@ mod tests {
             false
         }
 
+        /// A repository, the request for it, and the directory of the stand-in, which is first on
+        /// `PATH` and has no `git` yet: the repository is made with the real Git.
+        struct Case {
+            _scratch: Scratch,
+            root: PathBuf,
+            params: Value,
+            bin: PathBuf,
+            git: PathBuf,
+        }
+
+        impl Case {
+            /// `staged` changes of the index, `untracked` files of the working tree beside them:
+            /// with any, the request reads the working tree with its untracked files.
+            fn new(staged: &[(&str, &str)], untracked: &[(&str, &str)]) -> Self {
+                let staged: Vec<_> = staged
+                    .iter()
+                    .map(|(at, text)| (*at, (*text).to_owned()))
+                    .collect();
+                let (scratch, root) = repository("refusals", &staged, true);
+                for (at, text) in untracked {
+                    let file = root.join(at);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, text).unwrap();
+                }
+                let dirs: Vec<PathBuf> = std::env::split_paths(&search_path()).collect();
+                let mut gits = dirs[1..].iter().map(|dir| dir.join("git"));
+                let git = gits.find(|git| git.is_file()).expect("the real Git");
+                let whole = !untracked.is_empty();
+                let selection = if whole { "working_tree" } else { "staged" };
+                let params = json!({"repo": root.to_str().unwrap(), "selection": selection,
+                    "include_untracked": whole});
+                Self {
+                    _scratch: scratch,
+                    root,
+                    params,
+                    bin: dirs[0].clone(),
+                    git,
+                }
+            }
+
+            /// The answer of the request whose Git start after the first `after` ones meets
+            /// `held` (none held: `None`), and the starts noted.
+            fn answer(
+                &self,
+                after: usize,
+                held: Option<Held>,
+            ) -> (Result<Value, RpcError>, Vec<String>) {
+                let bin = &self.bin;
+                deep_diff_forge_core::git_admission::begin_request();
+                for old in ["starts", "reached", "held"] {
+                    let _ = std::fs::remove_file(bin.join(old));
+                }
+                stand_in(bin, &self.git, if held.is_some() { after } else { 0 });
+                let review = || {
+                    review_change(
+                        &self.params,
+                        std::slice::from_ref(&self.root),
+                        Wording::Released,
+                    )
+                };
+                let answer = match held {
+                    None => review(),
+                    Some(held) => std::thread::scope(|threads| {
+                        let holder = threads.spawn(move || {
+                            if after > 0 {
+                                wait_for(&bin.join("reached"));
+                            }
+                            let kept = held.hold(bin);
+                            std::fs::write(bin.join("held"), "").unwrap();
+                            kept
+                        });
+                        if after == 0 {
+                            wait_for(&bin.join("held"));
+                        }
+                        let answer = review();
+                        drop(holder.join().unwrap());
+                        answer
+                    }),
+                };
+                // A Git started and then left would still be this process's child, and its note
+                // could come later: none is left before the notes are read.
+                while rustix::process::wait(rustix::process::WaitOptions::empty()).is_ok() {}
+                let starts = std::fs::read_to_string(bin.join("starts")).unwrap_or_default();
+                (answer, starts.lines().map(str::to_owned).collect())
+            }
+        }
+
         /// In a re-run: the refusal of a staged `review.change` whose Git start after the first
         /// `after` ones meets `held`, and the starts noted.
         fn refused_after(after: usize, held: Held) -> (RpcError, Vec<String>) {
-            // The fixture is made with the real Git: the stand-in is not there yet.
-            let (_scratch, root) = repository("refusals", &[("f.rs", "fn a() {}\n".into())], true);
-            let dirs: Vec<PathBuf> = std::env::split_paths(&search_path()).collect();
-            let bin = &dirs[0];
-            let mut gits = dirs[1..].iter().map(|dir| dir.join("git"));
-            let git = gits.find(|git| git.is_file()).expect("the real Git");
-            stand_in(bin, &git, after);
-            let params = json!({"repo": root.to_str().unwrap(), "selection": "staged"});
-            let answer = std::thread::scope(|threads| {
-                let holder = threads.spawn(move || {
-                    if after > 0 {
-                        wait_for(&bin.join("reached"));
-                    }
-                    let kept = held.hold(bin);
-                    std::fs::write(bin.join("held"), "").unwrap();
-                    kept
-                });
-                if after == 0 {
-                    wait_for(&bin.join("held"));
-                }
-                let answer = review_change(&params, std::slice::from_ref(&root), Wording::Released);
-                drop(holder.join().unwrap());
-                answer
-            });
-            // A Git started and then left would still be this process's child, and its note could
-            // come later: none is left before the notes are read.
-            while rustix::process::wait(rustix::process::WaitOptions::empty()).is_ok() {}
-            let starts = std::fs::read_to_string(bin.join("starts")).unwrap_or_default();
+            let case = Case::new(&[("f.rs", "fn a() {}\n")], &[]);
+            let (answer, starts) = case.answer(after, Some(held));
             let refusal = answer.expect_err("the refused start got an answer");
-            (refusal, starts.lines().map(str::to_owned).collect())
+            (refusal, starts)
         }
 
         /// The answer is `words`, and the last of the `after` Git starts noted is `last`: the
@@ -3385,6 +3446,97 @@ mod tests {
             acquisition_answers_w6_unchecked_by_the_admission: 3, "config", TooMany, W6;
             acquisition_answers_d5a_found_by_the_patch_crate: 2, "rev-parse", Inheritable, D5A;
             acquisition_answers_d5b_unchecked_by_the_patch_crate: 2, "rev-parse", TooMany, D5B;
+        }
+
+        /// The change a member of ruling 12's row R8 asks for.
+        #[derive(Clone, Copy)]
+        enum Change {
+            /// Staged, with the binary file `b.bin`: Git reads it again as text.
+            Binary,
+            /// The working tree, with `b.bin` untracked.
+            UntrackedBinary,
+            /// The working tree, with an untracked directory the server looks into.
+            Directory,
+        }
+
+        /// Row R8 of ruling 12 (Vesper's answer 13): the request answers in full with nothing held
+        /// (a binary file with its hunk, hazard and score, so a shorter answer is no pass); with
+        /// `held` before the start `past` starts after the first whose arguments contain `named`,
+        /// it answers `words`, nothing else, and that Git and every later one is not started.
+        fn absorbs_nothing(
+            test: &str,
+            change: Change,
+            (named, past): (&str, usize),
+            held: Held,
+            words: &str,
+        ) {
+            if !in_rerun(test) {
+                return;
+            }
+            let (source, binary) = (("f.rs", "fn a() {}\n"), ("b.bin", "a\0b\n"));
+            let below = ("d/e/x.rs", "x\n");
+            let case = match change {
+                Change::Binary => Case::new(&[source, binary], &[]),
+                // (with a directory in both: the look at the directories asks `git check-ignore`
+                // about it and waits, so that Git's note comes before the next one's)
+                Change::UntrackedBinary => Case::new(&[source], &[binary, below]),
+                Change::Directory => Case::new(&[source], &[below]),
+            };
+            let (whole, clean) = case.answer(0, None);
+            let whole = whole.unwrap_or_else(|e| panic!("(control) no answer: {}", e.message));
+            if !matches!(change, Change::Directory) {
+                let files = whole["files"].as_array().unwrap();
+                let file = files.iter().find(|file| file["path"] == "b.bin").unwrap();
+                assert_eq!(
+                    (
+                        &file["hunk_count"],
+                        &file["hunks"][0]["hazards"],
+                        &file["score"]
+                    ),
+                    (&json!(1), &json!(["control"]), &json!(12)),
+                    "(control) the whole answer for b.bin: {file}"
+                );
+            }
+            let first = clean.iter().position(|start| start.contains(named));
+            let target = first.unwrap_or_else(|| panic!("no {named}: {clean:#?}")) + past;
+            assert!(target < clean.len(), "(control) no start there: {clean:#?}");
+            let (answer, starts) = case.answer(target, Some(held));
+            match answer {
+                Ok(short) => panic!("ANSWERED after a refused Git start: {}", short["files"]),
+                Err(refusal) => {
+                    assert_eq!(refusal.message, words, "NOT THE FIXED MESSAGE");
+                    assert_eq!(refusal.code, crate::protocol::GIT_FAILED);
+                }
+            }
+            assert_eq!(
+                starts,
+                clean[..target],
+                "the Git starts before the refused one"
+            );
+        }
+
+        macro_rules! absorbs_nothing {
+            ($($test:ident: $change:ident, $named:literal + $past:literal, $held:ident, $words:expr;)*) => {$(
+                #[test]
+                fn $test() {
+                    let test = concat!(module_path!(), "::", stringify!($test));
+                    absorbs_nothing(test, Change::$change, ($named, $past), Held::$held, $words);
+                }
+            )*};
+        }
+        absorbs_nothing! {
+            the_attribute_query_answers_w5: Binary, " check-attr " + 0, Inheritable, W5;
+            the_attribute_query_answers_w6: Binary, " check-attr " + 0, TooMany, W6;
+            the_listing_before_the_second_reading_answers_w5: Binary, " check-attr " + 1, Inheritable, W5;
+            the_second_reading_answers_d5a: Binary, " --text " + 0, Inheritable, D5A;
+            the_second_reading_answers_d5b: Binary, " --text " + 0, TooMany, D5B;
+            the_last_listing_answers_d5a: Binary, " --text " + 1, Inheritable, D5A;
+            the_last_listing_answers_d5b: Binary, " --text " + 1, TooMany, D5B;
+            the_listing_after_the_patch_answers_d5a: Binary, " --patch " + 1, Inheritable, D5A;
+            the_untracked_second_reading_answers_w5: UntrackedBinary, " --text --no-index " + 0, Inheritable, W5;
+            the_untracked_second_reading_answers_w6: UntrackedBinary, " --text --no-index " + 0, TooMany, W6;
+            the_look_at_directories_answers_w5: Directory, " check-ignore " + 0, Inheritable, W5;
+            the_look_at_directories_answers_w6: Directory, " check-ignore " + 0, TooMany, W6;
         }
 
         /// A start that fails for another reason, at the same two points: the general sentences,

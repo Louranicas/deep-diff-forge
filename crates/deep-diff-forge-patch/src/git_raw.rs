@@ -365,19 +365,22 @@ impl std::error::Error for GitAcquireError {}
 impl GitAcquireError {
     /// Whether this refusal says that a hook may run or that the Git is not admitted
     /// ([`Self::ConfigurationHook`], before or after a command, [`Self::ConfigurationUnreadable`],
-    /// [`Self::ConfigurationUnchecked`], [`Self::GitNotAdmitted`]; lane CFGHOOK of 0.11.2). Such a refusal is returned to the
+    /// [`Self::ConfigurationUnchecked`], [`Self::GitNotAdmitted`]; lane CFGHOOK of 0.11.2), or that
+    /// the descriptor reading refused the Git start ([`Self::descriptor_refusal`]; lane PDOOR,
+    /// Vesper's answer 13, section 1). Such a refusal is returned to the
     /// caller wherever it is met: it is never read as a failed second reading, an attribute, a
     /// directory not looked at or an empty listing (review of lane CFGHOOK, the Claude
     /// reviewer's M1: the second reading's listings were swallowed and the answer returned).
     #[must_use]
-    pub const fn refuses_the_read(&self) -> bool {
-        matches!(
-            self,
-            Self::ConfigurationHook { .. }
-                | Self::ConfigurationUnreadable
-                | Self::ConfigurationUnchecked
-                | Self::GitNotAdmitted(_)
-        )
+    pub fn refuses_the_read(&self) -> bool {
+        self.descriptor_refusal().is_some()
+            || matches!(
+                self,
+                Self::ConfigurationHook { .. }
+                    | Self::ConfigurationUnreadable
+                    | Self::ConfigurationUnchecked
+                    | Self::GitNotAdmitted(_)
+            )
     }
 
     /// The fixed message of a refused Git start whose reason is the descriptor reading: one of the

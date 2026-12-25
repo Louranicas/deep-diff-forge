@@ -362,7 +362,7 @@ note = "code under #[cfg(test)] in this file"
 file = "crates/deep-diff-forge-patch/src/git_acquire.rs"
 symbol = "#[cfg(test)]"
 primitive = "*"
-count = 9
+count = 11
 class = "test-only"
 note = "code under #[cfg(test)] in this file"
 
