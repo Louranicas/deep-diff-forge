@@ -10,7 +10,7 @@ for.
 
 - 0.11.2 is a security release: it repairs faults of 0.11.1, and of earlier releases where they were
   measured there, that let a read of a repository, a hook or a gate reach or report what lay outside
-  what it was given, with an advisory: [DDF-2026-013](docs/advisories/DDF-2026-013.md) (nineteen sections, each
+  what it was given, with an advisory: [DDF-2026-013](docs/advisories/DDF-2026-013.md) (twenty-one sections, each
   with the releases it was measured in, what 0.11.2 does and what stays). The advisory is in
   `docs/advisories/` of the release tree. The owner's release run signs and pushes tag `v0.11.2` to
   GitLab, Gitea and Forgejo. Subsequent steps attach the Linux x86_64 release files, including the
@@ -1599,6 +1599,7 @@ Two readers have no target of their own, on purpose:
 Known limits, first listed at 0.3.0 (production-readiness review, 2026-10-28); each closed item
 says when it closed:
 
+- **A program DDF started can outlive DDF (KI-465, OPEN, not repaired in 0.11.2).** If a signal ends the DDF process that started an external program, that program and its descendants can keep running after DDF is gone, retaining the invoking account's authority. Linux probes on the published 0.11.1 and on the measured 0.11.2 candidates exercised five stop paths with hung stand-ins for core Git, patch Git, the hook judge, the council's storage Git, provider and Podman, the envelope's product child and the daemon's Git. The probes recorded surviving children and grandchildren after the stop, including at the code's timeout bound plus 5 s where the path had such a bound. There were two qualifications. The patch crate's Git ended under a group SIGINT because it shared the controller's process group. Where the controller survived the stop, it killed its Git at the deadline, but grandchildren survived. Neither result proves termination of the whole process tree. The envelope's wait has no termination bound. The probes did not reach tuicr, and there is no proved macOS custody mechanism. The behaviour was measured on 0.11.1 and is inherited by the measured 0.11.2 candidates. The security review's class-A finding remains open. On 2026-12-25 the owner accepted this inherited limit for 0.11.2 as an explicit compatibility exception. The measured custody prototype requires Linux user and PID namespaces and refused before starting a program on the measured Ubuntu 26.04.1 x86-64 host. That prototype is not a whole-product repair, and the Podman gate, daemon and public-library callers need further integration or separate designs. Package CUSTODY is the first release-blocking package of the next release. Do not treat a DDF process ending, or a direct child's timeout, as proof that all programs it started have ended.
 - **Closed in 0.4.0: one engine serialized daemon requests.** Every
   connection shared one `Mutex<Engine>`, so one slow request delayed all other
   clients. Requests now run in parallel under the 128 MiB in-flight cap above
