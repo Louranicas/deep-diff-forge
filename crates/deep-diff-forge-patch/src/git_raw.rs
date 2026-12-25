@@ -379,6 +379,30 @@ impl GitAcquireError {
                 | Self::GitNotAdmitted(_)
         )
     }
+
+    /// The fixed message of a refused Git start whose reason is the descriptor reading: one of the
+    /// admission's two ([`DESCRIPTOR_FOUND`](deep_diff_forge_core::git_admission::DESCRIPTOR_FOUND),
+    /// [`DESCRIPTORS_UNCHECKED`](deep_diff_forge_core::git_admission::DESCRIPTORS_UNCHECKED)) or
+    /// this crate's two, each with its own prefix (lane PDOOR; Vesper's answer 12, section 4).
+    /// `None` for every other error: a [`Self::Spawn`] is recognised only when its whole detail
+    /// equals one of the four, and what is returned is that constant, never the detail, so no
+    /// operating-system or Git text passes through here.
+    #[must_use]
+    pub fn descriptor_refusal(&self) -> Option<&'static str> {
+        use crate::git_acquire::{DESCRIPTOR_FOUND, DESCRIPTORS_UNCHECKED};
+        use deep_diff_forge_core::git_admission;
+        let Self::Spawn { detail, .. } = self else {
+            return None;
+        };
+        [
+            git_admission::DESCRIPTOR_FOUND,
+            git_admission::DESCRIPTORS_UNCHECKED,
+            DESCRIPTOR_FOUND,
+            DESCRIPTORS_UNCHECKED,
+        ]
+        .into_iter()
+        .find(|fixed| detail == fixed)
+    }
 }
 
 /// Raw records paired with the exact patch bytes they describe.
