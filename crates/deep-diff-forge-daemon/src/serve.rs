@@ -5540,14 +5540,15 @@ mod ds_tests {
         let target = scratch.join("target");
         std::fs::create_dir(&target).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let parent = scratch.join("new");
+        let parent = scratch.join("n");
         let moved = scratch.join("moved");
         let link_to = target.clone();
         test_hooks::set_after_create(Some(Box::new(move |made: &Path| {
             std::fs::rename(made, &moved).expect("move the new directory away");
             std::os::unix::fs::symlink(&link_to, made).expect("a link in its place");
         })));
-        let bound = bind_explicit(&parent.join("d.sock"));
+        // (within the scratch's fit: a path too long for a socket would be refused for its length)
+        let bound = bind_explicit(&parent.join("d"));
         test_hooks::set_after_create(None);
         assert!(bound.is_err(), "a socket was bound through the link");
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
@@ -5555,7 +5556,7 @@ mod ds_tests {
             mode, 0o755,
             "the link's target was chmodded through the link"
         );
-        assert!(!target.join("d.sock").exists());
+        assert!(!target.join("d").exists());
         // Without the swap, the new parent is made 0700 and bound.
         let fresh = scratch.join("f/g");
         let listener = bind_explicit(&sock).expect("bound");
