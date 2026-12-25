@@ -573,6 +573,54 @@ mod tests {
         drop(super::hold(|| ()).expect("the outer run"));
     }
 
+    /// The holder's half of the guard (Vesper's answer 15): [`super::hold`] takes it before it
+    /// makes the descriptor and lets it go only after the descriptor closed. Each side looks many
+    /// times: a sibling that holds the guard at one moment would hide a broken order from one look.
+    #[test]
+    fn a_holder_s_descriptor_lives_inside_its_guard() {
+        /// The guard is held all through 100 looks, 1 ms apart.
+        fn guarded(broken: &str) {
+            for _ in 0..100 {
+                assert!(super::Guard::try_take().is_none(), "{broken}");
+                std::thread::park_timeout(std::time::Duration::from_millis(1));
+            }
+        }
+        struct Made;
+        impl Drop for Made {
+            fn drop(&mut self) {
+                guarded("closed after its guard went");
+            }
+        }
+        let held = super::hold(|| {
+            guarded("made before its guard");
+            Made
+        });
+        drop(held.expect("the outer run"));
+    }
+
+    /// A re-run whose table holds an inheritable descriptor fails before its body, in words: here
+    /// it makes one itself before it reads its table, as a leaked one would stand there.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
+    fn a_dirty_rerun_is_refused_before_its_body() {
+        if std::env::var_os(super::MARKER).is_some() {
+            let _pipe = nix::unistd::pipe().unwrap();
+            super::started_clean();
+            println!("THE BODY RAN");
+            return;
+        }
+        let path = concat!(module_path!(), "::a_dirty_rerun_is_refused_before_its_body");
+        let (code, stdout, stderr) = super::rerun_with(super::test_name(path), &[], None);
+        let said = stdout + &stderr;
+        assert!(
+            code == Some(101)
+                && said.contains("the clean re-run started with an inheritable descriptor")
+                && !said.contains("THE BODY RAN"),
+            "a dirty re-run was not refused ({code:?}):\n{said}"
+        );
+    }
+
     /// A failure with the guard held, in a holder or in a launcher before its spawn, leaves it to
     /// the next.
     #[test]
