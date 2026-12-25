@@ -24,6 +24,19 @@ use std::process::{Child, Command, Stdio};
 const CAUSE: &str = "DDF could not verify the recorded base of this resumed session. No new session start or base was recorded. Earlier history remains unchanged. Resolve the Git or history-reading failure, then retry the resumed start.";
 const NO_PASS: &str = "DDF recorded no pass. Each later Stop invocation that reaches this hook is blocked while the cause stands; the client may cap or override repeated blocks.";
 
+/// What a resumed start held at its first look adds to its cause (Vesper's ruling on the fix round
+/// of package RBASE, point 1), and what any other event held there adds.
+const KEPT: &str = "No session base or ledger record was written. DDF kept a pending-resumption note for later hooks.";
+const NOTHING: &str = "This hook recorded nothing.";
+/// How the words of a resumed start begin whose note could not be kept.
+const NOT_KEPT: &str = "No session base or ledger record was written. DDF could not keep a pending-resumption note for later hooks: ";
+
+/// The causes of the three holds the first look of a hook can meet in the Git configuration and
+/// in the version, after the stop's prefix.
+const DEFINITION: &str = "the effective Git configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Remove the hook definition, or scope it away from this repository and from DDF's Git configuration.";
+const UNREADABLE: &str = "DDF could not read Git's configuration listing in the expected form. It cannot tell whether the configuration defines a hook. DDF stopped before any answer-producing repository command or judge ran. Check the Git installation and configuration, then retry.";
+const VERSION: &str = "Git 2.99 is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git 2.99, or use an audited Git version.";
+
 const ISOLATE: [(&str, &str); 2] = [
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -82,6 +95,7 @@ if [ -e "$at/mode" ]; then
       case "$mode" in
         none) exit 1;;
         fatal) echo 'fatal: a failure of the stand-in' >&2; exit 128;;
+        newer) echo 'git version 2.99.0'; exit 0;;
         empty) exit 0;;
         garbage) echo 'no commit id'; exit 0;;
         other) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; exit 0;;
@@ -143,6 +157,41 @@ enum Next {
 }
 
 const EACH_NEXT: [Next; 3] = [Next::Start, Next::Tool, Next::Stop];
+
+/// What a hook is held for at its first look, before it reads the session's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// The configuration defines a hook.
+    Definition,
+    /// The configuration's listing is not in Git's form.
+    Unreadable,
+    /// The Git is newer than the audited ones.
+    Version,
+}
+
+const EACH_ENTRY: [Entry; 3] = [Entry::Definition, Entry::Unreadable, Entry::Version];
+
+impl Entry {
+    const fn cause(self) -> &'static str {
+        match self {
+            Self::Definition => DEFINITION,
+            Self::Unreadable => UNREADABLE,
+            Self::Version => VERSION,
+        }
+    }
+}
+
+/// The message a start or a tool's end says; empty where it says none.
+fn message(said: &str) -> String {
+    let doc: Value = serde_json::from_str(said).unwrap_or(Value::Null);
+    doc["systemMessage"].as_str().unwrap_or_default().to_owned()
+}
+
+/// Give the directory `dir` the mode `mode`.
+fn allow(dir: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
 
 /// A project of one test, whose earlier session began at `base` and whose `HEAD` is a later commit
 /// that wrote the policy, with a change of the working tree beside it.
@@ -361,6 +410,52 @@ impl Project {
         let text = std::fs::read_to_string(self.state_file(session, "json")).ok()?;
         let state: Value = serde_json::from_str(&text).ok()?;
         Some(state["project"]["base"].as_str()?.to_owned())
+    }
+
+    /// The note of the resumed session's unresolved start; `None` where none stands.
+    fn note(&self) -> Option<String> {
+        std::fs::read_to_string(self.state_file(RESUMED, "resuming")).ok()
+    }
+
+    /// The directory the hooks keep the sessions' state in.
+    fn sessions(&self) -> PathBuf {
+        let state = self.state_file(RESUMED, "json");
+        state.parent().unwrap().to_path_buf()
+    }
+
+    /// From now on (`stands`), or no longer, each hook is held at its first look for `entry`.
+    fn entry(&self, entry: Entry, stands: bool) {
+        match (entry, stands) {
+            (Entry::Definition, true) => {
+                git(&self.root, &["config", "hook.x.command", "true"]);
+            }
+            (Entry::Definition, false) => {
+                git(&self.root, &["config", "--unset", "hook.x.command"]);
+            }
+            (Entry::Unreadable, true) => self.arm("config --list", 0, "garbage"),
+            (Entry::Version, true) => self.arm(" version", 0, "newer"),
+            (Entry::Unreadable | Entry::Version, false) => {
+                assert!(self.disarm(), "{entry:?}: (control) the start was not met");
+            }
+        }
+    }
+
+    /// The resumed start `source`, held at its first look for `entry`: the cause's own words, the
+    /// note `begun` (or what stood there: `note`), no base and the ledger as it was.
+    fn entry_held(&self, entry: Entry, source: &str, note: &str) {
+        let ledger = self.ledger_text();
+        self.entry(entry, true);
+        let said = self.start(RESUMED, source);
+        self.entry(entry, false);
+        let what = format!("{entry:?}, {source}: {said}");
+        assert_eq!(self.note().as_deref(), Some(note), "THE NOTE: {what}");
+        assert_eq!(self.ledger_text(), ledger, "THE LEDGER was changed: {what}");
+        assert_eq!(self.kept_base(RESUMED), None, "A BASE was kept: {what}");
+        assert_eq!(
+            message(&said),
+            format!("deep-diff-forge: HOLD. {} {KEPT} {NO_PASS}", entry.cause()),
+            "OTHER WORDS: {what}"
+        );
     }
 
     /// The outcome and the class of each stop record of the working tree's change.
@@ -852,4 +947,412 @@ fn a_new_session_beside_an_unreadable_history_passes_nothing() {
             assert_eq!(said, !readable, "{shown}");
         }
     }
+}
+
+/// The fix round of the package, point 1: a resumed start held at its first look (a hook definition,
+/// an unreadable listing, a version that is not admitted) keeps the note that it is pending, for
+/// each source that goes on with a conversation, readable by its user alone. While the cause stands
+/// a tool's end and a stop are held for that cause, and the note stays; without it the next hook,
+/// whichever it is, records the earlier base and not the commit `HEAD` names.
+#[test]
+fn a_resumed_start_held_at_its_first_look_leaves_no_way_to_head() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for entry in EACH_ENTRY {
+        for (next, source) in EACH_NEXT.into_iter().zip(["resume", "compact", "clear"]) {
+            let p = finding("entry");
+            p.entry_held(entry, source, "begun\n");
+            let note = std::fs::metadata(p.state_file(RESUMED, "resuming")).unwrap();
+            assert_eq!(note.permissions().mode() & 0o777, 0o600, "the note's mode");
+            let ledger = p.ledger_text();
+            p.entry(entry, true);
+            let tool = p.next(Next::Tool, RESUMED);
+            let stop = p.next(Next::Stop, RESUMED);
+            p.entry(entry, false);
+            let cause = entry.cause();
+            assert_eq!(
+                message(&tool),
+                format!("deep-diff-forge: HOLD. {cause} {NOTHING} {NO_PASS}"),
+                "{entry:?}"
+            );
+            let stop: Value = serde_json::from_str(&stop).unwrap();
+            assert_eq!(
+                stop,
+                json!({"decision": "block", "reason": format!("HOLD (this stop is blocked): {cause}")}),
+                "{entry:?}"
+            );
+            assert_eq!(p.ledger_text(), ledger, "{entry:?}: THE LEDGER was changed");
+            assert_eq!(p.note().as_deref(), Some("begun\n"), "{entry:?}: THE NOTE");
+            p.recovers(next, &format!("{entry:?} at the first look of a {source}"));
+        }
+    }
+}
+
+/// Only a start that goes on with a conversation keeps that note, and only while its session has no
+/// base: a new session's start held there, and a resumed one whose state holds its base, say what
+/// they always said and leave no note.
+#[test]
+fn a_start_with_nothing_to_resume_keeps_no_note() {
+    let p = finding("no-note");
+    let held = |source: &str| {
+        p.entry(Entry::Definition, true);
+        let said = p.start(RESUMED, source);
+        p.entry(Entry::Definition, false);
+        assert_eq!(
+            message(&said),
+            format!("deep-diff-forge: HOLD. {DEFINITION} {NOTHING} {NO_PASS}"),
+            "{source}"
+        );
+        assert_eq!(
+            p.note(),
+            None,
+            "{source}: A NOTE of a start that has nothing to resume"
+        );
+    };
+    held("startup");
+    p.recovers(Next::Start, "after a new session's held start");
+    held("resume");
+    assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.base));
+    // (a state that is there and cannot be read as one: each hook says so and works without it)
+    std::fs::write(p.state_file(RESUMED, "json"), "{").unwrap();
+    held("resume");
+}
+
+/// Point 1, "Do not let a busy session lock silently eliminate the note's protection": the note is
+/// kept also while another hook of the session holds the lock.
+#[test]
+fn a_busy_lock_does_not_keep_the_note_from_a_held_start() {
+    for next in [Next::Tool, Next::Stop] {
+        let p = finding("entry-lock");
+        let go = p.scratch.join("go");
+        let mut holder = hold_lock(&p.state_file(RESUMED, "lock"), &go);
+        p.entry_held(Entry::Definition, "resume", "begun\n");
+        std::fs::remove_file(&go).unwrap();
+        assert!(holder.wait().unwrap().success());
+        p.recovers(next, "held at the first look, the lock taken");
+    }
+}
+
+/// The same, at the tool's end that would finish the resumption: while another hook of the session
+/// holds the lock it writes nothing, in the ledger neither, and the note stands.
+#[test]
+fn a_tools_end_that_finds_the_lock_taken_leaves_the_resumption_pending() {
+    let p = finding("tool-lock");
+    p.entry_held(Entry::Definition, "resume", "begun\n");
+    let ledger = p.ledger_text();
+    let go = p.scratch.join("go");
+    let mut holder = hold_lock(&p.state_file(RESUMED, "lock"), &go);
+    let said = p.next(Next::Tool, RESUMED);
+    std::fs::remove_file(&go).unwrap();
+    assert!(holder.wait().unwrap().success());
+    assert_eq!(p.ledger_text(), ledger, "THE LEDGER was changed: {said}");
+    assert_eq!(p.kept_base(RESUMED), None, "{said}");
+    assert_eq!(p.note().as_deref(), Some("begun\n"), "THE NOTE: {said}");
+    assert_eq!(said, "");
+    p.recovers(Next::Tool, "a tool's end that found the lock taken");
+}
+
+/// Points 1 and 3: a note that could not be kept is said to be that, with the refusal's own cause,
+/// and never said to be kept. A resumed start with nothing else in its way does not begin then: no
+/// base, no `start` record. With the state usable again the start, retried, records the earlier
+/// base.
+#[test]
+fn a_note_that_cannot_be_kept_is_said_and_nothing_begins() {
+    for what in ["unwritable", "a link"] {
+        let p = finding("not-kept");
+        let (dir, moved) = (p.sessions(), p.scratch.join("moved"));
+        let ledger = p.ledger_text();
+        if what == "a link" {
+            std::fs::rename(&dir, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &dir).unwrap();
+        } else {
+            allow(&dir, 0o500);
+        }
+        p.entry(Entry::Definition, true);
+        let held = message(&p.start(RESUMED, "resume"));
+        p.entry(Entry::Definition, false);
+        let begun = message(&p.start(RESUMED, "resume"));
+        let clean = p.start(RESUMED, "resume");
+        let (note, base, after) = (p.note(), p.kept_base(RESUMED), p.ledger_text());
+        if what == "a link" {
+            std::fs::remove_file(&dir).unwrap();
+            std::fs::rename(&moved, &dir).unwrap();
+        } else {
+            allow(&dir, 0o700);
+        }
+        let cause = format!("deep-diff-forge: HOLD. {DEFINITION} {NOT_KEPT}");
+        assert!(held.starts_with(&cause), "{what}: NOT SAID: {held}");
+        assert!(held.ends_with(NO_PASS), "{what}: {held}");
+        assert!(
+            !held.contains("DDF kept"),
+            "{what}: A CLAIM of a note: {held}"
+        );
+        assert!(!held.contains(NOTHING), "{what}: {held}");
+        assert_eq!(note, None, "{what}");
+        assert_eq!(after, ledger, "{what}: THE LEDGER was changed: {clean}");
+        assert_eq!(base, None, "{what}: A BASE was kept: {clean}");
+        assert!(
+            clean.contains("this session's state cannot be used"),
+            "{what}: IT BEGAN: {clean} {begun}"
+        );
+        p.recovers(Next::Start, what);
+    }
+}
+
+/// Point 3: a state directory that cannot be looked into is not one with no note. While it cannot,
+/// each later hook of the session is held; then the earlier base is recorded.
+#[test]
+fn a_note_that_cannot_be_looked_for_is_not_an_absent_one() {
+    for next in [Next::Tool, Next::Stop] {
+        let p = finding("unread-note");
+        let ledger = p.ledger_text();
+        p.entry_held(Entry::Definition, "resume", "begun\n");
+        let above = p.sessions().parent().unwrap().to_path_buf();
+        for (dir, mode) in [(p.sessions(), 0o000), (above, 0o000), (p.sessions(), 0o600)] {
+            allow(&dir, mode);
+            let tool = p.next(Next::Tool, RESUMED);
+            let stop = p.next(Next::Stop, RESUMED);
+            let start = message(&p.start(RESUMED, "resume"));
+            allow(&dir, 0o700);
+            let what = format!("{}, {mode:o}", dir.display());
+            p.is_held(Next::Tool, &tool, &ledger, &what);
+            p.is_held(Next::Stop, &stop, &ledger, &what);
+            let cause = format!("deep-diff-forge: HOLD. {CAUSE} {NOT_KEPT}");
+            assert!(start.starts_with(&cause), "{what}: {start}");
+        }
+        p.recovers(next, "after a state that could not be looked into");
+    }
+}
+
+/// A new session's start beside such a directory is no part of this: it says, as before, that its
+/// state cannot be used.
+#[test]
+fn a_new_start_with_a_state_that_cannot_be_looked_into_is_not_held() {
+    let p = finding("unread-new");
+    allow(&p.sessions(), 0o000);
+    let said = p.start("k2", "startup");
+    allow(&p.sessions(), 0o700);
+    assert!(
+        said.contains("this session's state cannot be used"),
+        "{said}"
+    );
+    assert!(!said.contains("HOLD"), "{said}");
+}
+
+/// Point 5: a hook of a session whose resumed start is pending, where the project cannot be found
+/// because a reading failed, is held, a stop too, and the note stays. The same failure with no
+/// resumption pending is UNJUDGED, as before.
+#[test]
+fn a_pending_resumption_with_no_discovery_is_held() {
+    for words in ["rev-parse", "for-each-ref"] {
+        let p = finding("no-discovery");
+        let ledger = p.ledger_text();
+        p.arm(words, 0, "fatal");
+        let control = p.next(Next::Stop, "k3");
+        assert!(control.contains("UNJUDGED"), "(control) {words}: {control}");
+        p.disarm();
+        p.entry_held(Entry::Definition, "resume", "begun\n");
+        p.arm(words, 0, "fatal");
+        for next in [Next::Stop, Next::Tool, Next::Stop, Next::Start] {
+            let said = p.next(next, RESUMED);
+            p.is_held(next, &said, &ledger, &format!("{words}, {next:?}"));
+            assert_eq!(p.note().as_deref(), Some("begun\n"), "{words}, {next:?}");
+        }
+        assert!(p.disarm(), "(control) the start was not met");
+        p.recovers(Next::Stop, "a pending start with no discovery");
+    }
+}
+
+/// Point 5, what stays: outside any repository there is nothing to go on with, so with the cause
+/// gone a tool's end and a stop say nothing, and the start takes the note away.
+#[test]
+fn a_pending_resumption_outside_a_project_is_no_hold() {
+    let p = finding("outside");
+    let outside = p.scratch.join("home");
+    let hook = |event: &str, name: &str| {
+        p.hook(
+            event,
+            &json!({"hook_event_name": name, "session_id": RESUMED, "cwd": outside,
+                "source": "resume", "tool_name": "Bash", "stop_hook_active": false}),
+        )
+    };
+    p.entry(Entry::Version, true);
+    let said = hook("session-start", "SessionStart");
+    p.entry(Entry::Version, false);
+    assert!(said.contains(KEPT), "(control) no hold with a note: {said}");
+    assert_eq!(p.note().as_deref(), Some("begun\n"));
+    assert_eq!(hook("post-tool", "PostToolUse"), "");
+    assert_eq!(hook("stop", "Stop"), "");
+    assert_eq!(hook("session-start", "SessionStart"), "");
+    assert_eq!(p.note(), None, "the note of a start outside any project");
+    // (one that says a hook was held was written in a project: it is no answer that there is none)
+    std::fs::write(p.state_file(RESUMED, "resuming"), "held\n").unwrap();
+    for (event, name) in [
+        ("post-tool", "PostToolUse"),
+        ("stop", "Stop"),
+        ("session-start", "SessionStart"),
+    ] {
+        let said = hook(event, name);
+        assert!(
+            said.contains(CAUSE),
+            "{event}, a held note: NO HOLD: {said}"
+        );
+        assert_eq!(p.note().as_deref(), Some("held\n"), "{event}");
+    }
+}
+
+/// Point 4: a note that says an earlier hook was held is not answered by a history that names no
+/// earlier start: the ledger removed since, or one of another working tree. Each hook is held, the
+/// note and the history stay, no first baseline is written; the history back, the earlier base is
+/// recorded. So it is for a note that cannot be read as one.
+#[test]
+fn a_held_note_is_not_discharged_by_an_absent_history() {
+    let other =
+        |text: &str| text.replace("\"worktree\":\"m\"", "\"worktree\":\"0123456789abcdef\"");
+    for note in ["held", "damaged", "a directory"] {
+        for removed in [true, false] {
+            let p = finding("held-absent");
+            let (file, text) = (p.ledger_file(), p.ledger_text());
+            let at = p.state_file(RESUMED, "resuming");
+            if note == "held" {
+                let [(words, nth), ..] = p.verifying();
+                p.arm(&words, nth, "fatal");
+                let said = p.start(RESUMED, "resume");
+                assert!(p.disarm(), "(control) the start was not met");
+                p.is_held(Next::Start, &said, &text, "the start");
+                assert_eq!(p.note().as_deref(), Some("held\n"));
+            } else if note == "damaged" {
+                std::fs::write(&at, "beg").unwrap();
+            } else {
+                std::fs::create_dir(&at).unwrap();
+            }
+            let now = if removed {
+                std::fs::remove_file(&file).unwrap();
+                String::new()
+            } else {
+                let now = other(&text);
+                std::fs::write(&file, &now).unwrap();
+                now
+            };
+            for next in [Next::Tool, Next::Stop, Next::Start, Next::Stop] {
+                let said = p.next(next, RESUMED);
+                let what = format!("{note}, removed {removed}, {next:?}");
+                p.is_held(next, &said, &now, &what);
+                assert!(at.symlink_metadata().is_ok(), "{what}: THE NOTE is gone");
+            }
+            assert_eq!(file.exists(), !removed, "A LEDGER was made");
+            std::fs::write(&file, &text).unwrap();
+            if note == "a directory" {
+                // (no hook writes one, and none removes it)
+                let said = p.next(Next::Stop, RESUMED);
+                assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.base), "{said}");
+            } else {
+                p.recovers(Next::Stop, &format!("{note}: the history is back"));
+            }
+        }
+    }
+}
+
+/// Point 4, the control: a note that says only that the start began proves no earlier start. With
+/// no ledger the next hook finishes the resumption from `HEAD`, and the note is gone.
+#[test]
+fn a_begun_note_with_no_earlier_start_finishes_from_head() {
+    for next in EACH_NEXT {
+        let p = finding("begun-absent");
+        p.entry_held(Entry::Definition, "resume", "begun\n");
+        std::fs::remove_file(p.ledger_file()).unwrap();
+        let said = p.next(next, RESUMED);
+        assert!(!said.contains("HOLD"), "{next:?}: {said}");
+        assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.head), "{next:?}");
+        assert_eq!(
+            p.starts(),
+            [(RESUMED.to_owned(), p.head.clone())],
+            "{next:?}"
+        );
+        assert_eq!(p.note(), None, "{next:?}");
+    }
+}
+
+/// Point 1, "must not be downgraded": a resumed start held at its first look, one that ends early
+/// and several at once leave a held note held.
+#[test]
+fn a_held_note_is_never_written_back_to_begun() {
+    let p = finding("no-downgrade");
+    let [(words, nth), ..] = p.verifying();
+    p.arm(&words, nth, "fatal");
+    p.start(RESUMED, "resume");
+    p.disarm();
+    p.entry_held(Entry::Definition, "resume", "held\n");
+    p.arm("for-each-ref", 0, "fatal");
+    let ledger = p.ledger_text();
+    let said = p.start(RESUMED, "resume");
+    p.disarm();
+    p.is_held(Next::Start, &said, &ledger, "a start that ended early");
+    assert_eq!(p.note().as_deref(), Some("held\n"));
+    p.entry(Entry::Definition, true);
+    let input = p.start_input(RESUMED, "resume");
+    let starts: Vec<Child> = (0..8).map(|_| p.spawn("session-start", &input)).collect();
+    for start in starts {
+        let out = start.wait_with_output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains(KEPT));
+        assert_eq!(p.note().as_deref(), Some("held\n"), "starts at once");
+    }
+    p.entry(Entry::Definition, false);
+    let left: Vec<String> = std::fs::read_dir(p.sessions())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("partial"))
+        .collect();
+    assert_eq!(left, Vec::<String>::new(), "a partial file is left");
+    p.recovers(Next::Tool, "a held note");
+}
+
+/// A state directory inside the project's own tree keeps no state. A start held at its first look
+/// leaves its note there, out of Git's sight; the stop that follows is held, and the resumed start,
+/// retried, says what it always said and takes the note away.
+#[test]
+fn a_note_inside_the_project_is_hidden_and_taken_away() {
+    let p = finding("inside");
+    let state = p.root.join("state");
+    let hook = |event: &str, name: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .envs(ISOLATE)
+            .env("HOME", p.scratch.join("home"))
+            .env("XDG_STATE_HOME", &state)
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .args(["agent", "hook", event, "--client", "claude", "--judge"])
+            .arg(p.scratch.join("judge"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = json!({"hook_event_name": name, "session_id": RESUMED, "cwd": p.root,
+            "source": "resume", "stop_hook_active": false});
+        let mut to = child.stdin.take().unwrap();
+        to.write_all(input.to_string().as_bytes()).unwrap();
+        drop(to);
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let status = || git(&p.root, &["status", "--porcelain", "--untracked-files=all"]);
+    let before = status();
+    git(&p.root, &["config", "hook.x.command", "true"]);
+    let said = hook("session-start", "SessionStart");
+    git(&p.root, &["config", "--unset", "hook.x.command"]);
+    assert!(said.contains(KEPT), "{said}");
+    assert_eq!(
+        status(),
+        before,
+        "THE NOTE is a change of the project's tree"
+    );
+    let said = hook("stop", "Stop");
+    assert!(said.contains(CAUSE), "NO HOLD: {said}");
+    let said = hook("session-start", "SessionStart");
+    assert!(
+        said.contains("lies inside the project's working tree"),
+        "{said}"
+    );
+    let said = hook("stop", "Stop");
+    assert!(
+        said.contains("UNJUDGED") && !said.contains("HOLD"),
+        "{said}"
+    );
 }
