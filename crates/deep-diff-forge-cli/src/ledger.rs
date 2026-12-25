@@ -270,7 +270,7 @@ pub(crate) struct Baseline {
 
 /// What a stop reads of the ledger (F13.b): the project's baseline, the commits a stop record
 /// gave a verdict (`pass`, `fail`, `fail_stands`, `hold`). The `start` records are read by
-/// [`last_start`].
+/// [`start_within`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Frontier {
     pub(crate) baseline: Option<Baseline>,
@@ -476,43 +476,153 @@ pub(crate) fn frontier(own: &Path) -> Result<Frontier, String> {
     Ok(out)
 }
 
+/// How far the ledger went at a moment, and what stood in it then: what a resumption that is pending
+/// is measured by, whatever is appended after (package RBASE of 0.11.2, register KI-487; Vesper's
+/// answer 33, point 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Extent {
+    /// All of its bytes, a last line without its newline included; 0 also where there was none.
+    pub(crate) bytes: u64,
+    /// The SHA-256 of those bytes.
+    pub(crate) sha256: String,
+    /// The bytes before the first line that is no record of this build ([`known`]); all of them
+    /// where every line is one.
+    pub(crate) sound_bytes: u64,
+    /// The SHA-256 of those.
+    pub(crate) sound_sha256: String,
+}
+
+impl Extent {
+    /// The extent of no ledger, and of an empty one.
+    pub(crate) fn empty() -> Self {
+        Self::of(b"")
+    }
+
+    fn of(bytes: &[u8]) -> Self {
+        let mut sound = 0;
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let whole = std::str::from_utf8(line).is_ok_and(|line| {
+                let line = line.trim_end_matches(['\n', '\r']);
+                line.is_empty() || known(line).is_some()
+            });
+            if !whole {
+                break;
+            }
+            sound += line.len();
+        }
+        let sha256 = deep_diff_forge_core::sha256_hex(bytes);
+        let sound_sha256 = if sound == bytes.len() {
+            sha256.clone()
+        } else {
+            deep_diff_forge_core::sha256_hex(bytes.split_at(sound).0)
+        };
+        Self {
+            bytes: bytes.len() as u64,
+            sha256,
+            sound_bytes: sound as u64,
+            sound_sha256,
+        }
+    }
+}
+
+/// Why the last start within an [`Extent`] is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartUnknown {
+    /// The ledger cannot be read now, or a damaged line in the extent may be that start.
+    Unreadable(String),
+    /// The ledger does not begin with what the extent holds: replaced, cut or removed.
+    Changed,
+    /// The extent held damage, which is gone, and that start may be what it hid: a start of the
+    /// tree stands after what was sound, which cannot be told from one recorded since, or there is
+    /// none before it.
+    Hidden,
+}
+
+/// The extent of the ledger in `own` now, read under its lock where that is had in a short wait (a
+/// line another hook is writing then reads as damage, and settles nothing it should not).
+pub(crate) fn extent(own: &Path) -> Result<Extent, String> {
+    Ok(whole_bytes(own)?.map_or_else(Extent::empty, |bytes| Extent::of(&bytes)))
+}
+
 /// The commit the last session of the working tree `worktree` other than `session` began from, by
-/// the last `start` record of that tree in the ledger in `own` that is not `session`'s; `Ok(None)`
-/// where there is no ledger, or it is whole and holds no such record.
+/// the last `start` record of that tree within `extent` that is not `session`'s; `Ok(None)` where
+/// the extent is whole and holds no such record. What was appended after the extent is not asked:
+/// a session that began since is not the one this resumption goes on with.
 ///
-/// It is read from its end (package RBASE of 0.11.2, register KI-487), and `Err` is no answer: the
-/// ledger cannot be read ([`frontier`]'s errors), or a line met before such a record is not one
-/// this build can tell is no later `start` (not a record, another version, a kind it does not
-/// know, a `start` that is not whole). [`frontier`] passes such a line over, which can only have a
-/// commit judged again; here it would have a session take an older base, or `HEAD`, for the one
-/// that line may name. Damage older than the record found cannot hide a later one.
-pub(crate) fn last_start(
+/// The ledger must still begin with the extent, byte for byte. Where the extent held damage and no
+/// longer does, what was sound before the damage must stand unchanged and hold the start, and no
+/// start of the tree may stand after it.
+///
+/// `Err` is no answer ([`StartUnknown`]), and never "there is none": [`frontier`] passes a damaged
+/// line over, which can only have a commit judged again; here it would have a session take an older
+/// base, or `HEAD`, for the one that line may name. Damage older than the record found cannot hide
+/// a later one.
+pub(crate) fn start_within(
     own: &Path,
     session: &str,
     worktree: &str,
-) -> Result<Option<String>, String> {
-    let Some(text) = whole_text(own)? else {
-        return Ok(None);
-    };
+    extent: &Extent,
+) -> Result<Option<String>, StartUnknown> {
     let key = session_key(session);
+    let bytes = whole_bytes(own)
+        .map_err(StartUnknown::Unreadable)?
+        .unwrap_or_default();
+    // the first `count` bytes, when they are those of `sha256` and end where a line does
+    let prefix = |count: u64, sha256: &str| {
+        let count = usize::try_from(count).ok()?;
+        let (first, rest) = bytes.split_at_checked(count)?;
+        let ends = first.last().is_none_or(|last| *last == b'\n')
+            || rest.first().is_none_or(|next| *next == b'\n');
+        (ends && deep_diff_forge_core::sha256_hex(first) == sha256).then_some((first, rest))
+    };
+    let damaged = || StartUnknown::Unreadable(NOT_A_RECORD.to_owned());
+    if let Some((within, _)) = prefix(extent.bytes, &extent.sha256) {
+        return last_start(within, &key, worktree).ok_or_else(damaged);
+    }
+    if extent.sound_bytes == extent.bytes {
+        return Err(StartUnknown::Changed);
+    }
+    let (sound, rest) =
+        prefix(extent.sound_bytes, &extent.sound_sha256).ok_or(StartUnknown::Changed)?;
+    if Extent::of(rest).sound_bytes != rest.len() as u64 {
+        return Err(damaged());
+    }
+    match (
+        last_start(rest, &key, worktree),
+        last_start(sound, &key, worktree),
+    ) {
+        (Some(None), Some(Some(base))) => Ok(Some(base)),
+        _ => Err(StartUnknown::Hidden),
+    }
+}
+
+/// What is said of a line of the ledger that [`known`] does not take.
+const NOT_A_RECORD: &str = "a line of the ledger is not a record of this build";
+
+/// One line of the ledger as a record this build can tell is, or is not, a `start`: `None` for what
+/// is not a record, one of another version, one of a kind it does not know and a `start` that is
+/// not whole.
+fn known(line: &str) -> Option<Value> {
+    record(line).filter(|r| r["v"] == VERSION).filter(|r| {
+        matches!(
+            r["kind"].as_str(),
+            Some("stop" | "check" | "baseline" | "clearance")
+        ) || (r["kind"] == "start" && is_whole_record(r))
+    })
+}
+
+/// The base of the last `start` record in `bytes` of the tree `worktree` that is not of the session
+/// `key`, read from the end; `Some(None)` where there is none. `None`: they are not text, or a line
+/// met before such a record is not [`known`].
+fn last_start(bytes: &[u8], key: &str, worktree: &str) -> Option<Option<String>> {
+    let text = std::str::from_utf8(bytes).ok()?;
     for line in text.lines().rev().filter(|line| !line.is_empty()) {
-        let known = record(line).filter(|r| r["v"] == VERSION).filter(|r| {
-            matches!(
-                r["kind"].as_str(),
-                Some("stop" | "check" | "baseline" | "clearance")
-            ) || (r["kind"] == "start" && is_whole_record(r))
-        });
-        let Some(record) = known else {
-            return Err("a line of the ledger is not a record of this build".to_owned());
-        };
-        if record["kind"] == "start"
-            && record["worktree"] == worktree
-            && record["session"] != key.as_str()
-        {
-            return Ok(record["base"].as_str().map(str::to_owned));
+        let record = known(line)?;
+        if record["kind"] == "start" && record["worktree"] == worktree && record["session"] != key {
+            return Some(record["base"].as_str().map(str::to_owned));
         }
     }
-    Ok(None)
+    Some(None)
 }
 
 /// Record that the session `session` found the project in the working tree `worktree` and
@@ -1005,9 +1115,9 @@ fn is_tree_unit(unit: &str) -> bool {
     (salted || digest == "unread") && matches!(kind, "uncommitted" | "staged")
 }
 
-/// The text of the ledger in `own`, read whole; `None` when there is none. Anything but a
-/// regular file at its name, one over [`WHOLE`] or one that cannot be read is an error.
-fn whole_text(own: &Path) -> Result<Option<String>, String> {
+/// The ledger in `own`, opened to be read whole; `None` when there is none. Anything but a regular
+/// file at its name, or one over [`WHOLE`], is an error.
+fn opened(own: &Path) -> Result<Option<std::fs::File>, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = own.join(FILE);
     let shown = crate::hook::shown_path(&path.to_string_lossy());
@@ -1021,17 +1131,61 @@ fn whole_text(own: &Path) -> Result<Option<String>, String> {
         Err(e) => return Err(format!("the ledger {shown} could not be opened: {e}")),
     };
     match file.metadata() {
-        Ok(found) if found.is_file() && found.len() <= WHOLE => {}
+        Ok(found) if found.is_file() && found.len() <= WHOLE => Ok(Some(file)),
         Ok(found) if found.is_file() => {
-            return Err(format!("the ledger {shown} is larger than {WHOLE} bytes"));
+            Err(format!("the ledger {shown} is larger than {WHOLE} bytes"))
         }
-        _ => return Err(format!("the ledger {shown} is not a regular file")),
+        _ => Err(format!("the ledger {shown} is not a regular file")),
     }
+}
+
+/// The text of the ledger in `own`, read whole; `None` when there is none ([`opened`]).
+fn whole_text(own: &Path) -> Result<Option<String>, String> {
+    let Some(file) = opened(own)? else {
+        return Ok(None);
+    };
     let mut text = String::new();
-    file.take(WHOLE)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("the ledger {shown} could not be read: {e}"))?;
+    file.take(WHOLE).read_to_string(&mut text).map_err(|e| {
+        let path = own.join(FILE);
+        let shown = crate::hook::shown_path(&path.to_string_lossy());
+        format!("the ledger {shown} could not be read: {e}")
+    })?;
     Ok(Some(text))
+}
+
+/// How long a reader waits for a writer of the ledger to end its line ([`whole_bytes`]).
+const READ_WAIT: Duration = Duration::from_millis(200);
+
+/// The bytes of the ledger in `own`, whatever they are; `None` when there is none ([`opened`]).
+/// They are read under a shared lock where one is had within [`READ_WAIT`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the ledger door: a hook waits a bounded time, in short sleeps, for a writer of the ledger"
+)]
+fn whole_bytes(own: &Path) -> Result<Option<Vec<u8>>, String> {
+    use nix::errno::Errno;
+    use nix::fcntl::{Flock, FlockArg};
+    let Some(mut file) = opened(own)? else {
+        return Ok(None);
+    };
+    let read = |file: &std::fs::File| {
+        let mut bytes = Vec::new();
+        let read = file.take(WHOLE).read_to_end(&mut bytes);
+        read.map(|_| Some(bytes))
+            .map_err(|e| format!("the ledger could not be read: {e}"))
+    };
+    let mut waited = Duration::ZERO;
+    loop {
+        match Flock::lock(file, FlockArg::LockSharedNonblock) {
+            Ok(lock) => return read(&lock),
+            Err((back, Errno::EWOULDBLOCK)) if waited < READ_WAIT => {
+                file = back;
+                std::thread::sleep(Duration::from_millis(10));
+                waited += Duration::from_millis(10);
+            }
+            Err((back, _)) => return read(&back),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1573,5 +1727,71 @@ mod tests {
         found.passes_sealed_to(&std::collections::BTreeSet::from([accepted]));
         let out: Vec<&String> = ids.iter().filter(|id| found.judged.contains(*id)).collect();
         assert_eq!(out, vec![&ids[0], &ids[2], &ids[3], &ids[4]], "{found:?}");
+    }
+
+    /// Package RBASE (register KI-487; Vesper's answer 33, point 10): the look-up of a resumed
+    /// session's earlier start, read from the end. Damage older than the start it finds hides none;
+    /// damage after it may, and is no answer. What stands after the extent is not asked, and a
+    /// ledger that does not begin with it is none of it. (What may be recorded beside a damaged
+    /// ledger is package NOANS's.)
+    #[test]
+    fn damage_before_the_last_start_does_not_hide_it() {
+        let scratch = Scratch::new("ledger-unit-extent");
+        let own = scratch.path();
+        let start = |session: &str, tree: &str, base: &str| {
+            format!(
+                "{}\n",
+                json!({"v": 1, "kind": "start", "session": session_key(session), "worktree": tree, "base": base})
+            )
+        };
+        let cut = "{\"v\":1,\"ki\n";
+        let (first, second) = (start("a", "m", ID), start("b", "m", OTHER));
+        let write = |text: &str| std::fs::write(own.join(FILE), text).unwrap();
+        let within = |extent: &Extent| start_within(own, "s", "m", extent);
+        let found = |base: &str| Ok(Some(base.to_owned()));
+        assert_eq!(extent(own).unwrap(), Extent::empty(), "no ledger");
+        assert_eq!(within(&Extent::empty()), Ok(None), "no ledger");
+
+        write(&format!("{cut}{first}"));
+        let older = extent(own).unwrap();
+        assert_eq!((older.sound_bytes, within(&older)), (0, found(ID)));
+        write(&format!("{cut}{first}{second}"));
+        assert_eq!(within(&older), found(ID), "a start after the extent");
+        assert_eq!(within(&extent(own).unwrap()), found(OTHER), "(control)");
+        assert_eq!(within(&Extent::empty()), Ok(None), "none was there");
+
+        write(&format!("{first}{cut}"));
+        let hidden = extent(own).unwrap();
+        assert_eq!(hidden.sound_bytes, first.len() as u64);
+        assert!(matches!(within(&hidden), Err(StartUnknown::Unreadable(_))));
+        write(&first);
+        assert_eq!(within(&hidden), found(ID), "the damage is taken out");
+        write(&format!("{first}{}", start("b", "0123456789abcdef", OTHER)));
+        assert_eq!(within(&hidden), found(ID), "a start of another tree");
+        write(&format!("{first}{second}"));
+        assert_eq!(within(&hidden), Err(StartUnknown::Hidden), "a start since");
+        for gone in ["", second.as_str()] {
+            write(gone);
+            assert_eq!(within(&hidden), Err(StartUnknown::Changed), "replaced");
+        }
+        write(&format!("{cut}{cut}"));
+        let nothing = extent(own).unwrap();
+        write("");
+        assert_eq!(within(&nothing), Err(StartUnknown::Hidden), "none is left");
+
+        write(first.trim_end());
+        let open = extent(own).unwrap();
+        assert_eq!(open.sound_bytes, open.bytes);
+        write(&format!("{first}{second}"));
+        assert_eq!(within(&open), found(ID), "its newline came after");
+        write(&format!("{} {second}", first.trim_end()));
+        assert_eq!(
+            within(&open),
+            Err(StartUnknown::Changed),
+            "its line went on"
+        );
+        // (the session's own start is not an earlier one)
+        write(&format!("{first}{}", start("s", "m", OTHER)));
+        assert_eq!(within(&extent(own).unwrap()), found(ID));
     }
 }
