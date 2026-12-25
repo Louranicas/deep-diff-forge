@@ -48,6 +48,11 @@ const CLEAN_TABLE: &str = "DDF-CLEAN-RERUN-TABLE";
 /// it is made until it is closed. A re-run never takes it: it is alone in its process.
 static INHERITABLE: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    /// Whether this thread holds the guard: a thread that waits for its own waits for ever.
+    static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The guard of `INHERITABLE`. A test that failed with it leaves it poisoned: it is recovered,
 /// so that failure is no other test's.
 #[derive(Debug)]
@@ -56,21 +61,34 @@ pub struct Guard {
 }
 
 impl Guard {
+    /// # Panics
+    /// Where this thread holds the guard already, instead of waiting for itself without a word.
     fn take() -> Self {
-        Self {
-            _lock: INHERITABLE.lock().unwrap_or_else(PoisonError::into_inner),
-        }
+        assert!(
+            !MINE.get(),
+            "this thread holds the guard already: a holder's own re-run is started beside it, `clean_rerun!(the_test, beside held)`"
+        );
+        Self::held(INHERITABLE.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn held(lock: MutexGuard<'static, ()>) -> Self {
+        MINE.set(true);
+        Self { _lock: lock }
     }
 
     /// The guard, unless it is held now.
     fn try_take() -> Option<Self> {
         match INHERITABLE.try_lock() {
-            Ok(lock) => Some(Self { _lock: lock }),
-            Err(TryLockError::Poisoned(poisoned)) => Some(Self {
-                _lock: poisoned.into_inner(),
-            }),
+            Ok(lock) => Some(Self::held(lock)),
+            Err(TryLockError::Poisoned(poisoned)) => Some(Self::held(poisoned.into_inner())),
             Err(TryLockError::WouldBlock) => None,
         }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        MINE.set(false);
     }
 }
 
@@ -596,6 +614,23 @@ mod tests {
             Made
         });
         drop(held.expect("the outer run"));
+    }
+
+    /// A holder that starts its own re-run without its guard is told so at once; before, it waited
+    /// for itself for ever. The guard it holds stays good, and so does the next.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_holder_that_reruns_without_its_guard_is_told_so() {
+        let held = super::hold(|| ()).expect("the outer run");
+        let failed = std::panic::catch_unwind(|| super::clean_here(PROBE)).unwrap_err();
+        let said = failed.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(
+            said.contains("this thread holds the guard already"),
+            "{said}"
+        );
+        assert!(!super::clean_here_beside(PROBE, Some(held.guard())));
+        drop(held);
+        assert!(!super::clean_here(PROBE), "the outer run");
     }
 
     /// A re-run whose table holds an inheritable descriptor fails before its body, in words: here
