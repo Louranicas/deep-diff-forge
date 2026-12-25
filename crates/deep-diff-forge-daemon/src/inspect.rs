@@ -304,7 +304,7 @@ mod tests {
         let socket = rustix::net::socket_with(
             rustix::net::AddressFamily::UNIX,
             rustix::net::SocketType::STREAM,
-            rustix::net::SocketFlags::empty(),
+            rustix::net::SocketFlags::CLOEXEC,
             None,
         )
         .unwrap();
