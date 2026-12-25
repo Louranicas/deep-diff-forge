@@ -22834,7 +22834,12 @@ echo '# a later policy' >>warden.toml
             }
             return;
         }
-        let shown_at = |text: &str, base: &Path| text.replace(base.to_str().unwrap(), "BASE");
+        // (each run has a place of its own, which only the plan's first line names, and names in
+        // its cut form where the path is long)
+        let record_line = |base: &Path| {
+            let own = base.join("repo/.git/deep-diff-forge");
+            format!("Policy record: {}\n", crate::policy_record::shown(&own))
+        };
         let (_scratch, base) = place();
         let whole = ran(&test, &base, None);
         let applied = whole.stdout.split_once("Accepted: ");
@@ -22844,7 +22849,8 @@ echo '# a later policy' >>warden.toml
                 whole.stdout, whole.stderr
             )
         });
-        let plan = shown_at(plan, &base);
+        let plan = plan.strip_prefix(&record_line(&base));
+        let plan = plan.unwrap_or_else(|| panic!("(control) no record line: {}", whole.stdout));
         let back = whole.accepted.iter().position(|n| *n > whole.accepted[0]);
         let back = back.expect("(control) no start after the append");
         for (held, line) in AFTER_THE_APPEND {
@@ -22859,7 +22865,8 @@ echo '# a later policy' >>warden.toml
                 let asked = "Type the new digest (64 hex digits) to accept it: ";
                 let said = format!("{asked}\n{line}\n");
                 assert_eq!(ran.stderr, said, "OTHER WORDS: {shown}");
-                assert_eq!(shown_at(&ran.stdout, &base), plan, "A RESULT: {shown}");
+                let shown_before = record_line(&base) + plan;
+                assert_eq!(ran.stdout, shown_before, "A RESULT: {shown}");
                 assert_eq!(ran.starts[..after], whole.starts[..after], "{shown}");
                 assert_ne!(
                     ran.starts.get(after),
