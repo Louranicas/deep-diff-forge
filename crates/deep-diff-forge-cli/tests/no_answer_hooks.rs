@@ -10,7 +10,9 @@
 //! Git, and at the start it is told to (the nth whose arguments match a pattern, counted in its
 //! own file, so no clock decides) fails as a Git that could not read (`fail`: exit 128, no
 //! output), writes a line that is no listing (`garble`), writes more than the bound of a short
-//! answer (`flood`), or runs a script once the real Git has ended (`then`).
+//! answer (`flood`), runs a script once the real Git has ended (`then`), refuses an option as a
+//! Git that does not know it (`unsupported`), or gives the first entry of the list alone and
+//! succeeds (`short`).
 //!
 //! The stand-in judge gives one rule a line of its policy (`rule ID SEVERITY WORD`), logs every
 //! run with the range it was bound to, and takes bound mode where the file `judge.bound` stands.
@@ -65,6 +67,8 @@ if [ -f "$d/fault" ]; then
         garble) echo 'commit not-an-id';;
         flood) head -c 3000000 /dev/zero | tr '\0' a; exit 0;;
         then) '@GIT@' "$@"; rc=$?; sh "$d/then" < /dev/null; exit "$rc";;
+        unsupported) echo "error: unknown option \`exists'" >&2; exit 129;;
+        short) '@GIT@' "$@" | tr '\0' '\n' | sed '/^$/q' | tr '\n' '\0'; exit 0;;
       esac
     fi;;
   esac
@@ -1160,6 +1164,58 @@ fn a_start_that_was_not_recorded_is_not_a_finished_start() {
     row.done();
 }
 
+/// A11, with nothing damaged: another process holds the ledger's lock for as long as k1's start
+/// waits for it (real). The record is not written, as above, and the same must hold.
+#[test]
+fn a_start_that_met_a_busy_ledger_is_not_a_finished_start() {
+    use nix::fcntl::{Flock, FlockArg};
+    let mut row = Row::new("A11 busy");
+    for busy in [false, true] {
+        let p = project("a11l", LOOSE);
+        let held = std::cell::RefCell::new(None);
+        let start = continued(
+            &p,
+            |p| {
+                if busy {
+                    let file = std::fs::File::open(p.own().join("ledger.jsonl")).unwrap();
+                    let lock = Flock::lock(file, FlockArg::LockExclusiveNonblock);
+                    *held.borrow_mut() = Some(lock.map_err(|(_, errno)| errno).unwrap());
+                }
+            },
+            |_| drop(held.borrow_mut().take()),
+        );
+        let starts = of_kind(&p.ledger(), "start").len();
+        row.control(
+            starts == if busy { 1 } else { 2 },
+            "whether k1's start is in the ledger",
+            &starts,
+        );
+        p.go_on("k2", "resume");
+        let mark = p.commit("MARK", &[("m.rs", KEY)]);
+        let said = p.stop("k2");
+        let code = p.verify("HEAD~1..HEAD");
+        let holds = !p.outcomes(&mark).iter().any(|o| o == "pass")
+            && (said.blocks || said.unjudged())
+            && code == Some(7);
+        let seen = (&said, p.outcomes(&mark), code);
+        if busy {
+            row.must(
+                holds,
+                "k2 does not pass MARK under an older base, and verify-branch is 7",
+                &seen,
+            );
+            row.must(
+                start.text.contains("held its lock"),
+                "k1's start says that its record was not written",
+                &start,
+            );
+        } else {
+            row.control(holds, "k2 fails MARK under TIGHT's policy", &seen);
+        }
+    }
+    row.done();
+}
+
 /// A11, the project's first start, which cannot make the hooks' directory (real: `.git` with mode
 /// 0555). That the project was not recorded is said, and the next session's baseline does not
 /// move past LEFT, which no stop has judged.
@@ -2250,5 +2306,488 @@ fn a_branch_that_cannot_be_read_is_not_a_branch_that_is_not_there() {
         "the clean repeat judges LEFT",
         &(again, p.outcomes(&left)),
     );
+    row.done();
+}
+
+/// Ruling 3 of the package, p01. A plain, readable, completely empty `.git` may be a placeholder:
+/// a session there is in no repository, or in the outer one, as before. A link to an empty
+/// directory and a directory with something in it are no placeholder (real). And the emptied
+/// `.git` of the project a session has recorded sends that session to no other project, which
+/// holds today and must stay.
+#[test]
+fn an_empty_placeholder_is_told_from_a_damaged_repository() {
+    let mut row = Row::new("E5 placeholder");
+    let both = |p: &Project, dir: &Path| {
+        let at = At {
+            cwd: dir,
+            client: None,
+        };
+        (
+            p.hook("session-start", "k0", "startup", at),
+            p.hook("stop", "k0", "", at),
+        )
+    };
+    let place = |p: &Project, dir: &Path, how: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("m.rs"), KEY).unwrap();
+        let dot_git = dir.join(".git");
+        if how == "a link to an empty directory" {
+            let empty = p.dir.join("nothing");
+            std::fs::create_dir(&empty).unwrap();
+            std::os::unix::fs::symlink(&empty, &dot_git).unwrap();
+        } else {
+            std::fs::create_dir(&dot_git).unwrap();
+        }
+        if how == "one file in it" {
+            std::fs::write(dot_git.join("description"), "x\n").unwrap();
+        }
+    };
+    for how in ["empty", "a link to an empty directory", "one file in it"] {
+        for nested in [false, true] {
+            let p = project("e5p", LOOSE);
+            let dir = if nested {
+                p.root.join("in")
+            } else {
+                p.dir.join("out/in")
+            };
+            place(&p, &dir, how);
+            let (start, stop) = both(&p, &dir);
+            let top = p.recorded("k0")["top"].as_str().map(PathBuf::from);
+            let name = format!("{how}, nested {nested}");
+            if how == "empty" {
+                row.control(
+                    top == nested.then(|| p.root.clone())
+                        && (nested || start.text.is_empty() && stop.text.is_empty()),
+                    &name,
+                    &(top, start, stop),
+                );
+                continue;
+            }
+            row.must(
+                top.is_none(),
+                &format!("{name}: the session is bound to no other project"),
+                &top,
+            );
+            row.must(
+                !start.text.is_empty() && stop.unjudged(),
+                &format!("{name}: the start is not silent and the stop says UNJUDGED"),
+                &(start, stop),
+            );
+        }
+    }
+
+    let p = project("e5q", LOOSE);
+    let inner = p.root.join("in");
+    p.repository(&inner, STRICT);
+    std::fs::write(inner.join("m.rs"), KEY).unwrap();
+    let at = At {
+        cwd: &inner,
+        client: None,
+    };
+    p.hook("session-start", "k0", "startup", at);
+    let (dot_git, kept) = (inner.join(".git"), p.dir.join("kept"));
+    std::fs::rename(&dot_git, &kept).unwrap();
+    std::fs::create_dir(&dot_git).unwrap();
+    let said = p.hook("stop", "k0", "", at);
+    let top = p.recorded("k0")["top"].as_str().map(PathBuf::from);
+    row.control(
+        said.unjudged() && top.as_deref() == Some(&inner) && p.ledger().is_empty(),
+        "the emptied project of the session is not the outer one",
+        &(&said, top),
+    );
+    std::fs::remove_dir(&dot_git).unwrap();
+    std::fs::rename(&kept, &dot_git).unwrap();
+    let again = p.hook("stop", "k0", "", at);
+    row.control(again.blocks, "the clean repeat blocks", &again);
+    row.done();
+}
+
+/// Ruling 3, p02. That a branch has no commit yet is proved by a query Git answers, or it is not
+/// known. The unborn branch of a new repository is recorded as before where the query is there; a
+/// Git that does not know the query (artificial: it refuses the option) gives no baseline without
+/// a commit; a repository whose `HEAD` names a commit needs no such query. In both ref formats,
+/// where Git has them; with reftable also a table that cannot be read (real: mode 000).
+#[test]
+fn a_ref_query_git_does_not_know_is_not_an_unborn_branch() {
+    const QUERY: &str = "*show-ref --exists*";
+    let mut row = Row::new("E1 query");
+    let null_heads = |root: &Path| {
+        of_kind(&ledger_of(root), "baseline")
+            .iter()
+            .filter(|r| r["head"].is_null())
+            .count()
+    };
+    for format in ["files", "reftable"] {
+        let p = project("e1q", STRICT);
+        let option = format!("--ref-format={format}");
+        let probe = Command::new(real_git())
+            .envs(ISOLATE)
+            .args(["init", "--quiet", &option])
+            .arg(p.dir.join("probe"))
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        if !probe.success() {
+            eprintln!("NOT RUN: this Git makes no repository with {option}");
+            continue;
+        }
+        let make = |name: &str| {
+            let root = p.dir.join(name);
+            std::fs::create_dir(&root).unwrap();
+            git(&root, &["init", "--quiet", &option]);
+            root
+        };
+        let start = |root: &Path, session: &str| {
+            let at = At {
+                cwd: root,
+                client: None,
+            };
+            p.hook("session-start", session, "startup", at)
+        };
+        let known = make("known");
+        start(&known, "k0");
+        row.control(
+            null_heads(&known) == 1,
+            &format!("{format}: an unborn branch is recorded"),
+            &ledger_of(&known),
+        );
+
+        let unknown = make("unknown");
+        p.plant(0, "unsupported", QUERY);
+        let said = start(&unknown, "k1");
+        row.must(
+            null_heads(&unknown) == 0 && p.recorded("k1").is_null(),
+            &format!("{format}: without the query no baseline without a commit is recorded"),
+            &(said, p.recorded("k1")),
+        );
+        let again = start(&unknown, "k1");
+        row.must(
+            null_heads(&unknown) == 1,
+            &format!("{format}: with the query again it is recorded"),
+            &again,
+        );
+
+        let born = make("born");
+        let id = commit_in(&born, "base", &[("warden.toml", STRICT)]);
+        p.plant(0, "unsupported", QUERY);
+        start(&born, "k2");
+        row.control(
+            of_kind(&ledger_of(&born), "baseline")
+                .iter()
+                .map(|r| r["head"] == id.as_str())
+                .collect::<Vec<_>>()
+                == [true],
+            &format!("{format}: a commit that is read needs no such query"),
+            &ledger_of(&born),
+        );
+
+        if format == "reftable" {
+            let shut_in = make("shut");
+            commit_in(&shut_in, "base", &[("warden.toml", STRICT)]);
+            let tables: Vec<PathBuf> = std::fs::read_dir(shut_in.join(".git/reftable"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|e| e == "ref"))
+                .collect();
+            row.control(!tables.is_empty(), "there are tables", &tables);
+            tables.iter().for_each(|table| shut(table));
+            let said = start(&shut_in, "k3");
+            tables.iter().for_each(|table| mode(table, 0o644));
+            row.must(
+                null_heads(&shut_in) == 0 && p.recorded("k3").is_null(),
+                "a table that cannot be read is not an unborn branch",
+                &(said, p.recorded("k3")),
+            );
+        }
+    }
+    row.done();
+}
+
+/// Ruling 3, p03. An acceptance names a commit this repository does not have (real: it was made in
+/// another clone): that is UNJUDGED, for no reading tells it from one that cannot be read. Once
+/// the commit is here and in another line of history the acceptance does not count, as before, and
+/// MARK passes. And a commit of the history that is readable and damaged (real: bytes of its loose
+/// object, or of its pack) is not one that is not there.
+#[test]
+fn an_acceptance_whose_commit_is_not_here_is_not_passed_over() {
+    let mut row = Row::new("E3 absent");
+    let sha = |text: &str| deep_diff_forge_core::sha256_hex(text.as_bytes());
+    for fetched in [true, false] {
+        let p = project("e3a", LOOSE);
+        p.start("k0");
+        let other = p.dir.join("other");
+        let (from, to) = (p.root.to_str().unwrap(), other.to_str().unwrap());
+        git(&p.dir, &["clone", "--quiet", "--no-local", from, to]);
+        let there = commit_in(&other, "ELSEWHERE", &[("warden.toml", STRICT)]);
+        let record = json!({"v": 1, "kind": "acceptance", "policy": "warden.toml",
+            "from_sha256": sha(LOOSE), "to_sha256": sha(STRICT), "commit": there});
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(p.own().join("policy.jsonl"))
+            .unwrap();
+        writeln!(file, "{record}").unwrap();
+        let fetch = || {
+            git(
+                &p.root,
+                &["fetch", "--quiet", to, "main:refs/remotes/o/main"],
+            )
+        };
+        if fetched {
+            fetch();
+        }
+        p.start("k1");
+        let mark = p.commit("MARK", &[("m.rs", KEY)]);
+        let said = p.stop("k1");
+        let passed = p.outcomes(&mark).iter().any(|o| o == "pass");
+        if fetched {
+            row.control(
+                passed && !said.unjudged(),
+                "an acceptance of another line of history does not count: MARK passes",
+                &(&said, p.outcomes(&mark)),
+            );
+            continue;
+        }
+        row.must(
+            !passed && said.unjudged() && p.verify("HEAD~1..HEAD") == Some(7),
+            "not here: MARK is UNJUDGED, and verify-branch is 7",
+            &(&said, p.outcomes(&mark)),
+        );
+        fetch();
+        let again = p.stop("k1");
+        row.must(
+            p.outcomes(&mark).iter().any(|o| o == "pass") && !again.unjudged(),
+            "with the commit here MARK is judged and passes",
+            &(again, p.outcomes(&mark)),
+        );
+    }
+
+    for how in ["loose object", "pack"] {
+        let (p, tight, mark) = accepted_later("e3d");
+        let file = if how == "pack" {
+            p.pack_away(&[&tight])
+        } else {
+            p.object(&tight)
+        };
+        mode(&file, 0o644);
+        let whole = std::fs::read(&file).unwrap();
+        let mut damaged = whole.clone();
+        // (past the header of a pack, before its closing digest; the middle of a loose object)
+        let at = if how == "pack" { 14 } else { whole.len() / 2 };
+        damaged[at..at + 12]
+            .iter_mut()
+            .for_each(|byte| *byte ^= 0xff);
+        std::fs::write(&file, &damaged).unwrap();
+        let said = p.stop("k1");
+        row.must(
+            (said.unjudged() || said.blocks) && !p.outcomes(&mark).iter().any(|o| o == "pass"),
+            &format!("a damaged {how}: MARK does not pass under the older policy"),
+            &(&said, p.outcomes(&mark)),
+        );
+        std::fs::write(&file, &whole).unwrap();
+        let again = p.stop("k1");
+        row.must(
+            (again.blocks || said.blocks) && p.verify("HEAD~1..HEAD") == Some(7),
+            &format!("a damaged {how}: the clean repeat fails MARK, and verify-branch is 7"),
+            &(again, p.outcomes(&mark)),
+        );
+    }
+    row.done();
+}
+
+/// Ruling 3, p06. The last record of the ledger was not written to its end (real: half the line
+/// and no newline). It may be the newest start, or the baseline: it is not passed over, the bytes
+/// that are there stay, and with the line whole again nothing has passed. A whole last record that
+/// only lacks its newline is a record, as before.
+#[test]
+fn a_torn_last_record_is_not_passed_over() {
+    let mut row = Row::new("A12 torn");
+    let ledger = |p: &Project| p.own().join("ledger.jsonl");
+    let cut = |p: &Project, whole: bool| {
+        let text = std::fs::read(ledger(p)).unwrap();
+        let last = text[..text.len() - 1]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let end = if whole {
+            text.len() - 1
+        } else {
+            last + (text.len() - last) / 2
+        };
+        std::fs::write(ledger(p), &text[..end]).unwrap();
+        text
+    };
+    // the newest start is the last record
+    for whole in [true, false] {
+        let p = project("a12t", LOOSE);
+        p.start("k0");
+        let tight = p.commit("TIGHT", &[("warden.toml", STRICT)]);
+        p.start("k1");
+        p.commit("LOOSEN", &[("warden.toml", LOOSE)]);
+        let kept = cut(&p, whole);
+        let torn = std::fs::read(ledger(&p)).unwrap();
+        p.go_on("k2", "resume");
+        let base = p.recorded("k2")["base"].to_string();
+        let mark = p.commit("MARK", &[("m.rs", KEY)]);
+        let said = p.stop("k2");
+        let passed = |p: &Project| p.outcomes(&mark).iter().any(|o| o == "pass");
+        if whole {
+            row.control(
+                base.contains(&tight) && said.blocks && p.only_failed(&mark),
+                "without its newline the last start is still the last",
+                &(&base, &said),
+            );
+            continue;
+        }
+        row.must(
+            !passed(&p) && (said.blocks || said.unjudged()),
+            "a torn start: MARK does not pass under the base of an older one",
+            &(&base, &said, p.outcomes(&mark)),
+        );
+        let now = std::fs::read(ledger(&p)).unwrap();
+        row.must(
+            now.starts_with(&torn),
+            "a torn start: the bytes of the ledger stay",
+            &now.len(),
+        );
+        // the line put right, and what came after it kept
+        let after = now.get(torn.len()..).unwrap_or_default();
+        let after = after.strip_prefix(b"\n").unwrap_or(after);
+        std::fs::write(ledger(&p), [&kept[..], after].concat()).unwrap();
+        let again = p.stop("k2");
+        row.must(
+            !passed(&p) && p.verify("HEAD~1..HEAD") == Some(7),
+            "a torn start: with the line whole again no pass of MARK is there",
+            &(again, p.outcomes(&mark)),
+        );
+    }
+
+    // the baseline is the only record
+    let p = project("a12u", STRICT);
+    p.start("k0");
+    let left = p.commit("LEFT", &[("warden.toml", LOOSE), ("l.rs", KEY)]);
+    let text = std::fs::read_to_string(ledger(&p)).unwrap();
+    let first = text.split_inclusive('\n').next().unwrap();
+    std::fs::write(ledger(&p), &first[..first.len() / 2]).unwrap();
+    p.start("k1");
+    let said = p.stop("k1");
+    row.must(
+        of_kind(&p.ledger(), "baseline").is_empty(),
+        "a torn baseline: no new one is written",
+        &of_kind(&p.ledger(), "baseline").len(),
+    );
+    row.must(
+        said.blocks || said.unjudged(),
+        "a torn baseline: the stop is not silent about LEFT",
+        &(said, p.outcomes(&left)),
+    );
+    std::fs::write(ledger(&p), text).unwrap();
+    let again = p.stop("k1");
+    row.must(
+        again.blocks && !p.outcomes(&left).iter().any(|o| o == "pass"),
+        "a torn baseline: with the line whole again LEFT blocks",
+        &(again, p.outcomes(&left)),
+    );
+    row.done();
+}
+
+/// Ruling 3, p08. A linked tree that is registered is not taken for a removed one: its entry has no
+/// `gitdir`, or an empty one, or the tree is not where it says (real: moved away, as a file system
+/// that is not mounted), or Git's list, which succeeds, does not have it (artificial). LEFT, which
+/// the tree's reflog alone names, is in no first baseline that leaves it out unsaid, and at a stop
+/// it is judged or said not to be; the check is not whole. A tree removed with `git worktree
+/// remove` is registered no more and is not missed, as before.
+#[test]
+fn a_registered_tree_is_not_taken_for_a_removed_one() {
+    const LIST: &str = "*worktree list*";
+    let mut row = Row::new("A10 registration");
+    let make = |label, early: bool| {
+        let p = project(label, STRICT);
+        let tree = p.dir.join("wt");
+        p.linked(&tree);
+        if !early {
+            p.start("k0");
+        }
+        let left = commit_in(&tree, "LEFT", &[("l.rs", KEY)]);
+        git(&tree, &["checkout", "--quiet", "--detach", "HEAD~1"]);
+        (p, tree, left)
+    };
+    let (p, _, left) = make("a10r", false);
+    let said = p.stop("k0");
+    row.control(said.blocks && p.only_failed(&left), "LEFT blocks", &said);
+    let (p, tree, _) = make("a10x", false);
+    let path = tree.to_str().unwrap();
+    git(&p.root, &["worktree", "remove", "--force", path]);
+    let said = p.stop("k0");
+    row.control(
+        !said.unjudged() && !said.blocks,
+        "a tree that was removed is not missed",
+        &said,
+    );
+
+    for how in [
+        "no gitdir",
+        "an empty gitdir",
+        "the tree moved away",
+        "Git's list is short",
+    ] {
+        let spoil = |p: &Project, tree: &Path| -> Box<dyn FnOnce()> {
+            let gitdir = p.root.join(".git/worktrees/wt/gitdir");
+            let text = std::fs::read(&gitdir).unwrap();
+            match how {
+                "no gitdir" => std::fs::remove_file(&gitdir).unwrap(),
+                "an empty gitdir" => std::fs::write(&gitdir, "").unwrap(),
+                "the tree moved away" => {
+                    let (from, to) = (tree.to_owned(), tree.with_extension("away"));
+                    std::fs::rename(&from, &to).unwrap();
+                    return Box::new(move || std::fs::rename(&to, &from).unwrap());
+                }
+                _ => {}
+            }
+            Box::new(move || std::fs::write(&gitdir, &text).unwrap())
+        };
+        let short = |p: &Project| {
+            if how == "Git's list is short" {
+                p.plant(0, "short", LIST);
+            }
+        };
+        let (p, tree, left) = make("a10s", false);
+        let mend = spoil(&p, &tree);
+        short(&p);
+        let said = p.stop("k0");
+        short(&p);
+        let (code, whole, doc, _) = p.check("k0");
+        mend();
+        row.must(
+            said.unjudged() || p.only_failed(&left) || said.text.contains("history"),
+            &format!("{how}: at a stop LEFT is judged or said not to be"),
+            &(&said, p.outcomes(&left)),
+        );
+        row.must(
+            code != Some(0) && whole != Value::Bool(true),
+            &format!("{how}: the check does not say its answer is whole"),
+            &(code, &whole, &doc["stop"]["differences"]),
+        );
+        let again = p.stop("k0");
+        row.must(
+            again.blocks && p.only_failed(&left),
+            &format!("{how}: the clean repeat judges LEFT"),
+            &(again, p.outcomes(&left)),
+        );
+
+        let (p, tree, left) = make("a10t", true);
+        let mend = spoil(&p, &tree);
+        short(&p);
+        let start = p.start("k0");
+        mend();
+        let named: Vec<bool> = of_kind(&p.ledger(), "baseline")
+            .iter()
+            .map(|r| r["tips"].as_array().unwrap().iter().any(|tip| tip == &left))
+            .collect();
+        row.must(
+            named.iter().all(|named| *named),
+            &format!("{how}: no first baseline is recorded that leaves LEFT out"),
+            &(start, named),
+        );
+    }
     row.done();
 }
