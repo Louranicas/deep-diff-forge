@@ -1960,14 +1960,18 @@ mod tests {
 
     /// The daemon's end of a socket pair whose client never stops dripping: before each read the
     /// clock moves on by [`Dripping::PACE`] and the client sends one more byte, so a byte is
-    /// always there to read and no read waits for another thread.
+    /// always there to read and no read waits for another thread. Each arming of the socket is
+    /// held to the line's deadline: at most [`Dripping::LINE`], and less than the one before,
+    /// since the clock moved on by [`Dripping::PACE`] at least in the read between them.
     struct Dripping {
         client: UnixStream,
         server: UnixStream,
+        armed: std::cell::Cell<Option<Duration>>,
     }
 
     impl Dripping {
         const PACE: Duration = Duration::from_millis(1);
+        const LINE: Duration = Duration::from_millis(50);
     }
 
     impl std::io::Read for Dripping {
@@ -1985,6 +1989,17 @@ mod tests {
 
     impl ReadDeadline for Dripping {
         fn set_read_deadline(&self, timeout: Duration) -> std::io::Result<()> {
+            assert!(
+                timeout <= Self::LINE,
+                "a read was armed past the line's deadline: {timeout:?} of {:?}",
+                Self::LINE
+            );
+            if let Some(before) = self.armed.replace(Some(timeout)) {
+                assert!(
+                    timeout < before,
+                    "a read was armed with no less than the read before it: {timeout:?} after {before:?}"
+                );
+            }
             self.server.set_read_deadline(timeout)
         }
     }
@@ -1997,9 +2012,13 @@ mod tests {
     /// A deadline renewed by each byte reads on to the cap instead.
     #[test]
     fn socket_line_deadline_is_absolute_across_dripped_bytes() {
-        let timeout = Duration::from_millis(50);
+        let timeout = Dripping::LINE;
         let (client, server) = UnixStream::pair().expect("socketpair");
-        let mut reader = BufReader::new(Dripping { client, server });
+        let mut reader = BufReader::new(Dripping {
+            client,
+            server,
+            armed: std::cell::Cell::new(None),
+        });
         let mut line = Vec::new();
         let read = read_capped_line_deadline(&mut reader, &mut line, 1024, timeout);
         assert_eq!(
