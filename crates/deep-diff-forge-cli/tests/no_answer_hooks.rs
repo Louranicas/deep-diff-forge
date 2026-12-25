@@ -879,7 +879,10 @@ fn a_failed_capability_probe_is_not_no_bound_mode() {
 }
 
 /// A5. A listing that cannot be read is not a repository with too much history (artificial: a
-/// line that is none of `for-each-ref`'s): the start records no session without a baseline.
+/// line that is none of `for-each-ref`'s): the start records no session without a baseline. Where
+/// the project has its baseline, a later listing is a reading of what is there now, and MARK is
+/// judged; what a project that has none may record later is
+/// [`a_later_listing_is_not_the_first_baseline`].
 #[test]
 fn a_malformed_listing_is_not_a_history_past_its_bound() {
     let mut row = Row::new("A5");
@@ -903,13 +906,23 @@ fn a_malformed_listing_is_not_a_history_past_its_bound() {
         "the state does not say for good that the session has no baseline",
         &recorded,
     );
-    // (the next hook of the session is its first that reads the project)
-    p.start("k0");
-    let mark = p.commit("MARK", &[("m.rs", KEY)]);
-    let said = p.stop("k0");
     row.must(
-        said.blocks && p.outcomes(&mark) == ["fail"],
-        "with the listing readable again the session's own commit is judged",
+        of_kind(&p.ledger(), "baseline").is_empty() && !said.text.is_empty(),
+        "no baseline is recorded, and the start says that something is not known",
+        &(&said, p.ledger()),
+    );
+
+    let p = project("a5e", STRICT);
+    p.start("k0");
+    p.plant(1, "garble", "*for-each-ref*");
+    let said = p.start("k1");
+    row.control(said.fired == 1, "the fault was met", &said);
+    p.start("k1");
+    let mark = p.commit("MARK", &[("m.rs", KEY)]);
+    let said = p.stop("k1");
+    row.must(
+        said.blocks && p.outcomes(&mark) == ["fail"] && !said.unjudged(),
+        "beside an established baseline, with the listing readable again, MARK is judged whole",
         &(said, p.outcomes(&mark)),
     );
     row.done();
@@ -1161,6 +1174,23 @@ fn a_start_that_was_not_recorded_is_not_a_finished_start() {
             &(&said, p.outcomes(&mark), code),
         );
     }
+    // the hooks' state cannot be written and the ledger can: the start is in the ledger
+    let p = project("a11s", LOOSE);
+    let state = p.dir.join("s/deep-diff-forge/hooks");
+    continued(&p, |_| mode(&state, 0o500), |_| mode(&state, 0o700));
+    row.control(
+        !p.state_file("k1").exists() && of_kind(&p.ledger(), "start").len() == 2,
+        "k1 has no state and its start is recorded",
+        &p.ledger(),
+    );
+    p.go_on("k2", "resume");
+    let mark = p.commit("MARK", &[("m.rs", KEY)]);
+    let said = p.stop("k2");
+    row.control(
+        said.blocks && p.only_failed(&mark) && p.verify("HEAD~1..HEAD") == Some(7),
+        "state not writable at k1's start: MARK fails under TIGHT's policy",
+        &(said, p.outcomes(&mark)),
+    );
     row.done();
 }
 
@@ -1750,13 +1780,6 @@ fn a_first_baseline_is_not_recorded_without_a_tree_that_cannot_be_opened() {
         "no baseline that leaves LEFT out is recorded",
         &(start, names(&p, &left)),
     );
-    p.start("k0");
-    let said = p.stop("k0");
-    row.must(
-        names(&p, &left) == [true] && !said.blocks && p.outcomes(&left).is_empty(),
-        "with the tree readable the baseline names LEFT, which is not judged",
-        &(names(&p, &left), &said, p.outcomes(&left)),
-    );
 
     let (p, left) = make("e7s", false);
     shut(&p.dir.join("in"));
@@ -2090,11 +2113,16 @@ fn a_head_that_cannot_be_read_is_not_a_repository_without_commits() {
             &format!("{name}: no base is recorded for the session"),
             &p.recorded("k0"),
         );
+        row.must(
+            !said.text.contains("no commit yet"),
+            &format!("{name}: the start does not say that there is no commit"),
+            &said,
+        );
         p.stop("k0");
         let (said, left) = later(&p);
         row.must(
-            said.blocks && !p.outcomes(&left).iter().any(|o| o == "pass"),
-            &format!("{name}: a later session still fails LEFT under the first policy"),
+            !p.outcomes(&left).iter().any(|o| o == "pass") && (said.blocks || said.unjudged()),
+            &format!("{name}: a later session does not pass LEFT, and is not silent"),
             &(said, p.outcomes(&left)),
         );
         let range = format!("{base}..HEAD");
@@ -2459,12 +2487,6 @@ fn a_ref_query_git_does_not_know_is_not_an_unborn_branch() {
             null_heads(&unknown) == 0 && p.recorded("k1").is_null(),
             &format!("{format}: without the query no baseline without a commit is recorded"),
             &(said, p.recorded("k1")),
-        );
-        let again = start(&unknown, "k1");
-        row.must(
-            null_heads(&unknown) == 1,
-            &format!("{format}: with the query again it is recorded"),
-            &again,
         );
 
         let born = make("born");
@@ -2951,13 +2973,15 @@ fn nothing_is_appended_behind_a_damaged_ledger() {
 /// A12, a new session. What the project's history or its accepted policy needs cannot be read
 /// (real: seven damaged ledgers, one of them removed while the policy record stands, and a policy
 /// record of mode 000). A new session keeps no base in its state and records no start, the bytes
-/// of the ledger stay through its start, its check and its stop, and MARK is not passed. With the
-/// damage gone the same session is recorded, and MARK is failed.
+/// of the ledger stay through its start, its check and its stop, and MARK is not passed, then or
+/// with the damage gone. A project with none of its records left is a new one, as before. What the
+/// session is recorded from later is [`a_stop_beside_a_damaged_history_still_blocks`].
 #[test]
 fn a_new_session_beside_a_damaged_history_keeps_no_base() {
     let mut row = Row::new("A12 new session");
     for how in [
         "nothing",
+        "all records removed",
         "not text",
         "cut at the end",
         "cut inside",
@@ -2988,6 +3012,7 @@ fn a_new_session_beside_a_damaged_history_keeps_no_base() {
                 std::fs::create_dir(&path).unwrap();
             }
             "removed" => std::fs::remove_file(&path).unwrap(),
+            "all records removed" => std::fs::remove_dir_all(&own).unwrap(),
             "a link" => {
                 std::fs::rename(&own, &moved).unwrap();
                 std::os::unix::fs::symlink(&moved, &own).unwrap();
@@ -3007,6 +3032,7 @@ fn a_new_session_beside_a_damaged_history_keeps_no_base() {
             now
         };
         let before = bytes();
+        let bound = std::fs::read(&policy).ok();
         p.start("k2");
         let base = p.recorded("k2")["base"].clone();
         let mark = p.commit("MARK", &[("m.rs", KEY)]);
@@ -3021,6 +3047,21 @@ fn a_new_session_beside_a_damaged_history_keeps_no_base() {
                 &(base, starts, said),
             );
             continue;
+        }
+        if how == "all records removed" {
+            row.control(
+                !base.is_null() && of_kind(&p.ledger(), "baseline").len() == 1 && said.blocks,
+                "a project with no record left is recorded as a new one",
+                &(base, p.ledger().len(), said),
+            );
+            continue;
+        }
+        if how != "policy unreadable" {
+            row.control(
+                std::fs::read(&policy).ok() == bound,
+                &format!("{how}: the policy record is as it was"),
+                &policy,
+            );
         }
         row.must(
             base.is_null(),
@@ -3063,13 +3104,148 @@ fn a_new_session_beside_a_damaged_history_keeps_no_base() {
         p.start("k2");
         let again = p.stop("k2");
         row.must(
-            !p.recorded("k2")["base"].is_null()
-                && of_kind(&p.ledger(), "start").len() == 2
-                && !p.outcomes(&mark).is_empty()
+            !p.outcomes(&mark).iter().any(|o| o == "pass") && p.verify("HEAD~1..HEAD") == Some(7),
+            &format!("{how}: with the damage gone MARK is not passed either"),
+            &(again, p.outcomes(&mark)),
+        );
+    }
+    row.done();
+}
+
+/// PART B of A5, E1, E7 and the ref query. The project's first start could not read what its
+/// baseline needs: a listing that is none (artificial), the branches (real), a linked tree (real),
+/// or whether there is a commit at all (artificial). What the same session, or another, reads when
+/// the fault is gone is what is there then: it is not recorded as the project's first baseline,
+/// LATER is not passed, and the later stop is not silent. (An owner who gives the first start up
+/// deliberately records the project anew: a case of its own.)
+#[test]
+fn a_later_listing_is_not_the_first_baseline() {
+    let mut row = Row::new("part B of A5, E1, E7, E1 query");
+    for how in [
+        "nothing",
+        "garbled listing",
+        "branches shut",
+        "tree shut",
+        "query unknown",
+    ] {
+        let p = project("b1st", STRICT);
+        let root = if how == "query unknown" {
+            let empty = p.dir.join("empty");
+            std::fs::create_dir(&empty).unwrap();
+            git(&empty, &["init", "--quiet"]);
+            empty
+        } else {
+            p.root.clone()
+        };
+        let at = At {
+            cwd: &root,
+            client: None,
+        };
+        std::fs::create_dir(p.dir.join("in")).unwrap();
+        p.linked(&p.dir.join("in/wt"));
+        let shut_away = match how {
+            "branches shut" => Some(p.root.join(".git/refs/heads")),
+            "tree shut" => Some(p.dir.join("in")),
+            _ => None,
+        };
+        if let Some(path) = &shut_away {
+            shut(path);
+        }
+        match how {
+            "garbled listing" => p.plant(1, "garble", "*for-each-ref*"),
+            "query unknown" => p.plant(0, "unsupported", "*show-ref --exists*"),
+            _ => {}
+        }
+        let first = p.hook("session-start", "k0", "startup", at);
+        if let Some(path) = &shut_away {
+            mode(path, 0o755);
+        }
+        let _ = std::fs::remove_file(p.dir.join("fault"));
+        p.hook("session-start", "k0", "startup", at);
+        p.hook("stop", "k0", "", at);
+        let later = commit_in(&root, "LATER", &[("warden.toml", LOOSE), ("l.rs", KEY)]);
+        p.hook("session-start", "k1", "startup", at);
+        let said = p.hook("stop", "k1", "", at);
+        let ledger = ledger_of(&root);
+        let baselines = of_kind(&ledger, "baseline").len();
+        let unit = format!("commit:{later}");
+        let passed = ledger
+            .iter()
+            .any(|r| r["unit"] == unit.as_str() && r["outcome"] == "pass");
+        if how == "nothing" {
+            row.control(
+                baselines == 1 && said.blocks && !passed,
+                "the first start has recorded the project, and LATER blocks",
+                &(baselines, said),
+            );
+            continue;
+        }
+        row.must(
+            baselines == 0,
+            &format!("{how}: no first baseline is made of a later reading"),
+            &(&first, of_kind(&ledger, "baseline")),
+        );
+        row.must(
+            !passed && (said.blocks || said.unjudged()),
+            &format!("{how}: k1's stop does not pass LATER and is not silent"),
+            &(said, passed),
+        );
+    }
+    row.done();
+}
+
+/// PART B of A12's new session. Beside a ledger that is damaged (real) the stop of a session that
+/// began beside it blocks for MARK, or for the start that is not resolved, passes nothing and adds
+/// no byte. With the ledger right again the session is recorded from the commit it began from,
+/// not from the `HEAD` of that moment.
+#[test]
+fn a_stop_beside_a_damaged_history_still_blocks() {
+    let mut row = Row::new("part B of A12 new session");
+    for how in ["not text", "cut at the end", "cut inside", "unreadable"] {
+        let p = project("b12", STRICT);
+        p.start("k0");
+        let began = p.head();
+        let path = p.own().join("ledger.jsonl");
+        let whole = std::fs::read(&path).unwrap();
+        let with = |more: &[u8]| std::fs::write(&path, [&whole[..], more].concat()).unwrap();
+        match how {
+            "not text" => with(b"\xff\n"),
+            "cut at the end" => with(b"{\"v\":1,\"kind\":\"sta"),
+            "cut inside" => p.damage_line("\"kind\":\"start\"", "cut"),
+            _ => {}
+        }
+        let before = std::fs::read(&path).unwrap();
+        if how == "unreadable" {
+            mode(&path, 0o200);
+        }
+        p.start("k2");
+        let mark = p.commit("MARK", &[("m.rs", KEY)]);
+        let said = p.stop("k2");
+        mode(&path, 0o600);
+        row.must(
+            said.blocks,
+            &format!("{how}: the stop blocks"),
+            &(&said, p.outcomes(&mark)),
+        );
+        row.must(
+            std::fs::read(&path).unwrap() == before,
+            &format!("{how}: no byte is added"),
+            &before.len(),
+        );
+        std::fs::write(&path, &whole).unwrap();
+        let again = p.stop("k2");
+        let starts = of_kind(&p.ledger(), "start");
+        row.must(
+            starts.len() == 2 && starts[1]["base"] == began.as_str(),
+            &format!("{how}: with the ledger right again the start is recorded from its own base"),
+            &(starts, &again),
+        );
+        row.must(
+            !p.outcomes(&mark).is_empty()
                 && !p.outcomes(&mark).iter().any(|o| o == "pass")
                 && p.verify("HEAD~1..HEAD") == Some(7),
-            &format!("{how}: with the damage gone the session is recorded and MARK is failed"),
-            &(again, p.outcomes(&mark), p.recorded("k2")["base"].clone()),
+            &format!("{how}: with the ledger right again MARK is failed"),
+            &(again, p.outcomes(&mark)),
         );
     }
     row.done();
