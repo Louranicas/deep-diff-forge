@@ -119,9 +119,7 @@ Strings are RFC 8259-escaped, and valid UTF-8 passes through. A hunk line decode
 marked `"lossy": true`; a header line that is not UTF-8 (a path, a mode, a hunk header) is
 refused with exit 3, because the name it gives would be a substitute; from a Git selection such a
 file name is the change's own input, refused with exit 4, and the daemon's `review.change` answers
-it with code 4; a file pair given such a name as an argument exits 3 (an argument that is not UTF-8). A second reading of a binary change that
-the Git acquisition's byte budget or time limit cuts off refuses nothing: the file is labelled
-`"diff_suppressed": "unread"`. One that cannot be started refuses the read (exit 3, error 3; since 0.11.2). File statuses use one snake-case spelling everywhere: `added`, `modified`,
+it with code 4; a file pair given such a name as an argument exits 3 (an argument that is not UTF-8). If the byte budget or time limit cuts short a binary change’s second reading, any resulting review keeps the file’s `"diff_suppressed": "attribute"` label if already established and uses `"diff_suppressed": "unread"` otherwise. Since 0.11.2, if Git cannot start for the second reading, DDF refuses the read. One-shot Git selections exit 3 and RPC and daemon requests return error 3. File statuses use one snake-case spelling everywhere: `added`, `modified`,
 `deleted`, `renamed`, `copied`, `type_changed` (a file, a symlink or a submodule became
 another), `mode_changed` (only the mode changed, such as the executable bit), `binary_changed`,
 `unknown`.

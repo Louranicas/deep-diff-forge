@@ -78,10 +78,8 @@ A `hazardous_text@line` holds the kinds of its line and, when the file's path al
 label, the path's kinds too: while a line locates the label the path has no diagnostic of its own.
 A `hazardous_text@file` holds every kind of its file. `unread` means the engine could not tell why
 Git gave the file as binary: `git check-attr` was cut off by the time limit, or the second reading
-as text by the byte budget or the time limit, the second reading ran and failed or could not be asked for
-the path, or its
-answer could not be used (a copy Git gives as two changes, a reading that still says binary or
-does not parse). In some of these ways an attribute is
+as text by the byte budget or the time limit, the second reading started but failed, DDF could not supply the path for a second reading, or DDF could not use the result (a copy Git gives as two changes, a reading that still says binary or
+does not parse). If Git cannot start for a required second reading, DDF refuses the read and returns no diagnostics document. In some of these ways an attribute is
 ruled out, but the engine does not keep which, so every repair is listed. Where the byte budget or
 the time limit cut the reading, a smaller change (fewer or smaller files at once) can be read; in
 the other ways it cannot, so that is not a repair.

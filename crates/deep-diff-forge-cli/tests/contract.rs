@@ -3797,38 +3797,76 @@ fn pdoor_the_descriptor_refusal_rows_are_placed() {
     );
 }
 
-/// Lane SPAWNF (KI-479): the refusal of a second reading that cannot be started, as the documents
-/// say it (the lane's words, for a reader; the quoted message is Vesper's, answer 16, section 2).
-const SPAWNF_R85: &str = r#"- **R85.** (SPAWNF, KI-479) DDF asks Git a second time, as text, for each file Git gave as binary. In 0.11.1, when Git could not be started for that second reading, DDF returned a successful answer with the file as a binary change, without its lines or the hazards in them, and did not report the failed start. DDF now refuses the repository read when Git cannot be started for the second reading, or for the version check or configuration listing required before it, with one fixed message: "DDF could not start a Git process required for this repository read. The repository read has no answer." If that version check or configuration listing starts but exits with an error, or its output cannot be read, or the version check writes more than its 4 KiB limit, DDF also refuses the read, with that command's own error instead of the fixed message; 0.11.1 made neither before that reading. In each case one-shot Git selections exit 3 with nothing on standard output, RPC and daemon requests return error 3 and MCP returns a tool error. A version check or listing that runs out of time, a listing that exceeds its output cap, and a second reading that started and then failed, ran out of time or exceeded the byte budget keep their existing treatment. Remedy: make Git startable for the DDF process, or correct the failure the error names, then repeat the read."#;
-const SPAWNF_CHANGELOG: &str = r"- **Changed behaviour, refused where 0.11.1 answered (KI-479).** When Git cannot be started to read a binary file again as text, or for the version check or configuration listing required before that reading, or when that check or listing runs and fails, DDF refuses the repository read. When Git could not be started, 0.11.1 returned the file as a binary change without its lines or the hazards in them. See R85 in the [release notes](docs/release-notes/0.11.2.md).";
-const SPAWNF_SECURITY: &str = r"When Git cannot be started for the second reading of a binary file, tracked or untracked, or for the version check or listing required before it, the read is refused with no answer and one fixed message that names no command, path or system error (`RequiredStartFailed`, KI-479); a `git check-attr` that cannot be started still counts as an attribute, and the second reading is still required. A second reading that cannot be started has no listing after it: that command did not run, and its failed start is the cause given; the refusal does not say that the configuration is free of hooks. A listing or version check before that reading that ran and failed, or whose output could not be read, or a version check that wrote more than its 4 KiB limit, refuses the read with its own error, which does not say that it was not started; a listing or version check that ran out of time, or a listing that exceeded its output cap, leaves the file with its label, as before. A listing before any other command that cannot be started keeps its own error.";
-const SPAWNF_REFUSALS: &str = r"A second reading of a binary file that cannot be started also stops the read, with exit 3 or error 3.";
-const SPAWNF_READING: &str = r"If Git cannot be started for the second reading, or for the version check or configuration listing required before it, or if that check or listing runs and fails, DDF refuses the read (since 0.11.2).";
-const SPAWNF_MCP: &str = r"They return error 3, with one fixed message, if Git cannot be started to read a binary file again as text.";
-const SPAWNF_OUTPUT: &str =
-    r"One that cannot be started refuses the read (exit 3, error 3; since 0.11.2).";
+// Lane SPAWNF (KI-479), ruling 4: Astra's final words, byte for byte, in the places she names.
+/// What `SECURITY.md` says of the listings around a command.
+const SPAWNF_SECURITY: &str = r"When a Git command classed as able to run a hook starts, DDF requires a configuration listing after it even if the command times out (KI-451, ruling 8 of lane CFGHOOK). After such a command reached the read's deadline, DDF runs that listing under one separate, fixed one-second allowance (`POST_TIMEOUT_LISTING_ALLOWANCE`) with the same admitted Git, environment, directory and 1 MiB output cap: a clear listing keeps the command's own timeout (for a binary second reading, the established `attribute` label if present, otherwise `unread`); a hook definition, a listing not in Git's form, or a listing that does not complete in the allowance refuses the read with no answer. After such a command that ended in time, a listing that does not complete (it cannot be started, runs out of the read's time, passes its output cap, or cannot be read or waited for) refuses the read with no answer (`ConfigurationUnchecked`). When an ordinary launch failure prevents Git from starting for a binary file's second reading, tracked or untracked, or for its required version check or pre-command configuration listing, DDF refuses the read with no answer and one fixed message that names no command, path or system error (`RequiredStartFailed`, KI-479). An ordinary failure to start `git check-attr` retains the attribute fallback and still requires the second reading, subject to the read's existing limits. A recognized descriptor or configuration refusal keeps its own refusal treatment. If the second reading cannot start, DDF reports the failed start and schedules no listing after it. The refusal does not say that the configuration is free of hooks. If the required version check or pre-command listing starts but exits with an error or produces output DDF cannot read, DDF refuses the read with that check's own error. The same applies if the version check exceeds its 4 KiB output limit. If either prerequisite times out or the pre-command listing exceeds its output cap, DDF keeps the file's label as before. For commands other than the binary second reading, a pre-command listing that cannot start keeps its own error.";
+/// Row R85 (one sentence of hers is not in it: it waits for its reader).
+const SPAWNF_R85: &str = r#"- **R85.** (SPAWNF, KI-479) DDF uses a second Git reading as text for binary changes when the existing read limits and path checks permit it. In 0.11.1, if Git failed to start for that second reading, DDF could return the file as a binary change without its lines or their hazards and without reporting the failed start. An ordinary failure to start Git for that second reading, or for the version check or configuration listing required before it, now refuses the repository read with this fixed message. "DDF could not start a Git process required for this repository read. The repository read has no answer." Recognized descriptor and configuration refusals keep their own messages. If the required version check or pre-command configuration listing starts but exits with an error or produces output DDF cannot read, DDF refuses the read with that check's own error. The same applies if the version check exceeds its 4 KiB output limit. For the ordinary start failures and prerequisite errors covered by R85, one-shot Git selections exit 3 with nothing on standard output, RPC and daemon requests return error 3 and MCP returns a tool error. Timeouts of either prerequisite and the pre-command listing's output limit keep their existing treatment. So do failures, timeouts and byte-budget cuts during a second reading that started. Ensure DDF can start Git or correct the reported error, then repeat the read."#;
+/// The server's reference.
+const SPAWNF_MCP: &str = r"They return error 3 with the fixed message for an ordinary failure to start Git for a binary file's second reading as text. RPC and daemon `review.change` return the same error and message for an ordinary failure to start Git for the version check or pre-command configuration listing required before that reading (see [R85](../release-notes/0.11.2.md)).";
+/// The changelog's row.
+const SPAWNF_CHANGELOG: &str = r"- **Changed behaviour, refused where 0.11.1 answered (KI-479).** If Git failed to start for a binary file’s second reading as text, 0.11.1 could return the binary change without its lines or their hazards. DDF now refuses the read if Git cannot start for that reading or for the required version check or configuration listing before it. It also refuses the read if either check exits with an error, if DDF cannot read its output or if the version check exceeds its 4 KiB output limit. See R85 in the [release notes](docs/release-notes/0.11.2.md).";
+/// The commands' reference: what a second reading refuses.
+const SPAWNF_READING: &str = r"Since 0.11.2 DDF refuses the read if Git cannot start for the second reading or for its required version check or pre-command configuration listing. It also refuses the read if either check exits with an error, if DDF cannot read its output or if the version check exceeds its 4 KiB output limit. If either check times out or the pre-command listing exceeds its output cap, DDF keeps the file’s label as before.";
+/// The commands' reference: what each surface answers.
+const SPAWNF_SURFACES: &str = r"If Git fails to start for a binary file’s second reading as text or for its required version check or pre-command configuration listing, one-shot Git selections exit 3, RPC and daemon `review.change` return error 3 and MCP `review_change` returns a tool error.";
+/// The output's reference.
+const SPAWNF_OUTPUT: &str = r#"If the byte budget or time limit cuts short a binary change’s second reading, any resulting review keeps the file’s `"diff_suppressed": "attribute"` label if already established and uses `"diff_suppressed": "unread"` otherwise. Since 0.11.2, if Git cannot start for the second reading, DDF refuses the read. One-shot Git selections exit 3 and RPC and daemon requests return error 3."#;
+/// The diagnostics' reference: the causes of `unread`.
+const SPAWNF_UNREAD: &str = r"the second reading started but failed, DDF could not supply the path for a second reading, or DDF could not use the result";
+/// The diagnostics' reference: no document.
+const SPAWNF_NO_DOCUMENT: &str = r"If Git cannot start for a required second reading, DDF refuses the read and returns no diagnostics document.";
 
-/// Each of them once in its place, and the message R85 quotes is the constant the product prints.
+/// Each of her texts once where she places it, with the words before and after it; and the message
+/// R85 quotes is the constant the product prints (Vesper's, answer 16, section 2).
 #[test]
 fn spawnf_texts_are_placed() {
-    for (document, text) in [
-        ("docs/release-notes/0.11.2.md", SPAWNF_R85),
-        ("CHANGELOG.md", SPAWNF_CHANGELOG),
-        ("SECURITY.md", SPAWNF_SECURITY),
-        ("docs/reference/commands.md", SPAWNF_REFUSALS),
-        ("docs/reference/commands.md", SPAWNF_READING),
-        ("docs/reference/mcp-sdk-daemon.md", SPAWNF_MCP),
-        ("docs/reference/output-and-exit-codes.md", SPAWNF_OUTPUT),
+    const NOTES: &str = "docs/release-notes/0.11.2.md";
+    const COMMANDS: &str = "docs/reference/commands.md";
+    const DIAGNOSTICS: &str = "docs/reference/diagnostics.md";
+    for (document, placed) in [
+        (
+            "SECURITY.md",
+            format!(
+                "\n  {SPAWNF_SECURITY} A Git command refused before launch gets no post-command listing."
+            ),
+        ),
+        (NOTES, format!("\n{SPAWNF_R85}\n")),
+        (
+            "docs/reference/mcp-sdk-daemon.md",
+            format!("can run a hook. {SPAWNF_MCP} MCP `review_change` reports each refusal"),
+        ),
+        ("CHANGELOG.md", format!("\n{SPAWNF_CHANGELOG}\n")),
+        (
+            COMMANDS,
+            format!("unless the failure requires refusal. {SPAWNF_READING} DDF takes paths"),
+        ),
+        (
+            COMMANDS,
+            format!("with `isError: true`. {SPAWNF_SURFACES} None of these refusals"),
+        ),
+        (
+            "docs/reference/output-and-exit-codes.md",
+            format!("(an argument that is not UTF-8). {SPAWNF_OUTPUT} File statuses"),
+        ),
+        (
+            DIAGNOSTICS,
+            format!("byte budget or the time limit, {SPAWNF_UNREAD} (a copy Git gives"),
+        ),
+        (
+            DIAGNOSTICS,
+            format!("does not parse). {SPAWNF_NO_DOCUMENT} In some of these ways"),
+        ),
     ] {
         assert_eq!(
-            repo_text(document).matches(text).count(),
+            repo_text(document).matches(&placed).count(),
             1,
-            "not once in {document}: {text}"
+            "not once in {document}: {placed}"
         );
     }
     let source = repo_text("crates/deep-diff-forge-core/src/git.rs");
     let printed = const_value(&source, "REQUIRED_START_FAILED");
-    assert!(SPAWNF_R85.contains(&format!("message: \"{printed}\"")));
+    assert!(SPAWNF_R85.contains(&format!("message. \"{printed}\"")));
 }
 
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
