@@ -3580,6 +3580,32 @@ fn pdoor_ruling_5_texts_are_placed() {
     );
 }
 
+/// Ruling 11, row O1 (Vesper's answer 12, section 3): what a daemon's operator reads of a
+/// descriptor refusal.
+const PDOOR11_DAEMON_REFUSAL: &str = r"On Linux, a request can fail closed if another thread in the daemon holds an inheritable descriptor outside standard input, output and error when Git admission or acquisition checks the descriptor table. An incomplete descriptor reading also refuses the requested Git start. The refusal does not mean that earlier Git commands in the request did not run.";
+
+/// Her operator paragraph once, as its own paragraph directly after the daemon guide's table of
+/// failures, and in no other document ruling 5 changed.
+#[test]
+fn pdoor_the_daemon_refusal_paragraph_is_placed() {
+    let guide = repo_text("docs/OPERATIONS_AND_DAEMON.md");
+    let (_, section) = guide
+        .split_once("\n## Failure Handling\n")
+        .expect("the daemon guide's failure section");
+    let (section, _) = section.split_once("\n## ").expect("the section after it");
+    assert!(
+        section.ends_with(&format!(" |\n\n{PDOOR11_DAEMON_REFUSAL}\n")),
+        "the paragraph directly after the table of failures"
+    );
+    for document in PDOOR5_DOCUMENTS {
+        assert_eq!(
+            repo_text(document).matches(PDOOR11_DAEMON_REFUSAL).count(),
+            usize::from(document == "docs/OPERATIONS_AND_DAEMON.md"),
+            "the operator paragraph in {document}"
+        );
+    }
+}
+
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
 const PDOOR5_DOCUMENTS: [&str; 13] = [
     "SECURITY.md",
