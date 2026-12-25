@@ -442,8 +442,7 @@ fn doctor(args: &[String]) {
     // Lane CFGHOOK of 0.11.2 (Vesper's answer 10, point 1): the refusal mark is cleared once, at
     // this request's entry, before any check that may start Git; nothing clears it again before
     // the gate's guard below reads it (point 2).
-    deep_diff_forge_patch::clear_configuration_refusal_met();
-    deep_diff_forge_patch::clear_descriptor_refusal_met();
+    crate::hook_run::Hold::begin_request();
     let mut checks = checks();
     let surfaces_agree = checks.iter().all(|c| c.ok);
     // `--gate`: also every link a judged stop depends on, in this directory's repository.

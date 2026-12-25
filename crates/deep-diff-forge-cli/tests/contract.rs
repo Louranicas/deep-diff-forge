@@ -3627,6 +3627,39 @@ fn pdoor_the_descriptor_hold_texts_are_hers() {
     }
 }
 
+/// Vesper's two lines for `agent policy-accept` whose reading back the descriptor reading refused
+/// (ruling 15 of lane PDOOR, her answer 20, section 2), verbatim: `P1` (one was found) and `P2`
+/// (the reading did not complete).
+const PDOOR15_AFTER_THE_APPEND: [&str; 2] = [
+    "error: policy-accept appended an acceptance record, but could not read back the policy. The record remains and may already apply. HOLD: this process holds an inheritable descriptor outside standard input, output and error. The requested Git process was not started.",
+    "error: policy-accept appended an acceptance record, but could not read back the policy. The record remains and may already apply. HOLD: inherited descriptors could not be checked completely. The requested Git process was not started.",
+];
+
+/// What the hooks' reference says of that outcome (ruling 15, R15: her answer 20 asks for it).
+const PDOOR15_INSPECT_THE_RECORD: &str = "An exit 3 can also follow a committed acceptance record: when the descriptor check refuses a Git start while the policy is read back after the append, the record remains and may already apply, and standard error says so. Resolve the refusal, then inspect the existing record before repeating acceptance; the command does not retry the append.";
+
+/// Each of [`PDOOR15_AFTER_THE_APPEND`] is one constant of the command's source, whole, and the
+/// reference says once, directly after the command's exit codes, what a caller does then.
+#[test]
+fn pdoor_policy_accept_after_its_append_is_hers_and_documented() {
+    let source = repo_text("crates/deep-diff-forge-cli/src/policy_accept.rs");
+    for (name, text) in [
+        "APPENDED_DESCRIPTOR_FOUND",
+        "APPENDED_DESCRIPTORS_UNCHECKED",
+    ]
+    .into_iter()
+    .zip(PDOOR15_AFTER_THE_APPEND)
+    {
+        let whole = format!("const {name}: &str = \"{text}\";");
+        assert_eq!(source.matches(&whole).count(), 1, "{name} is not her text");
+    }
+    let codes = "6 the typed digest could not be read from the terminal.";
+    let reference = repo_text("docs/reference/agent-hooks.md");
+    let placed = format!("{codes}\n  {PDOOR15_INSPECT_THE_RECORD}\n- **");
+    assert_eq!(reference.matches(&placed).count(), 1, "the sentence");
+    assert_eq!(reference.matches(PDOOR15_INSPECT_THE_RECORD).count(), 1);
+}
+
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
 const PDOOR5_DOCUMENTS: [&str; 13] = [
     "SECURITY.md",

@@ -281,6 +281,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   ledger record or binding yet, a record that cannot be read whole, or an accepted policy that
   cannot be read (a commit of the first record that is gone, a shallow history to it, a binding the
   ledger disagrees with); 6 the typed digest could not be read from the terminal.
+  An exit 3 can also follow a committed acceptance record: when the descriptor check refuses a Git start while the policy is read back after the append, the record remains and may already apply, and standard error says so. Resolve the refusal, then inspect the existing record before repeating acceptance; the command does not retry the append.
 - **Which commits of others are judged.** A commit that was already in the repository when
   the project's ledger first recorded the project (else when the session began), named by any
   ref (remote-tracking refs included) or by a reflog, or that was made before the session

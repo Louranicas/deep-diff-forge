@@ -496,6 +496,14 @@ impl Hold {
             .and_then(Self::met_on_the_way)
     }
 
+    /// At the entry of a request, before it can start Git: forget what an earlier request of this
+    /// process met, so what [`Hold::met`] reads was met by this one (lane PDOOR; Vesper's answer
+    /// 19, section 2). Nothing calls it again before the request ends.
+    pub(crate) fn begin_request() {
+        deep_diff_forge_patch::clear_configuration_refusal_met();
+        deep_diff_forge_patch::clear_descriptor_refusal_met();
+    }
+
     /// The hold a refusal met on the way stands for: phase [`HoldPhase::Late`].
     pub(crate) fn met_on_the_way(error: &GitAcquireError) -> Option<Self> {
         Self::cause_of(error).map(|cause| Self {
@@ -13173,13 +13181,23 @@ pub(crate) fn policy_accept_plan(
     })
 }
 
+/// The outcome of [`policy_accept_write`] once the acceptance record is in the policy record.
+pub(crate) enum Appended {
+    /// The policy was read back: what was written and whether it applies.
+    ReadBack(String),
+    /// The descriptor reading refused a Git start of the reading back (lane PDOOR; Vesper's answer
+    /// 20, section 2): the record stays, and whether it applies was not verified.
+    NotReadBack(deep_diff_forge_patch::DescriptorCause),
+}
+
 /// `agent policy-accept`'s append, after the person typed the new digest: under the project lock,
 /// the ledger and the policy record are read again and the project's policy derived again; only
 /// when its snapshot is the one shown (the compare-and-swap of R4: the same accepted digest, bound
 /// name, applied acceptances and ledger record) and the commit is still an ancestor of `HEAD` is
-/// one acceptance record appended. Then it is read back as a hook reads it. `Ok(words)` says what
-/// was written.
-pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRefused> {
+/// one acceptance record appended. Then it is read back as a hook reads it. `Err`: nothing was
+/// appended, or a part of a record that every reader passes over. `Ok`: the record is there, with
+/// what the reading back made of it.
+pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<Appended, AcceptRefused> {
     use deep_diff_forge_core::exit::{INVALID_INPUT, IO};
     let place = &plan.place;
     let deadline = Deadline::after(GATE_LIMIT).with_project(place);
@@ -13207,6 +13225,8 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
             ),
         ));
     }
+    // (whatever the readings above made of it: the caller says the hold)
+    no_start_refused().map_err(|why| (IO, why.text))?;
     let acceptance = crate::policy_record::Acceptance {
         policy: plan.name.clone(),
         from: plan.from.as_ref().map(|(digest, _)| digest.clone()),
@@ -13231,7 +13251,13 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
     let frontier = crate::ledger::frontier(&place.own).ok();
     let (now, _) = as_bound(place, frontier.as_ref(), deadline);
     drop(held);
-    Ok(match &now.accepted {
+    // (none was met before the append: a refused start is one of the reading back)
+    if let Some(cause) =
+        deep_diff_forge_patch::descriptor_refusal_met().and_then(|met| met.descriptor_cause())
+    {
+        return Ok(Appended::NotReadBack(cause));
+    }
+    Ok(Appended::ReadBack(match &now.accepted {
         Accepted::Policy { sha256, .. } if *sha256 == plan.to => format!(
             "Accepted: the policy {} at commit {} (sha256 {}) is now this project's accepted policy; one acceptance record was appended to {}. Units not yet judged are judged under it from the next stop; a commit a stop already passed under an earlier accepted policy keeps that pass, and no commit is verified by this.",
             hook::shown_path(&plan.name),
@@ -13244,7 +13270,7 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
             plan.record,
             accepted_named(other)
         ),
-    })
+    }))
 }
 
 pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> usize {
@@ -13313,9 +13339,25 @@ pub(crate) struct Checked {
     pub(crate) units: Vec<CheckedUnit>,
     pub(crate) session_commits: Option<Vec<String>>,
     pub(crate) linked: bool,
-    /// Whether the run was recorded in the project's ledger, or why not: `None` when no judge
-    /// ran, and then nothing is recorded (F11).
-    pub(crate) recorded: Option<Result<(), String>>,
+    /// Whether there was a judge to run: without one nothing is recorded (F11).
+    judged: bool,
+    /// The hooks' own directory in the repository.
+    own: PathBuf,
+}
+
+/// Record the run of `agent check` that judged `checked`, for the session `by`: whether it was
+/// recorded in the project's ledger, or why not; `None` where nothing is to be recorded. A run with
+/// `--session` that had a judge is one record of the ledger (F11), the session's: nothing else of
+/// a check is written there, and nothing in the session's state. A check without a session writes
+/// nothing. Called after the last Git start of the check, because one that met a start the
+/// descriptor reading refused is held and records nothing (lane PDOOR; Vesper's answer 20).
+pub(crate) fn record_check(checked: &Checked, by: Option<&str>) -> Option<Result<(), String>> {
+    let by = by.filter(|_| checked.judged && no_start_refused().is_ok())?;
+    let units = &checked.units;
+    let failed = units.iter().filter(|unit| unit.2 != Judged::Pass).count();
+    Some(own_directory(&checked.own).and_then(|()| {
+        crate::ledger::append_check(&checked.own, by, units.len(), failed, LEDGER_WAIT)
+    }))
 }
 
 /// The working-tree, staged and selected commit units the check reconstructs, in a stop's order:
@@ -13339,7 +13381,7 @@ pub(crate) fn check_units(
     args: &[String],
     no_judge: Option<&str>,
     range: Option<&str>,
-    (tips, by): (Option<&[String]>, Option<&str>),
+    tips: Option<&[String]>,
 ) -> Result<Checked, CheckFailed> {
     let deadline = Deadline::after(STOP_LIMIT);
     let place = place_of(top, deadline)?;
@@ -13495,19 +13537,14 @@ pub(crate) fn check_units(
             .into_iter()
             .map(|(kind, id, (judged, other))| (kind, id, judged, other))
             .collect();
-        // A run with `--session` that had a judge is one record of the project's ledger (F11),
-        // the session's: nothing else of a check is written there, and nothing in the session's
-        // state. A check without a session writes nothing.
-        let recorded = by.filter(|_| matches!(bench, Some(Ok(_)))).map(|by| {
-            let failed = units.iter().filter(|unit| unit.2 != Judged::Pass).count();
-            crate::ledger::append_check(&place.own, by, units.len(), failed, LEDGER_WAIT)
-        });
+        let judged = matches!(bench, Some(Ok(_)));
         Ok(Checked {
             base: base.clone(),
             units,
             session_commits: session.map(|list| list.into_iter().map(|(id, _)| id).collect()),
             linked,
-            recorded,
+            judged,
+            own: place.own.clone(),
         })
     })();
     if made_own {
@@ -21791,6 +21828,14 @@ mod preparer_tests {
 /// during a hook's event. The event runs in this process ([`said`]), in a clean re-run with the
 /// readings of the product: the command itself restarts to close what it inherits
 /// (`crate::door`), so no descriptor can be put into it from outside.
+///
+/// The limit of these members (Vesper's answer 19): they hold the boundary inside the process, the
+/// event or the command and the descriptor reading before each Git start, and are no receipt for
+/// the executable. They do not verify how it reads standard input or writes standard output, nor
+/// its restart at its entry door; `preparer_testing::seal_helper_is`, which names a stand-in for
+/// the seal helper, is compiled in tests only and leaves the descriptor reading as it is. The
+/// executable's own controls are the suites that start it: `tests/descriptor_door.rs` (the entry
+/// door), `tests/agent_hook.rs`, `tests/agent_check.rs` and `tests/policy_record.rs`.
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod descriptor_hold_tests {
@@ -21876,8 +21921,25 @@ mod descriptor_hold_tests {
         if var(rerun::MARKER).is_some() {
             return true;
         }
+        let (_scratch, base) = place();
+        let (code, stdout, stderr) = rerun_in(test, &base, &[]);
+        assert!(
+            code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
+            "the re-run of {test} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
+        );
+        false
+    }
+
+    /// A place for re-runs, removed with the first of the two.
+    fn place() -> (Scratch, PathBuf) {
         let scratch = Scratch::new("descriptor-hold");
         let base = std::fs::canonicalize(scratch.path()).unwrap();
+        (scratch, base)
+    }
+
+    /// The re-run of `test` with its place at `base` and `more` in its environment: its exit code
+    /// and what it printed.
+    fn rerun_in(test: &str, base: &Path, more: &[(&str, String)]) -> (Option<i32>, String, String) {
         let mut path = base.join("bin").into_os_string();
         path.push(":");
         path.push(var("PATH").expect("PATH"));
@@ -21891,13 +21953,9 @@ mod descriptor_hold_tests {
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
         ]
         .map(|(name, value)| (OsString::from(name), value));
-        let name = rerun::test_name(test);
-        let (code, stdout, stderr) = rerun::rerun_with(name, &rerun::close_plan(), &env);
-        assert!(
-            code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
-            "the re-run of {name} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
-        );
-        false
+        let more = more.iter().map(|(name, value)| (name.into(), value.into()));
+        let env: Vec<_> = env.into_iter().chain(more).collect();
+        rerun::rerun_with(rerun::test_name(test), &rerun::close_plan(), &env)
     }
 
     const PLACE: &str = r#"set -e
@@ -21906,10 +21964,16 @@ sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"; else shas
 cat >"$0/bin/judge" <<'END'
 #!/bin/sh
 if [ "$1" = check ] && [ "$2" = --help ]; then echo 'usage: forge-warden check --policy P --patch F --ranker R --json'; exit 0; fi
+if [ "$1" = lint ]; then exit 0; fi
 while [ $# -gt 0 ]; do case "$1" in --policy) policy="$2";; --patch) patch="$2";; --ranker) ranker="$2";; esac; shift; done
 sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d' ' -f1; }
 p="$(sum "$policy")"; f="$(sum "$patch")"; r="$(sum "$ranker")"
-printf '{"schema":"forge-warden.verdict.v2","tool":{"name":"forge-warden","version":"0.2.0"},"evaluated_on":"2026-11-14","seals":{"policy_sha256":"%s","rank_sha256":"%s","patch_sha256":"%s","patch_facts_sha256":null,"provenance":"produced","ranked_by":{"version":"stand-in","sha256":"%s"},"git":{"path":"/usr/bin/git","version":"git version 2.56.0","sha256":"%s","admission":"approved","allowlist_sha256":"%s"}},"verdict":"pass","exit":{"code":0,"name":"pass","action":"proceed"},"summary":{"files":1,"rules":1,"passed":1,"waived":0,"held":0,"failed":0},"rules":[{"id":"quiet","kind":"forbid_signal","severity":"hold","outcome":"pass","why":"w","violations":[]}],"expired_waivers":[],"unused_waivers":[],"notes":[]}\n' "$p" "$f" "$f" "$r" "$p" "$f"
+set -- pass 0 pass proceed 1 0 ''
+if grep -q '^+++ .*warden.toml' "$patch"; then set -- fail 7 policy_fail change_input 0 1 '{"signal":"check_suppressed","path":"warden.toml","message":"m"}'; fi
+at="${0%/*}/.."; n=0; if [ -e "$at/starts" ]; then while read -r _; do n=$((n+1)); done <"$at/starts"; fi
+echo "$n" >>"$at/judged"
+printf '{"schema":"forge-warden.verdict.v2","tool":{"name":"forge-warden","version":"0.2.0"},"evaluated_on":"2026-11-14","seals":{"policy_sha256":"%s","rank_sha256":"%s","patch_sha256":"%s","patch_facts_sha256":null,"provenance":"produced","ranked_by":{"version":"stand-in","sha256":"%s"},"git":{"path":"/usr/bin/git","version":"git version 2.56.0","sha256":"%s","admission":"approved","allowlist_sha256":"%s"}},"verdict":"%s","exit":{"code":%s,"name":"%s","action":"%s"},"summary":{"files":1,"rules":1,"passed":%s,"waived":0,"held":0,"failed":%s},"rules":[{"id":"quiet","kind":"forbid_signal","severity":"fail","outcome":"%s","why":"w","violations":[%s]}],"expired_waivers":[],"unused_waivers":[],"notes":[]}\n' "$p" "$f" "$f" "$r" "$p" "$f" "$1" "$2" "$3" "$4" "$5" "$6" "$1" "$7"
+exit "$2"
 END
 printf '#!/bin/sh\nexit 0\n' >"$0/bin/ranker"
 chmod 755 "$0/bin/judge" "$0/bin/ranker"
@@ -21917,10 +21981,13 @@ printf '#!/bin/sh\necho '\''[{"path":"%s","sha256":"%s"}]'\''\n' "$0/bin/ranker"
 chmod 755 "$0/bin/seal"
 "#;
     const STAND_IN: &str = r#"set -e
-rm -f "$0/starts" "$0/reached" "$0/held" "$0/bin/git"
+rm -f "$0/starts" "$0/reached" "$0/held" "$0/judged" "$0/accepted" "$0/bin/git"
 cat >"$0/bin/git" <<END
 #!/bin/sh
 echo "\$*" >>'$0/starts'
+n=0; r='$0/repo/.git/deep-diff-forge/policy.jsonl'
+if [ -e "\$r" ]; then while read -r _; do n=\$((n+1)); done <"\$r"; fi
+echo \$n >>'$0/accepted'
 n=0
 while read -r _; do n=\$((n+1)); done <'$0/starts'
 if [ \$n -eq $2 ]; then
@@ -21985,7 +22052,9 @@ cd "$0/repo"
         /// The place made anew, the same each time: a repository with one commit, no session's
         /// state, a judge that passes what it is given, a ranker and the helper that names it.
         fn fresh(&self) {
-            for old in ["home", "state", "repo", "bin", "reached", "held", "starts"] {
+            for old in [
+                "home", "state", "repo", "bin", "reached", "held", "starts", "judged", "accepted",
+            ] {
                 let old = self.base.join(old);
                 let gone = match std::fs::symlink_metadata(&old) {
                     Err(_) => continue,
@@ -22067,6 +22136,13 @@ cd "$0/repo"
         /// one (so what follows it can start) or the event ended.
         fn held(&self, event: Event, after: usize, held: Held) -> Option<String> {
             self.stand_in(after);
+            self.while_held(held, || self.event(event, false))
+                .expect("the hook did not run")
+        }
+
+        /// `work`, with `held` from the start on that the stand-in waits at, until the reading
+        /// refused one or `work` ended.
+        fn while_held<T>(&self, held: Held, work: impl FnOnce() -> T) -> T {
             let ended = std::sync::atomic::AtomicBool::new(false);
             let order = std::sync::atomic::Ordering::SeqCst;
             std::thread::scope(|threads| {
@@ -22084,19 +22160,15 @@ cd "$0/repo"
                     }
                     drop(kept);
                 });
-                let said = self.event(event, false);
+                let said = work();
                 ended.store(true, order);
-                said.expect("the hook did not run")
+                said
             })
         }
 
         /// The outcomes of the stops the project's ledger records.
         fn recorded(&self) -> Vec<String> {
-            let at = self
-                .base
-                .join("repo/.git/deep-diff-forge")
-                .join(crate::ledger::FILE);
-            let text = std::fs::read_to_string(at).unwrap_or_default();
+            let text = self.record(crate::ledger::FILE);
             let lines = text
                 .lines()
                 .map(|line| serde_json::from_str::<Value>(line).unwrap());
@@ -22108,7 +22180,30 @@ cd "$0/repo"
 
         /// Every path under the state directory and the repository, with each file's bytes.
         fn written(&self) -> Vec<(PathBuf, Vec<u8>)> {
-            let mut dirs = vec![self.base.join("state"), self.base.join("repo")];
+            self.files(["state", "repo"])
+        }
+
+        /// The hooks' own records: every session's state, and in the repository the project's
+        /// ledger and policy record.
+        fn records(&self) -> Vec<(PathBuf, Vec<u8>)> {
+            self.files(["state", "repo/.git/deep-diff-forge"])
+        }
+
+        /// How many Git starts were noted at each run of the judge (`judged`), or how many lines
+        /// the policy record had at each start (`accepted`).
+        fn counts(&self, name: &str) -> Vec<usize> {
+            let text = std::fs::read_to_string(self.base.join(name)).unwrap_or_default();
+            text.lines().map(|line| line.parse().unwrap()).collect()
+        }
+
+        /// The text of `file` in the project's records.
+        fn record(&self, file: &str) -> String {
+            let own = self.base.join("repo/.git/deep-diff-forge");
+            std::fs::read_to_string(own.join(file)).unwrap_or_default()
+        }
+
+        fn files(&self, under: [&str; 2]) -> Vec<(PathBuf, Vec<u8>)> {
+            let mut dirs = under.map(|dir| self.base.join(dir)).to_vec();
             let mut out = Vec::new();
             while let Some(dir) = dirs.pop() {
                 for entry in std::fs::read_dir(dir).unwrap() {
@@ -22257,6 +22352,565 @@ cd "$0/repo"
         a_tool_s_end_whose_listing_is_refused_keeps_the_late_hold: PostTool, Listing, Inheritable;
     }
 
+    /// Whether the start is of a command that can run a hook.
+    fn able(start: &str) -> bool {
+        "status init read-tree add write-tree update-index diff"
+            .split(' ')
+            .any(|command| start.contains(&format!(" {command} ")))
+    }
+
+    /// The words of the hold where `held` refuses the start `after` of `clean`: the late ones
+    /// (case A) where that start is the listing after a command that can run a hook.
+    fn words_at(clean: &[String], after: usize, held: Held) -> &'static str {
+        if after > 0 && able(&clean[after - 1]) && clean[after].contains(" config --list ") {
+            UNCHECKED
+        } else {
+            held.words().0
+        }
+    }
+
+    /// Whether the held stop has its session's state, or that state cannot be read.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Kept,
+        Damaged,
+    }
+
+    /// Whether a unit of the held stop was judged, and passed, before the refused start.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Passed {
+        Nothing,
+        AUnit,
+    }
+
+    /// Point 1 of Vesper's answer 19: a stop of several units, after an earlier stop of its
+    /// session that passed and recorded it, meets a refused start before any unit is judged or
+    /// after one passed. It is held, and commits no judging result and no state: the records are
+    /// the earlier stop's, byte for byte, with no verdict of the unit that passed. The next stop,
+    /// with nothing refused, records its own after them.
+    fn held_stop_keeps_the_history(test: &str, state: State, passed: Passed, at: At) {
+        if !in_rerun(test) {
+            return;
+        }
+        let (case, event) = (Case::new(), Event::Stop);
+        let ledger = || case.record(crate::ledger::FILE);
+        let before = || {
+            case.before(event);
+            case.stand_in(0);
+            let _ = case.event(event, false).unwrap();
+            let first = case.recorded();
+            assert!(
+                first.len() >= 2 && first.iter().all(|outcome| outcome == "pass"),
+                "(control) the earlier stop did not pass: {first:?}"
+            );
+            case.work();
+            if state == State::Damaged {
+                let dir = case.base.join("state/deep-diff-forge/hooks");
+                std::fs::write(state_file(&dir, "pdoor-session"), "{").unwrap();
+            }
+            case.stand_in(0);
+            case.records()
+        };
+        let new_verdicts = |history: &str| {
+            let now = ledger();
+            let new = now.strip_prefix(history).expect("THE HISTORY was changed");
+            new.matches(r#""outcome":"pass""#).count()
+        };
+
+        before();
+        let history = ledger();
+        let whole = case.event(event, false).unwrap().unwrap_or_default();
+        assert!(!whole.contains("HOLD"), "(control) {whole}");
+        let units = new_verdicts(&history);
+        assert!(units >= 2, "(control) {units} units passed: {whole}");
+        let (clean, runs) = (case.starts(), case.counts("judged"));
+        let first = *runs.first().expect("(control) nothing was judged");
+        let mut commands = (0..clean.len()).filter(|n| able(&clean[*n]));
+        let command = match passed {
+            Passed::Nothing => commands.next().filter(|n| *n < first),
+            Passed::AUnit => commands.next_back().filter(|n| *n >= first),
+        };
+        let command = command.unwrap_or_else(|| panic!("(control) {runs:?} {clean:#?}"));
+        let after = command + usize::from(at == At::Listing);
+
+        let kept = before();
+        let said = case.held(event, after, Held::Inheritable);
+        let words = words_at(&clean, after, Held::Inheritable);
+        assert_eq!(words == UNCHECKED, at == At::Listing, "(control) {after}");
+        is_held(event, said.as_deref(), words, false);
+        assert_eq!(case.starts()[..after], clean[..after], "the starts before");
+        let runs = case.counts("judged");
+        let earlier = runs.iter().any(|n| *n <= after);
+        assert_eq!(earlier, passed == Passed::AUnit, "(control) {runs:?}");
+        let now = case.records();
+        for (path, bytes) in &now {
+            let old = kept.iter().find(|(old, _)| old == path);
+            assert!(
+                old.is_some_and(|(_, old)| old == bytes),
+                "A RECORD of the held stop in {}: {}",
+                path.display(),
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        assert_eq!(now.len(), kept.len(), "a record is gone");
+
+        case.stand_in(0);
+        let history = ledger();
+        let said = case.event(event, true).unwrap().unwrap_or_default();
+        assert!(!said.contains("HOLD"), "A STALE refusal: {said}");
+        assert_eq!(new_verdicts(&history), units, "{said}");
+    }
+
+    macro_rules! held_stop_keeps_the_history {
+        ($($test:ident: $state:ident, $passed:ident, $at:ident;)*) => {$(
+            #[test]
+            fn $test() {
+                let test = concat!(module_path!(), "::", stringify!($test));
+                held_stop_keeps_the_history(test, State::$state, Passed::$passed, At::$at);
+            }
+        )*};
+    }
+    held_stop_keeps_the_history! {
+        a_stop_held_after_a_unit_passed_keeps_the_history: Kept, AUnit, Command;
+        a_stop_held_late_after_a_unit_passed_keeps_the_history: Kept, AUnit, Listing;
+        a_stop_held_before_any_unit_keeps_the_history: Kept, Nothing, Command;
+        a_stop_held_late_before_any_unit_keeps_the_history: Kept, Nothing, Listing;
+        a_stateless_stop_held_after_a_unit_passed_keeps_the_history: Damaged, AUnit, Command;
+        a_stateless_stop_held_late_after_a_unit_passed_keeps_the_history: Damaged, AUnit, Listing;
+        a_stateless_stop_held_before_any_unit_keeps_the_history: Damaged, Nothing, Command;
+        a_stateless_stop_held_late_before_any_unit_keeps_the_history: Damaged, Nothing, Listing;
+    }
+
+    /// One of the four commands that hold on a refused Git start besides the hooks (point 2 of
+    /// Vesper's answer 19), as `agent` runs it in the place [`Case::command_place`] makes.
+    struct Command {
+        /// Its arguments after `agent`; `JUDGE` stands for the judge's path.
+        args: &'static [&'static str],
+        /// What it says on standard error before `HOLD: `.
+        lead: &'static str,
+        /// Words of its result, which only a command that is not held prints.
+        result: &'static [&'static str],
+        /// Its exit codes where a start fails otherwise: at the discovery, and in its work.
+        otherwise: [i32; 2],
+    }
+
+    const CHECK: Command = Command {
+        args: &[
+            "check",
+            "--session",
+            "pdoor-session",
+            "--judge",
+            "JUDGE",
+            "--json",
+        ],
+        lead: "error: the check returned no judgement: ",
+        result: &["deep-diff-forge.agent-check.v0"],
+        otherwise: [0, 0],
+    };
+    const DOCTOR: Command = Command {
+        args: &["doctor", "--gate", "--judge", "JUDGE", "--json"],
+        lead: "error: agent doctor --gate could not complete its repository checks: ",
+        result: &["deep-diff-forge.agent-doctor.v0"],
+        otherwise: [7, 7],
+    };
+    const VERIFY: Command = Command {
+        args: &["verify-branch", "HEAD~1..HEAD", "--json"],
+        lead: "error: verify-branch verified nothing: ",
+        result: &["deep-diff-forge.agent-verify-branch.v0"],
+        otherwise: [3, 7],
+    };
+    const ACCEPT: Command = Command {
+        args: &[
+            "policy-accept",
+            "--commit",
+            "HEAD",
+            "--judge",
+            "JUDGE",
+            "--yes-from-pipe",
+        ],
+        lead: "error: policy-accept accepted nothing: ",
+        result: &["Accepted: ", "was appended", "nothing to accept"],
+        otherwise: [3, 4],
+    };
+
+    /// The number of the start refused, how, and that the place is one a run before it left.
+    const AFTER: &str = "DDF_TEST_PDOOR_AFTER";
+    const HELD: &str = "DDF_TEST_PDOOR_HELD";
+    const LATER: &str = "DDF_TEST_PDOOR_LATER";
+    const COMMAND_STARTS: &str = "== the command ==\n";
+
+    /// A commit that changes the policy.
+    const NEW_POLICY: &str = r#"set -e
+cd "$0/repo"
+export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'
+echo '# a later policy' >>warden.toml
+"$1" -c user.name=ddf -c user.email=ddf@example.invalid -c commit.gpgSign=false commit -q -m policy warden.toml
+"#;
+
+    impl Case {
+        /// A session's start, its work and a stop that passed it; the hooks registered; for
+        /// `policy-accept` a commit after it that changes the policy.
+        fn command_place(&self, command: &Command) {
+            self.before(Event::Stop);
+            let said = self.event(Event::Stop, false).unwrap();
+            let recorded = self.recorded();
+            assert!(
+                !recorded.is_empty() && recorded.iter().all(|outcome| outcome == "pass"),
+                "(control) {recorded:?} {said:?}"
+            );
+            if command.args[0] == "policy-accept" {
+                self.shell(NEW_POLICY, &[self.git.to_str().unwrap()]);
+            }
+            let this = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+            let judge = self.base.join("bin/judge");
+            let hook = |event: &str, judged: bool| {
+                let judge = format!(" --judge {}", judge.display());
+                let judge = if judged { judge.as_str() } else { "" };
+                let line = format!(
+                    "{} agent hook {event} --client claude{judge}",
+                    this.display()
+                );
+                json!([{"hooks": [{"type": "command", "command": line, "timeout": 60}]}])
+            };
+            let settings = json!({"hooks": {
+                "SessionStart": hook("session-start", true),
+                "PostToolUse": hook("post-tool", false),
+                "Stop": hook("stop", true),
+            }});
+            let claude = self.base.join("home/.claude");
+            std::fs::create_dir(&claude).unwrap();
+            std::fs::write(claude.join("settings.json"), settings.to_string()).unwrap();
+        }
+
+        /// Both records of a refusal, set by an earlier request of this process.
+        fn refused_before(&self) {
+            let event = Event::PostTool;
+            self.stand_in(0);
+            let _ = self.event(event, false).unwrap();
+            let clean = self.starts();
+            let command = clean.iter().position(|start| start.contains(" read-tree "));
+            let _ = self.held(event, command.unwrap() + 1, Held::Inheritable);
+            assert!(
+                deep_diff_forge_patch::descriptor_refusal_met().is_some()
+                    && deep_diff_forge_patch::configuration_refusal_met().is_some(),
+                "(control) no earlier refusal"
+            );
+        }
+
+        /// The names of the records with their digests, one a line.
+        fn records_listed(&self) -> String {
+            let line = |(path, bytes): (PathBuf, Vec<u8>)| {
+                let digest = deep_diff_forge_core::sha256_hex(&bytes);
+                format!("{} {digest}", path.display())
+            };
+            let lines: Vec<String> = self.records().into_iter().map(line).collect();
+            lines.join("\n")
+        }
+
+        /// The digest of the policy file in the working tree.
+        fn policy_digest(&self) -> String {
+            let policy = std::fs::read(self.base.join("repo/warden.toml")).unwrap();
+            deep_diff_forge_core::sha256_hex(&policy)
+        }
+
+        /// The command in this process, which it can end.
+        fn command(&self, command: &Command, after: Option<usize>, held: Held) {
+            let judge = self.base.join("bin/judge").display().to_string();
+            let args: Vec<String> = (command.args.iter())
+                .map(|arg| arg.replace("JUDGE", &judge))
+                .collect();
+            std::env::set_current_dir(self.base.join("repo")).unwrap();
+            // (the person's answer to policy-accept)
+            let typed = self.base.join("typed");
+            std::fs::write(&typed, self.policy_digest() + "\n").unwrap();
+            nix::unistd::dup2_stdin(std::fs::File::open(&typed).unwrap()).unwrap();
+            let policies = self.record(crate::policy_record::FILE);
+            std::fs::write(self.base.join("policies"), policies).unwrap();
+            std::fs::write(self.base.join("before"), self.records_listed()).unwrap();
+            self.stand_in(after.unwrap_or_default());
+            deep_diff_forge_core::git_admission::begin_request();
+            crate::emit(COMMAND_STARTS);
+            eprint!("{COMMAND_STARTS}");
+            match after {
+                None => crate::agent::run(&args),
+                Some(0) => {
+                    let _kept = held.hold(&self.base);
+                    crate::agent::run(&args);
+                }
+                Some(_) => self.while_held(held, || crate::agent::run(&args)),
+            }
+        }
+    }
+
+    /// The command in its re-run, in the place it makes.
+    fn command_in_rerun(command: &Command) {
+        let case = Case::new();
+        case.command_place(command);
+        let after = var(AFTER).map(|after| after.to_str().unwrap().parse().unwrap());
+        if after.is_none() {
+            case.refused_before();
+        }
+        let held = match var(HELD).unwrap_or_default().to_str().unwrap() {
+            "TooLong" => Held::TooLong,
+            "Busy" => Held::Busy,
+            _ => Held::Inheritable,
+        };
+        case.command(command, after, held);
+    }
+
+    /// What one run of a command left.
+    struct Ran {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        starts: Vec<String>,
+        /// The lines of the policy record at each start.
+        accepted: Vec<usize>,
+        /// The hooks' records before the command and after it.
+        records: [String; 2],
+    }
+
+    /// The command in the re-run of `test` with its place at `base`; `refused`: with a start
+    /// failing, by its number and how.
+    fn ran(test: &str, base: &Path, refused: Option<(usize, Held)>) -> Ran {
+        let env =
+            refused.map(|(after, held)| [(AFTER, after.to_string()), (HELD, format!("{held:?}"))]);
+        let env = env.as_ref().map_or(&[][..], |env| &env[..]);
+        let (code, stdout, stderr) = rerun_in(test, base, env);
+        let said = |text: &str| {
+            let at = text.split_once(COMMAND_STARTS);
+            at.unwrap_or_else(|| panic!("{refused:?}: no command: {code:?} {stdout} {stderr}"))
+                .1
+                .to_owned()
+        };
+        let case = left(base);
+        Ran {
+            code,
+            stdout: said(&stdout),
+            stderr: said(&stderr),
+            starts: case.starts(),
+            accepted: case.counts("accepted"),
+            records: [
+                std::fs::read_to_string(base.join("before")).unwrap(),
+                case.records_listed(),
+            ],
+        }
+    }
+
+    /// The place at `base` as a re-run left it, to read only.
+    fn left(base: &Path) -> Case {
+        Case {
+            base: base.to_path_buf(),
+            git: PathBuf::new(),
+        }
+    }
+
+    /// Point 2 of Vesper's answer 19 and point 1 of her answer 20, for one command: a start the
+    /// descriptor reading refused, by a descriptor found and by an incomplete reading, at each
+    /// start of its door and after its work has begun (for `policy-accept`: in its plan, and at
+    /// the last start before its append), ends it with exit 3 and the fixed cause; it prints no
+    /// result, does not start the refused Git, and changes no record. With nothing refused it
+    /// succeeds, though an earlier request of the same process met refusals. A start that fails
+    /// otherwise is no hold.
+    fn command_is_held(test: &str, command: &Command) {
+        if var(rerun::MARKER).is_some() {
+            command_in_rerun(command);
+            return;
+        }
+        let run = |refused: Option<(usize, Held)>| {
+            let (_scratch, base) = place();
+            ran(test, &base, refused)
+        };
+        let printed = |ran: &Ran| {
+            let mut result = command.result.iter();
+            result.any(|words| ran.stdout.contains(words))
+        };
+
+        let whole = run(None);
+        assert!(
+            whole.code == Some(0) && printed(&whole) && !whole.stderr.contains("HOLD"),
+            "(control) nothing refused: {:?} {} {}",
+            whole.code,
+            whole.stdout,
+            whole.stderr
+        );
+        let clean = whole.starts;
+        let door = clean.iter().position(|s| s.contains(" config --list "));
+        let door = door.expect("(control) no listing at the door");
+        // (no start after a record the command appended: that is another outcome)
+        let still = (whole.accepted.iter()).take_while(|n| **n == whole.accepted[0]);
+        let last = still.count() - 1;
+        assert!(last > door + 1, "(control) no work: {clean:#?}");
+        let found = (0..=door + 1).chain([last]);
+        let refusals = found
+            .map(|after| (after, Held::Inheritable))
+            .chain([1, door + 1, last].map(|after| (after, Held::TooLong)));
+        for (after, held) in refusals {
+            let ran = run(Some((after, held)));
+            let shown = format!(
+                "{held:?} at {after}, {}: {:?} {} {}",
+                clean[after], ran.code, ran.stdout, ran.stderr
+            );
+            let cause = words_at(&clean, after, held);
+            let cause = cause.strip_prefix("HOLD (this stop is blocked): ").unwrap();
+            assert_eq!(ran.code, Some(3), "NOT EXIT 3: {shown}");
+            let line = format!("{}HOLD: {cause}\n", command.lead);
+            let own = ran.stderr == line || ran.stderr.ends_with(&format!("\n{line}"));
+            assert!(own, "OTHER WORDS: {shown}");
+            assert!(!printed(&ran), "A RESULT: {shown}");
+            assert_eq!(ran.starts[..after], clean[..after], "{shown}");
+            assert_ne!(
+                ran.starts.get(after),
+                Some(&clean[after]),
+                "THE REFUSED START: {shown}"
+            );
+            if after <= door {
+                assert_eq!(ran.starts.len(), after, "a start after the door: {shown}");
+            }
+            assert_eq!(ran.records[0], ran.records[1], "A RECORD: {shown}");
+        }
+        let work = (door + 1..=last)
+            .rev()
+            .find(|n| !able(&clean[*n]) && !able(&clean[*n - 1]));
+        let work = work.expect("(control) no start that cannot run a hook");
+        for (after, code) in [1, work].into_iter().zip(command.otherwise) {
+            let ran = run(Some((after, Held::Busy)));
+            let shown = format!(
+                "a busy file at {after}, {}: {:?} {} {}",
+                clean[after], ran.code, ran.stdout, ran.stderr
+            );
+            assert!(
+                !ran.stderr.contains("HOLD") && !ran.stdout.contains("HOLD"),
+                "AN ORDINARY FAILURE is a hold: {shown}"
+            );
+            assert_eq!(ran.code, Some(code), "{shown}");
+        }
+    }
+
+    macro_rules! command_is_held {
+        ($($test:ident: $command:expr;)*) => {$(
+            #[test]
+            fn $test() {
+                let test = concat!(module_path!(), "::", stringify!($test));
+                command_is_held(test, &$command);
+            }
+        )*};
+    }
+    command_is_held! {
+        agent_check_is_held_by_a_refused_start: CHECK;
+        agent_doctor_gate_is_held_by_a_refused_start: DOCTOR;
+        agent_verify_branch_is_held_by_a_refused_start: VERIFY;
+        agent_policy_accept_is_held_by_a_refused_start: ACCEPT;
+    }
+
+    /// Vesper's two lines after the append (answer 20, section 2), written out here: the product's
+    /// constants are held against them.
+    const AFTER_THE_APPEND: [(Held, &str); 2] = [
+        (
+            Held::Inheritable,
+            "error: policy-accept appended an acceptance record, but could not read back the policy. The record remains and may already apply. HOLD: this process holds an inheritable descriptor outside standard input, output and error. The requested Git process was not started.",
+        ),
+        (
+            Held::TooLong,
+            "error: policy-accept appended an acceptance record, but could not read back the policy. The record remains and may already apply. HOLD: inherited descriptors could not be checked completely. The requested Git process was not started.",
+        ),
+    ];
+
+    /// Points 2 and 3 of Vesper's answer 20, with answer 21: a start refused while `policy-accept`
+    /// reads the policy back, after its append. Exit 3; on standard error the prompt, a newline
+    /// and her line; on standard output what was shown before the digest was typed and no word
+    /// more; the record is there, once, after the records before it, and the refused Git was not
+    /// started. Then, with nothing refused, on that same record: a stop's passes are sealed to
+    /// the accepted policy, and the command finds it accepted and appends nothing.
+    #[test]
+    fn policy_accept_refused_after_its_append_says_that_the_record_remains() {
+        let name = "::policy_accept_refused_after_its_append_says_that_the_record_remains";
+        let test = format!("{}{name}", module_path!());
+        if var(rerun::MARKER).is_some() {
+            if var(LATER).is_some() {
+                the_acceptance_applies();
+            } else {
+                command_in_rerun(&ACCEPT);
+            }
+            return;
+        }
+        let shown_at = |text: &str, base: &Path| text.replace(base.to_str().unwrap(), "BASE");
+        let (_scratch, base) = place();
+        let whole = ran(&test, &base, None);
+        let applied = whole.stdout.split_once("Accepted: ");
+        let (plan, _) = applied.unwrap_or_else(|| {
+            panic!(
+                "(control) no acceptance that applies: {} {}",
+                whole.stdout, whole.stderr
+            )
+        });
+        let plan = shown_at(plan, &base);
+        let back = whole.accepted.iter().position(|n| *n > whole.accepted[0]);
+        let back = back.expect("(control) no start after the append");
+        for (held, line) in AFTER_THE_APPEND {
+            for after in BTreeSet::from([back, whole.starts.len() - 1]) {
+                let (_scratch, base) = place();
+                let ran = ran(&test, &base, Some((after, held)));
+                let shown = format!(
+                    "{held:?} at {after}, {}: {:?} {} {}",
+                    whole.starts[after], ran.code, ran.stdout, ran.stderr
+                );
+                assert_eq!(ran.code, Some(3), "NOT EXIT 3: {shown}");
+                let asked = "Type the new digest (64 hex digits) to accept it: ";
+                let said = format!("{asked}\n{line}\n");
+                assert_eq!(ran.stderr, said, "OTHER WORDS: {shown}");
+                assert_eq!(shown_at(&ran.stdout, &base), plan, "A RESULT: {shown}");
+                assert_eq!(ran.starts[..after], whole.starts[..after], "{shown}");
+                assert_ne!(
+                    ran.starts.get(after),
+                    Some(&whole.starts[after]),
+                    "THE REFUSED START: {shown}"
+                );
+                let case = left(&base);
+                let earlier = std::fs::read_to_string(base.join("policies")).unwrap();
+                let now = case.record(crate::policy_record::FILE);
+                let new = now.strip_prefix(&earlier).expect("THE RECORDS before it");
+                assert_eq!(new.matches('\n').count(), 1, "NOT ONE RECORD: {new}");
+                let new: Value = serde_json::from_str(new).unwrap();
+                assert_eq!(new["kind"], "acceptance", "{new}");
+                assert_eq!(new["to_sha256"], json!(case.policy_digest()), "{new}");
+
+                let later = [(LATER, "1".to_owned())];
+                let (code, stdout, stderr) = rerun_in(&test, &base, &later);
+                assert!(
+                    code == Some(0)
+                        && stdout.contains("is already this project's accepted policy")
+                        && stdout.contains("test result: ok. 1 passed;"),
+                    "NOT APPLIED: {code:?} {stdout} {stderr}"
+                );
+                assert_eq!(
+                    case.record(crate::policy_record::FILE),
+                    now,
+                    "one more record"
+                );
+            }
+        }
+    }
+
+    /// In the place such a command left, with nothing refused: a stop's new passes are sealed to
+    /// the accepted policy, which no record was before; then the command again.
+    fn the_acceptance_applies() {
+        let case = Case::new();
+        let sealed = format!(r#""policy_sha256":"{}""#, case.policy_digest());
+        let ledger = || case.record(crate::ledger::FILE);
+        assert!(!ledger().contains(&sealed), "(control) sealed before");
+        case.work();
+        case.stand_in(0);
+        let said = case.event(Event::Stop, false).unwrap();
+        let ledger = ledger();
+        let mut passes = (ledger.lines()).filter(|line| line.contains(r#""outcome":"pass""#));
+        assert!(
+            passes.any(|line| line.contains(&sealed)),
+            "NOT APPLIED: {said:?} {ledger}"
+        );
+        case.command(&ACCEPT, None, Held::Busy);
+    }
+
     /// The two other ways a stop ends, with a record of its own when nothing is held: each start
     /// `at` picks of the clean stop, refused, holds it and leaves no record.
     fn other_stop(case: &Case, before: impl Fn(), at: impl Fn(&str) -> bool) {
@@ -22273,14 +22927,8 @@ cd "$0/repo"
         for after in picked {
             before();
             let said = case.held(Event::Stop, after, Held::Inheritable);
-            // (case A where the refused start is the listing after a command that can run a hook)
             let refused = &clean[after];
-            let able = "status init read-tree add write-tree update-index diff";
-            let ran = able
-                .split(' ')
-                .any(|command| clean[after - 1].contains(&format!(" {command} ")));
-            let late = ran && refused.contains(" config --list ");
-            let words = if late { UNCHECKED } else { FOUND };
+            let words = words_at(&clean, after, Held::Inheritable);
             eprintln!("refused after {after} starts: {refused}");
             is_held(Event::Stop, said.as_deref(), words, false);
             assert_eq!(case.starts()[..after], clean[..after], "{refused}");

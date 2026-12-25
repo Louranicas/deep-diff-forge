@@ -648,6 +648,7 @@ pub(crate) fn verify_branch(args: &[String]) {
     // range, the ledger or the policy is read; a failed discovery, a hook definition, a refused
     // Git or a listing that cannot be read verifies nothing and exits 3. The door's one
     // discovery is the repository every later read here uses.
+    crate::hook_run::Hold::begin_request();
     let read = std::env::current_dir()
         .map_err(|e| format!("the current directory cannot be read: {e}"))
         .and_then(|dir| {
