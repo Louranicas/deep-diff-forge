@@ -1958,30 +1958,80 @@ mod tests {
         assert_eq!(read_capped_line(&mut cur, &mut buf, 8).expect("read"), 0);
     }
 
+    /// The daemon's end of a socket pair whose client never stops dripping: before each read the
+    /// clock moves on by [`Dripping::PACE`] and the client sends one more byte, so a byte is
+    /// always there to read and no read waits for another thread.
+    struct Dripping {
+        client: UnixStream,
+        server: UnixStream,
+    }
+
+    impl Dripping {
+        const PACE: Duration = Duration::from_millis(1);
+    }
+
+    impl std::io::Read for Dripping {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: moves the clock on before each byte"
+        )]
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let from = Instant::now();
+            while from.elapsed() < Self::PACE {}
+            self.client.write_all(b"a")?;
+            self.server.read(buf)
+        }
+    }
+
+    impl ReadDeadline for Dripping {
+        fn set_read_deadline(&self, timeout: Duration) -> std::io::Result<()> {
+            self.server.set_read_deadline(timeout)
+        }
+    }
+
+    /// The deadline is absolute over a real socket: bytes that keep arriving do not extend it.
+    /// The client drips for as long as it is read (KI-488: before, it sent the line's end after
+    /// 60 ms, and a reader that started 10 ms late had a whole line before its deadline of 50 ms).
+    /// Nothing here depends on the scheduler: each byte takes at least [`Dripping::PACE`], so at
+    /// most `timeout / PACE` of them fit before the deadline, and a delay only makes them fewer.
+    /// A deadline renewed by each byte reads on to the cap instead.
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test: drips bytes in real time to check the absolute deadline"
-    )]
     fn socket_line_deadline_is_absolute_across_dripped_bytes() {
-        let (mut client, server) = UnixStream::pair().expect("socketpair");
-        let drip = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            let _ = client.write_all(b"a");
-            thread::sleep(Duration::from_millis(20));
-            let _ = client.write_all(b"b");
-            thread::sleep(Duration::from_millis(20));
-            let _ = client.write_all(b"\n");
-        });
-        let mut reader = BufReader::new(server);
+        let timeout = Duration::from_millis(50);
+        let (client, server) = UnixStream::pair().expect("socketpair");
+        let mut reader = BufReader::new(Dripping { client, server });
         let mut line = Vec::new();
-        let started = Instant::now();
-        let err =
-            read_capped_line_deadline(&mut reader, &mut line, 1024, Duration::from_millis(50))
-                .expect_err("drip feed must not extend the absolute deadline");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_millis(200));
-        joined(drip).unwrap();
+        let read = read_capped_line_deadline(&mut reader, &mut line, 1024, timeout);
+        assert_eq!(
+            read.map_err(|err| err.kind()),
+            Err(std::io::ErrorKind::TimedOut),
+            "drip feed must not extend the absolute deadline: {} bytes were read",
+            line.len()
+        );
+        let most = timeout.as_millis() / Dripping::PACE.as_millis();
+        assert!(
+            line.len() as u128 <= most,
+            "drip feed must not extend the absolute deadline: {} bytes were read, and only {most} fit before it",
+            line.len()
+        );
+    }
+
+    /// The other end of that deadline: a client that sends part of a line and then nothing, its
+    /// connection open. The read waits in the socket, and the socket's own timeout ends it as the
+    /// line's deadline.
+    #[test]
+    fn a_socket_that_falls_silent_ends_the_line_at_its_deadline() {
+        let (mut client, server) = UnixStream::pair().expect("socketpair");
+        client.write_all(b"ab").unwrap();
+        let reading = thread::spawn(move || {
+            let mut line = Vec::new();
+            let timeout = Duration::from_millis(50);
+            read_capped_line_deadline(&mut BufReader::new(server), &mut line, 1024, timeout)
+                .map_err(|err| err.kind())
+        });
+        let read = finished(reading, BOUND, "the deadline of a silent client's line");
+        assert_eq!(read, Err(std::io::ErrorKind::TimedOut));
+        drop(client);
     }
 
     /// A reader that hands out one byte per read and records each read deadline it is armed
