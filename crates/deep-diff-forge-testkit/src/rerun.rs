@@ -48,7 +48,7 @@ const CLEAN_TABLE: &str = "DDF-CLEAN-RERUN-TABLE";
 /// it is made until it is closed. A re-run never takes it: it is alone in its process.
 static INHERITABLE: Mutex<()> = Mutex::new(());
 
-/// The guard of [`INHERITABLE`]. A test that failed with it leaves it poisoned: it is recovered,
+/// The guard of `INHERITABLE`. A test that failed with it leaves it poisoned: it is recovered,
 /// so that failure is no other test's.
 #[derive(Debug)]
 pub struct Guard {
