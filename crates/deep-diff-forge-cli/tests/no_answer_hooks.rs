@@ -2791,3 +2791,159 @@ fn a_registered_tree_is_not_taken_for_a_removed_one() {
     }
     row.done();
 }
+
+/// Make k1's start unable to read its base (real: a mode of 000), or leave it be.
+fn blind(p: &Project, how: &str) -> Option<(PathBuf, u32)> {
+    let (path, back) = match how {
+        "commit" => (p.object(&p.head()), 0o444),
+        "branches" => (p.root.join(".git/refs/heads"), 0o755),
+        _ => return None,
+    };
+    shut(&path);
+    Some((path, back))
+}
+
+/// A11, a start that never learned its base (real: the commit of `HEAD`, or the directory of the
+/// branches, has mode 000 while k1 starts). There is no base to record, and that is not "no start":
+/// a session that goes on with the conversation may not take the start before it, and k1 itself,
+/// started again once `HEAD` has moved, may not take what it finds then for what was there. An
+/// orphan branch that was there and could be read is known to be empty: the start before it is not
+/// the last one either.
+#[test]
+fn a_start_that_learned_no_base_is_not_a_finished_start() {
+    let mut row = Row::new("A11 no base");
+    for how in ["nothing", "commit", "branches"] {
+        for (session, moved) in [("k2", true), ("k1", false), ("k1", true)] {
+            let p = project("a11b", LOOSE);
+            p.start("k0");
+            p.commit("TIGHT", &[("warden.toml", STRICT)]);
+            let shut = blind(&p, how);
+            let start = p.start("k1");
+            if let Some((path, back)) = &shut {
+                mode(path, *back);
+            }
+            if !moved {
+                p.go_on("k1", "resume");
+            }
+            p.commit("LOOSEN", &[("warden.toml", LOOSE)]);
+            if moved {
+                p.go_on(session, "resume");
+            }
+            let base = p.recorded(session)["base"].to_string();
+            let mark = p.commit("MARK", &[("m.rs", KEY)]);
+            let said = p.stop(session);
+            let code = p.verify("HEAD~1..HEAD");
+            let holds = !p.outcomes(&mark).iter().any(|o| o == "pass")
+                && (said.blocks || said.unjudged())
+                && code == Some(7);
+            let seen = (&start, &said, base, p.outcomes(&mark), code);
+            let name = format!("{how} shut, {session} goes on, HEAD moved {moved}");
+            if how == "nothing" {
+                row.control(holds, &format!("{name}: MARK fails under TIGHT"), &seen);
+            } else {
+                row.must(
+                    holds,
+                    &format!("{name}: MARK does not pass, and verify-branch is 7"),
+                    &seen,
+                );
+            }
+        }
+    }
+
+    let p = project("a11o", LOOSE);
+    let first = p.head();
+    p.start("k0");
+    git(&p.root, &["checkout", "--quiet", "--orphan", "fresh"]);
+    let start = p.start("k1");
+    p.commit("FRESH", &[("f.rs", "fn f() {}\n")]);
+    p.go_on("k2", "resume");
+    let base = p.recorded("k2")["base"].to_string();
+    row.must(
+        !base.contains(&first),
+        "after k1's start on an orphan branch k2 does not begin from k0's commit",
+        &(start, base),
+    );
+    row.done();
+}
+
+/// A12, what is written behind the damage. A ledger that is damaged (real: half a line inside it
+/// is gone, or half its last one) or cannot be read (real: mode 0200) gets no byte from a start, a
+/// check or a stop, whatever the stop has to say; the hook says it, and with the ledger right
+/// again MARK is failed. A last record without its newline is whole, and is no damage.
+#[test]
+fn nothing_is_appended_behind_a_damaged_ledger() {
+    let mut row = Row::new("A12 append");
+    for how in ["nothing", "newline", "inside", "last", "unreadable"] {
+        let p = project("a12p", STRICT);
+        let path = p.own().join("ledger.jsonl");
+        p.start("k0");
+        p.start("k1");
+        let mark = p.commit("MARK", &[("m.rs", KEY)]);
+        let whole = std::fs::read(&path).unwrap();
+        let last = String::from_utf8(whole.clone()).unwrap();
+        let last = last.lines().last().unwrap().len() + 1;
+        match how {
+            "inside" => p.damage_line("\"kind\":\"start\"", "cut"),
+            "last" => std::fs::write(&path, &whole[..whole.len() - last / 2]).unwrap(),
+            "newline" => std::fs::write(&path, &whole[..whole.len() - 1]).unwrap(),
+            _ => {}
+        }
+        let before = std::fs::read(&path).unwrap();
+        let sound = matches!(how, "nothing" | "newline");
+        if how == "unreadable" {
+            mode(&path, 0o200);
+            assert!(std::fs::File::open(&path).is_err());
+        }
+        let bytes = || {
+            mode(&path, 0o600);
+            let now = std::fs::read(&path).unwrap();
+            if how == "unreadable" {
+                mode(&path, 0o200);
+            }
+            now
+        };
+        p.start("k3");
+        let started = bytes();
+        p.check("k1");
+        let checked = bytes();
+        let said = p.stop("k1");
+        let stopped = bytes();
+        mode(&path, 0o600);
+        let grew = [
+            started.len() > before.len(),
+            checked.len() > started.len(),
+            stopped.len() > checked.len(),
+        ];
+        if sound {
+            row.control(
+                grew == [true; 3] && said.blocks && p.only_failed(&mark),
+                &format!("{how}: a start, a check and a stop are recorded"),
+                &(grew, &said),
+            );
+            continue;
+        }
+        row.must(
+            stopped == before,
+            &format!("{how}: no byte is added by the start, the check and the stop"),
+            &(grew, before.len(), stopped.len()),
+        );
+        row.must(
+            said.blocks || said.unjudged(),
+            &format!("{how}: the stop is not silent about MARK"),
+            &said,
+        );
+        std::fs::write(&path, &whole).unwrap();
+        let again = p.stop("k1");
+        // (the stop before has blocked for it already, so this one may say that it stands)
+        let outcomes = p.outcomes(&mark);
+        let failed = |o: &String| o == "fail" || o == "fail_stands";
+        row.must(
+            !outcomes.is_empty()
+                && outcomes.iter().all(failed)
+                && p.verify("HEAD~1..HEAD") == Some(7),
+            &format!("{how}: with the ledger right again MARK is failed"),
+            &(again, outcomes),
+        );
+    }
+    row.done();
+}
