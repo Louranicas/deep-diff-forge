@@ -704,10 +704,7 @@ pub(crate) fn verify_branch(args: &[String]) {
     }
     // a hook definition or a refused Git a later command's listing met (none of the door's
     // commands is classed as able to run a hook today; a later one is listed around)
-    if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
-        .as_ref()
-        .and_then(crate::hook_run::Hold::met_on_the_way)
-    {
+    if let Some(hold) = crate::hook_run::Hold::met() {
         unlisted(&crate::hook_run::DoorRefused::Hold(hold));
     }
     if args.iter().any(|a| a == "--json") {

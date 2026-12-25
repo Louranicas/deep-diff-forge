@@ -66,10 +66,7 @@ pub(crate) fn run(args: &[String]) {
         held(&hold);
     }
     let document = check(session.as_deref(), base.as_deref(), args);
-    if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
-        .as_ref()
-        .and_then(crate::hook_run::Hold::met_on_the_way)
-    {
+    if let Some(hold) = crate::hook_run::Hold::met() {
         held(&hold);
     }
     // --require-pass: decided before the document is written, so a closed or full stdout keeps it.

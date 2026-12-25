@@ -3606,6 +3606,27 @@ fn pdoor_the_daemon_refusal_paragraph_is_placed() {
     }
 }
 
+/// Vesper's two texts for a stop whose Git start the descriptor reading refused (ruling 13 of
+/// lane PDOOR, her answer 14, section 2), verbatim: `H2` (one was found) and `H3` (the reading did
+/// not complete).
+const PDOOR13_STOP_HOLDS: [&str; 2] = [
+    "HOLD (this stop is blocked): DDF found an inheritable descriptor outside standard input, output and error. The requested Git process was not started. DDF recorded no pass. Earlier work and records may remain. Resolve the descriptor inheritance before retrying.",
+    "HOLD (this stop is blocked): DDF could not check inherited descriptors completely. The requested Git process was not started. DDF recorded no pass. Earlier work and records may remain. Check the process's descriptor handling and the host's descriptor-table access, then retry.",
+];
+
+/// Each of [`PDOOR13_STOP_HOLDS`] is one constant of the hooks' source, whole.
+#[test]
+fn pdoor_the_descriptor_hold_texts_are_hers() {
+    let source = repo_text("crates/deep-diff-forge-cli/src/hook_run.rs");
+    for (name, text) in ["HOLD_DESCRIPTOR_FOUND", "HOLD_DESCRIPTORS_UNCHECKED"]
+        .into_iter()
+        .zip(PDOOR13_STOP_HOLDS)
+    {
+        let whole = format!("const {name}: &str = \"{text}\";");
+        assert_eq!(source.matches(&whole).count(), 1, "{name} is not her text");
+    }
+}
+
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
 const PDOOR5_DOCUMENTS: [&str; 13] = [
     "SECURITY.md",

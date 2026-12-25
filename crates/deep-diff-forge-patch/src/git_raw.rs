@@ -362,6 +362,15 @@ impl std::fmt::Display for GitAcquireError {
 
 impl std::error::Error for GitAcquireError {}
 
+/// Why the descriptor reading before a Git start refused it ([`GitAcquireError::descriptor_cause`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorCause {
+    /// It found an inheritable descriptor above 2.
+    Found,
+    /// It did not complete.
+    Unchecked,
+}
+
 impl GitAcquireError {
     /// Whether this refusal says that a hook may run or that the Git is not admitted
     /// ([`Self::ConfigurationHook`], before or after a command, [`Self::ConfigurationUnreadable`],
@@ -392,19 +401,32 @@ impl GitAcquireError {
     /// operating-system or Git text passes through here.
     #[must_use]
     pub fn descriptor_refusal(&self) -> Option<&'static str> {
+        self.descriptor_refused().map(|(fixed, _)| fixed)
+    }
+
+    /// What the descriptor reading of [`Self::descriptor_refusal`] ended with; `None` where that is.
+    #[must_use]
+    pub fn descriptor_cause(&self) -> Option<DescriptorCause> {
+        self.descriptor_refused().map(|(_, cause)| cause)
+    }
+
+    fn descriptor_refused(&self) -> Option<(&'static str, DescriptorCause)> {
         use crate::git_acquire::{DESCRIPTOR_FOUND, DESCRIPTORS_UNCHECKED};
         use deep_diff_forge_core::git_admission;
         let Self::Spawn { detail, .. } = self else {
             return None;
         };
         [
-            git_admission::DESCRIPTOR_FOUND,
-            git_admission::DESCRIPTORS_UNCHECKED,
-            DESCRIPTOR_FOUND,
-            DESCRIPTORS_UNCHECKED,
+            (git_admission::DESCRIPTOR_FOUND, DescriptorCause::Found),
+            (
+                git_admission::DESCRIPTORS_UNCHECKED,
+                DescriptorCause::Unchecked,
+            ),
+            (DESCRIPTOR_FOUND, DescriptorCause::Found),
+            (DESCRIPTORS_UNCHECKED, DescriptorCause::Unchecked),
         ]
         .into_iter()
-        .find(|fixed| detail == fixed)
+        .find(|(fixed, _)| detail == fixed)
     }
 }
 

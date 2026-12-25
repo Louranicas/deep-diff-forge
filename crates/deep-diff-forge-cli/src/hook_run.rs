@@ -360,32 +360,33 @@ pub(crate) fn run(args: &[String]) {
     if text.len() as u64 > INPUT_CAP {
         return did_not_run("its input is over 32 MiB");
     }
-    let said = hook::parse_input(event, &text)
-        .map_err(|reason| Why::new(ReasonClass::InputRefused, reason))
-        .and_then(|input| {
-            // A Git hold (lane CFGHOOK of 0.11.2): looked for before the session's state is
-            // read or anything is written, and after the event, where a launcher met one on
-            // the way ([`deep_diff_forge_patch::configuration_refusal_met`]).
-            if let Some(hold) = held_at(&hold_dirs(&input)) {
-                return Ok(Some(held_output(event, &client, &input, &hold)));
-            }
-            let said = match event {
-                Event::SessionStart => Ok(session_start(&input, args)),
-                Event::PostTool => Ok(post_tool(&input, args)),
-                Event::Stop => stop(&input, args),
-            };
-            match deep_diff_forge_patch::configuration_refusal_met()
-                .as_ref()
-                .and_then(Hold::met_on_the_way)
-            {
-                Some(hold) => Ok(Some(held_output(event, &client, &input, &hold))),
-                None => said,
-            }
-        });
-    match said {
+    match said(event, &client, &text, args) {
         Ok(Some(out)) => emitln!("{out}"),
         Ok(None) => {}
         Err(why) => did_not_run(&why.text),
+    }
+}
+
+/// What the hook of `event` says to its input `text`: the event itself, or the hold it met.
+///
+/// A Git hold (lane CFGHOOK of 0.11.2) is looked for before the session's state is read or
+/// anything is written, and after the event, where a launcher met one on the way ([`Hold::met`]).
+/// The descriptor reading's record is this event's own (lane PDOOR; Vesper's answer 14).
+fn said(event: Event, client: &str, text: &str, args: &[String]) -> Result<Option<String>, Why> {
+    let input = hook::parse_input(event, text)
+        .map_err(|reason| Why::new(ReasonClass::InputRefused, reason))?;
+    deep_diff_forge_patch::clear_descriptor_refusal_met();
+    if let Some(hold) = held_at(&hold_dirs(&input)) {
+        return Ok(Some(held_output(event, client, &input, &hold)));
+    }
+    let said = match event {
+        Event::SessionStart => Ok(session_start(&input, args)),
+        Event::PostTool => Ok(post_tool(&input, args)),
+        Event::Stop => stop(&input, args),
+    };
+    match Hold::met() {
+        Some(hold) => Ok(Some(held_output(event, client, &input, &hold))),
+        None => said,
     }
 }
 
@@ -411,6 +412,9 @@ pub(crate) enum HoldCause {
     /// (ruling 8 of the lane: Vesper's answer 18). Late by its nature: it follows a command that
     /// started, so it is held in [`HoldPhase::Late`] wherever it is met.
     Unchecked,
+    /// The descriptor reading before a Git start refused it: one of the patch crate's four fixed
+    /// messages (lane PDOOR; Vesper's answer 14, section 2), and no other failed start.
+    Descriptors(deep_diff_forge_patch::DescriptorCause),
     /// The Git version is not admitted for hook-free repository reads (its own words in every
     /// phase).
     Version(deep_diff_forge_core::git_admission::Refusal),
@@ -446,6 +450,14 @@ const HOLD_LATE_UNREADABLE: &str = "HOLD (this stop is blocked): DDF could not r
 /// (answer 18, section (c)), verbatim. Late in every phase.
 const HOLD_UNCHECKED: &str = "HOLD (this stop is blocked): DDF could not complete Git's configuration listing after a command that can run a hook. DDF cannot establish that the configuration was hook-free after that command, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry.";
 
+/// Vesper's words for a Git start refused because the descriptor reading found one (answer 14 on
+/// lane PDOOR, section 2), verbatim, in both phases.
+const HOLD_DESCRIPTOR_FOUND: &str = "HOLD (this stop is blocked): DDF found an inheritable descriptor outside standard input, output and error. The requested Git process was not started. DDF recorded no pass. Earlier work and records may remain. Resolve the descriptor inheritance before retrying.";
+
+/// Vesper's words for a Git start refused because that reading did not complete (there), verbatim,
+/// in both phases.
+const HOLD_DESCRIPTORS_UNCHECKED: &str = "HOLD (this stop is blocked): DDF could not check inherited descriptors completely. The requested Git process was not started. DDF recorded no pass. Earlier work and records may remain. Check the process's descriptor handling and the host's descriptor-table access, then retry.";
+
 /// What the stop's words begin with; the other callers say the cause without it.
 const HOLD_STOP_PREFIX: &str = "HOLD (this stop is blocked): ";
 
@@ -461,15 +473,27 @@ const HOLD_NO_PASS: &str = "DDF recorded no pass. Each later Stop invocation tha
 const HALTED: &str = "DDF halted this agent turn because the repository cannot be judged safely: the previously reported Git configuration/version hold still stands. No pass was recorded. An operator must resolve the hold before a later turn can be judged.";
 
 impl Hold {
-    /// The cause of a refusal that says a hook may run or the Git is not admitted.
+    /// The cause of a refusal that says a hook may run, the Git is not admitted or the descriptor
+    /// reading refused its start.
     fn cause_of(error: &GitAcquireError) -> Option<HoldCause> {
         match error {
             GitAcquireError::ConfigurationHook { .. } => Some(HoldCause::Definition),
             GitAcquireError::ConfigurationUnreadable => Some(HoldCause::Unreadable),
             GitAcquireError::ConfigurationUnchecked => Some(HoldCause::Unchecked),
             GitAcquireError::GitNotAdmitted(refusal) => Some(HoldCause::Version(refusal.clone())),
-            _ => None,
+            _ => error.descriptor_cause().map(HoldCause::Descriptors),
         }
+    }
+
+    /// The hold of what a launcher met on the way of this event or request, however its caller
+    /// worded it: the configuration's record first
+    /// ([`deep_diff_forge_patch::configuration_refusal_met`]), then the descriptor reading's
+    /// ([`deep_diff_forge_patch::descriptor_refusal_met`]).
+    pub(crate) fn met() -> Option<Self> {
+        deep_diff_forge_patch::configuration_refusal_met()
+            .or_else(deep_diff_forge_patch::descriptor_refusal_met)
+            .as_ref()
+            .and_then(Self::met_on_the_way)
     }
 
     /// The hold a refusal met on the way stands for: phase [`HoldPhase::Late`].
@@ -500,17 +524,23 @@ impl Hold {
 
     /// What a held stop says: for a hook definition and an unreadable listing, Vesper's four
     /// texts by cause and phase (answer 8, section 3); for a listing after a command that did not
-    /// complete, her one late text (answer 18); for a version, her words for a newer minor
-    /// (answer 2, item 3), for 2.54 the same shape in the lane's words, for another refused line
-    /// the lane's words (for a reader's wording), the same in both phases.
+    /// complete, her one late text (answer 18); for a start the descriptor reading refused, her two
+    /// texts (answer 14 on lane PDOOR), the same in both phases; for a version, her words for a
+    /// newer minor (answer 2, item 3), for 2.54 the same shape in the lane's words, for another
+    /// refused line the lane's words (for a reader's wording), the same in both phases.
     pub(crate) fn stop_words(&self) -> String {
         use deep_diff_forge_core::git_admission::Refusal;
+        use deep_diff_forge_patch::DescriptorCause;
         match (&self.cause, self.phase) {
             (HoldCause::Definition, HoldPhase::Initial) => HOLD_CONFIGURATION.to_owned(),
             (HoldCause::Unreadable, HoldPhase::Initial) => HOLD_UNREADABLE.to_owned(),
             (HoldCause::Definition, HoldPhase::Late) => HOLD_LATE_DEFINITION.to_owned(),
             (HoldCause::Unreadable, HoldPhase::Late) => HOLD_LATE_UNREADABLE.to_owned(),
             (HoldCause::Unchecked, _) => HOLD_UNCHECKED.to_owned(),
+            (HoldCause::Descriptors(DescriptorCause::Found), _) => HOLD_DESCRIPTOR_FOUND.to_owned(),
+            (HoldCause::Descriptors(DescriptorCause::Unchecked), _) => {
+                HOLD_DESCRIPTORS_UNCHECKED.to_owned()
+            }
             (HoldCause::Version(Refusal::Newer { major, minor, .. }), _) => format!(
                 "HOLD (this stop is blocked): Git {major}.{minor} is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git {major}.{minor}, or use an audited Git version."
             ),
@@ -604,6 +634,7 @@ const HOLD_LOOK_LIMIT: Duration = Duration::from_secs(20);
 /// The [`Hold`] that stands for `dirs`, before anything of a hook is read or written: the Git
 /// version's admission, then for each directory in a repository the effective configuration's
 /// listing (`deep_diff_forge_patch::configuration_listed`), as every Git of the hook will run it.
+/// A start the descriptor reading refused holds too (lane PDOOR).
 /// A directory in no repository, or one Git fails on otherwise, holds nothing here: the hook's
 /// own reading says it.
 pub(crate) fn held_at(dirs: &[PathBuf]) -> Option<Hold> {
@@ -630,8 +661,8 @@ pub(crate) fn held_at(dirs: &[PathBuf]) -> Option<Hold> {
 /// Why a door that answers from repository data refused at its discovery or its door-wide
 /// listing ([`door`]).
 pub(crate) enum DoorRefused {
-    /// The version is not admitted, or the listing found a hook definition or was not in Git's
-    /// form.
+    /// The version is not admitted, the listing found a hook definition or was not in Git's form,
+    /// or the descriptor reading refused a start.
     Hold(Hold),
     /// The configuration could not be listed (over the listing's budget, out of time, Git
     /// failed), or the discovery ran out of time: Git's words, or the product's.
@@ -4601,6 +4632,15 @@ pub(crate) mod preparer_testing {
     pub(crate) fn readings() -> usize {
         READINGS.take()
     }
+    static SEAL_HELPER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    /// The program [`super::sealed_rankers`] starts instead of this binary, where one is set.
+    pub(super) fn seal_helper() -> Option<std::path::PathBuf> {
+        SEAL_HELPER.get().cloned()
+    }
+    /// From now on this process's seal helper is `program`.
+    pub(crate) fn seal_helper_is(program: std::path::PathBuf) {
+        let _ = SEAL_HELPER.set(program);
+    }
     /// The next reading on this thread answers with `middle`.
     pub(crate) fn answer(middle: &'static str) {
         ANSWER.set(Some(middle));
@@ -7765,6 +7805,17 @@ fn accepted_named(accepted: &Accepted) -> String {
     }
 }
 
+/// The refusal of a Git start by the descriptor reading, where this event met one, before a stop
+/// remembers or records anything of what it judged (lane PDOOR; Vesper's answer 14, section 2):
+/// the stop is held ([`said`]) and records no pass, that of another unit included, and the
+/// refused unit is not recorded as UNJUDGED. What was recorded before the judging stays.
+fn no_start_refused() -> Result<(), Why> {
+    match deep_diff_forge_patch::descriptor_refusal_met() {
+        None => Ok(()),
+        Some(error) => Err(Why::new(git_class(&error), git_words(&error))),
+    }
+}
+
 /// Before a stop's records are made (release 0.11.1, ruling 4, the snapshot at the append): take
 /// the project lock again, read the ledger's first record and the policy record again, derive the
 /// snapshot again under the lock (with HEAD as it is now) and compare it with what the stop judged
@@ -10663,6 +10714,9 @@ fn sealed_rankers(args: &[String], deadline: Deadline) -> Result<Candidates, Str
         .map_err(|_| {
             "this binary's own path could not be found, so no ranker could be offered".to_owned()
         })?;
+    // (a test binary is no helper: it would run the tests whose names hold the helper's words)
+    #[cfg(test)]
+    let this = preparer_testing::seal_helper().unwrap_or(this);
     sealed_rankers_by(&this, args, RANKER_SEAL_LIMIT.min(deadline.left()))
 }
 
@@ -11509,6 +11563,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     // through the ledger's append; a stale pass is never recorded, nor
                     // remembered by the session.
                     let (held, change) = snapshot_again(&work.place, &name, &projected, deadline);
+                    no_start_refused()?;
                     project_lock = held;
                     if let Some(change) = change
                         && unpass(&mut records, &mut judging.commits)
@@ -11538,6 +11593,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
             }
         }
     };
+    no_start_refused()?;
     // what the memory cost is said whole, at this stop: the other notes get the room it leaves
     let mut notes = notes_of(
         &mut session.state,
@@ -12014,6 +12070,7 @@ fn stateless_stop(
     let mut notes: Vec<String> = judging.beside.into_iter().map(|note| note.text).collect();
     // one snapshot at the append (ruling 4): the project lock again, held through the append
     let (project_lock, change) = snapshot_again(&work.place, &name, &projected, deadline);
+    no_start_refused()?;
     if let Some(change) = change
         && unpass(&mut records, &mut Vec::new())
     {
@@ -21727,5 +21784,589 @@ mod preparer_tests {
             Duration::from_secs(20),
         );
         assert!(called.exists());
+    }
+}
+
+/// Lane PDOOR, rulings 12 and 13 (Vesper's answer 14): a Git start the descriptor reading refuses
+/// during a hook's event. The event runs in this process ([`said`]), in a clean re-run with the
+/// readings of the product: the command itself restarts to close what it inherits
+/// (`crate::door`), so no descriptor can be put into it from outside.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod descriptor_hold_tests {
+    use super::*;
+    use deep_diff_forge_testkit::{Scratch, rerun};
+
+    /// Vesper's two texts (`H2`, `H3`), and the late one that case A keeps, written out here: the
+    /// product's constants are held against them.
+    const FOUND: &str = "HOLD (this stop is blocked): DDF found an inheritable descriptor outside standard input, output and error. The requested Git process was not started. DDF recorded no pass. Earlier work and records may remain. Resolve the descriptor inheritance before retrying.";
+    const INCOMPLETE: &str = "HOLD (this stop is blocked): DDF could not check inherited descriptors completely. The requested Git process was not started. DDF recorded no pass. Earlier work and records may remain. Check the process's descriptor handling and the host's descriptor-table access, then retry.";
+    const UNCHECKED: &str = "HOLD (this stop is blocked): DDF could not complete Git's configuration listing after a command that can run a hook. DDF cannot establish that the configuration was hook-free after that command, and a hook may already have run. DDF discarded the answer. Earlier work and records may remain. Check the Git installation and configuration, then retry.";
+    const NO_PASS: &str = "DDF recorded no pass. Each later Stop invocation that reaches this hook is blocked while the cause stands; the client may cap or override repeated blocks.";
+
+    const NOTHING: &str = "This hook recorded nothing.";
+    /// The patch crate's two messages of the reading before a start.
+    const D5A: &str = "patch: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started";
+    const D5B: &str = "patch: inherited descriptors could not be checked completely; the requested Git process was not started";
+
+    /// What stands in the way of the next Git start.
+    #[derive(Debug, Clone, Copy)]
+    enum Held {
+        /// A pipe open across `exec`: the reading finds it.
+        Inheritable,
+        /// A close-on-exec file with more locks than a descriptor's record may hold bytes for
+        /// (`descriptors::BOUNDS`): the reading does not complete.
+        TooLong,
+        /// The stand-in, open for writing: its start fails, as "Text file busy".
+        Busy,
+    }
+
+    impl Held {
+        /// The stop's words and the patch crate's message where the reading refuses.
+        fn words(self) -> (&'static str, &'static str) {
+            match self {
+                Self::Inheritable => (FOUND, D5A),
+                Self::TooLong => (INCOMPLETE, D5B),
+                Self::Busy => panic!("no refusal of the reading"),
+            }
+        }
+
+        fn hold(self, base: &Path) -> Vec<std::os::fd::OwnedFd> {
+            match self {
+                Self::Inheritable => {
+                    let (read, write) = nix::unistd::pipe().unwrap();
+                    vec![read, write]
+                }
+                Self::TooLong => {
+                    let file = std::fs::File::create(base.join("locked")).unwrap();
+                    for at in 0..2048 {
+                        let lock = nix::libc::flock {
+                            l_type: i16::try_from(nix::libc::F_WRLCK).unwrap(),
+                            l_whence: i16::try_from(nix::libc::SEEK_SET).unwrap(),
+                            l_start: at * 2,
+                            l_len: 1,
+                            l_pid: 0,
+                        };
+                        nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+                    }
+                    vec![file.into()]
+                }
+                Self::Busy => {
+                    let git = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(base.join("bin/git"));
+                    vec![git.unwrap().into()]
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the re-run's environment, set by its parent"
+    )]
+    fn var(name: &str) -> Option<OsString> {
+        std::env::var_os(name)
+    }
+
+    /// `true` in the re-run of `test`; otherwise re-run it with a place of its own (a home, a
+    /// state directory and a project directory in it, the stand-ins first on `PATH`), and
+    /// `false`: the caller returns.
+    fn in_rerun(test: &str) -> bool {
+        if var(rerun::MARKER).is_some() {
+            return true;
+        }
+        let scratch = Scratch::new("descriptor-hold");
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let mut path = base.join("bin").into_os_string();
+        path.push(":");
+        path.push(var("PATH").expect("PATH"));
+        let at = |name: &str| base.join(name).into_os_string();
+        let env = [
+            ("PATH", path),
+            ("HOME", at("home")),
+            ("XDG_STATE_HOME", at("state")),
+            ("CLAUDE_PROJECT_DIR", at("repo")),
+            ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+        ]
+        .map(|(name, value)| (OsString::from(name), value));
+        let name = rerun::test_name(test);
+        let (code, stdout, stderr) = rerun::rerun_with(name, &rerun::close_plan(), &env);
+        assert!(
+            code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
+            "the re-run of {name} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
+        );
+        false
+    }
+
+    const PLACE: &str = r#"set -e
+mkdir "$0/home" "$0/state" "$0/repo" "$0/bin"
+sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d' ' -f1; }
+cat >"$0/bin/judge" <<'END'
+#!/bin/sh
+if [ "$1" = check ] && [ "$2" = --help ]; then echo 'usage: forge-warden check --policy P --patch F --ranker R --json'; exit 0; fi
+while [ $# -gt 0 ]; do case "$1" in --policy) policy="$2";; --patch) patch="$2";; --ranker) ranker="$2";; esac; shift; done
+sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d' ' -f1; }
+p="$(sum "$policy")"; f="$(sum "$patch")"; r="$(sum "$ranker")"
+printf '{"schema":"forge-warden.verdict.v2","tool":{"name":"forge-warden","version":"0.2.0"},"evaluated_on":"2026-11-14","seals":{"policy_sha256":"%s","rank_sha256":"%s","patch_sha256":"%s","patch_facts_sha256":null,"provenance":"produced","ranked_by":{"version":"stand-in","sha256":"%s"},"git":{"path":"/usr/bin/git","version":"git version 2.56.0","sha256":"%s","admission":"approved","allowlist_sha256":"%s"}},"verdict":"pass","exit":{"code":0,"name":"pass","action":"proceed"},"summary":{"files":1,"rules":1,"passed":1,"waived":0,"held":0,"failed":0},"rules":[{"id":"quiet","kind":"forbid_signal","severity":"hold","outcome":"pass","why":"w","violations":[]}],"expired_waivers":[],"unused_waivers":[],"notes":[]}\n' "$p" "$f" "$f" "$r" "$p" "$f"
+END
+printf '#!/bin/sh\nexit 0\n' >"$0/bin/ranker"
+chmod 755 "$0/bin/judge" "$0/bin/ranker"
+printf '#!/bin/sh\necho '\''[{"path":"%s","sha256":"%s"}]'\''\n' "$0/bin/ranker" "$(sum "$0/bin/ranker")" >"$0/bin/seal"
+chmod 755 "$0/bin/seal"
+"#;
+    const STAND_IN: &str = r#"set -e
+rm -f "$0/starts" "$0/reached" "$0/held" "$0/bin/git"
+cat >"$0/bin/git" <<END
+#!/bin/sh
+echo "\$*" >>'$0/starts'
+n=0
+while read -r _; do n=\$((n+1)); done <'$0/starts'
+if [ \$n -eq $2 ]; then
+  : >'$0/reached'; i=0
+  while [ ! -e '$0/held' ] && [ \$i -lt 2000 ]; do sleep 0.01; i=\$((i+1)); done
+fi
+exec '$1' "\$@"
+END
+chmod 755 "$0/bin/git"
+"#;
+    /// The first commit where there is none, then the session's work: `$1` is the real Git.
+    const WORK: &str = r#"set -e
+cd "$0/repo"
+G=$1
+export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'
+g() { "$G" -c user.name=ddf -c user.email=ddf@example.invalid -c init.defaultBranch=main -c commit.gpgSign=false "$@"; }
+if [ ! -e .git ]; then
+  g init -q; echo 'fn a() {}' >a.rs; echo '# policy' >warden.toml
+  g add -A; g commit -q -m first
+  exit 0
+fi
+echo 'fn b() {}' >>a.rs; g add -A; g commit -q -m second
+echo 'fn c() {}' >>a.rs
+"#;
+
+    /// Where the descriptor comes: before a command that can run a hook starts, or before the
+    /// listing after it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum At {
+        Command,
+        Listing,
+    }
+
+    /// The place of one member, in its re-run.
+    struct Case {
+        base: PathBuf,
+        /// The real Git.
+        git: PathBuf,
+    }
+
+    impl Case {
+        fn new() -> Self {
+            let base = PathBuf::from(var("XDG_STATE_HOME").unwrap());
+            let base = base.parent().unwrap().to_path_buf();
+            let path = var("PATH").unwrap();
+            let git = std::env::split_paths(&path)
+                .skip(1)
+                .map(|dir| dir.join("git"))
+                .find(|git| git.is_file())
+                .expect("the real Git");
+            preparer_testing::seal_helper_is(base.join("bin/seal"));
+            Self { base, git }
+        }
+
+        /// The place made anew, the same each time: a repository with one commit, no session's
+        /// state, a judge that passes what it is given, a ranker and the helper that names it.
+        fn fresh(&self) {
+            for old in ["home", "state", "repo", "bin", "reached", "held", "starts"] {
+                let old = self.base.join(old);
+                let gone = match std::fs::symlink_metadata(&old) {
+                    Err(_) => continue,
+                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&old),
+                    Ok(_) => std::fs::remove_file(&old),
+                };
+                gone.unwrap_or_else(|e| panic!("{}: {e}", old.display()));
+            }
+            self.shell(PLACE, &[]);
+            self.work();
+            self.stand_in(0);
+        }
+
+        /// A `git` that notes its start in `starts` and is the real Git; at the start `after`
+        /// (from 1; none for 0) it waits for `held` first.
+        fn stand_in(&self, after: usize) {
+            let after = after.to_string();
+            self.shell(STAND_IN, &[self.git.to_str().unwrap(), &after]);
+        }
+
+        /// One commit of the session's, and a change of the working tree beside it.
+        fn work(&self) {
+            self.shell(WORK, &[self.git.to_str().unwrap()]);
+        }
+
+        /// The place before `event`: anew, and for a stop the session's start and its work.
+        fn before(&self, event: Event) {
+            self.fresh();
+            if matches!(event, Event::Stop) {
+                let said = self.event(Event::SessionStart, false);
+                assert!(said.is_ok_and(|said| said.is_some()), "(control) the start");
+                self.work();
+            }
+        }
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: makes the member's place in a child (no ETXTBSY) and waits for it"
+        )]
+        fn shell(&self, text: &str, args: &[&str]) {
+            let made = std::process::Command::new("/bin/sh")
+                .args(["-c", text])
+                .arg(&self.base)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .status();
+            assert!(made.is_ok_and(|status| status.success()), "the place");
+        }
+
+        /// What the hook of `event` says, in this process: with no version admitted before it,
+        /// as in a process of its own.
+        fn event(&self, event: Event, active: bool) -> Result<Option<String>, String> {
+            deep_diff_forge_core::git_admission::begin_request();
+            let input = json!({
+                "hook_event_name": event.claude_name(),
+                "session_id": "pdoor-session",
+                "cwd": self.base.join("repo"),
+                "stop_hook_active": active,
+                "tool_name": "Bash",
+                "source": "startup",
+            });
+            let judge = self.base.join("bin/judge").display().to_string();
+            let args = ["--client", "claude", "--judge", &judge].map(str::to_owned);
+            said(event, "claude", &input.to_string(), &args).map_err(|why| why.text)
+        }
+
+        /// The starts noted, each without the names of a scratch directory.
+        fn starts(&self) -> Vec<String> {
+            let text = std::fs::read_to_string(self.base.join("starts")).unwrap_or_default();
+            let named = |line: &str| {
+                let words = line.split(' ').filter(|word| !word.contains("/scratch/"));
+                words.collect::<Vec<_>>().join(" ")
+            };
+            text.lines().map(named).collect()
+        }
+
+        /// What `event` says with `held` from its start `after` on, until the reading refused
+        /// one (so what follows it can start) or the event ended.
+        fn held(&self, event: Event, after: usize, held: Held) -> Option<String> {
+            self.stand_in(after);
+            let ended = std::sync::atomic::AtomicBool::new(false);
+            let order = std::sync::atomic::Ordering::SeqCst;
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let pause = || std::thread::park_timeout(Duration::from_millis(2));
+                    while !self.base.join("reached").exists() && !ended.load(order) {
+                        pause();
+                    }
+                    let kept = held.hold(&self.base);
+                    std::fs::write(self.base.join("held"), "").unwrap();
+                    while deep_diff_forge_patch::descriptor_refusal_met().is_none()
+                        && !ended.load(order)
+                    {
+                        pause();
+                    }
+                    drop(kept);
+                });
+                let said = self.event(event, false);
+                ended.store(true, order);
+                said.expect("the hook did not run")
+            })
+        }
+
+        /// The outcomes of the stops the project's ledger records.
+        fn recorded(&self) -> Vec<String> {
+            let at = self
+                .base
+                .join("repo/.git/deep-diff-forge")
+                .join(crate::ledger::FILE);
+            let text = std::fs::read_to_string(at).unwrap_or_default();
+            let lines = text
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap());
+            lines
+                .filter(|record| record["kind"] == "stop")
+                .map(|record| record["outcome"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        }
+
+        /// Every path under the state directory and the repository, with each file's bytes.
+        fn written(&self) -> Vec<(PathBuf, Vec<u8>)> {
+            let mut dirs = vec![self.base.join("state"), self.base.join("repo")];
+            let mut out = Vec::new();
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path.clone());
+                        out.push((path, Vec::new()));
+                    } else {
+                        let bytes = std::fs::read(&path).unwrap();
+                        out.push((path, bytes));
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+    }
+
+    /// `said` is the hold with the stop's `words` at `event`, nothing else beside it; `nothing`:
+    /// a hold before the event did anything.
+    fn is_held(event: Event, said: Option<&str>, words: &str, nothing: bool) {
+        let said: Value = serde_json::from_str(said.unwrap_or("null")).unwrap_or(Value::Null);
+        let shown = said.to_string();
+        assert!(!shown.contains("UNJUDGED"), "NO HOLD: {said}");
+        if matches!(event, Event::Stop) {
+            assert_eq!(said["reason"], words, "NO HOLD, or other words: {said}");
+            assert_eq!(said["decision"], "block", "{said}");
+            assert!(said.get("continue").is_none(), "{said}");
+            return;
+        }
+        let cause = words.strip_prefix("HOLD (this stop is blocked): ").unwrap();
+        let recorded = if nothing {
+            format!(" {NOTHING}")
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            said,
+            json!({"systemMessage": format!("deep-diff-forge: HOLD. {cause}{recorded} {NO_PASS}")}),
+            "NO HOLD, or other words"
+        );
+    }
+
+    /// Cases A ([`At::Listing`]) and B ([`At::Command`]) of answer 14, during `event`. The event
+    /// is whole with nothing held (a stop passes and records it). With `held` before the
+    /// refused start only, the event is held: B with the descriptor's own words, A with the late
+    /// ones of a listing that did not complete; the refused start and the listing after a refused
+    /// command are not started, and the stop records nothing of what it judged, though other
+    /// units pass. While the cause stands each later stop is blocked; without it the next one
+    /// passes: nothing of the refusal or of the held stop's passes was kept.
+    fn event_is_held(test: &str, event: Event, at: At, held: Held) {
+        if !in_rerun(test) {
+            return;
+        }
+        let case = Case::new();
+        case.before(event);
+        case.stand_in(0);
+        let whole = case.event(event, false).unwrap().unwrap_or_default();
+        let clean = case.starts();
+        assert!(!whole.contains("HOLD"), "(control) {whole}");
+        if matches!(event, Event::Stop) {
+            let recorded = case.recorded();
+            assert!(
+                recorded.len() >= 2 && recorded.iter().all(|outcome| outcome == "pass"),
+                "(control) the clean stop did not pass: {recorded:?} {whole}"
+            );
+        }
+        let command = clean.iter().position(|start| start.contains(" read-tree "));
+        let command = command.expect("(control) no command that can run a hook");
+        for listing in [command - 1, command + 1] {
+            assert!(clean[listing].contains(" config --list "), "{clean:#?}");
+        }
+
+        case.before(event);
+        let (words, message) = held.words();
+        let after = command + usize::from(at == At::Listing);
+        let said = case.held(event, after, held);
+        let unchecked = GitAcquireError::ConfigurationUnchecked;
+        let (words_now, configuration) = match at {
+            At::Command => (words, None),
+            At::Listing => (UNCHECKED, Some(unchecked)),
+        };
+        is_held(event, said.as_deref(), words_now, false);
+        let starts = case.starts();
+        assert_eq!(starts[..after], clean[..after], "the starts before it");
+        if let Some(next) = starts.get(after) {
+            assert!(
+                !next.contains(" read-tree ") && !next.contains(" config --list "),
+                "THE REFUSED START, or a listing after it: {next}"
+            );
+        }
+        let met = deep_diff_forge_patch::descriptor_refusal_met();
+        assert_eq!(met.and_then(|met| met.descriptor_refusal()), Some(message));
+        assert_eq!(
+            deep_diff_forge_patch::configuration_refusal_met(),
+            configuration
+        );
+        assert_eq!(
+            case.recorded(),
+            Vec::<String>::new(),
+            "A RECORD of the held stop"
+        );
+        if !matches!(event, Event::Stop) {
+            return;
+        }
+
+        // Each later stop is a process of its own: it has no refusal of a listing yet.
+        deep_diff_forge_patch::clear_configuration_refusal_met();
+        case.stand_in(0);
+        let kept = held.hold(&case.base);
+        for _ in 0..2 {
+            let said = case.event(event, true).unwrap();
+            is_held(event, said.as_deref(), words, true);
+            assert_eq!(case.starts(), Vec::<String>::new(), "a Git was started");
+        }
+        assert_eq!(
+            case.recorded(),
+            Vec::<String>::new(),
+            "A RECORD of a held stop"
+        );
+        drop(kept);
+        let said = case.event(event, true).unwrap().unwrap_or_default();
+        assert!(!said.contains("HOLD"), "A STALE refusal: {said}");
+        let recorded = case.recorded();
+        assert!(
+            recorded.len() >= 2 && recorded.iter().all(|outcome| outcome == "pass"),
+            "the stop after the cause: {recorded:?} {said}"
+        );
+    }
+
+    macro_rules! event_is_held {
+        ($($test:ident: $event:ident, $at:ident, $held:ident;)*) => {$(
+            #[test]
+            fn $test() {
+                let test = concat!(module_path!(), "::", stringify!($test));
+                event_is_held(test, Event::$event, At::$at, Held::$held);
+            }
+        )*};
+    }
+    event_is_held! {
+        a_stop_whose_command_is_refused_is_held: Stop, Command, Inheritable;
+        a_stop_whose_command_cannot_be_checked_is_held: Stop, Command, TooLong;
+        a_stop_whose_listing_is_refused_keeps_the_late_hold: Stop, Listing, Inheritable;
+        a_stop_whose_listing_cannot_be_checked_keeps_the_late_hold: Stop, Listing, TooLong;
+        a_session_start_whose_command_is_refused_is_held: SessionStart, Command, Inheritable;
+        a_session_start_whose_command_cannot_be_checked_is_held: SessionStart, Command, TooLong;
+        a_tool_s_end_whose_command_is_refused_is_held: PostTool, Command, Inheritable;
+        a_tool_s_end_whose_listing_is_refused_keeps_the_late_hold: PostTool, Listing, Inheritable;
+    }
+
+    /// Before the event did anything: its first Git start, the version's, is refused. "This hook
+    /// recorded nothing" is said, and nothing was written.
+    fn held_first(test: &str, held: Held) {
+        if !in_rerun(test) {
+            return;
+        }
+        let case = Case::new();
+        case.fresh();
+        let before = case.written();
+        let kept = held.hold(&case.base);
+        for event in [Event::SessionStart, Event::PostTool, Event::Stop] {
+            let said = case.event(event, false).unwrap();
+            is_held(event, said.as_deref(), held.words().0, true);
+            assert_eq!(case.starts(), Vec::<String>::new(), "a Git was started");
+            assert_eq!(case.written(), before, "something was recorded");
+        }
+        drop(kept);
+        let said = case.event(Event::SessionStart, false).unwrap().unwrap();
+        assert!(!said.contains("HOLD"), "(control) {said}");
+        assert_ne!(case.written(), before, "(control) the start records");
+    }
+
+    #[test]
+    fn an_event_whose_first_start_is_refused_records_nothing() {
+        let name = "::an_event_whose_first_start_is_refused_records_nothing";
+        held_first(&format!("{}{name}", module_path!()), Held::Inheritable);
+    }
+
+    #[test]
+    fn an_event_whose_first_start_cannot_be_checked_records_nothing() {
+        let name = "::an_event_whose_first_start_cannot_be_checked_records_nothing";
+        held_first(&format!("{}{name}", module_path!()), Held::TooLong);
+    }
+
+    /// A start that fails for another reason ("Text file busy") is no hold: the stop says what it
+    /// always said, UNJUDGED, records that, and no refusal is kept. The reading's refusal of that
+    /// same start is one. (The start is of a command that cannot run a hook, so no listing after
+    /// it fails in its turn: that has its own late hold.)
+    #[test]
+    fn a_start_that_fails_otherwise_is_no_hold() {
+        let name = "::a_start_that_fails_otherwise_is_no_hold";
+        if !in_rerun(&format!("{}{name}", module_path!())) {
+            return;
+        }
+        let (case, event) = (Case::new(), Event::Stop);
+        case.before(event);
+        case.stand_in(0);
+        let _ = case.event(event, false).unwrap();
+        let clean = case.starts();
+        let files = clean
+            .iter()
+            .position(|start| start.contains(" ls-files -t "));
+        let after = files.expect("(control) no list of the files");
+
+        case.before(event);
+        let said = case.held(event, after, Held::Busy).unwrap();
+        assert!(
+            !said.contains("HOLD"),
+            "AN ORDINARY FAILURE is a hold: {said}"
+        );
+        assert!(said.contains("UNJUDGED"), "{said}");
+        assert!(deep_diff_forge_patch::descriptor_refusal_met().is_none());
+        assert_eq!(case.starts(), clean[..after]);
+        assert!(case.recorded().iter().any(|outcome| outcome == "unjudged"));
+
+        case.before(event);
+        let said = case.held(event, after, Held::Inheritable);
+        is_held(event, said.as_deref(), FOUND, false);
+        assert_eq!(case.starts()[..after], clean[..after]);
+        assert_eq!(
+            case.recorded(),
+            Vec::<String>::new(),
+            "A RECORD of the held stop"
+        );
+    }
+
+    /// The four messages, and no other failed start, are a hold, with the words of what the
+    /// reading ended with, in both phases.
+    #[test]
+    fn the_four_messages_hold_and_no_other_failed_start_does() {
+        use deep_diff_forge_core::git_admission as admission;
+        let failed = |detail: &str| GitAcquireError::Spawn {
+            command: "git",
+            detail: detail.to_owned(),
+        };
+        for (message, words) in [
+            (admission::DESCRIPTOR_FOUND, FOUND),
+            (admission::DESCRIPTORS_UNCHECKED, INCOMPLETE),
+            (D5A, FOUND),
+            (D5B, INCOMPLETE),
+        ] {
+            let error = failed(message);
+            let first = Hold::found_first(&error).expect("NO HOLD");
+            let late = Hold::met_on_the_way(&error).expect("NO HOLD");
+            assert_eq!(
+                (first.phase(), late.phase()),
+                (HoldPhase::Initial, HoldPhase::Late)
+            );
+            assert_eq!(
+                (first.stop_words(), late.stop_words()),
+                (words.into(), words.into())
+            );
+            for near in [
+                format!("{message}."),
+                format!("x{message}"),
+                message[1..].to_owned(),
+            ] {
+                assert!(Hold::found_first(&failed(&near)).is_none(), "NEAR: {near}");
+            }
+        }
+        for other in [
+            "Text file busy (os error 26)",
+            "No such file or directory",
+            "",
+        ] {
+            assert!(Hold::met_on_the_way(&failed(other)).is_none(), "{other}");
+        }
     }
 }

@@ -43,13 +43,14 @@ pub use git_acquire::{
     INDEX_RECORD_MOST, Indirection, LOOK_DEPTH, LOOK_ENTRIES, NESTED_DIRS,
     POST_TIMEOUT_LISTING_ALLOWANCE, RepositoryDirs, RepositoryDiscovery, SeamAt,
     acquire as acquire_git, acquire_checked, acquire_within, acquire_within_listed,
-    clear_configuration_refusal_met, configuration_listed, configuration_refusal_met, diff_files,
-    git_version, look_at_submodules, look_inside, repository_dirs, repository_discovery,
+    clear_configuration_refusal_met, clear_descriptor_refusal_met, configuration_listed,
+    configuration_refusal_met, descriptor_refusal_met, diff_files, git_version, look_at_submodules,
+    look_inside, repository_dirs, repository_discovery,
 };
 pub use git_raw::{
     CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNCHECKED,
-    CONFIGURATION_UNREADABLE, GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath,
-    StructuredDiff,
+    CONFIGURATION_UNREADABLE, DescriptorCause, GitAcquireError, GitChange, GitChangeKind,
+    GitChangeOrigin, GitPath, StructuredDiff,
 };
 pub use guards::{InputGuards, has_reviewable_hunks};
 pub use judge_patch::{

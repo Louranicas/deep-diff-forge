@@ -700,7 +700,7 @@ impl Runner<'_> {
                 limit_ms: self.options.time_limit.as_millis(),
             }),
             Err(NotAdmitted::Launch { detail, .. }) => {
-                Err(GitAcquireError::Spawn { command, detail })
+                Err(descriptor_met(GitAcquireError::Spawn { command, detail }))
             }
         }
     }
@@ -2798,9 +2798,11 @@ fn checked_start(
 ) -> Result<std::process::Child, GitAcquireError> {
     #[cfg(test)]
     descriptor_testing::before("start", command);
-    descriptors_checked().map_err(|detail| GitAcquireError::Spawn {
-        command,
-        detail: detail.to_owned(),
+    descriptors_checked().map_err(|detail| {
+        descriptor_met(GitAcquireError::Spawn {
+            command,
+            detail: detail.to_owned(),
+        })
     })?;
     cmd.spawn().map_err(|e| GitAcquireError::Spawn {
         command,
@@ -3271,6 +3273,43 @@ pub fn configuration_refusal_met() -> Option<GitAcquireError> {
 /// check that may start Git, so what its guard reads after the gate was met by this request.
 pub fn clear_configuration_refusal_met() {
     *MET.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// The first Git start of this process, or of the event since [`clear_descriptor_refusal_met`],
+/// that the descriptor reading refused, wherever a launcher of this crate met it (lane PDOOR;
+/// Vesper's answer 14, section 2): the hooks read it after an event, beside [`MET`] and after it.
+/// It is apart from [`MET`], which keeps its first refusal only: kept there, a refused listing
+/// after a command that ran could no longer leave [`GitAcquireError::ConfigurationUnchecked`].
+static DESCRIPTOR_MET: std::sync::Mutex<Option<GitAcquireError>> = std::sync::Mutex::new(None);
+
+/// Keep `error` as [`DESCRIPTOR_MET`]'s, when it is one of the four fixed messages
+/// ([`GitAcquireError::descriptor_refusal`]) and none is kept yet; `error` as it was.
+fn descriptor_met(error: GitAcquireError) -> GitAcquireError {
+    if error.descriptor_refusal().is_some() {
+        DESCRIPTOR_MET
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(|| error.clone());
+    }
+    error
+}
+
+/// The first Git start the descriptor reading refused, if one was met (kept in
+/// `DESCRIPTOR_MET`).
+#[must_use]
+pub fn descriptor_refusal_met() -> Option<GitAcquireError> {
+    DESCRIPTOR_MET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Forget the refusal kept by [`descriptor_refusal_met`]: at the entry of a hook's event and of
+/// `agent doctor`, so what is read after it was met by this request.
+pub fn clear_descriptor_refusal_met() {
+    *DESCRIPTOR_MET
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
@@ -6454,9 +6493,17 @@ chmod 700 git
             .into_iter()
             .enumerate()
         {
+            clear_descriptor_refusal_met();
             refused_at(&case, (named, after, at_it), || {
                 case.acquire(&GitSelection::Staged)
             });
+            // The hooks' records: the descriptor's own, and no listing that did not complete.
+            assert_eq!(
+                descriptor_refusal_met().and_then(|met| met.descriptor_cause()),
+                Some(crate::DescriptorCause::Found),
+                "NO DESCRIPTOR RECORD of the refusal at {at_it}"
+            );
+            assert_eq!(configuration_refusal_met(), None, "at {at_it}");
         }
     }
 

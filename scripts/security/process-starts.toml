@@ -59,7 +59,7 @@ plant = "restart with no close actions (an empty inherited list to restart_ended
 file = "crates/deep-diff-forge-cli/src/hook_run.rs"
 symbol = "#[cfg(test)]"
 primitive = "*"
-count = 4
+count = 7
 class = "test-only"
 note = "code under #[cfg(test)] in this file"
 

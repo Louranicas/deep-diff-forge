@@ -443,6 +443,7 @@ fn doctor(args: &[String]) {
     // this request's entry, before any check that may start Git; nothing clears it again before
     // the gate's guard below reads it (point 2).
     deep_diff_forge_patch::clear_configuration_refusal_met();
+    deep_diff_forge_patch::clear_descriptor_refusal_met();
     let mut checks = checks();
     let surfaces_agree = checks.iter().all(|c| c.ok);
     // `--gate`: also every link a judged stop depends on, in this directory's repository.
@@ -474,13 +475,11 @@ fn doctor(args: &[String]) {
         // definition, an unreadable listing or a refused Git first met during the gate is a hold
         // with its late words: exit 3, nothing on stdout, one line on stderr. It is read at once
         // after the gate returns, before the checks are extended, readiness is decided, a refusal
-        // is pending or anything is written (point 3); only those three refusals are kept in the
-        // mark, and an ordinary failed link is not promoted (point 4); the mark is this one-shot
-        // process's own, and no server request reads it (point 5).
-        if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
-            .as_ref()
-            .and_then(crate::hook_run::Hold::met_on_the_way)
-        {
+        // is pending or anything is written (point 3); only those three refusals, and a start the
+        // descriptor reading refused (lane PDOOR), are kept in the marks, and an ordinary failed
+        // link is not promoted (point 4); the marks are this one-shot process's own, and no server
+        // request reads them (point 5).
+        if let Some(hold) = crate::hook_run::Hold::met() {
             eprintln!(
                 "error: agent doctor --gate could not complete its repository checks: HOLD: {}",
                 hold.cause_words()
