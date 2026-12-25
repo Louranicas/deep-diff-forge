@@ -258,3 +258,30 @@ fn acquisition_json(acq: &GitAcquisition, include_untracked: bool, input: &[u8])
         omitted.join(", ")
     )
 }
+
+/// Lane SPAWNF (Vesper's answer 22): the errors of a `git version` that ran and failed before a
+/// second reading exit the one-shot command as every Git failure does (the daemon's mapper has its
+/// member in `handler.rs`, MCP's in `mcp.rs`).
+#[cfg(test)]
+mod version_check_mapper_tests {
+    use super::{GitAcquireError, exit, exit_code};
+    use deep_diff_forge_patch::SpawnStage;
+
+    #[test]
+    fn a_failed_version_check_before_a_second_reading_exits_as_a_git_failure() {
+        for stage in [
+            SpawnStage::NotStarted,
+            SpawnStage::VersionCheck,
+            SpawnStage::Started,
+        ] {
+            let error = GitAcquireError::Spawn {
+                command: "git diff --text",
+                stage,
+                detail: "`git version` wrote more than its output limit".to_owned(),
+            };
+            assert_eq!(exit_code(&error), exit::IO, "{stage:?}");
+        }
+        assert_eq!(exit_code(&GitAcquireError::RequiredStartFailed), exit::IO);
+        assert_eq!(exit::IO, 3);
+    }
+}

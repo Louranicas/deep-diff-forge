@@ -3664,4 +3664,20 @@ mod tests {
         assert!(marked["structuredContent"].get("over_budget").is_none());
         assert!(fitted["next_cursor"].is_string());
     }
+
+    /// Lane SPAWNF (Vesper's answer 22): the daemon's answer to a `git version` that ran and failed
+    /// before a second reading (its member: `version_check_mapper_tests` of the daemon's
+    /// `handler.rs`) is a tool error with its code, never a result.
+    #[test]
+    fn a_git_failure_of_the_daemon_is_a_tool_error_with_its_code() {
+        let words =
+            "could not run `git diff --text` (the system's words are not repeated to a client)";
+        let answered = tool_error(&rpc_message(3, words.to_owned()));
+        assert_eq!(answered["isError"], true);
+        assert_eq!(
+            answered["content"][0]["text"],
+            format!("daemon error 3: {words}")
+        );
+        assert!(answered.get("structuredContent").is_none());
+    }
 }

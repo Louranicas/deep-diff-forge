@@ -3614,3 +3614,39 @@ mod tests {
         }
     }
 }
+
+/// Lane SPAWNF (Vesper's answer 22): the errors of a `git version` that ran and failed before a
+/// second reading (what the patch crate's
+/// `a_version_check_that_ran_and_failed_before_a_second_reading_is_returned_and_no_answer` gets)
+/// follow the path of every Git failure: error 3, the general sentence, and nothing of the detail.
+/// `rpc`, the daemon and MCP answer with this error.
+#[cfg(test)]
+mod version_check_mapper_tests {
+    use super::{Wording, acquire_error};
+    use deep_diff_forge_patch::{GitAcquireError, SpawnStage};
+
+    #[test]
+    fn a_failed_version_check_before_a_second_reading_is_answered_as_a_git_failure() {
+        for command in ["git diff --text", "git diff --no-index --text"] {
+            for detail in [
+                "`git version` ended with exit status: 1",
+                "`git version` wrote more than its output limit",
+                "`git version` was started, but its result could not be read: x",
+            ] {
+                let error = GitAcquireError::Spawn {
+                    command,
+                    stage: SpawnStage::VersionCheck,
+                    detail: detail.to_owned(),
+                };
+                let answered = acquire_error(error, Wording::WithoutInput);
+                assert_eq!(answered.code, crate::protocol::GIT_FAILED);
+                assert_eq!(
+                    answered.message,
+                    format!(
+                        "could not run `{command}` (the system's words are not repeated to a client)"
+                    )
+                );
+            }
+        }
+    }
+}

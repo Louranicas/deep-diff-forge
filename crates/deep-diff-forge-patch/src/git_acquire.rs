@@ -670,9 +670,10 @@ impl Runner<'_> {
         {
             return done;
         }
-        // Nor did a second reading of a binary change that could not be started: no hook can have
-        // run in it, and its failed start is what the read is refused for, not a listing after it
-        // that does not complete (lane SPAWNF; Vesper's answer 17, B).
+        // Nor did a second reading of a binary change that could not be started: its failed start
+        // is what the read is refused for, not a listing after it that does not complete, and
+        // nothing is said of whether the configuration defines a hook then (lane SPAWNF; Vesper's
+        // answers 17, B, and 22).
         if command == TEXT_READING
             && matches!(
                 done,
@@ -7275,6 +7276,39 @@ done
             let ran = read(&case, &selection, Fault::Gone, move |at| at == reading);
             refused(&ran, &GitAcquireError::RequiredStartFailed);
             asked_for(&ran, &clean, before, &[]);
+        }
+    }
+
+    /// How far a command got does not decide lane PDOOR's classes: each of the four fixed messages
+    /// is its refusal and its cause at every stage, and any other detail is none at every stage.
+    #[test]
+    fn the_stage_of_a_failed_start_changes_no_descriptor_class() {
+        use crate::DescriptorCause::{Found, Unchecked};
+        for stage in [
+            SpawnStage::NotStarted,
+            SpawnStage::VersionCheck,
+            SpawnStage::Started,
+        ] {
+            let failed = |detail: &str| GitAcquireError::Spawn {
+                command: TEXT_READING,
+                stage,
+                detail: detail.to_owned(),
+            };
+            for (fixed, cause) in [
+                (git_admission::DESCRIPTOR_FOUND, Found),
+                (git_admission::DESCRIPTORS_UNCHECKED, Unchecked),
+                (DESCRIPTOR_FOUND, Found),
+                (DESCRIPTORS_UNCHECKED, Unchecked),
+            ] {
+                let refused = failed(fixed);
+                assert_eq!(refused.descriptor_refusal(), Some(fixed), "{stage:?}");
+                assert_eq!(refused.descriptor_cause(), Some(cause), "{stage:?}");
+                assert!(refused.refuses_the_read(), "{stage:?}");
+            }
+            let other = failed("`git version` wrote more than its output limit");
+            assert_eq!(other.descriptor_refusal(), None, "{stage:?}");
+            assert_eq!(other.descriptor_cause(), None, "{stage:?}");
+            assert!(!other.refuses_the_read(), "{stage:?}");
         }
     }
 
