@@ -514,7 +514,7 @@ fn a_filesystem_hook_never_runs_beside_the_event_controls() {
 /// read reads it again with `--text` (S3.20), and the stand-in Git program `outside/git`: with
 /// `outside/garbage` it answers a configuration listing with bytes not in Git's form; with
 /// `outside/refuse-version` it says `git version 2.57.0`; with `outside/attr-fail` its
-/// `check-attr` exits 1; with `outside/text-fail` the second reading exits 1. Every other call is
+/// `check-attr` exits 1; with `outside/list-fail` a listing does; with `outside/text-fail` the second reading exits 1. Every other call is
 /// the real Git's.
 fn binary_repo(name: &str) -> (Repo, GitAcquireOptions) {
     let r = Repo::new(name);
@@ -537,7 +537,8 @@ case " $* " in
   *" version "*)
     if [ -f "$o/refuse-version-once" ]; then rm -f "$o/refuse-version-once"; echo 'git version 2.57.0'; exit 0; fi
     if [ -f "$o/refuse-version" ]; then echo 'git version 2.57.0'; exit 0; fi;;
-  *" --list "*"--show-scope"*) if [ -f "$o/garbage" ]; then printf 'local'; printf '\0'; printf 'core.bare'; exit 0; fi;;
+  *" --list "*"--show-scope"*) if [ -f "$o/garbage" ]; then printf 'local'; printf '\0'; printf 'core.bare'; exit 0; fi
+    if [ -f "$o/list-fail" ]; then exit 1; fi;;
   *" check-attr "*) if [ -f "$o/attr-fail" ]; then exit 1; fi;;
   *" --text "*) if [ -f "$o/text-fail" ]; then exit 1; fi;;
 esac
@@ -613,6 +614,14 @@ fn unreadable_before_second(at: SeamAt, top: &Path, args: &[&OsStr]) {
     note_second_start(at, top, args);
     if at == SeamAt::BeforeAdmission && second_reading(args) {
         flag(top, "garbage");
+    }
+}
+
+/// The listing before the second reading exits 1.
+fn listing_fails_before_second(at: SeamAt, top: &Path, args: &[&OsStr]) {
+    note_second_start(at, top, args);
+    if at == SeamAt::BeforeAdmission && second_reading(args) {
+        flag(top, "list-fail");
     }
 }
 
@@ -735,6 +744,31 @@ fn an_unreadable_listing_or_a_refused_git_at_the_second_reading_keeps_its_varian
     assert!(
         !second_started(&r),
         "REFUSED AT THE SECOND READING: the second reading started"
+    );
+}
+
+/// Lane SPAWNF (Vesper's answer 16, section 2: "A failed required configuration listing before that
+/// reading must also propagate a refusal"): a listing before the second reading that runs and exits
+/// 1 is the acquisition's error, in its own words, and the second reading is not started.
+#[test]
+fn a_listing_that_fails_before_the_second_reading_is_returned_and_no_answer() {
+    let (r, options) = binary_repo("second-listing-fails");
+    let got = acquire_with(&r, &options, listing_fails_before_second);
+    assert!(
+        matches!(
+            got,
+            Err(GitAcquireError::CommandFailed {
+                command: "git config",
+                code: Some(1),
+                ..
+            })
+        ),
+        "LISTING FAILS BEFORE: not the listing's failure: {:?}",
+        got.err()
+    );
+    assert!(
+        !second_started(&r),
+        "LISTING FAILS BEFORE: the second reading started"
     );
 }
 
@@ -2081,6 +2115,32 @@ fn unrunnable_before_the_second_reading(at: SeamAt, top: &Path, args: &[&OsStr])
         )
         .unwrap();
     }
+}
+
+/// The next listings write more than their budget from the second reading's admission on.
+fn over_budget_before_the_second_reading(at: SeamAt, top: &Path, args: &[&OsStr]) {
+    if at == SeamAt::BeforeAdmission && second_reading(args) {
+        flag(top, "list-big");
+    }
+}
+
+/// Lane SPAWNF, the control beside `a_listing_that_fails_before_the_second_reading_is_returned_and_no_answer`:
+/// a listing before the second reading that goes over its output budget keeps the budget's old
+/// treatment: the answer, `b.bin` `unread`, the second reading not started.
+#[test]
+fn a_listing_over_its_budget_before_the_second_reading_keeps_the_label() {
+    let (r, options) = timeout_repo("before-budget");
+    let options = GitAcquireOptions {
+        seam: Some(over_budget_before_the_second_reading),
+        ..options
+    };
+    let got = r.acquire(&options);
+    let got = got.unwrap_or_else(|e| panic!("LISTING BUDGET BEFORE: no answer: {e}"));
+    assert_eq!(
+        label_of(&got, "b.bin"),
+        Some(deep_diff_forge_core::DiffSuppression::Unread)
+    );
+    assert!(!calls(&r).iter().any(|call| is_second_reading(call)));
 }
 
 /// Answer 18, section (c), rows 1 to 4 (the library): the second reading of `b.bin` completes,

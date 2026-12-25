@@ -460,6 +460,9 @@ fn next_pause(pause: std::time::Duration) -> std::time::Duration {
     (pause * 2).min(std::time::Duration::from_millis(20))
 }
 
+/// What an error names the configuration listing.
+const LISTING: &str = "git config";
+
 /// The time the configuration listing after a Git command that can run a hook has when that
 /// command was stopped at the read's deadline (lane CFGHOOK of 0.11.2, ruling 8: Vesper's
 /// answer 16, form B, and answer 17): fixed, its own, and given at most once in a read (see
@@ -725,7 +728,7 @@ impl Runner<'_> {
     fn checked_listing(&self, after: bool) -> Result<Vec<u8>, GitAcquireError> {
         let args: Vec<&OsStr> = LISTING_CONFIG.iter().map(OsStr::new).collect();
         let listing = self
-            .output_spawned("git config", &args, &[0], LISTING_CONFIG_BUDGET, None)?
+            .output_spawned(LISTING, &args, &[0], LISTING_CONFIG_BUDGET, None)?
             .stdout;
         match hook_scan(&listing) {
             HookScan::Clear => Ok(listing),
@@ -3673,7 +3676,8 @@ impl<'a> OnTheWay<'a> {
 ///
 /// A refusal that says a hook may run, that the Git is not admitted or that the descriptor reading
 /// refused a start, met by `git check-attr` or by the second reading and its configuration listings,
-/// or a second reading that could not be started ([`GitAcquireError::refuses_the_read`]): the read
+/// or a second reading that could not be started ([`GitAcquireError::refuses_the_read`]), or whose
+/// listing before it ran and failed: the read
 /// gives no answer (review of lane CFGHOOK, the Claude reviewer's M1: such a refusal marked the file
 /// and the answer was returned; lane SPAWNF, KI-479: so did a failed start). A `git check-attr` that
 /// cannot be started is still the label `attribute`, and the second reading is asked for all the
@@ -3702,14 +3706,17 @@ fn read_binary_again(
         let (cause, out) = if let Some(Ok(cause)) = asked {
             match second_reading(runner, &read, &change, selection) {
                 Ok(Some(out)) => (cause, Some(out)),
-                Err(refused) if refused.refuses_the_read() => return Err(refused),
-                no => {
+                no @ (Ok(None)
+                | Err(
+                    GitAcquireError::TimedOut { .. } | GitAcquireError::BudgetExceeded { .. },
+                )) => {
                     out_of_time = matches!(no, Err(GitAcquireError::TimedOut { .. }));
                     match cause {
                         DiffSuppression::Content => unread,
                         told => (told, None),
                     }
                 }
+                Err(refused) => return Err(refused),
             }
         } else {
             out_of_time = true;
@@ -3788,7 +3795,8 @@ fn mark(diff: &mut StructuredDiff, at: usize, cause: DiffSuppression) {
 /// cannot be given to Git or Git ran and failed. A reading cut off by the time limit or the budget
 /// is an error (S3.27.d): the caller must not take it for an answer. One that could not be started
 /// (its own start, the listing before it or the admission's `git version`) is
-/// [`GitAcquireError::RequiredStartFailed`], which refuses the read (lane SPAWNF, KI-479).
+/// [`GitAcquireError::RequiredStartFailed`], which refuses the read (lane SPAWNF, KI-479); a listing
+/// before it that ran and failed is that failure, which refuses it too.
 fn second_reading(
     runner: &Runner<'_>,
     diff: &StructuredDiff,
@@ -3838,6 +3846,16 @@ fn second_reading(
         Err(GitAcquireError::Spawn { started: false, .. }) => {
             Err(GitAcquireError::RequiredStartFailed)
         }
+        // (the listing before the reading ran and failed, or could not be read: the reading was not
+        // asked for; its own error, never no reading)
+        Err(
+            failed @ (GitAcquireError::CommandFailed {
+                command: LISTING, ..
+            }
+            | GitAcquireError::Spawn {
+                command: LISTING, ..
+            }),
+        ) => Err(failed),
         Err(_) => Ok(None),
     }
 }
@@ -6716,7 +6734,7 @@ mod failed_start_tests {
     use std::rc::Rc;
 
     const CHECK_ATTR: &str = "start git check-attr";
-    const LISTING: &str = "start git config";
+    const LISTING_START: &str = "start git config";
     const TRACKED: &str = "start git diff --text";
     const UNTRACKED: &str = "start git diff --no-index --text";
 
@@ -6937,7 +6955,7 @@ mod failed_start_tests {
         let case = Case::new("before");
         let clean = control(&case, &GitSelection::Staged, "b.bin");
         let (reading, start) = number(&clean, CHECK_ATTR, 1);
-        assert_eq!(clean.starts()[start].0, LISTING, "(control)");
+        assert_eq!(clean.starts()[start].0, LISTING_START, "(control)");
         let ran = read(&case, &GitSelection::Staged, Fault::Gone, move |at| {
             at == reading
         });
@@ -6954,7 +6972,7 @@ mod failed_start_tests {
         let case = Case::new("after");
         let clean = control(&case, &GitSelection::Staged, "b.bin");
         let (reading, start) = number(&clean, TRACKED, 1);
-        assert_eq!(clean.starts()[start].0, LISTING, "(control)");
+        assert_eq!(clean.starts()[start].0, LISTING_START, "(control)");
         clear_configuration_refusal_met();
         let ran = read(&case, &GitSelection::Staged, Fault::Gone, move |at| {
             at == reading
@@ -7042,7 +7060,14 @@ mod failed_start_tests {
             refused(&ran, &GitAcquireError::RequiredStartFailed);
             asked_for(&ran, &clean, query + 2, &[query, query + 1]);
             let last = ran.starts()[query + 1].0;
-            assert_eq!(last, if path == "b.bin" { LISTING } else { UNTRACKED });
+            assert_eq!(
+                last,
+                if path == "b.bin" {
+                    LISTING_START
+                } else {
+                    UNTRACKED
+                }
+            );
         }
     }
 
