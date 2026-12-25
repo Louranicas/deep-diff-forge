@@ -577,7 +577,7 @@ pub(crate) fn start_within(
     };
     let damaged = || StartUnknown::Unreadable(NOT_A_RECORD.to_owned());
     if let Some((within, _)) = prefix(extent.bytes, &extent.sha256) {
-        return last_start(within, &key, worktree).ok_or_else(damaged);
+        return last_start(within, &key, worktree).map_err(|Damaged| damaged());
     }
     if extent.sound_bytes == extent.bytes {
         return Err(StartUnknown::Changed);
@@ -591,7 +591,7 @@ pub(crate) fn start_within(
         last_start(rest, &key, worktree),
         last_start(sound, &key, worktree),
     ) {
-        (Some(None), Some(Some(base))) => Ok(Some(base)),
+        (Ok(None), Ok(Some(base))) => Ok(Some(base)),
         _ => Err(StartUnknown::Hidden),
     }
 }
@@ -611,18 +611,21 @@ fn known(line: &str) -> Option<Value> {
     })
 }
 
+/// Bytes that are not text, or a line that is not [`known`], stand where a start may.
+struct Damaged;
+
 /// The base of the last `start` record in `bytes` of the tree `worktree` that is not of the session
-/// `key`, read from the end; `Some(None)` where there is none. `None`: they are not text, or a line
-/// met before such a record is not [`known`].
-fn last_start(bytes: &[u8], key: &str, worktree: &str) -> Option<Option<String>> {
-    let text = std::str::from_utf8(bytes).ok()?;
+/// `key`, read from the end; `Ok(None)` where there is none. `Err`: they are not text, or a line met
+/// before such a record is not [`known`].
+fn last_start(bytes: &[u8], key: &str, worktree: &str) -> Result<Option<String>, Damaged> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Damaged)?;
     for line in text.lines().rev().filter(|line| !line.is_empty()) {
-        let record = known(line)?;
+        let record = known(line).ok_or(Damaged)?;
         if record["kind"] == "start" && record["worktree"] == worktree && record["session"] != key {
-            return Some(record["base"].as_str().map(str::to_owned));
+            return Ok(record["base"].as_str().map(str::to_owned));
         }
     }
-    Some(None)
+    Ok(None)
 }
 
 /// Record that the session `session` found the project in the working tree `worktree` and
@@ -1790,6 +1793,14 @@ mod tests {
             Err(StartUnknown::Changed),
             "its line went on"
         );
+        // (a writer that keeps its lock longer than the wait does not keep the ledger from being
+        // read)
+        let file = std::fs::File::open(own.join(FILE)).unwrap();
+        let exclusive = nix::fcntl::FlockArg::LockExclusive;
+        let lock = nix::fcntl::Flock::lock(file, exclusive).map_err(|(_, e)| e);
+        let (now, there) = (extent(own).unwrap(), std::fs::read(own.join(FILE)).unwrap());
+        assert_eq!(now, Extent::of(&there), "the lock is held");
+        drop(lock.unwrap());
         // (the session's own start is not an earlier one)
         write(&format!("{first}{}", start("s", "m", OTHER)));
         assert_eq!(within(&extent(own).unwrap()), found(ID));

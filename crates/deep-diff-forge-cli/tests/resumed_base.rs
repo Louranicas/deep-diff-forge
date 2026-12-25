@@ -987,6 +987,12 @@ fn a_new_session_is_never_held_for_a_resumption() {
             );
             assert!(!start.contains(CAUSE) && !stop.contains(CAUSE), "{shown}");
             assert_eq!(p.note_of("k2"), None, "{shown}");
+            // (a whole ledger is the control; beside a cut last line it is NOANS's)
+            if what != "whole" && what != "a cut line" {
+                let record = std::fs::read(&file).unwrap_or_default();
+                let passed = String::from_utf8_lossy(&record).contains("\"outcome\":\"pass\"");
+                assert!(!passed, "A PASS: {shown}");
+            }
             if what == "whole" {
                 assert!(!start.contains("HOLD"), "{shown}");
                 assert_eq!(p.kept_base("k2").as_ref(), Some(&p.head), "{shown}");

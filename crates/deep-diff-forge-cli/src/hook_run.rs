@@ -3145,6 +3145,15 @@ fn note_not_kept_words(why: &str) -> String {
     )
 }
 
+/// What a resumed start says that met no hold and whose note could not be kept, for `why`: it does
+/// not begin (the lane's words, for a reader's wording).
+fn begun_with_no_note(why: &str) -> Why {
+    let text = format!(
+        "this session goes on with an earlier one, and the note that says so to its later hooks could not be kept: {why}; no session base or ledger record was written, and a later hook may not know that this session goes on; make the state directory usable, then retry the resumed start"
+    );
+    Why::new(ReasonClass::StateNoDirectory, text)
+}
+
 /// Lines as a list file holds them, with the SHA-256 of that text.
 fn tips_text(lines: &[String]) -> (String, String) {
     let mut text = String::with_capacity(lines.len() * 67);
@@ -4985,8 +4994,12 @@ const NOT_CHECKED: &str = "not checked: ";
 fn locate_at_start(
     input: &Input,
     session: &mut Session,
+    pending: &Pending,
     deadline: Deadline,
 ) -> Result<Located, Hold> {
+    // (a start whose note is gone by now looks up what the ledger holds now, as its own)
+    session.own_note =
+        matches!(pending, Pending::Kept { new: true, .. }) || session.resuming.is_none();
     let located = locate(input, session, deadline);
     session.not_unresolved(&located)?;
     if matches!(located, Located::Nowhere) {
@@ -5015,18 +5028,9 @@ fn session_start(
         Err(why) => return Ok(Some(hook::contract_trouble(&why))),
     };
     if let Pending::NotKept(why) = pending {
-        let text = format!(
-            "this session goes on with an earlier one, and the note that says so to its later hooks could not be kept: {why}; no session base or ledger record was written, and a later hook may not know that this session goes on; make the state directory usable, then retry the resumed start"
-        );
-        return Ok(Some(hook::contract_trouble(&Why::new(
-            ReasonClass::StateNoDirectory,
-            text,
-        ))));
+        return Ok(Some(hook::contract_trouble(&begun_with_no_note(why))));
     }
-    // (a start whose note is gone by now looks up what the ledger holds now, as its own)
-    session.own_note =
-        matches!(pending, Pending::Kept { new: true, .. }) || session.resuming.is_none();
-    let mut work = match locate_at_start(input, &mut session, deadline)? {
+    let mut work = match locate_at_start(input, &mut session, pending, deadline)? {
         Located::Nowhere => return Ok(None),
         Located::Trouble(reason) => return Ok(Some(hook::contract_trouble(&reason))),
         Located::Here(work) => work,
