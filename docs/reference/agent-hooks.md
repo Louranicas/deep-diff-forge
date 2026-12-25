@@ -718,7 +718,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   blocks once in each turn while the tree fails. When the project's ledger has a baseline it
   then judges the frontier's commits, this session's own among them (which it cannot tell
   apart, so none is marked), records each in the ledger, unless the descriptor check refuses a Git start during this Stop, and blocks on a failing one under the
-  same rule; the ledger keeps their verdicts, so each is judged once by such stops (a session
+  same rule; such stops can judge a commit again if a held Stop discarded its verdict. They can also judge it again if its only recorded verdicts are sealed passes and either the accepted policy cannot be read or all those passes were sealed to policies that were never accepted (a session
   whose lists come back as the state names them judges its own commits once more at its next
   stop, since its own list of judged commits does not have those verdicts). When another hook
   of the session holds its lock, only the tree is judged: that hook, when it is a stop,
@@ -1102,7 +1102,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   with the reason, a start says that stops will not be judged, and advice says each reason
   once in a session, not after every tool call.
 
-  A Git start refused by the descriptor check during the event is an exception. If the descriptor check refuses a Git start during an event, SessionStart and PostToolUse report HOLD. If the command never started, DDF schedules no following listing. If it ran and the check refused its required following configuration listing, the hook keeps the late hold for an incomplete check. In either case the held Stop discards all pending unit results, including earlier passes. It saves no judging results in session state and appends no verdicts to the ledger, even as UNJUDGED. Earlier history and project or base setup already written remain.
+  A Git start refused by the descriptor check during the event is an exception. If the descriptor check refuses a Git start during an event, SessionStart and PostToolUse report HOLD. DDF blocks each Stop that encounters this refusal after dispatch. If the command never started, DDF schedules no following listing. If it ran and the check refused its required following configuration listing, the hook keeps the late hold for an incomplete check. In either case the held Stop discards all pending unit results, including earlier passes. It saves no judging results in session state and appends no verdicts to the ledger, even as UNJUDGED. Earlier history and project or base setup already written remain.
 
   On Linux, if the initial check finds an inheritable descriptor above 2, the hook can restart once to close it before reading the event or changing hook state. Leave `DDF_RESTARTED_BY` unset. If the startup check refuses the hook, the hook exits 0 and returns a did-not-run document for SessionStart or PostToolUse, or an UNJUDGED document for Stop, with one of these reasons:
 
