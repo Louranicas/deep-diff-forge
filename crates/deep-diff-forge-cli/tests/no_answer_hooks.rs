@@ -2947,3 +2947,130 @@ fn nothing_is_appended_behind_a_damaged_ledger() {
     }
     row.done();
 }
+
+/// A12, a new session. What the project's history or its accepted policy needs cannot be read
+/// (real: seven damaged ledgers, one of them removed while the policy record stands, and a policy
+/// record of mode 000). A new session keeps no base in its state and records no start, the bytes
+/// of the ledger stay through its start, its check and its stop, and MARK is not passed. With the
+/// damage gone the same session is recorded, and MARK is failed.
+#[test]
+fn a_new_session_beside_a_damaged_history_keeps_no_base() {
+    let mut row = Row::new("A12 new session");
+    for how in [
+        "nothing",
+        "not text",
+        "cut at the end",
+        "cut inside",
+        "unreadable",
+        "a directory",
+        "removed",
+        "a link",
+        "policy unreadable",
+    ] {
+        let p = project("a12n", STRICT);
+        p.start("k0");
+        let (path, own, moved) = (
+            p.own().join("ledger.jsonl"),
+            p.own(),
+            p.root.join(".git/moved"),
+        );
+        let policy = own.join("policy.jsonl");
+        assert!(policy.is_file(), "(fixture) the policy is not bound");
+        let whole = std::fs::read(&path).unwrap();
+        let with = |more: &[u8]| std::fs::write(&path, [&whole[..], more].concat()).unwrap();
+        match how {
+            "not text" => with(b"\xff\n"),
+            "cut at the end" => with(b"{\"v\":1,\"kind\":\"sta"),
+            "cut inside" => p.damage_line("\"kind\":\"start\"", "cut"),
+            "unreadable" => mode(&path, 0o200),
+            "a directory" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            "removed" => std::fs::remove_file(&path).unwrap(),
+            "a link" => {
+                std::fs::rename(&own, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &own).unwrap();
+            }
+            "policy unreadable" => mode(&policy, 0),
+            _ => {}
+        }
+        // what stands at the ledger's name: its bytes, or that there are none to read
+        let bytes = || {
+            if how == "unreadable" {
+                mode(&path, 0o600);
+            }
+            let now = std::fs::read(&path).map_err(|e| e.kind());
+            if how == "unreadable" {
+                mode(&path, 0o200);
+            }
+            now
+        };
+        let before = bytes();
+        p.start("k2");
+        let base = p.recorded("k2")["base"].clone();
+        let mark = p.commit("MARK", &[("m.rs", KEY)]);
+        p.check("k2");
+        let said = p.stop("k2");
+        let after = bytes();
+        let starts = of_kind(&p.ledger(), "start").len();
+        if how == "nothing" {
+            row.control(
+                !base.is_null() && starts == 2 && said.blocks && p.only_failed(&mark),
+                "a new session is recorded and MARK is failed",
+                &(base, starts, said),
+            );
+            continue;
+        }
+        row.must(
+            base.is_null(),
+            &format!("{how}: no base is kept in the session's state"),
+            &base,
+        );
+        if how == "policy unreadable" {
+            row.must(
+                starts == 1,
+                &format!("{how}: no start is recorded"),
+                &starts,
+            );
+        } else {
+            row.must(
+                after == before,
+                &format!("{how}: the ledger is as it was"),
+                &(
+                    before.as_ref().map(Vec::len),
+                    after.as_ref().map(Vec::len),
+                    starts,
+                ),
+            );
+        }
+        row.must(
+            !p.outcomes(&mark).iter().any(|o| o == "pass") && (said.blocks || said.unjudged()),
+            &format!("{how}: the stop fails MARK or says UNJUDGED"),
+            &(&said, p.outcomes(&mark)),
+        );
+        match how {
+            "a directory" => std::fs::remove_dir(&path).unwrap(),
+            "a link" => {
+                std::fs::remove_file(&own).unwrap();
+                std::fs::rename(&moved, &own).unwrap();
+            }
+            "policy unreadable" => mode(&policy, 0o600),
+            "unreadable" => mode(&path, 0o600),
+            _ => {}
+        }
+        std::fs::write(&path, &whole).unwrap();
+        p.start("k2");
+        let again = p.stop("k2");
+        row.must(
+            !p.recorded("k2")["base"].is_null()
+                && of_kind(&p.ledger(), "start").len() == 2
+                && !p.outcomes(&mark).is_empty()
+                && !p.outcomes(&mark).iter().any(|o| o == "pass")
+                && p.verify("HEAD~1..HEAD") == Some(7),
+            &format!("{how}: with the damage gone the session is recorded and MARK is failed"),
+            &(again, p.outcomes(&mark), p.recorded("k2")["base"].clone()),
+        );
+    }
+    row.done();
+}
