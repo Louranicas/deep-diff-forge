@@ -3331,6 +3331,9 @@ mod tests {
                 drop(holder.join().unwrap());
                 answer
             });
+            // A Git started and then left would still be this process's child, and its note could
+            // come later: none is left before the notes are read.
+            while rustix::process::wait(rustix::process::WaitOptions::empty()).is_ok() {}
             let starts = std::fs::read_to_string(bin.join("starts")).unwrap_or_default();
             let refusal = answer.expect_err("the refused start got an answer");
             (refusal, starts.lines().map(str::to_owned).collect())
