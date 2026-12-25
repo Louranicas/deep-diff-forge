@@ -93,7 +93,7 @@ fn program(path: &Path, text: &str) {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let scratch = Scratch::new(&format!("pdoor-{name}"));
+        let (scratch, _) = Scratch::for_socket(&format!("pdoor-{name}"), "d/d.sock");
         let base = std::fs::canonicalize(scratch.path()).unwrap();
         let (root, bin, home) = (base.join("repo"), base.join("bin"), base.join("home"));
         for dir in [&root, &bin, &home] {

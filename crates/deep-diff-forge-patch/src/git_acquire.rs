@@ -5147,8 +5147,10 @@ mod runner_tests {
         let (_dir, dirs) = layout("bounds");
         // the layout has 7 entries (HEAD, objects, objects/ab, refs, refs/heads, …/main, and the
         // socket below)
-        let socket =
-            std::os::unix::net::UnixListener::bind(dirs.git_dir.join("fsmonitor.ipc")).unwrap();
+        // (bound at a short path and moved there: that one may not fit a socket's address)
+        let (_short, bound) = Scratch::for_socket("look-sk", "s");
+        let socket = std::os::unix::net::UnixListener::bind(&bound).unwrap();
+        std::fs::rename(&bound, dirs.git_dir.join("fsmonitor.ipc")).unwrap();
         assert_eq!(look_within(&dirs, ample(), 7, 4), Ok(()), "(control)");
         assert_eq!(
             look_within(&dirs, ample(), 5, 4),

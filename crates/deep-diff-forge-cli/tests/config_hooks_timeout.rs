@@ -333,12 +333,11 @@ struct Daemon(
 
 impl Daemon {
     fn start(stand: &Stand) -> Self {
-        let short = Scratch::new("cfd");
+        let (short, socket) = Scratch::for_socket("cfd", "d/d.sock");
         let dir = short.join("d");
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
-        let socket = dir.join("d.sock");
         let child = stand
             .command(&["daemon", "start", "--foreground", "--socket"])
             .arg(&socket)

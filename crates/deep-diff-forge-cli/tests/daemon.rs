@@ -94,13 +94,10 @@ impl Drop for Daemon {
     }
 }
 
-/// A socket path `<scratch>/<name>/d.sock` whose directory is not yet made, and the scratch
-/// directory that holds it (removed when dropped). The label stays short: the path must fit
-/// macOS's 104-byte socket limit.
+/// A socket path `<scratch>/s/d.sock` whose directory is not yet made, and the scratch directory
+/// that holds it (removed when dropped). The path fits this system's socket limit.
 fn temp_socket(name: &str) -> (Scratch, PathBuf) {
-    let scratch = Scratch::new("clid");
-    let sock = scratch.join(name).join("d.sock");
-    (scratch, sock)
+    Scratch::for_socket(&format!("clid-{name}"), "s/d.sock")
 }
 
 /// The longest socket path this system's `sun_path` holds with its NUL: 107 bytes on Linux, 103
@@ -1038,7 +1035,7 @@ fn prometheus_metrics_refuse_an_answer_that_is_not_a_metrics_document() {
     }
 }
 
-/// A daemon started at `<scratch>/<label>/d.sock` that has answered `health`.
+/// A daemon started at the socket of [`temp_socket`] that has answered `health`.
 fn ready_daemon(label: &str) -> (Scratch, PathBuf, Daemon) {
     let (scratch, sock) = temp_socket(label);
     let dir = sock.parent().unwrap().to_path_buf();

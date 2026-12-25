@@ -212,7 +212,7 @@ mod tests {
     }
 
     fn private_dir(name: &str) -> Scratch {
-        let dir = Scratch::new(&format!("in-{name}"));
+        let (dir, _) = Scratch::for_socket(&format!("in-{name}"), "s/d.sock");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn a_fresh_location_has_nothing_yet() {
         let dir = private_dir("fresh");
-        let location = SocketLocation::at(dir.join("sub").join("d.sock"));
+        let location = SocketLocation::at(dir.join("s").join("d.sock"));
         assert_eq!(
             inspect(&location),
             Inspection {

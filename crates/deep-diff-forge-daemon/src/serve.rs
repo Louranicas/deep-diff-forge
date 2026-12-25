@@ -2603,9 +2603,7 @@ mod tests {
 
     /// A socket path in a Scratch whose parent directory does not exist yet.
     fn scratch_socket(name: &str) -> (Scratch, std::path::PathBuf) {
-        let scratch = Scratch::new(name);
-        let sock = scratch.join("s").join("deep-diff-forge.sock");
-        (scratch, sock)
+        Scratch::for_socket(name, "s/d.sock")
     }
 
     #[test]
@@ -2629,7 +2627,7 @@ mod tests {
             0o700,
             "the managed directory is not mode 0700"
         );
-        let lock = std::fs::symlink_metadata(sock.with_file_name("deep-diff-forge.sock.lock"))
+        let lock = std::fs::symlink_metadata(sock.with_file_name("d.sock.lock"))
             .expect("the start lock sits beside the socket");
         assert!(lock.is_file());
         assert_eq!(
@@ -2885,10 +2883,9 @@ mod tests {
 
     /// A Scratch parent directory at the given mode, and the socket path inside it.
     fn scratch_socket_with_parent(name: &str, parent_mode: u32) -> (Scratch, std::path::PathBuf) {
-        let parent = Scratch::new(name);
+        let (parent, sock) = Scratch::for_socket(name, "d.sock");
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(parent_mode))
             .expect("chmod parent");
-        let sock = parent.join("deep-diff-forge.sock");
         (parent, sock)
     }
 
@@ -3685,10 +3682,9 @@ mod tests {
 
     // Build a Scratch parent dir at the given mode and return (parent, sock_path).
     fn explicit_scratch(label: &str, mode: u32) -> (Scratch, std::path::PathBuf) {
-        let parent = Scratch::new(label);
+        let (parent, sock) = Scratch::for_socket(label, "d.sock");
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(mode))
             .expect("chmod parent");
-        let sock = parent.join("test.sock");
         (parent, sock)
     }
 
@@ -3733,7 +3729,7 @@ mod tests {
         let (parent, sock) = explicit_scratch("lock-link", 0o700);
         let target = parent.join("elsewhere");
         std::fs::write(&target, b"keep").unwrap();
-        std::os::unix::fs::symlink(&target, parent.join("test.sock.lock")).unwrap();
+        std::os::unix::fs::symlink(&target, parent.join("d.sock.lock")).unwrap();
         let bound = bind_explicit(&sock);
         assert!(
             bound.is_err(),
@@ -3754,7 +3750,7 @@ mod tests {
         let (parent, sock) = explicit_scratch("lock-fifo", 0o700);
         rustix::fs::mknodat(
             rustix::fs::CWD,
-            parent.join("test.sock.lock"),
+            parent.join("d.sock.lock"),
             rustix::fs::FileType::Fifo,
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
             0,
@@ -3891,10 +3887,9 @@ mod tests {
     // not mutating any pre-existing directory.
     #[test]
     fn explicit_bind_creates_missing_parent_at_0700() {
-        let scratch = Scratch::new("mkparent");
-        let parent = scratch.join("absent");
+        let (scratch, sock) = Scratch::for_socket("mkparent", "a/d.sock");
+        let parent = scratch.join("a");
         assert!(!parent.exists(), "precondition: parent must be absent");
-        let sock = parent.join("test.sock");
         let listener = bind_explicit(&sock);
         // Asserted, not unwrapped: a parent created at the umask's mode is refused by the
         // validation that follows, and that must fail here by name (U1, lane T3b). Under a umask
@@ -4721,8 +4716,7 @@ mod tests {
         reason = "test: waits, bounded, until nothing listens"
     )]
     fn only_a_socket_nothing_listens_on_is_removed() {
-        let (parent, _) = explicit_scratch("stale-live", 0o700);
-        let sock = parent.join("d.sock");
+        let (_parent, sock) = explicit_scratch("stale-live", 0o700);
         let live = UnixListener::bind(&sock).unwrap();
         let err = remove_stale_socket(&sock).expect_err("a live daemon owns it");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
@@ -4758,8 +4752,7 @@ mod tests {
         if rustix::process::geteuid().is_root() {
             return;
         }
-        let (parent, _) = explicit_scratch("unprobed", 0o700);
-        let sock = parent.join("d.sock");
+        let (_parent, sock) = explicit_scratch("unprobed", 0o700);
         drop(UnixListener::bind(&sock).unwrap());
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).unwrap();
         let err = remove_stale_socket(&sock).expect_err("the probe was refused, not answered");
@@ -5007,10 +5000,9 @@ mod ds_tests {
         name: &str,
         engine: Engine,
     ) -> (Scratch, PathBuf, thread::JoinHandle<std::io::Result<()>>) {
-        let scratch = Scratch::new(name);
+        let (scratch, sock) = Scratch::for_socket(name, "d.sock");
         std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
             .expect("chmod scratch");
-        let sock = scratch.join("d.sock");
         let at = SocketLocation::at(sock.clone());
         let handle = thread::spawn(move || run_server_with(&at, engine));
         for _ in 0..500 {
@@ -5494,7 +5486,7 @@ mod ds_tests {
     /// the target to 0700 (the validation after it then refused the path).
     #[test]
     fn a_new_socket_parent_replaced_by_a_link_is_not_chmodded_through_it() {
-        let scratch = Scratch::new("ds5");
+        let (scratch, sock) = Scratch::for_socket("ds5", "f/g/d");
         let target = scratch.join("target");
         std::fs::create_dir(&target).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5515,8 +5507,8 @@ mod ds_tests {
         );
         assert!(!target.join("d.sock").exists());
         // Without the swap, the new parent is made 0700 and bound.
-        let fresh = scratch.join("fresh").join("deeper");
-        let listener = bind_explicit(&fresh.join("d.sock")).expect("bound");
+        let fresh = scratch.join("f/g");
+        let listener = bind_explicit(&sock).expect("bound");
         let mode = std::fs::symlink_metadata(&fresh)
             .unwrap()
             .permissions()
@@ -5572,21 +5564,17 @@ mod ds_tests {
         reason = "test: spawns itself as a child that sets its own umask, and waits on a deadline"
     )]
     fn a_new_socket_parent_under_each_umask() {
-        let scratch = Scratch::new("ds-umask");
+        let (scratch, _) = Scratch::for_socket("ds-umask", "0/n/s");
         std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        for (mask, nested, served) in [
-            ("077", false, true),
-            ("277", false, true),
-            ("477", false, false),
-            ("477", true, false),
+        for (case, mask, nested, served) in [
+            ("0", "077", false, true),
+            ("1", "277", false, true),
+            ("2", "477", false, false),
+            ("3", "477", true, false),
         ] {
-            let top = scratch.join(format!("m{mask}-{nested}"));
-            let parent = if nested {
-                top.join("deeper")
-            } else {
-                top.clone()
-            };
-            let sock = parent.join("d.sock");
+            let top = scratch.join(case);
+            let parent = if nested { top.join("n") } else { top.clone() };
+            let sock = parent.join("s");
             let outcome = scratch.join(format!("outcome-{mask}-{nested}"));
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -5684,7 +5672,7 @@ mod ds_tests {
         reason = "test: spawns itself as the child server and waits on a deadline"
     )]
     fn with_json_logs_a_panic_is_one_json_line() {
-        let scratch = Scratch::new("ds7");
+        let (scratch, sock) = Scratch::for_socket("ds7", "d.sock");
         std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let log = scratch.join("stderr");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -5695,7 +5683,7 @@ mod ds_tests {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(PANIC_CHILD_ENV, scratch.join("d.sock"))
+            .env(PANIC_CHILD_ENV, &sock)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())

@@ -60,6 +60,44 @@ pub fn council_off_linux_mismatches(
     wrong
 }
 
+/// The longest path a Unix socket's address holds on this system, its NUL not counted: 107 bytes on
+/// Linux, 103 on macOS.
+pub const SOCKET_PATH_MOST: usize = size_of::<nix::libc::sockaddr_un>()
+    - std::mem::offset_of!(nix::libc::sockaddr_un, sun_path)
+    - 1;
+
+/// The scratch directory of `label` under `root`, the `n`th of the process `pid`.
+fn scratch_at(root: &Path, label: &str, pid: u32, n: u64) -> PathBuf {
+    root.join(format!("ddf-{label}-{pid}-{n}"))
+}
+
+/// `label`, its end cut only where, and as far as, the socket at `inside` the scratch directory
+/// needs it to fit [`SOCKET_PATH_MOST`]; at least one letter of it stays, or the words that say
+/// why it cannot.
+fn socket_label<'a>(
+    root: &Path,
+    label: &'a str,
+    (pid, n): (u32, u64),
+    inside: &str,
+) -> Result<&'a str, String> {
+    let length = scratch_at(root, label, pid, n)
+        .join(inside)
+        .as_os_str()
+        .len();
+    match label
+        .len()
+        .checked_sub(length.saturating_sub(SOCKET_PATH_MOST))
+    {
+        Some(kept @ 1..) => Ok(&label[..kept]),
+        _ => Err(format!(
+            "the temp directory is too long for this test's Unix socket: {} is {} bytes, so the socket's shortest path is {} bytes, and a Unix socket path is at most {SOCKET_PATH_MOST} here; set TMPDIR to a shorter directory",
+            root.display(),
+            root.as_os_str().len(),
+            length - label.len() + 1
+        )),
+    }
+}
+
 /// A fresh, owner-private (0700) directory that is removed, contents and all, when dropped.
 ///
 /// Name it after the test (`Scratch::new("eval-fifo")`); the directory is
@@ -76,6 +114,31 @@ impl Scratch {
     /// If `label` is empty or holds anything but ASCII letters, digits, `-` and `_` (so it cannot
     /// name a path outside the temp dir), or if the directory cannot be created.
     pub fn new(label: &str) -> Self {
+        Self::made(label, NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Creates the directory for a test that binds or connects a Unix socket at `inside` it, and
+    /// that socket's path, which fits this system's socket address whatever the temp dir's length
+    /// within reason (KI-486): where the path would be too long, the label's end is cut. The path
+    /// also fits by the temp dir's name without links, which a test may use. Keep `inside` short:
+    /// with 8 bytes (`s/d.sock`) a temp dir of 80 still fits on Linux.
+    ///
+    /// # Panics
+    ///
+    /// As [`Scratch::new`]; where even one letter of the label does not fit, with words that say so.
+    pub fn for_socket(label: &str, inside: &str) -> (Self, PathBuf) {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let given = temp_root();
+        let real = std::fs::canonicalize(&given).unwrap_or_default();
+        let root = std::cmp::max_by_key(given, real, |root| root.as_os_str().len());
+        let label = socket_label(&root, label, (std::process::id(), n), inside)
+            .unwrap_or_else(|why| panic!("{why}"));
+        let scratch = Self::made(label, n);
+        let socket = scratch.join(inside);
+        (scratch, socket)
+    }
+
+    fn made(label: &str, n: u64) -> Self {
         assert!(
             !label.is_empty()
                 && label
@@ -83,8 +146,7 @@ impl Scratch {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
             "a Scratch label is ASCII letters, digits, `-` and `_`: {label:?}"
         );
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = temp_root().join(format!("ddf-{label}-{}-{n}", std::process::id()));
+        let path = scratch_at(&temp_root(), label, std::process::id(), n);
         // Left by an earlier process that had this pid and was killed before its guards ran.
         remove_tree(&path).unwrap_or_else(|e| panic!("clear stale {}: {e}", path.display()));
         let mut builder = std::fs::DirBuilder::new();
@@ -387,6 +449,47 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
         drop(scratch);
         assert!(!path.exists(), "{} survived its guard", path.display());
+    }
+
+    /// KI-486: a socket's scratch label is cut only as far as this system's socket path needs, and a
+    /// temp dir that leaves no letter of it is refused in words. The longest pid and a counter of
+    /// three digits; the path is 26 bytes beside the temp dir and the label.
+    #[test]
+    fn a_socket_s_label_is_cut_to_fit_and_a_temp_dir_too_long_is_named() {
+        const LABEL: &str = "client-cap";
+        let at = |root: usize| {
+            let root = PathBuf::from(format!("/{}", "t".repeat(root - 1)));
+            socket_label(&root, LABEL, (4_194_304, 999), "s/d.sock").map(|label| {
+                let path = scratch_at(&root, label, 4_194_304, 999).join("s/d.sock");
+                (label, path.as_os_str().len())
+            })
+        };
+        let last = SOCKET_PATH_MOST - 27;
+        for root in 2..=last {
+            let (label, length) = at(root).unwrap();
+            let whole = root + 26 + LABEL.len();
+            assert!(LABEL.starts_with(label) && !label.is_empty(), "{label:?}");
+            assert_eq!(length, whole.min(SOCKET_PATH_MOST), "a temp dir of {root}");
+        }
+        assert_eq!(
+            at(last + 1).unwrap_err().split_once(" is ").unwrap().1,
+            format!(
+                "too long for this test's Unix socket: /{} is {} bytes, so the socket's shortest path is {} bytes, and a Unix socket path is at most {SOCKET_PATH_MOST} here; set TMPDIR to a shorter directory",
+                "t".repeat(last),
+                last + 1,
+                SOCKET_PATH_MOST + 1
+            )
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!((SOCKET_PATH_MOST, last), (107, 80));
+    }
+
+    /// The path a test is given is one this system binds, inside the directory it is given.
+    #[test]
+    fn a_socket_s_scratch_binds() {
+        let (scratch, socket) = Scratch::for_socket("testkit-socket", "d.sock");
+        assert_eq!(socket, scratch.join("d.sock"));
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
     }
 
     #[test]

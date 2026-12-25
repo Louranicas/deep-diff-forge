@@ -2082,19 +2082,16 @@ fn an_untracked_link_is_never_read_through() {
         "staged fifo",
     ] {
         let top = base.join(format!("answered-{}", form.replace(' ', "-")));
-        // (a socket's path must be shorter than the system's `sun_path`, 108 bytes on Linux: under
-        // a long temporary directory, as the local gate's, the socket member is not made; the
-        // lane's probes, `h10.py` member `R2.socket`, ran it)
-        if form == "socket" && top.join("outside/sock").as_os_str().len() >= 100 {
-            continue;
-        }
         let r = c210_repo(&top, &["d/f"]);
         std::fs::create_dir_all(top.join("outside")).unwrap();
         let to = match form {
             "device" => PathBuf::from("/dev/null"),
             "socket" => {
                 let at = top.join("outside/sock");
-                let _socket = std::os::unix::net::UnixListener::bind(&at).unwrap();
+                // (bound at a short path and moved here: this one may not fit a socket's address)
+                let (_short, bound) = Scratch::for_socket("sk", "s");
+                drop(std::os::unix::net::UnixListener::bind(&bound).unwrap());
+                std::fs::rename(&bound, &at).unwrap();
                 at
             }
             "nothing" => top.join("outside/absent"),
