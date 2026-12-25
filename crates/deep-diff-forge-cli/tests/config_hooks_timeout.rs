@@ -262,6 +262,7 @@ exec '{real}' "$@"
     }
 
     /// [`Stand::ask`]; `None` where the environment is too large for DDF itself.
+    #[cfg(target_os = "linux")]
     fn ask_padded(&self, surface: Surface) -> Option<Said> {
         // (126: the shell could not start it, asked with more arguments than any surface has)
         let tried = self.run(&["--version", &"x".repeat(1000)], "");
