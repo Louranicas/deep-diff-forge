@@ -11563,7 +11563,6 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     // through the ledger's append; a stale pass is never recorded, nor
                     // remembered by the session.
                     let (held, change) = snapshot_again(&work.place, &name, &projected, deadline);
-                    no_start_refused()?;
                     project_lock = held;
                     if let Some(change) = change
                         && unpass(&mut records, &mut judging.commits)
@@ -11593,6 +11592,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
             }
         }
     };
+    // (what the arms above remembered is in memory only: the state is written after this)
     no_start_refused()?;
     // what the memory cost is said whole, at this stop: the other notes get the room it leaves
     let mut notes = notes_of(
