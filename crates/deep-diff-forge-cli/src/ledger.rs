@@ -269,13 +269,12 @@ pub(crate) struct Baseline {
 }
 
 /// What a stop reads of the ledger (F13.b): the project's baseline, the commits a stop record
-/// gave a verdict (`pass`, `fail`, `fail_stands`, `hold`), and the `start` records, each a
-/// session's key, its working tree and the commit it began from, in the ledger's order.
+/// gave a verdict (`pass`, `fail`, `fail_stands`, `hold`). The `start` records are read by
+/// [`last_start`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Frontier {
     pub(crate) baseline: Option<Baseline>,
     pub(crate) judged: std::collections::BTreeSet<String>,
-    pub(crate) starts: Vec<(String, String, String)>,
     /// The commits a stop record failed or held (`fail`, `fail_stands`, `hold`): each is out of
     /// the frontier whatever its seals.
     pub(crate) held: std::collections::BTreeSet<String>,
@@ -471,19 +470,49 @@ pub(crate) fn frontier(own: &Path) -> Result<Frontier, String> {
                     }
                 }
             }
-            Some("start") => {
-                let field = |name: &str| record[name].as_str().map(str::to_owned);
-                if let (Some(session), Some(tree), Some(base)) =
-                    (field("session"), field("worktree"), field("base"))
-                    && is_commit_id(&base)
-                {
-                    out.starts.push((session, tree, base));
-                }
-            }
             _ => {}
         }
     }
     Ok(out)
+}
+
+/// The commit the last session of the working tree `worktree` other than `session` began from, by
+/// the last `start` record of that tree in the ledger in `own` that is not `session`'s; `Ok(None)`
+/// where there is no ledger, or it is whole and holds no such record.
+///
+/// It is read from its end (package RBASE of 0.11.2, register KI-487), and `Err` is no answer: the
+/// ledger cannot be read ([`frontier`]'s errors), or a line met before such a record is not one
+/// this build can tell is no later `start` (not a record, another version, a kind it does not
+/// know, a `start` that is not whole). [`frontier`] passes such a line over, which can only have a
+/// commit judged again; here it would have a session take an older base, or `HEAD`, for the one
+/// that line may name. Damage older than the record found cannot hide a later one.
+pub(crate) fn last_start(
+    own: &Path,
+    session: &str,
+    worktree: &str,
+) -> Result<Option<String>, String> {
+    let Some(text) = whole_text(own)? else {
+        return Ok(None);
+    };
+    let key = session_key(session);
+    for line in text.lines().rev().filter(|line| !line.is_empty()) {
+        let known = record(line).filter(|r| r["v"] == VERSION).filter(|r| {
+            matches!(
+                r["kind"].as_str(),
+                Some("stop" | "check" | "baseline" | "clearance")
+            ) || (r["kind"] == "start" && is_whole_record(r))
+        });
+        let Some(record) = known else {
+            return Err("a line of the ledger is not a record of this build".to_owned());
+        };
+        if record["kind"] == "start"
+            && record["worktree"] == worktree
+            && record["session"] != key.as_str()
+        {
+            return Ok(record["base"].as_str().map(str::to_owned));
+        }
+    }
+    Ok(None)
 }
 
 /// Record that the session `session` found the project in the working tree `worktree` and
@@ -539,7 +568,8 @@ pub(crate) fn append_baseline(
     Ok(true)
 }
 
-/// The key of a session in the ledger ([`session_key`]), for a reader of `start` records.
+/// The key of a session in the ledger ([`session_key`]), for a test that reads `start` records.
+#[cfg(test)]
 pub(crate) fn key_of(session: &str) -> String {
     session_key(session)
 }
