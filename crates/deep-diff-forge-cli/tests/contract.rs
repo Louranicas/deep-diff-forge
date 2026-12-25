@@ -3537,7 +3537,7 @@ fn pdoor_ruling_5_texts_are_placed() {
         ("docs/release-notes/0.11.2.md", row_60.as_str()),
         (
             "docs/release-notes/0.11.2.md",
-            "84 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (172 entries)",
+            "85 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (173 entries)",
         ),
         (
             "docs/release-notes/0.11.2.md",
@@ -3795,6 +3795,40 @@ fn pdoor_the_descriptor_refusal_rows_are_placed() {
         !repo_text(HOOKS).contains("Exit 0 only when every link is ready"),
         "the gate's older exit codes stand beside hers"
     );
+}
+
+/// Lane SPAWNF (KI-479): the refusal of a second reading that cannot be started, as the documents
+/// say it (the lane's words, for a reader; the quoted message is Vesper's, answer 16, section 2).
+const SPAWNF_R85: &str = r#"- **R85.** (SPAWNF, KI-479) DDF asks Git a second time, as text, for each file Git gave as binary. In 0.11.1, when Git could not be started for that second reading, DDF returned a successful answer with the file as a binary change, without its lines or the hazards in them, and did not report the failed start. DDF now refuses the repository read when Git cannot be started for the second reading, or for the version check or configuration listing required before it, with one fixed message: "DDF could not start a Git process required for this repository read. The repository read has no answer." One-shot Git selections exit 3 with nothing on standard output, RPC and daemon requests return error 3 and MCP returns a tool error. A second reading that started and then failed, ran out of time or exceeded the byte budget keeps its existing treatment. Remedy: make Git startable for the DDF process, then repeat the read."#;
+const SPAWNF_CHANGELOG: &str = r"- **Changed behaviour, refused where 0.11.1 answered (KI-479).** When Git cannot be started to read a binary file again as text, or for the version check or configuration listing required before that reading, DDF refuses the repository read. 0.11.1 returned the file as a binary change without its lines or the hazards in them. See R85 in the [release notes](docs/release-notes/0.11.2.md).";
+const SPAWNF_SECURITY: &str = r"When Git cannot be started for the second reading of a binary file, tracked or untracked, or for the version check or listing required before it, the read is refused with no answer and one fixed message that names no command, path or system error (`RequiredStartFailed`, KI-479); a `git check-attr` that cannot be started still counts as an attribute, and the second reading is still required. A listing before any other command that cannot be started keeps its own error.";
+const SPAWNF_REFUSALS: &str = r"A second reading of a binary file that cannot be started also stops the read, with exit 3 or error 3.";
+const SPAWNF_READING: &str = r"If Git cannot be started for the second reading, or for the version check or configuration listing required before it, DDF refuses the read (since 0.11.2).";
+const SPAWNF_MCP: &str = r"They return error 3, with one fixed message, if Git cannot be started to read a binary file again as text.";
+const SPAWNF_OUTPUT: &str =
+    r"One that cannot be started refuses the read (exit 3, error 3; since 0.11.2).";
+
+/// Each of them once in its place, and the message R85 quotes is the constant the product prints.
+#[test]
+fn spawnf_texts_are_placed() {
+    for (document, text) in [
+        ("docs/release-notes/0.11.2.md", SPAWNF_R85),
+        ("CHANGELOG.md", SPAWNF_CHANGELOG),
+        ("SECURITY.md", SPAWNF_SECURITY),
+        ("docs/reference/commands.md", SPAWNF_REFUSALS),
+        ("docs/reference/commands.md", SPAWNF_READING),
+        ("docs/reference/mcp-sdk-daemon.md", SPAWNF_MCP),
+        ("docs/reference/output-and-exit-codes.md", SPAWNF_OUTPUT),
+    ] {
+        assert_eq!(
+            repo_text(document).matches(text).count(),
+            1,
+            "not once in {document}: {text}"
+        );
+    }
+    let source = repo_text("crates/deep-diff-forge-core/src/git.rs");
+    let printed = const_value(&source, "REQUIRED_START_FAILED");
+    assert!(SPAWNF_R85.contains(&format!("message: \"{printed}\"")));
 }
 
 /// The documents ruling 5 changed, with the guides that copy the exit codes.

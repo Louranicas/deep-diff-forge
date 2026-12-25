@@ -699,9 +699,13 @@ impl Runner<'_> {
                 command,
                 limit_ms: self.options.time_limit.as_millis(),
             }),
-            Err(NotAdmitted::Launch { detail, .. }) => {
-                Err(descriptor_met(GitAcquireError::Spawn { command, detail }))
-            }
+            Err(NotAdmitted::Launch {
+                started, detail, ..
+            }) => Err(descriptor_met(GitAcquireError::Spawn {
+                command,
+                started,
+                detail,
+            })),
         }
     }
 
@@ -750,6 +754,7 @@ impl Runner<'_> {
                 Stdio::from(
                     std::fs::File::open(path).map_err(|e| GitAcquireError::Spawn {
                         command,
+                        started: false,
                         detail: e.to_string(),
                     })?,
                 )
@@ -762,6 +767,7 @@ impl Runner<'_> {
             .stderr(Stdio::piped());
         let spawn_err = |e: std::io::Error| GitAcquireError::Spawn {
             command,
+            started: true,
             detail: e.to_string(),
         };
         let mut child = checked_start(command, &mut cmd)?;
@@ -930,6 +936,7 @@ impl Runner<'_> {
             .stderr(Stdio::piped());
         let spawn_err = |e: std::io::Error| GitAcquireError::Spawn {
             command,
+            started: true,
             detail: e.to_string(),
         };
         let mut child = checked_start(command, &mut cmd)?;
@@ -969,6 +976,7 @@ impl Runner<'_> {
         let joined = |reader: std::thread::JoinHandle<(K, Result<(), Stopped>)>| {
             reader.join().map_err(|_| GitAcquireError::Spawn {
                 command,
+                started: true,
                 detail: "the listing's reader stopped".to_owned(),
             })
         };
@@ -2801,12 +2809,18 @@ fn checked_start(
     descriptors_checked().map_err(|detail| {
         descriptor_met(GitAcquireError::Spawn {
             command,
+            started: false,
             detail: detail.to_owned(),
         })
     })?;
-    cmd.spawn().map_err(|e| GitAcquireError::Spawn {
-        command,
-        detail: e.to_string(),
+    cmd.spawn().map_err(|e| {
+        #[cfg(test)]
+        descriptor_testing::before("failed", command);
+        GitAcquireError::Spawn {
+            command,
+            started: false,
+            detail: e.to_string(),
+        }
     })
 }
 
@@ -2839,7 +2853,8 @@ pub(crate) mod descriptor_testing {
     }
     type Watch = Box<dyn FnMut(&str, &str)>;
     /// Call `watch` just before each reading this thread makes from now on: `admission` or
-    /// `start`, and the command the reading is for.
+    /// `start`, and the command the reading is for; and with `failed` just after a start the
+    /// system refused.
     pub(crate) fn watch(watch: Watch) {
         WATCH.set(Some(watch));
     }
@@ -2891,6 +2906,7 @@ impl CheckIgnore {
             let _ = child.wait();
             return Err(GitAcquireError::Spawn {
                 command: "git check-ignore",
+                started: true,
                 detail: "no pipes".to_owned(),
             });
         };
@@ -3656,9 +3672,12 @@ impl<'a> OnTheWay<'a> {
 /// # Errors
 ///
 /// A refusal that says a hook may run, that the Git is not admitted or that the descriptor reading
-/// refused a start, met by `git check-attr` or by the second reading and its configuration listings
-/// ([`GitAcquireError::refuses_the_read`]): the read gives no answer (review of lane CFGHOOK,
-/// the Claude reviewer's M1: such a refusal marked the file and the answer was returned).
+/// refused a start, met by `git check-attr` or by the second reading and its configuration listings,
+/// or a second reading that could not be started ([`GitAcquireError::refuses_the_read`]): the read
+/// gives no answer (review of lane CFGHOOK, the Claude reviewer's M1: such a refusal marked the file
+/// and the answer was returned; lane SPAWNF, KI-479: so did a failed start). A `git check-attr` that
+/// cannot be started is still the label `attribute`, and the second reading is asked for all the
+/// same.
 fn read_binary_again(
     runner: &Runner<'_>,
     first: &StructuredDiff,
@@ -3765,9 +3784,11 @@ fn mark(diff: &mut StructuredDiff, at: usize, cause: DiffSuppression) {
     diff.replace_section(at, change, &bytes);
 }
 
-/// Git's output for `change` (binary in `diff`) read again with `--text`; `None` when Git
-/// cannot be asked or fails. A reading cut off by the time limit or the budget is an error
-/// (S3.27.d): the caller must not take it for an answer.
+/// Git's output for `change` (binary in `diff`) read again with `--text`; `None` when the path
+/// cannot be given to Git or Git ran and failed. A reading cut off by the time limit or the budget
+/// is an error (S3.27.d): the caller must not take it for an answer. One that could not be started
+/// (its own start, the listing before it or the admission's `git version`) is
+/// [`GitAcquireError::RequiredStartFailed`], which refuses the read (lane SPAWNF, KI-479).
 fn second_reading(
     runner: &Runner<'_>,
     diff: &StructuredDiff,
@@ -3813,6 +3834,10 @@ fn second_reading(
         // (a configuration hook, a refused Git or a start the descriptor reading refused: the
         // caller's, never no reading)
         Err(refused) if refused.refuses_the_read() => Err(refused),
+        // (after the arm above: a start the descriptor reading refused keeps its own words)
+        Err(GitAcquireError::Spawn { started: false, .. }) => {
+            Err(GitAcquireError::RequiredStartFailed)
+        }
         Err(_) => Ok(None),
     }
 }
@@ -6190,9 +6215,10 @@ mod descriptor_boundary_tests {
             match start(&runner) {
                 Err(GitAcquireError::Spawn {
                     command: named,
+                    started,
                     detail,
                 }) => {
-                    assert_eq!(named, command, "{name}");
+                    assert_eq!((named, started), (command, false), "{name}");
                     assert_eq!(detail, words, "{name}");
                 }
                 other => panic!("{name}: {other:?}"),
@@ -6312,7 +6338,7 @@ mod descriptor_refusal_tests {
         clippy::disallowed_methods,
         reason = "test: makes a repository and the stand-in Git, and waits for each"
     )]
-    fn shell(dir: &Path, script: &str) {
+    pub(super) fn shell(dir: &Path, script: &str) {
         let made = std::process::Command::new("/bin/sh")
             .args(["-euc", script])
             .current_dir(dir)
@@ -6346,13 +6372,13 @@ END
 chmod 700 git
 "#;
 
-    struct Case {
-        dir: Scratch,
-        options: GitAcquireOptions,
+    pub(super) struct Case {
+        pub(super) dir: Scratch,
+        pub(super) options: GitAcquireOptions,
     }
 
     impl Case {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let dir = Scratch::new(&format!("pdoor-refusal-{name}"));
             shell(dir.path(), MADE);
             let options = GitAcquireOptions {
@@ -6362,7 +6388,7 @@ chmod 700 git
             Self { dir, options }
         }
 
-        fn repo(&self) -> PathBuf {
+        pub(super) fn repo(&self) -> PathBuf {
             self.dir.path().join("repo")
         }
 
@@ -6371,14 +6397,17 @@ chmod 700 git
         }
 
         /// The Git starts noted since the last call.
-        fn starts(&self) -> Vec<String> {
+        pub(super) fn starts(&self) -> Vec<String> {
             let at = self.dir.path().join("starts");
             let noted = std::fs::read_to_string(&at).unwrap_or_default();
             let _ = std::fs::remove_file(at);
             noted.lines().map(str::to_owned).collect()
         }
 
-        fn acquire(&self, selection: &GitSelection) -> Result<GitAcquisition, GitAcquireError> {
+        pub(super) fn acquire(
+            &self,
+            selection: &GitSelection,
+        ) -> Result<GitAcquisition, GitAcquireError> {
             git_admission::begin_request();
             acquire(&self.repo(), selection, &self.options)
         }
@@ -6405,7 +6434,7 @@ chmod 700 git
     }
 
     /// The number of the reading `after` past the first `named` one of `readings`.
-    fn at(readings: &[String], named: &str, after: usize) -> usize {
+    pub(super) fn at(readings: &[String], named: &str, after: usize) -> usize {
         let first = readings.iter().position(|reading| reading == named);
         first.unwrap_or_else(|| panic!("no {named}: {readings:#?}")) + after
     }
@@ -6637,6 +6666,7 @@ chmod 700 git
     fn a_descriptor_refusal_refuses_the_read_and_no_other_failed_start_does() {
         let start = |detail: &str| GitAcquireError::Spawn {
             command: "git check-attr",
+            started: false,
             detail: detail.to_owned(),
         };
         for fixed in [
@@ -6663,6 +6693,426 @@ chmod 700 git
             GitAcquireError::BudgetExceeded { limit_bytes: 1 },
         ] {
             assert!(!other.refuses_the_read(), "ORDINARY: {other}");
+        }
+    }
+}
+
+/// Lane SPAWNF (KI-479; Vesper's answer 16): a second reading of a binary change that cannot be
+/// started, for an ordinary reason, refuses the read. The faults are real: just before the start a
+/// member names, the stand-in Git is taken away (or made unrunnable) and the system refuses the
+/// start; it is put back at once, so its neighbours run, unless the member keeps it away. Two
+/// records are kept apart: the starts this process asked the system for, with those it refused
+/// (`start COMMAND`, then `failed COMMAND`), and the starts the stand-in noted itself.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod failed_start_tests {
+    use super::descriptor_refusal_tests::{Case, at, shell};
+    use super::*;
+    use crate::REQUIRED_START_FAILED;
+    use deep_diff_forge_core::{git_admission, text_hazards};
+    use deep_diff_forge_testkit::clean_rerun;
+    use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::rc::Rc;
+
+    const CHECK_ATTR: &str = "start git check-attr";
+    const LISTING: &str = "start git config";
+    const TRACKED: &str = "start git diff --text";
+    const UNTRACKED: &str = "start git diff --no-index --text";
+
+    /// How the stand-in is kept from starting.
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        /// Not there (ENOENT).
+        Gone,
+        /// Not executable (EACCES).
+        Unrunnable,
+    }
+
+    impl Fault {
+        fn set(self, git: &Path) {
+            match self {
+                Self::Gone => std::fs::rename(git, git.with_extension("away")).unwrap(),
+                Self::Unrunnable => {
+                    std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o000)).unwrap();
+                }
+            }
+        }
+
+        fn clear(self, git: &Path) {
+            match self {
+                Self::Gone => std::fs::rename(git.with_extension("away"), git).unwrap(),
+                Self::Unrunnable => {
+                    std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+        }
+    }
+
+    /// What one read did: its answer, what it asked the system for, in order (`admission`, `start`
+    /// and `failed`, each with its command), and what the stand-in noted.
+    struct Ran {
+        got: Result<GitAcquisition, GitAcquireError>,
+        asked: Vec<String>,
+        noted: Vec<String>,
+    }
+
+    impl Ran {
+        /// The starts asked for, each with whether the system refused it.
+        fn starts(&self) -> Vec<(&str, bool)> {
+            let next = self.asked.iter().skip(1).map(Some).chain([None]);
+            (self.asked.iter().zip(next))
+                .filter(|(asked, _)| asked.starts_with("start "))
+                .map(|(asked, next)| {
+                    let failed = next.is_some_and(|next| next.starts_with("failed "));
+                    (asked.as_str(), failed)
+                })
+                .collect()
+        }
+    }
+
+    /// Read `selection` with `fault` set just before each reading whose number (`failed` notes not
+    /// counted) `faulty` names, and cleared as soon as a start has failed of it. At an admission
+    /// the request's decision is forgotten too, so that `git version` is asked again.
+    fn read(
+        case: &Case,
+        selection: &GitSelection,
+        fault: Fault,
+        faulty: impl Fn(usize) -> bool + 'static,
+    ) -> Ran {
+        case.starts();
+        let git = case.dir.path().join("git");
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let set = Rc::new(std::cell::Cell::new(false));
+        let (seen, is_set, stand_in) = (Rc::clone(&log), Rc::clone(&set), git.clone());
+        let mut number = 0;
+        descriptor_testing::watch(Box::new(move |reading, command| {
+            if is_set.take() {
+                fault.clear(&stand_in);
+            }
+            if reading != "failed" {
+                if faulty(number) {
+                    if reading == "admission" {
+                        git_admission::begin_request();
+                    }
+                    fault.set(&stand_in);
+                    is_set.set(true);
+                }
+                number += 1;
+            }
+            seen.borrow_mut().push(format!("{reading} {command}"));
+        }));
+        let got = case.acquire(selection);
+        descriptor_testing::watch(Box::new(|_, _| {}));
+        if set.take() {
+            fault.clear(&git);
+        }
+        let asked = log.take();
+        Ran {
+            got,
+            asked,
+            noted: case.starts(),
+        }
+    }
+
+    /// `b.bin` or `u.bin` with its text: one hunk, a line that holds the NUL, the hazard `control`.
+    fn whole(got: &GitAcquisition, path: &str) {
+        let captured = got.diff().capture().unwrap();
+        let file = captured.files().iter().find(|file| file.path == path);
+        let file = file.unwrap_or_else(|| panic!("no {path}"));
+        assert_eq!(file.patch_twin.hunks.len(), 1, "THE HUNK of {path} is lost");
+        let hazard = file.patch_twin.hunks[0]
+            .lines
+            .iter()
+            .any(|line| line.text == "a\0c" && text_hazards(&line.text) == ["control"]);
+        assert!(hazard, "THE HAZARD of {path} is lost");
+    }
+
+    /// The read with no fault: whole.
+    fn control(case: &Case, selection: &GitSelection, path: &str) -> Ran {
+        let clean = read(case, selection, Fault::Gone, |_| false);
+        match &clean.got {
+            Ok(got) => whole(got, path),
+            Err(error) => panic!("(control) no answer: {error}"),
+        }
+        assert!(
+            clean.noted[0].ends_with(" version") && clean.noted.len() == clean.starts().len() + 1,
+            "(control) {:#?} beside {:#?}",
+            clean.asked,
+            clean.noted
+        );
+        clean
+    }
+
+    /// `ran` asked for the starts of `clean` up to and with `asked` of them, those numbered in
+    /// `refused` were refused by the system, and the stand-in noted each other one and no more.
+    fn asked_for(ran: &Ran, clean: &Ran, asked: usize, refused: &[usize]) {
+        let starts = ran.starts();
+        let expected: Vec<(&str, bool)> = (clean.starts()[..asked].iter().enumerate())
+            .map(|(at, (start, _))| (*start, refused.contains(&at)))
+            .collect();
+        assert_eq!(starts, expected, "THE STARTS ASKED FOR");
+        let noted: Vec<&String> = (clean.noted[1..=asked].iter().enumerate())
+            .filter(|(at, _)| !refused.contains(at))
+            .map(|(_, noted)| noted)
+            .collect();
+        assert_eq!(
+            ran.noted.iter().skip(1).collect::<Vec<_>>(),
+            noted,
+            "THE STARTS NOTED by the stand-in"
+        );
+    }
+
+    fn refused(ran: &Ran, error: &GitAcquireError) {
+        match &ran.got {
+            Ok(_) => panic!("ANSWERED without the second reading: {:#?}", ran.asked),
+            Err(got) => assert_eq!(got, error, "NOT THE REFUSAL: {:#?}", ran.asked),
+        }
+    }
+
+    /// The number among the readings, and among the starts, of the start `past` starts after the
+    /// first `named` one.
+    fn number(clean: &Ran, named: &str, past: usize) -> (usize, usize) {
+        let starts = clean.starts();
+        let first = starts.iter().position(|(start, _)| *start == named);
+        let start = first.unwrap_or_else(|| panic!("no {named}: {starts:#?}")) + past;
+        let readings = clean.asked.iter().enumerate();
+        let mut readings = readings.filter(|(_, asked)| asked.starts_with("start "));
+        (readings.nth(start).unwrap().0, start)
+    }
+
+    fn untracked(name: &str) -> Case {
+        let mut case = Case::new(name);
+        case.options.include_untracked = true;
+        shell(
+            &case.repo(),
+            r"git reset -q --hard; printf 'a\0c\n' > u.bin",
+        );
+        case
+    }
+
+    /// The tracked second reading's own start fails, and nothing else: no answer, her message; the
+    /// listing before it ran, and so did the listing after it (a command that was not started for
+    /// an ordinary reason keeps that listing).
+    #[test]
+    fn a_tracked_second_reading_that_cannot_be_started_refuses_the_read() {
+        clean_rerun!(a_tracked_second_reading_that_cannot_be_started_refuses_the_read);
+        let case = Case::new("own");
+        let clean = control(&case, &GitSelection::Staged, "b.bin");
+        let (reading, start) = number(&clean, TRACKED, 0);
+        assert_eq!(clean.starts().len(), start + 2, "(control) the last starts");
+        for fault in [Fault::Gone, Fault::Unrunnable] {
+            clear_configuration_refusal_met();
+            let ran = read(&case, &GitSelection::Staged, fault, move |at| at == reading);
+            refused(&ran, &GitAcquireError::RequiredStartFailed);
+            asked_for(&ran, &clean, start + 2, &[start]);
+            assert_eq!(configuration_refusal_met(), None);
+        }
+        control(&case, &GitSelection::Staged, "b.bin");
+    }
+
+    /// The untracked second reading's own start fails, and nothing else: it is the read's last.
+    #[test]
+    fn an_untracked_second_reading_that_cannot_be_started_refuses_the_read() {
+        clean_rerun!(an_untracked_second_reading_that_cannot_be_started_refuses_the_read);
+        let case = untracked("own-untracked");
+        let clean = control(&case, &GitSelection::WorkingTree, "u.bin");
+        let (reading, start) = number(&clean, UNTRACKED, 0);
+        assert_eq!(clean.starts().len(), start + 1, "(control) the last start");
+        for fault in [Fault::Gone, Fault::Unrunnable] {
+            let ran = read(&case, &GitSelection::WorkingTree, fault, move |at| {
+                at == reading
+            });
+            refused(&ran, &GitAcquireError::RequiredStartFailed);
+            asked_for(&ran, &clean, start + 1, &[start]);
+        }
+        control(&case, &GitSelection::WorkingTree, "u.bin");
+    }
+
+    /// The listing before the tracked second reading cannot be started, and nothing else: her
+    /// message, and the second reading is not asked for.
+    #[test]
+    fn a_listing_before_a_second_reading_that_cannot_be_started_refuses_the_read() {
+        clean_rerun!(a_listing_before_a_second_reading_that_cannot_be_started_refuses_the_read);
+        let case = Case::new("before");
+        let clean = control(&case, &GitSelection::Staged, "b.bin");
+        let (reading, start) = number(&clean, CHECK_ATTR, 1);
+        assert_eq!(clean.starts()[start].0, LISTING, "(control)");
+        let ran = read(&case, &GitSelection::Staged, Fault::Gone, move |at| {
+            at == reading
+        });
+        refused(&ran, &GitAcquireError::RequiredStartFailed);
+        asked_for(&ran, &clean, start + 1, &[start]);
+    }
+
+    /// The listing after the tracked second reading, which ran, cannot be started, and nothing
+    /// else: the refusal, the words and the hooks' record lane CFGHOOK gave it, not hers of this
+    /// lane.
+    #[test]
+    fn a_listing_after_a_second_reading_that_cannot_be_started_keeps_its_own_refusal() {
+        clean_rerun!(a_listing_after_a_second_reading_that_cannot_be_started_keeps_its_own_refusal);
+        let case = Case::new("after");
+        let clean = control(&case, &GitSelection::Staged, "b.bin");
+        let (reading, start) = number(&clean, TRACKED, 1);
+        assert_eq!(clean.starts()[start].0, LISTING, "(control)");
+        clear_configuration_refusal_met();
+        let ran = read(&case, &GitSelection::Staged, Fault::Gone, move |at| {
+            at == reading
+        });
+        refused(&ran, &GitAcquireError::ConfigurationUnchecked);
+        asked_for(&ran, &clean, start + 1, &[start]);
+        assert_eq!(
+            configuration_refusal_met(),
+            Some(GitAcquireError::ConfigurationUnchecked),
+            "THE HOLD of the listing is lost"
+        );
+    }
+
+    /// `git check-attr` alone cannot be started: the second reading runs and the answer keeps the
+    /// file's text and hazard. The label's cause is then `attribute` where it was `content`: the
+    /// answer is not the control's byte for byte in every view.
+    #[test]
+    fn an_attribute_query_that_cannot_be_started_leaves_the_second_reading() {
+        clean_rerun!(an_attribute_query_that_cannot_be_started_leaves_the_second_reading);
+        for (case, selection, path) in [
+            (Case::new("attribute"), GitSelection::Staged, "b.bin"),
+            (untracked("attribute-u"), GitSelection::WorkingTree, "u.bin"),
+        ] {
+            let clean = control(&case, &selection, path);
+            let (reading, start) = number(&clean, CHECK_ATTR, 0);
+            let ran = read(&case, &selection, Fault::Gone, move |at| at == reading);
+            asked_for(&ran, &clean, clean.starts().len(), &[start]);
+            let (got, clean) = (ran.got.unwrap(), clean.got.unwrap());
+            whole(&got, path);
+            assert_eq!(got.diff().patch_bytes(), clean.diff().patch_bytes());
+            let cause = |got: &GitAcquisition| {
+                let mut changes = got.diff().changes().iter();
+                changes.find_map(|change| change.diff_suppressed)
+            };
+            assert_eq!(cause(&clean), Some(DiffSuppression::Content), "(control)");
+            assert_eq!(cause(&got), Some(DiffSuppression::Attribute));
+        }
+    }
+
+    /// `git check-attr` cannot be started and then the second reading cannot either (or the listing
+    /// before it): the first does not absorb the second.
+    #[test]
+    fn an_attribute_query_and_a_second_reading_that_cannot_be_started_refuse_the_read() {
+        clean_rerun!(
+            an_attribute_query_and_a_second_reading_that_cannot_be_started_refuse_the_read
+        );
+        let tracked = Case::new("both");
+        let of_untracked = untracked("both-untracked");
+        let (staged, tree) = (GitSelection::Staged, GitSelection::WorkingTree);
+        for (case, selection, path, named, past, after) in [
+            (&tracked, &staged, "b.bin", TRACKED, 0, 1),
+            (&tracked, &staged, "b.bin", CHECK_ATTR, 1, 0),
+            (&of_untracked, &tree, "u.bin", UNTRACKED, 0, 0),
+        ] {
+            let clean = control(case, selection, path);
+            let (first, query) = number(&clean, CHECK_ATTR, 0);
+            let (second, start) = number(&clean, named, past);
+            let ran = read(case, selection, Fault::Gone, move |at| {
+                at == first || at == second
+            });
+            refused(&ran, &GitAcquireError::RequiredStartFailed);
+            asked_for(&ran, &clean, start + 1 + after, &[query, start]);
+        }
+    }
+
+    /// The one-run row of the black-box measurement, made certain: `git check-attr` and every later
+    /// start fail. What was asked for is the attribute query and then the listing before the second
+    /// reading, whose failure ends the read: neither the second reading nor the listing after it is
+    /// asked for. The untracked reading has no listing: the query and the reading itself.
+    #[test]
+    fn every_start_from_the_attribute_query_on_fails_and_the_read_is_refused() {
+        clean_rerun!(every_start_from_the_attribute_query_on_fails_and_the_read_is_refused);
+        for (case, selection, path) in [
+            (Case::new("rest"), GitSelection::Staged, "b.bin"),
+            (untracked("rest-u"), GitSelection::WorkingTree, "u.bin"),
+        ] {
+            let clean = control(&case, &selection, path);
+            let (reading, query) = number(&clean, CHECK_ATTR, 0);
+            let is_start: Vec<bool> = (clean.asked.iter())
+                .map(|asked| asked.starts_with("start "))
+                .collect();
+            let ran = read(&case, &selection, Fault::Gone, move |at| {
+                at >= reading && is_start.get(at) == Some(&true)
+            });
+            refused(&ran, &GitAcquireError::RequiredStartFailed);
+            asked_for(&ran, &clean, query + 2, &[query, query + 1]);
+            let last = ran.starts()[query + 1].0;
+            assert_eq!(last, if path == "b.bin" { LISTING } else { UNTRACKED });
+        }
+    }
+
+    /// The second reading and every later start fail: the listing after it does not complete, and
+    /// its refusal and record, which are there already, answer.
+    #[test]
+    fn a_second_reading_and_the_listing_after_it_fail_with_the_listings_refusal() {
+        clean_rerun!(a_second_reading_and_the_listing_after_it_fail_with_the_listings_refusal);
+        let case = Case::new("own-and-after");
+        let clean = control(&case, &GitSelection::Staged, "b.bin");
+        let (reading, start) = number(&clean, TRACKED, 0);
+        clear_configuration_refusal_met();
+        let ran = read(&case, &GitSelection::Staged, Fault::Gone, move |at| {
+            at >= reading
+        });
+        refused(&ran, &GitAcquireError::ConfigurationUnchecked);
+        asked_for(&ran, &clean, start + 2, &[start, start + 1]);
+        assert_eq!(
+            configuration_refusal_met(),
+            Some(GitAcquireError::ConfigurationUnchecked)
+        );
+    }
+
+    /// The admission before the second reading asks `git version` again (another request of the
+    /// process began in between) and that cannot be started: her message, and no start after it.
+    #[test]
+    fn an_admission_that_cannot_be_started_at_a_second_reading_refuses_the_read() {
+        clean_rerun!(an_admission_that_cannot_be_started_at_a_second_reading_refuses_the_read);
+        for (case, selection, path, named) in [
+            (
+                Case::new("admission"),
+                GitSelection::Staged,
+                "b.bin",
+                "admission git diff --text",
+            ),
+            (
+                untracked("admission-u"),
+                GitSelection::WorkingTree,
+                "u.bin",
+                "admission git diff --no-index --text",
+            ),
+        ] {
+            let clean = control(&case, &selection, path);
+            let reading = at(&clean.asked, named, 0);
+            let before = clean.asked[..reading].iter();
+            let before = before.filter(|asked| asked.starts_with("start ")).count();
+            let ran = read(&case, &selection, Fault::Gone, move |at| at == reading);
+            refused(&ran, &GitAcquireError::RequiredStartFailed);
+            asked_for(&ran, &clean, before, &[]);
+        }
+    }
+
+    /// Her message, byte for byte, with nothing of a command, a path or the system in it; it
+    /// refuses the read; and an ordinary failed start elsewhere keeps its own words and does not.
+    #[test]
+    fn the_message_is_hers_and_an_ordinary_failed_start_elsewhere_is_as_it_was() {
+        assert_eq!(
+            GitAcquireError::RequiredStartFailed.to_string(),
+            "DDF could not start a Git process required for this repository read. The repository read has no answer."
+        );
+        assert_eq!(REQUIRED_START_FAILED.len(), 103);
+        assert!(GitAcquireError::RequiredStartFailed.refuses_the_read());
+        for started in [false, true] {
+            let other = GitAcquireError::Spawn {
+                command: "git rev-parse",
+                started,
+                detail: "x".to_owned(),
+            };
+            assert!(!other.refuses_the_read());
+            assert_eq!(other.to_string(), "could not run `git rev-parse`: x");
         }
     }
 }

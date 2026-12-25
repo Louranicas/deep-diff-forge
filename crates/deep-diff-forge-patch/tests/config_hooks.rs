@@ -2088,13 +2088,12 @@ fn unrunnable_before_the_second_reading(at: SeamAt, top: &Path, args: &[&OsStr])
 /// 1 MiB budget: each is exactly `ConfigurationUnchecked`, with no answer. The controls, first, so
 /// a plant that turns a row red has passed them: a clear listing answers; a listing that completes
 /// not in Git's form is `ConfigurationUnreadable`; a listing before the second reading that cannot
-/// be started keeps its old degradation (the answer, `b.bin` `unread`, the second reading not
-/// started). Plants N5-P3 (the variant left out
+/// be started is `RequiredStartFailed`, with no answer and the second reading not started (lane
+/// SPAWNF, KI-479, Vesper's answer 16; before, it answered with `b.bin` `unread`). Plants N5-P3 (the variant left out
 /// of `refuses_the_read`) and N5-P4 (the listing's own errors returned as they were) turn the
 /// three rows red: the answer was returned with `b.bin` `unread`.
 #[test]
 fn a_completed_command_whose_listing_does_not_complete_gives_no_answer() {
-    use deep_diff_forge_core::DiffSuppression;
     let unchecked =
         |row: &str, got: Result<deep_diff_forge_patch::GitAcquisition, GitAcquireError>| {
             assert_eq!(
@@ -2117,7 +2116,7 @@ fn a_completed_command_whose_listing_does_not_complete_gives_no_answer() {
         Some(GitAcquireError::ConfigurationUnreadable),
         "(control) N5 COMPLETED, MALFORMED"
     );
-    // (control) a listing before the command that cannot be started: the old degradation
+    // (control) a listing before the command that cannot be started: its own refusal (KI-479)
     let (r, options) = timeout_repo("before-launch");
     let options = GitAcquireOptions {
         seam: Some(unrunnable_before_the_second_reading),
@@ -2128,8 +2127,11 @@ fn a_completed_command_whose_listing_does_not_complete_gives_no_answer() {
         !calls(&r).iter().any(|call| is_second_reading(call)),
         "(control) N5 BEFORE, LAUNCH: the second reading started"
     );
-    let got = got.unwrap_or_else(|e| panic!("(control) N5 BEFORE, LAUNCH: {e}"));
-    assert_eq!(label_of(&got, "b.bin"), Some(DiffSuppression::Unread));
+    assert_eq!(
+        got.err(),
+        Some(GitAcquireError::RequiredStartFailed),
+        "(control) N5 BEFORE, LAUNCH"
+    );
     // launch
     let (r, options) = timeout_repo("completed-launch");
     let options = GitAcquireOptions {

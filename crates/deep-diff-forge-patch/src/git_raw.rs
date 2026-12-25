@@ -181,10 +181,13 @@ pub enum GitAcquireError {
     /// The Git version is not admitted for hook-free repository reads (lane CFGHOOK of 0.11.2):
     /// no repository command ran.
     GitNotAdmitted(deep_diff_forge_core::git_admission::Refusal),
-    /// Git could not be started.
+    /// Git could not be started, or what it did could not be read.
     Spawn {
         /// The Git subcommand that was being run.
         command: &'static str,
+        /// Whether a process was started: its output could not be read, or it could not be waited
+        /// for. `false`: none was.
+        started: bool,
         /// The operating-system error.
         detail: String,
     },
@@ -272,8 +275,14 @@ pub enum GitAcquireError {
     /// that command, and the read has no answer (lane CFGHOOK of 0.11.2, ruling 8: Vesper's
     /// answer 18). A listing that completed in a form that is not Git's is
     /// [`Self::ConfigurationUnreadable`]; a listing before a command that never started keeps
-    /// its own error.
+    /// its own error (before a second reading, [`Self::RequiredStartFailed`]).
     ConfigurationUnchecked,
+    /// The second reading of a binary change, as text, could not be started: its own start failed,
+    /// or that of the configuration listing or of the admission's `git version` before it. The
+    /// read has no answer: one without the reading would show the file with no line and no hazard
+    /// (lane SPAWNF of 0.11.2, KI-479; Vesper's answer 16). The words are fixed and name no
+    /// command, path or system error.
+    RequiredStartFailed,
     /// A side of a direct file comparison could not be inspected (missing, unreadable).
     FileUnreadable {
         /// `old` or `new`.
@@ -295,14 +304,16 @@ pub enum GitAcquireError {
 
 pub use deep_diff_forge_core::git::{
     CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNCHECKED,
-    CONFIGURATION_UNREADABLE,
+    CONFIGURATION_UNREADABLE, REQUIRED_START_FAILED,
 };
 
 impl std::fmt::Display for GitAcquireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidSelection { detail } => write!(f, "invalid Git selection: {detail}"),
-            Self::Spawn { command, detail } => write!(f, "could not run `{command}`: {detail}"),
+            Self::Spawn {
+                command, detail, ..
+            } => write!(f, "could not run `{command}`: {detail}"),
             Self::CommandFailed {
                 command,
                 code,
@@ -351,6 +362,7 @@ impl std::fmt::Display for GitAcquireError {
             Self::ConfigurationHook { after: true } => f.write_str(CONFIGURATION_HOOK_AFTER),
             Self::ConfigurationUnreadable => f.write_str(CONFIGURATION_UNREADABLE),
             Self::ConfigurationUnchecked => f.write_str(CONFIGURATION_UNCHECKED),
+            Self::RequiredStartFailed => f.write_str(REQUIRED_START_FAILED),
             Self::GitNotAdmitted(refusal) => write!(f, "{refusal}"),
             Self::FileUnreadable { side, detail } => {
                 write!(f, "cannot read the {side} file: {detail}")
@@ -376,7 +388,8 @@ impl GitAcquireError {
     /// ([`Self::ConfigurationHook`], before or after a command, [`Self::ConfigurationUnreadable`],
     /// [`Self::ConfigurationUnchecked`], [`Self::GitNotAdmitted`]; lane CFGHOOK of 0.11.2), or that
     /// the descriptor reading refused the Git start ([`Self::descriptor_refusal`]; lane PDOOR,
-    /// Vesper's answer 13, section 1). Such a refusal is returned to the
+    /// Vesper's answer 13, section 1), or that a second reading could not be started
+    /// ([`Self::RequiredStartFailed`]; lane SPAWNF). Such a refusal is returned to the
     /// caller wherever it is met: it is never read as a failed second reading, an attribute, a
     /// directory not looked at or an empty listing (review of lane CFGHOOK, the Claude
     /// reviewer's M1: the second reading's listings were swallowed and the answer returned).
@@ -389,6 +402,7 @@ impl GitAcquireError {
                     | Self::ConfigurationUnreadable
                     | Self::ConfigurationUnchecked
                     | Self::GitNotAdmitted(_)
+                    | Self::RequiredStartFailed
             )
     }
 

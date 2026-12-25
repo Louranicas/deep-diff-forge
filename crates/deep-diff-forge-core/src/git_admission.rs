@@ -408,6 +408,8 @@ pub enum NotAdmitted {
     /// The launch's own failure, in the launcher's words (`what` failed: `detail`).
     Launch {
         timed_out: bool,
+        /// Whether a process was started; `false`: none was.
+        started: bool,
         detail: String,
     },
 }
@@ -515,6 +517,7 @@ pub const DESCRIPTORS_UNCHECKED: &str = "git admission: inherited descriptors co
 fn descriptors_checked() -> Result<(), NotAdmitted> {
     let refused = |detail: &str| NotAdmitted::Launch {
         timed_out: false,
+        started: false,
         detail: detail.to_owned(),
     };
     #[cfg(test)]
@@ -595,24 +598,30 @@ fn bounded(
     command.env_remove(crate::descriptors::RESTARTED_BY);
     // The launcher's start: the last reading immediately before `git version` or the probe.
     descriptors_checked()?;
+    let could_not_run = |started, e: &std::io::Error| NotAdmitted::Launch {
+        timed_out: false,
+        started,
+        detail: format!("could not run `{what}`: {e}"),
+    };
     match run_bounded(command, &[], limits) {
         Ok(done) if done.status.success() => Ok(done.stdout),
         Ok(done) => Err(NotAdmitted::Launch {
             timed_out: false,
+            started: true,
             detail: format!("`{what}` ended with {}", done.status),
         }),
         Err(Stopped::TimedOut { .. }) => Err(NotAdmitted::Launch {
             timed_out: true,
+            started: true,
             detail: format!("`{what}` ran past its time limit"),
         }),
         Err(Stopped::OutputLimit { .. }) => Err(NotAdmitted::Launch {
             timed_out: false,
+            started: true,
             detail: format!("`{what}` wrote more than its output limit"),
         }),
-        Err(Stopped::Spawn(e) | Stopped::Io(e)) => Err(NotAdmitted::Launch {
-            timed_out: false,
-            detail: format!("could not run `{what}`: {e}"),
-        }),
+        Err(Stopped::Spawn(e)) => Err(could_not_run(false, &e)),
+        Err(Stopped::Io(e)) => Err(could_not_run(true, &e)),
     }
 }
 
@@ -1147,6 +1156,7 @@ mod descriptor_boundary_tests {
         match answer {
             Err(NotAdmitted::Launch {
                 timed_out: false,
+                started: false,
                 detail,
             }) => assert_eq!(detail, words, "{place}"),
             other => panic!("{place}: {other:?}"),

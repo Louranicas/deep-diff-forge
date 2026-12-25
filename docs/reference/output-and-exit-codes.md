@@ -121,7 +121,7 @@ refused with exit 3, because the name it gives would be a substitute; from a Git
 file name is the change's own input, refused with exit 4, and the daemon's `review.change` answers
 it with code 4; a file pair given such a name as an argument exits 3 (an argument that is not UTF-8). A second reading of a binary change that
 the Git acquisition's byte budget or time limit cuts off refuses nothing: the file is labelled
-`"diff_suppressed": "unread"`. File statuses use one snake-case spelling everywhere: `added`, `modified`,
+`"diff_suppressed": "unread"`. One that cannot be started refuses the read (exit 3, error 3; since 0.11.2). File statuses use one snake-case spelling everywhere: `added`, `modified`,
 `deleted`, `renamed`, `copied`, `type_changed` (a file, a symlink or a submodule became
 another), `mode_changed` (only the mode changed, such as the executable bit), `binary_changed`,
 `unknown`.

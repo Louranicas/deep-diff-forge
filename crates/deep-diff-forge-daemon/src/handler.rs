@@ -3589,7 +3589,11 @@ mod tests {
             for fixed in [W5, W6, D5A, D5B] {
                 let start = |detail: String| {
                     let command = "git diff";
-                    let error = deep_diff_forge_patch::GitAcquireError::Spawn { command, detail };
+                    let error = deep_diff_forge_patch::GitAcquireError::Spawn {
+                        command,
+                        started: false,
+                        detail,
+                    };
                     acquire_error(error, Wording::Released).message
                 };
                 assert_eq!(start(fixed.to_owned()), fixed);

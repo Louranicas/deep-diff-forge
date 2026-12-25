@@ -50,7 +50,7 @@ pub use git_acquire::{
 pub use git_raw::{
     CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNCHECKED,
     CONFIGURATION_UNREADABLE, DescriptorCause, GitAcquireError, GitChange, GitChangeKind,
-    GitChangeOrigin, GitPath, StructuredDiff,
+    GitChangeOrigin, GitPath, REQUIRED_START_FAILED, StructuredDiff,
 };
 pub use guards::{InputGuards, has_reviewable_hunks};
 pub use judge_patch::{
