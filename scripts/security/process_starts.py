@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Lane PDOOR (KI-460), ruling 5, reviewer M1 layer 2: the process-start inventory.
-# Design: Vesper's answer 3 (section 4, reviewer M1), answer 5 (section 5) and answer 8 (section 1)
-# on lane PDOOR.
+# Design: Vesper's answer 3 (section 4, reviewer M1), answer 5 (section 5), answer 8 (section 1)
+# and answer 11 (section 1) on lane PDOOR.
 """Every process-start candidate in the production Rust of this repository must be a row of the
 committed manifest `scripts/security/process-starts.toml`, with its class.
 
@@ -30,11 +30,16 @@ entry, the restart function and the second complete reading), `thread`, `test-on
 row names must exist as a function of the repository. Clippy's `disallowed-methods` stays a
 secondary alarm; this inventory does not rely on it.
 
-Two spellings would hide a start from the patterns above, and each fails closed on its own: a `use`
+Four spellings would hide a start from the patterns above, and each fails closed on its own: a `use`
 item that renames a process primitive (`Command as Cmd`), and a production `type` alias whose
 right side names `Command` or `Child` (`type P = std::process::Command;`, `type C =
 tokio::process::Child;`, or the imported `type P = Command;`), whose uses (`P::new`, `P::status`)
-no pattern reads (lane PDOOR's closing; the reviewer's plant Q5, Vesper's answer 9, section 3).
+no pattern reads (lane PDOOR's closing; the reviewer's plant Q5, Vesper's answer 9, section 3); a
+production qualified path ending in `Command` or `Child` (`<std::process::Command>::new`,
+`<Command as Trait>::make`); and a production trait implementation for such a type, which can
+construct one as `Self::new` (the reviewer's plants Q8, Q9 and Q10, Vesper's answer 11, section 1).
+These rules are lexical and conservative: they read the names `Command` and `Child`, not the types
+the names resolve to, and they are not a complete semantic analysis of Rust.
 A process method taken as a value, without a call spelling, is not read by this inventory.
 """
 import pathlib
@@ -83,6 +88,14 @@ RENAMED = re.compile(
 
 # A type alias of a process type would hide its uses (`P::new`, `P::status`) the same way.
 ALIASED = re.compile(r"\btype\s+\w+[^=;{]*=[^;]*\b(?:Command|Child)\b[^;]*;")
+
+# A qualified path of a process type hides its construction (`<std::process::Command>::new`).
+QUALIFIED = re.compile(r"<[^<>;{}]*\b(?:Command|Child)\b[\s)]*(?:\bas\b[^;{}]*?)?>\s*::")
+
+# A trait implementation for a process type can construct one as `Self::new`. A type that only
+# begins with the name (`CommandLine`) is another word, and a trait's own argument
+# (`impl From<Command> for Row`) is before the `for`.
+IMPLEMENTED = re.compile(r"\bimpl\b[^;{]*?\bfor\b(?:(?!\bwhere\b)[^;{])*\b(?:Command|Child)\b")
 
 
 def strip(src, keep_use=False):
@@ -244,9 +257,17 @@ def renamed_imports(root):
     return found
 
 
-def aliased_types(root):
-    """`file: text` of every production `type` alias that names `Command` or `Child` (outside
-    `#[cfg(test)]` items and the module files declared under them)."""
+# The spellings refused in production Rust, each with what its error says.
+REFUSED = [
+    (ALIASED, "a type alias names a process type (its uses would not be found)"),
+    (QUALIFIED, "a qualified path names a process type (its construction would not be found)"),
+    (IMPLEMENTED, "a trait implementation for a process type (its `Self::new` would not be found)"),
+]
+
+
+def refused_spellings(root):
+    """An error for every match of a `REFUSED` spelling in the production Rust of `root`
+    (outside `#[cfg(test)]` items and the module files declared under them)."""
     root = pathlib.Path(root)
     files = production_files(root)
     test_files = test_module_files(root, files)
@@ -257,9 +278,10 @@ def aliased_types(root):
             continue
         clean = strip(path.read_text(encoding="utf-8"))
         tests, _ = test_spans(clean)
-        for m in ALIASED.finditer(clean):
-            if not any(a <= m.start() <= b for a, b in tests):
-                found.append(f"{rel}: {' '.join(m.group(0).split())}")
+        for rx, words in REFUSED:
+            for m in rx.finditer(clean):
+                if not any(a <= m.start() <= b for a, b in tests):
+                    found.append(f"{words}: {rel}: {' '.join(m.group(0).split())}")
     return found
 
 
@@ -347,8 +369,7 @@ def check(root, manifest_text=None):
         errors.append(f"manifest row with no candidate (moved or removed): {key}")
     for item in renamed_imports(root):
         errors.append(f"an import renames a process primitive (its uses would not be found): {item}")
-    for item in aliased_types(root):
-        errors.append(f"a type alias names a process type (its uses would not be found): {item}")
+    errors += refused_spellings(root)
     for wrong in testkit_dependents(root):
         errors.append(f"{TESTKIT} is a non-test dependency of {wrong}")
     return errors
@@ -357,7 +378,8 @@ def check(root, manifest_text=None):
 class ProcessStartControls(unittest.TestCase):
     """The inventory's planted controls (Vesper's answer 5, section 5: a raw `Command` start,
     `posix_spawn`, `exec*`, `fork`, a same-named non-process method, a thread spawn, a moved start
-    and a wrapper-hidden start; a renamed import and a type alias of a process type), each on a
+    and a wrapper-hidden start; a renamed import and a type alias of a process type; answer 11,
+    section 1: a qualified path of a process type and a trait implementation for one), each on a
     scratch tree, with the clean control."""
 
     BASE = (
@@ -448,6 +470,57 @@ class ProcessStartControls(unittest.TestCase):
         # A test region's alias is the test-only row's, not a production alias.
         tests = "#[cfg(test)]\nmod tests {\n    type P = std::process::Command;\n}\n"
         self.assertFalse(any(alias in e for e in self.errors(self.BASE + tests)))
+
+    # Forms the two rules below must leave alone: comments, literals, longer names, a trait's own
+    # argument, and test regions.
+    CLEAN = (
+        "// <std::process::Command>::new(\"git\"); impl Mk for std::process::Command {}\n"
+        "/* <Command>::new(\"git\") impl Mk for Child {} */\n"
+        "const A: &str = \"<std::process::Command>::new impl Mk for std::process::Command {}\";\n"
+        "const B: &str = r#\"<Child>::new impl Mk for Child {}\"#;\n"
+        "struct CommandLine;\nstruct ChildRow;\n"
+        "impl Mk for CommandLine { fn mk(program: &str) -> Self { Self::new(program) } }\n"
+        "impl Mk for ChildRow {}\n"
+        "impl From<Command> for Row {}\n"
+        "fn l() { let _ = <CommandLine>::new(\"git\"); let _ = <x::ChildRow>::new(); }\n"
+        "#[cfg(test)]\nmod tests {\n    impl Mk for std::process::Command {}\n"
+        "    fn t() { let go = <std::process::Command>::status; let _ = <Child>::wait; }\n}\n"
+    )
+
+    def test_q8_a_qualified_path_of_a_process_type_fails(self):
+        words = "a qualified path names a process type"
+        self.assertEqual(self.errors(self.CLEAN + self.BASE), [])
+        q8 = "let mut c = <std::process::Command>::new(\"/usr/bin/git\"); let go = <std::process::Command>::status; let _ = go(&mut c);"
+        # Q10: the same spelling under a function-wide clippy exception, which clippy does not
+        # report; the inventory rejects it by itself.
+        q10 = (
+            "#[expect(clippy::disallowed_methods, reason = \"the descriptor door: reads the restart marker\")]\n"
+            "fn decide() { let mut c = <std::process::Command>::new(\"/usr/bin/true\"); let go = <std::process::Command>::status; let _ = go(&mut c); }\n"
+        )
+        for planted in [
+            f"fn doctor() {{ {q8} }}\n",
+            q10,
+            "fn d() { let _ = <Command>::new(\"git\"); }\n",
+            "fn d() { let _ = < ::std::process::Command > ::new(\"git\"); }\n",
+            "fn d() { let _ = <(std::process::Command)>::new(\"git\"); }\n",
+            "fn d() { let _ = <Command as Mk>::mk(\"git\"); }\n",
+            "fn d() { let _ = <tokio::process::Child>::id; }\n",
+        ]:
+            errors = self.errors(self.BASE + planted)
+            self.assertTrue(any(words in e for e in errors), (planted, errors))
+
+    def test_q9_a_trait_implementation_for_a_process_type_fails(self):
+        words = "a trait implementation for a process type"
+        self.assertEqual(self.errors(self.CLEAN + self.BASE), [])
+        for planted in [
+            "trait Mk { fn mk(program: &str) -> Self; }\nimpl Mk for std::process::Command { fn mk(program: &str) -> Self { Self::new(program) } }\n"
+            "fn d() { let mut c: std::process::Command = Mk::mk(\"/usr/bin/git\"); let go = std::process::Command::status; let _ = go(&mut c); }\n",
+            "impl Mk for Command {}\n",
+            "impl<T: Into<String>> Mk<T>\n    for tokio::process::Command\n{\n}\n",
+            "unsafe impl Mk for Child {}\n",
+        ]:
+            errors = self.errors(self.BASE + planted)
+            self.assertTrue(any(words in e for e in errors), (planted, errors))
 
     def test_a_wrapper_hidden_start_and_a_second_start_fail(self):
         self.assert_unlisted(self.BASE + "fn hidden() { let _ = run_bounded(&mut c, b\"\", l); }\n", "run_bounded")
