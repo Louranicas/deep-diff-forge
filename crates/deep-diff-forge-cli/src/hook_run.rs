@@ -22919,7 +22919,7 @@ echo '# a later policy' >>warden.toml
     }
 
     /// The two other ways a stop ends, with a record of its own when nothing is held: each start
-    /// `at` picks of the clean stop, refused, holds it and leaves no record.
+    /// `at` picks of the clean stop, refused, holds it and leaves no Stop verdict in the ledger.
     fn other_stop(case: &Case, before: impl Fn(), at: impl Fn(&str) -> bool) {
         before();
         case.stand_in(0);

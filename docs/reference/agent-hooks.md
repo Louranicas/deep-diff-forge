@@ -717,7 +717,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   stop it blocks again, since nothing remembers that it blocked: a state that stays unusable
   blocks once in each turn while the tree fails. When the project's ledger has a baseline it
   then judges the frontier's commits, this session's own among them (which it cannot tell
-  apart, so none is marked), records each in the ledger and blocks on a failing one under the
+  apart, so none is marked), records each in the ledger, unless the descriptor check refuses a Git start during this Stop, and blocks on a failing one under the
   same rule; the ledger keeps their verdicts, so each is judged once by such stops (a session
   whose lists come back as the state names them judges its own commits once more at its next
   stop, since its own list of judged commits does not have those verdicts). When another hook
@@ -804,8 +804,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   settings read are the project's `.claude/settings.local.json` and `.claude/settings.json`
   and the user's `~/.claude/settings.json`; settings an administrator manages are not read.
   A link that cannot be checked because an earlier one is missing is reported as not ready,
-  never as fine. Exit 0 only when every link is ready, otherwise 7 (the contract asked for is
-  not met). Stderr then carries `error: the chain is not ready: …` followed by
+  never as fine. If the descriptor check refuses a Git start, including during discovery, the gate exits 3 with HOLD and emits no readiness report. For a completed report, exit 0 means every link is ready and 7 means at least one is not. Stderr then carries `error: the chain is not ready: …` followed by
   `refused: N checks failed (agent doctor)`, also when the reader of stdout has gone. In `--json` the checks are named `git`, `repository`, `policy`, `judge`, `chain`,
   `policy_protects_itself`, `claims_verified`, `patch`, `commits`, `state_directory`, `hooks_enabled`,
   `hooks_registered`,
@@ -916,7 +915,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   "error: the check judged nothing: …" on stderr, exit 3, nothing on stdout (0.11.1 judged
   there). A check that reaches scratch allocation exits 3 on allocation refusal, including with
   these flags. If the session or base cannot be resolved first, it emits an UNJUDGED document;
-  with no units the exit is 0 normally or 7 with --require-pass. It
+  with no units the exit is 0 normally or 7 with --require-pass. If the descriptor check refuses a Git start, the check exits 3 without a judgement document. With `--session` it also withholds the pending check record, even if a judge already ran. It
   stages nothing and changes neither the working tree nor anything in the sessions' state
   (`deep-diff-forge/hooks`); where it makes a judge's patch, Git can refresh cached stat data in the index (the
   listing of intent-to-add entries, as at a stop). A check with `--session` that ran a judge
@@ -954,7 +953,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
 - **The project's ledger records what each stop decided** (0.11.0). Every stop that has a
   project appends one record for each unit it had something to judge to
   `deep-diff-forge/ledger.jsonl` under the repository's Git common directory (`.git/` of the
-  main tree; a linked tree's stops write to the same file), one JSON object a line: `v` (1),
+  main tree; a linked tree's stops write to the same file), unless the descriptor check refuses a Git start during this Stop. In that case DDF discards even completed units from this Stop before saving judging state or appending verdicts. One JSON object a line: `v` (1),
   `kind` (`stop`), `session` (16 hex digits of the SHA-256 of the session's id, which its state
   file's name begins with), `worktree` (`m` for the main tree, else the linked tree's 16 hex
   digits; null for a commit), `unit` (`commit:<id>`; `tree:<digest>:uncommitted` or
@@ -1038,7 +1037,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   every commit is verified (an empty range has none to refuse); exit 7 after the document when
   one is not, `refused: N of M commits are not verified by the ledger (verify-branch)`, or when
   the range or the ledger cannot be read, `refused: the range or the ledger could not be read
-  (verify-branch)` (class `branch_unverified`); a reader that has gone still gets exit 7. A
+  (verify-branch)` (class `branch_unverified`); a reader that has gone still gets exit 7. If the descriptor check refuses a Git start, `agent verify-branch` exits 3 with HOLD and emits no verification document. A
   ledger with a line that is not a record of this build, a record of a newer build, a last
   line that is not whole, more than 64 MiB, or anything but a regular file at its name is
   refused whole. What makes a line a record of this build is checked as follows, and a record
@@ -1102,6 +1101,8 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   cannot be read, an orphan branch, a patch that cannot be made. A stop then says UNJUDGED
   with the reason, a start says that stops will not be judged, and advice says each reason
   once in a session, not after every tool call.
+
+  A Git start refused by the descriptor check during the event is an exception. If the descriptor check refuses a Git start during an event, SessionStart and PostToolUse report HOLD. If the command never started, DDF schedules no following listing. If it ran and the check refused its required following configuration listing, the hook keeps the late hold for an incomplete check. In either case the held Stop discards all pending unit results, including earlier passes. It saves no judging results in session state and appends no verdicts to the ledger, even as UNJUDGED. Earlier history and project or base setup already written remain.
 
   On Linux, if the initial check finds an inheritable descriptor above 2, the hook can restart once to close it before reading the event or changing hook state. Leave `DDF_RESTARTED_BY` unset. If the startup check refuses the hook, the hook exits 0 and returns a did-not-run document for SessionStart or PostToolUse, or an UNJUDGED document for Stop, with one of these reasons:
 

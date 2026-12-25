@@ -3537,7 +3537,7 @@ fn pdoor_ruling_5_texts_are_placed() {
         ("docs/release-notes/0.11.2.md", row_60.as_str()),
         (
             "docs/release-notes/0.11.2.md",
-            "81 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (169 entries)",
+            "84 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (172 entries)",
         ),
         (
             "docs/release-notes/0.11.2.md",
@@ -3658,6 +3658,127 @@ fn pdoor_policy_accept_after_its_append_is_hers_and_documented() {
     let placed = format!("{codes}\n  {PDOOR15_INSPECT_THE_RECORD}\n- **");
     assert_eq!(reference.matches(&placed).count(), 1, "the sentence");
     assert_eq!(reference.matches(PDOOR15_INSPECT_THE_RECORD).count(), 1);
+}
+
+// Lane PDOOR, ruling 20: Astra's row texts (her fourth report on the lane, files of
+// `ruling-texts/r20/`, byte for byte) in the places she names. One sentence of her row on the
+// hooks is not true as written and is in no document.
+/// The outcome of a Git start refused during a hook's event (row `n1` without its label).
+const PDOOR20_HOOK: &str = r"If the descriptor check refuses a Git start during an event, SessionStart and PostToolUse report HOLD. If the command never started, DDF schedules no following listing. If it ran and the check refused its required following configuration listing, the hook keeps the late hold for an incomplete check. In either case the held Stop discards all pending unit results, including earlier passes. It saves no judging results in session state and appends no verdicts to the ledger, even as UNJUDGED. Earlier history and project or base setup already written remain.";
+/// Row `n2`: the four agent commands.
+const PDOOR20_COMMANDS: &str = r"**Agent commands.** A recognized descriptor refusal at a Git start makes `agent check`, `agent doctor --gate`, `agent verify-branch` and `agent policy-accept` exit 3 with HOLD on standard error and no normal result. This includes repository discovery in the gate. A session check withholds its pending ledger record even if a judge ran.";
+/// Row `n3`: `agent policy-accept`.
+const PDOOR20_ACCEPTANCE: &str = r"**Policy acceptance.** Before the append, this refusal means the command accepted nothing. During readback after the append, exit 3 leaves the record in place and it may already apply. Standard error says so. Standard output retains the plan already shown and adds no success result. Resolve the refusal and inspect the record before repeating acceptance. DDF does not repeat the append.";
+/// What introduces [`PDOOR20_HOOK`] in the hooks' reference.
+const PDOOR20_EXCEPTION: &str =
+    r"A Git start refused by the descriptor check during the event is an exception.";
+/// What qualifies the two statements that a stop records in the ledger.
+const PDOOR20_UNLESS: &str = r"unless the descriptor check refuses a Git start during this Stop";
+/// What follows it at the second.
+const PDOOR20_DISCARDS: &str = r"In that case DDF discards even completed units from this Stop before saving judging state or appending verdicts.";
+/// The exit codes of `agent doctor --gate`.
+const PDOOR20_GATE: &str = r"If the descriptor check refuses a Git start, including during discovery, the gate exits 3 with HOLD and emits no readiness report. For a completed report, exit 0 means every link is ready and 7 means at least one is not.";
+/// `agent check`.
+const PDOOR20_CHECK: &str = r"If the descriptor check refuses a Git start, the check exits 3 without a judgement document. With `--session` it also withholds the pending check record, even if a judge already ran.";
+/// `agent verify-branch`.
+const PDOOR20_BRANCH: &str = r"If the descriptor check refuses a Git start, `agent verify-branch` exits 3 with HOLD and emits no verification document.";
+/// `review.change` and `review_change`.
+const PDOOR20_RPC: &str = r"When the descriptor check refuses a Git start in admission or patch acquisition, RPC and daemon `review.change` return error 3 with the fixed refusal message, even if that start was the required post-command listing. MCP `review_change` returns a tool error. No review is returned.";
+/// The listing after a command.
+const PDOOR20_LISTING: &str = r"A Git command refused before launch gets no post-command listing. If a hook-capable command ran and the descriptor check refuses its required following listing, acquisition returns the descriptor refusal and the hook retains the late configuration hold.";
+/// The discovery of `agent doctor --gate`.
+const PDOOR20_DISCOVERY: &str = r"A descriptor refusal during discovery makes `agent doctor --gate` exit 3 without a readiness report.";
+
+/// Each of her texts once where she places it, with the words before and after it.
+#[test]
+fn pdoor_the_descriptor_refusal_rows_are_placed() {
+    const HOOKS: &str = "docs/reference/agent-hooks.md";
+    const NOTES: &str = "docs/release-notes/0.11.2.md";
+    let tag = "(PDOOR, KI-460; Linux, after dispatch)";
+    let hold = PDOOR20_LISTING.strip_suffix('.').expect("a sentence's end");
+    for (name, document, placed) in [
+        (
+            "the rows R82 to R84 after R81",
+            NOTES,
+            format!(
+                " See the direct-library limit below.\n- **R82.** {tag} **Git starts during a hook.** {PDOOR20_HOOK}\n- **R83.** {tag} {PDOOR20_COMMANDS}\n- **R84.** {tag} {PDOOR20_ACCEPTANCE}\n- **R50.**"
+            ),
+        ),
+        (
+            "the hooks' exception before the startup check",
+            HOOKS,
+            format!(
+                "not after every tool call.\n\n  {PDOOR20_EXCEPTION} {PDOOR20_HOOK}\n\n  {PDOOR_HOOK_LEAD_IN}\n"
+            ),
+        ),
+        (
+            "the stop without its state",
+            HOOKS,
+            format!("records each in the ledger, {PDOOR20_UNLESS}, and blocks on a failing one"),
+        ),
+        (
+            "the ledger's records",
+            HOOKS,
+            format!(
+                "write to the same file), {PDOOR20_UNLESS}. {PDOOR20_DISCARDS} One JSON object a line:"
+            ),
+        ),
+        (
+            "the gate's exit codes",
+            HOOKS,
+            format!("never as fine. {PDOOR20_GATE} Stderr then carries"),
+        ),
+        (
+            "the check",
+            HOOKS,
+            format!("or 7 with --require-pass. {PDOOR20_CHECK} It\n"),
+        ),
+        (
+            "the branch's verification",
+            HOOKS,
+            format!("a reader that has gone still gets exit 7. {PDOOR20_BRANCH} A\n"),
+        ),
+        (
+            "the server's reference",
+            "docs/reference/mcp-sdk-daemon.md",
+            format!("None of these refusals returns a review. {PDOOR20_RPC} `--allow-"),
+        ),
+        (
+            "the notes' R78",
+            NOTES,
+            format!("completed listing keeps its existing refusal. {PDOOR20_RPC}\n"),
+        ),
+        (
+            "the listings around a command",
+            "SECURITY.md",
+            format!("a hook may already have run. {PDOOR20_LISTING} Commands in"),
+        ),
+        (
+            "the listing after every command",
+            "SECURITY.md",
+            format!("keeps its own error. {hold} (`ConfigurationUnchecked`). Members:"),
+        ),
+        (
+            "the notes' listing",
+            NOTES,
+            format!("always gives a late hold. {PDOOR20_LISTING} A refused Git version"),
+        ),
+        (
+            "the gate's discovery",
+            "SECURITY.md",
+            format!("policy acceptance writes nothing. {PDOOR20_DISCOVERY}\n"),
+        ),
+    ] {
+        assert_eq!(
+            repo_text(document).matches(&placed).count(),
+            1,
+            "NOT HER TEXT, OR NOT IN ITS PLACE: {name} in {document}"
+        );
+    }
+    assert!(
+        !repo_text(HOOKS).contains("Exit 0 only when every link is ready"),
+        "the gate's older exit codes stand beside hers"
+    );
 }
 
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
