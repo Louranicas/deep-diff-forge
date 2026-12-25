@@ -456,10 +456,12 @@ pub(crate) fn inheritable_held() -> std::sync::MutexGuard<'static, ()> {
 /// otherwise run it again, alone, through [`restart`] with a close action for every descriptor
 /// above 2 this process lists (a superset of the inheritable ones), panic unless its body ran to
 /// its end, and `false`: the caller returns. The marker is loop-proof: a re-run never re-runs.
+/// The re-run reads its own table first ([`starts_clean`]) and takes no lock.
 #[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
 fn clean(name: &str) -> bool {
     if let Some(running) = std::env::var_os(RERUN) {
         assert_eq!(running, name, "the re-run of another test reached this one");
+        starts_clean(name);
         return true;
     }
     let held = inheritable_held();
@@ -476,6 +478,23 @@ fn clean(name: &str) -> bool {
     drop(held);
     false
 }
+/// The clean baseline of the re-run of `name` (lane RERUN; Vesper's answer 18), before its body
+/// and before any descriptor or fault of the body's: the real reading completes and finds no
+/// inheritable descriptor above 2. What the body makes afterwards is its own; the half a member
+/// starts through [`restart`] ([`the_restarted_half`]) does not come here.
+fn starts_clean(name: &str) {
+    let found = inheritable(Mode::EntryStrict).map(|mut found| {
+        found.sort_unstable();
+        found
+    });
+    // (this reading's trace is not the body's)
+    testing::take_opened();
+    assert_eq!(
+        found,
+        Ok(vec![]),
+        "the clean re-run of {name} started with an inheritable descriptor, or its reading did not complete"
+    );
+}
 /// The end of a clean re-run's body: the process ends with [`RAN`].
 fn ran() -> ! {
     std::process::exit(RAN)
@@ -483,6 +502,122 @@ fn ran() -> ! {
 /// An inheritable pipe (nix's `pipe`: no close-on-exec), both ends.
 fn inheritable_pipe() -> (OwnedFd, OwnedFd) {
     nix::unistd::pipe().unwrap()
+}
+
+/// The file where [`the_baseline_probe`] writes what became of it.
+const PROBE_SAYS: &str = "DDF_RERUN_CORE_PROBE_SAYS";
+/// What the probe's body writes.
+const PROBE_BODY: &str = "the probe's body ran";
+/// The exit status of a probe that panicked, once its words are written: the harness of that
+/// child reports no failed test into this suite's output.
+const PROBE_PANICKED: i32 = 43;
+
+/// The clean re-run that [`a_purported_clean_child_with_an_inherited_descriptor_fails_before_its_body`]
+/// starts by hand: with [`PROBE_SAYS`] set, its body and any panic of it write there. Run by the
+/// harness alone it is a member like any other.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: reads where it writes what became of it"
+)]
+fn the_baseline_probe() {
+    let says = std::env::var_os(PROBE_SAYS).map(std::path::PathBuf::from);
+    let write = |path: &std::path::Path, words: &str| {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options.append(true).create(true).open(path).unwrap();
+        writeln!(file, "{words}").unwrap();
+    };
+    if let Some(path) = says.clone() {
+        std::panic::set_hook(Box::new(move |panic| {
+            write(&path, &panic.to_string());
+            std::process::exit(PROBE_PANICKED);
+        }));
+    }
+    if !clean("descriptors::tests::the_baseline_probe") {
+        return;
+    }
+    if let Some(path) = says {
+        write(&path, PROBE_BODY);
+    }
+    ran();
+}
+
+/// Lane RERUN (Vesper's answer 18): a purported clean re-run, started as [`clean`] starts one but
+/// for the close actions of one inheritable pipe, fails on [`starts_clean`], which names the
+/// pipe's two numbers, before its body; started with them, its body runs.
+#[test]
+fn a_purported_clean_child_with_an_inherited_descriptor_fails_before_its_body() {
+    const PROBE: &str = "descriptors::tests::the_baseline_probe";
+    let _held = inheritable_held();
+    let (read, write) = inheritable_pipe();
+    let mut pipe = [read.as_raw_fd(), write.as_raw_fd()];
+    pipe.sort_unstable();
+    let says = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("rerun-probe-{}", std::process::id()));
+    let started = |plan: &[RawFd]| {
+        let _ = std::fs::remove_file(&says);
+        let code = restart(
+            plan,
+            &alone(PROBE),
+            &environment(&[
+                (RERUN, PROBE.into()),
+                (PROBE_SAYS, says.clone().into_os_string()),
+            ]),
+        );
+        let said = std::fs::read_to_string(&says).unwrap_or_default();
+        let _ = std::fs::remove_file(&says);
+        (code.ok(), said)
+    };
+    let every = listed();
+    assert!(pipe.iter().all(|end| every.contains(end)), "{every:?}");
+    let but_the_pipe: Vec<RawFd> = every
+        .iter()
+        .copied()
+        .filter(|number| !pipe.contains(number))
+        .collect();
+
+    let (code, said) = started(&but_the_pipe);
+    assert!(
+        !said.contains(PROBE_BODY),
+        "THE BODY RAN beside an inherited pipe ({code:?}): {said}"
+    );
+    assert_eq!(code, Some(PROBE_PANICKED), "{said}");
+    assert!(
+        said.contains("the clean re-run of descriptors::tests::the_baseline_probe started with")
+            && said.contains(&format!("left: Ok({pipe:?})")),
+        "another failure than the baseline's, or not {pipe:?}: {said}"
+    );
+
+    let (code, said) = started(&every);
+    assert_eq!(
+        (code, said.trim_end()),
+        (Some(RAN), PROBE_BODY),
+        "(the clean counterpart)"
+    );
+    drop((read, write));
+}
+
+/// Lane RERUN (Vesper's answer 18): a baseline reading that does not complete fails the clean
+/// re-run, whatever kept it from completing; a complete one beside a close-on-exec pipe does not.
+#[test]
+fn a_baseline_reading_that_does_not_complete_fails_the_clean_rerun() {
+    const NAME: &str =
+        "descriptors::tests::a_baseline_reading_that_does_not_complete_fails_the_clean_rerun";
+    if !clean(NAME) {
+        return;
+    }
+    for kind in EVERY {
+        testing::give_fault(kind);
+        let failed = std::panic::catch_unwind(|| starts_clean(NAME)).expect_err("it passed");
+        let words = failed.downcast_ref::<String>().unwrap();
+        assert!(words.contains(&format!("left: Err({kind:?})")), "{words}");
+    }
+    let cloexec = std::io::pipe().unwrap();
+    starts_clean(NAME);
+    drop(cloexec);
+    ran();
 }
 
 /// Items 1 and 4 and D5, on this process's own table: a clean process reads none; a close-on-exec
