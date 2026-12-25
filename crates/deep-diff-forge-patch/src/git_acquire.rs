@@ -1001,13 +1001,6 @@ impl Runner<'_> {
             let _ = child.kill();
             let _ = child.wait();
         };
-        let joined = |reader: std::thread::JoinHandle<(K, Result<(), Stopped>)>| {
-            reader.join().map_err(|_| GitAcquireError::Spawn {
-                command,
-                stage: SpawnStage::Started,
-                detail: "the listing's reader stopped".to_owned(),
-            })
-        };
         let mut pause = std::time::Duration::from_millis(1);
         let status = loop {
             if stopped.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1015,7 +1008,7 @@ impl Runner<'_> {
                 reaped(&mut child);
                 drop(stderr_reader);
                 // (the reader set the flag as its last act: it is ending, not waiting on Git)
-                return match joined(stdout_reader)?.1 {
+                return match listing_read(command, stdout_reader)?.1 {
                     Err(Stopped::Early(why)) => Ok(Err(why)),
                     _ => Ok(Err(ListingStop::Form)),
                 };
@@ -1047,7 +1040,7 @@ impl Runner<'_> {
             std::thread::sleep(pause);
             pause = next_pause(pause);
         };
-        let (keep, read) = joined(stdout_reader)?;
+        let (keep, read) = listing_read(command, stdout_reader)?;
         let stderr = stderr_reader.join().unwrap_or_default();
         let at_end = match read {
             Ok(()) => None,
@@ -1065,6 +1058,21 @@ impl Runner<'_> {
             }),
         }
     }
+}
+
+/// What the reader of [`Runner::index_listing`] kept, and how its read ended.
+type ListingRead<K> = (K, Result<(), Stopped>);
+
+/// The end of that reader; one that panicked is the failure of `command`, which was started.
+fn listing_read<K>(
+    command: &'static str,
+    reader: std::thread::JoinHandle<ListingRead<K>>,
+) -> Result<ListingRead<K>, GitAcquireError> {
+    reader.join().map_err(|_| GitAcquireError::Spawn {
+        command,
+        stage: SpawnStage::Started,
+        detail: "the listing's reader stopped".to_owned(),
+    })
 }
 
 /// The most bytes one record of `git ls-files --stage -z` may hold before its NUL (the
