@@ -23061,7 +23061,7 @@ echo '# a later policy' >>warden.toml
         use deep_diff_forge_core::git_admission as admission;
         let failed = |detail: &str| GitAcquireError::Spawn {
             command: "git",
-            started: false,
+            stage: deep_diff_forge_patch::SpawnStage::NotStarted,
             detail: detail.to_owned(),
         };
         for (message, words) in [

@@ -133,7 +133,8 @@ enum Said {
 /// million bytes). It makes itself unrunnable too at `git check-attr` with `unrun-at-attr` (every
 /// start after that one fails), and at the listing after the first patch reading with
 /// `unrun-before-attr` (every start from `git check-attr` on fails). With `u.bin` in the working
-/// tree, the read takes the untracked files with it.
+/// tree, the read takes the untracked files with it. With `list-fail-at-attr` the listings after
+/// `git check-attr` exit 1 with words of their own.
 struct Stand {
     root: PathBuf,
     allowed: PathBuf,
@@ -182,10 +183,12 @@ case " $* " in
   *" version "*) exec '{real}' "$@";;
   *" --list "*"--show-scope"*)
     if [ -f "$o/patched" ] && [ -f "$o/unrun-before-attr" ]; then '{chmod}' 000 "$o/git"; fi
+    if [ -f "$o/list-fail" ]; then printf 'fatal: SECRET \033[31m\n' >&2; exit 1; fi
     if [ -f "$o/list-hang" ]; then echo $$ >> "$o/pids"; exec '{sleep}' 600; fi
     if [ -f "$o/list-big" ]; then exec '{head}' -c 2000000 /dev/zero; fi
     exec '{real}' "$@";;
-  *" check-attr "*) if [ -f "$o/unrun-at-attr" ]; then '{chmod}' 000 "$o/git"; fi;;
+  *" check-attr "*) if [ -f "$o/list-fail-at-attr" ]; then : > "$o/list-fail"; fi
+    if [ -f "$o/unrun-at-attr" ]; then '{chmod}' 000 "$o/git"; fi;;
   *" --no-index "*) ;;
   *" --text "*)
     if [ -f "$o/list-hang-at-text" ]; then : > "$o/list-hang"; fi
@@ -680,8 +683,8 @@ fn a_second_reading_that_cannot_be_started_gives_no_answer_at_any_surface() {
     );
 }
 
-/// Lane SPAWNF: at every surface, the tracked second reading's own start alone fails, and both its
-/// listings run. Its command line is the longest of the read's, so with an environment of the right
+/// Lane SPAWNF: at every surface, the tracked second reading's own start alone fails: the listing
+/// before it runs and none follows it, though it could (Vesper's answer 17, B). Its command line is the longest of the read's, so with an environment of the right
 /// size the system refuses it (`E2BIG`) and starts every other; the size is found by halving, on
 /// what the stand-in noted, never on what the surface said.
 #[cfg(target_os = "linux")]
@@ -714,13 +717,42 @@ fn a_second_reading_whose_own_start_fails_gives_no_answer_at_any_surface() {
         ));
         let query = calls.iter().position(|call| *call == "check-attr").unwrap();
         assert_eq!(
-            calls[query + 1..].iter().take(2).collect::<Vec<_>>(),
-            [&"listing", &"listing"],
-            "{surface:?}: its neighbours did not run: {calls:?}"
+            calls[query + 1..],
+            ["listing"],
+            "{surface:?}: not the listing before it alone: {calls:?}"
         );
     }
     assert!(
         wrong.is_empty(),
         "SPAWNF OWN START: not the failed start's refusal alone at {wrong:#?}"
+    );
+}
+
+/// Lane SPAWNF (Vesper's answer 17, A): at every surface, the listing before the second reading
+/// runs and exits 1: its own error and no answer, not the words of a failed start, and the second
+/// reading does not run. A client is not told Git's own words; the one-shot command shows them
+/// with their control characters escaped.
+#[test]
+fn a_listing_that_fails_before_the_second_reading_gives_no_answer_at_any_surface() {
+    let mut wrong = Vec::new();
+    for (surface, said, stand) in at_every_surface("spawnf-listing", &["list-fail-at-attr"]) {
+        let words = if surface == Surface::OneShot {
+            "`git config` exited with status 1: fatal: SECRET"
+        } else {
+            "`git config` exited with status 1; Git's own words are not repeated to a client: run the command in the repository to see them"
+        };
+        wrong.extend(refused_with(surface, &said, GIT_FAILED, words));
+        if let Said::Exit { stderr, .. } = &said {
+            assert!(!stderr.contains('\u{1b}'), "ONE SHOT: {stderr:?}");
+        }
+        let calls = stand.call_words();
+        assert!(
+            calls.ends_with(&["check-attr", "listing"]),
+            "{surface:?}: {calls:?}"
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "SPAWNF LISTING: not the listing's own failure alone at {wrong:#?}"
     );
 }

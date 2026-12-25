@@ -169,6 +169,17 @@ impl GitChange {
     }
 }
 
+/// How far a Git command that ended as [`GitAcquireError::Spawn`] got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnStage {
+    /// No process was started: neither the command nor the admission's `git version` before it.
+    NotStarted,
+    /// The admission's `git version` ran and failed; the command itself was not started.
+    VersionCheck,
+    /// The command was started; it could not be waited for, or its output could not be read.
+    Started,
+}
+
 /// Typed, non-panicking errors from structured Git acquisition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitAcquireError {
@@ -185,9 +196,8 @@ pub enum GitAcquireError {
     Spawn {
         /// The Git subcommand that was being run.
         command: &'static str,
-        /// Whether a process was started: its output could not be read, or it could not be waited
-        /// for. `false`: none was.
-        started: bool,
+        /// How far it got.
+        stage: SpawnStage,
         /// The operating-system error.
         detail: String,
     },
@@ -278,7 +288,8 @@ pub enum GitAcquireError {
     /// its own error (before a second reading, [`Self::RequiredStartFailed`]).
     ConfigurationUnchecked,
     /// The second reading of a binary change, as text, could not be started: its own start failed,
-    /// or that of the configuration listing or of the admission's `git version` before it. The
+    /// or that of the configuration listing or of the admission's `git version` before it (one of
+    /// those two that ran and failed keeps its own error, which refuses the read too). The
     /// read has no answer: one without the reading would show the file with no line and no hazard
     /// (lane SPAWNF of 0.11.2, KI-479; Vesper's answer 16). The words are fixed and name no
     /// command, path or system error.

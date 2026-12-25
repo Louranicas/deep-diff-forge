@@ -586,7 +586,7 @@ fn bounded(
     what: &str,
     time: Duration,
 ) -> Result<Vec<u8>, NotAdmitted> {
-    use crate::process::{Limits, Stopped, run_bounded};
+    use crate::process::{Limits, run_bounded};
     let limits = Limits {
         time,
         stdout_bytes: 4096,
@@ -598,11 +598,6 @@ fn bounded(
     command.env_remove(crate::descriptors::RESTARTED_BY);
     // The launcher's start: the last reading immediately before `git version` or the probe.
     descriptors_checked()?;
-    let could_not_run = |started, e: &std::io::Error| NotAdmitted::Launch {
-        timed_out: false,
-        started,
-        detail: format!("could not run `{what}`: {e}"),
-    };
     match run_bounded(command, &[], limits) {
         Ok(done) if done.status.success() => Ok(done.stdout),
         Ok(done) => Err(NotAdmitted::Launch {
@@ -610,18 +605,80 @@ fn bounded(
             started: true,
             detail: format!("`{what}` ended with {}", done.status),
         }),
-        Err(Stopped::TimedOut { .. }) => Err(NotAdmitted::Launch {
-            timed_out: true,
-            started: true,
-            detail: format!("`{what}` ran past its time limit"),
-        }),
-        Err(Stopped::OutputLimit { .. }) => Err(NotAdmitted::Launch {
-            timed_out: false,
-            started: true,
-            detail: format!("`{what}` wrote more than its output limit"),
-        }),
-        Err(Stopped::Spawn(e)) => Err(could_not_run(false, &e)),
-        Err(Stopped::Io(e)) => Err(could_not_run(true, &e)),
+        Err(stopped) => Err(launch_failed(what, &stopped)),
+    }
+}
+
+/// The failure of a launch of `what` that gave no status. Only one that was not started is said to
+/// be one that could not be run (lane SPAWNF of 0.11.2; Vesper's answer 17, C).
+fn launch_failed(what: &str, stopped: &crate::process::Stopped) -> NotAdmitted {
+    use crate::process::Stopped;
+    let (timed_out, started, detail) = match stopped {
+        Stopped::Spawn(e) => (false, false, format!("could not run `{what}`: {e}")),
+        Stopped::TimedOut { .. } => (true, true, format!("`{what}` ran past its time limit")),
+        Stopped::OutputLimit { .. } => (
+            false,
+            true,
+            format!("`{what}` wrote more than its output limit"),
+        ),
+        Stopped::Io(e) => (
+            false,
+            true,
+            format!("`{what}` was started, but its result could not be read: {e}"),
+        ),
+    };
+    NotAdmitted::Launch {
+        timed_out,
+        started,
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod launch_failure_tests {
+    use super::{NotAdmitted, launch_failed};
+    use crate::process::Stopped;
+
+    /// Lane SPAWNF: a `git version` that was started is never said not to have run, and only one
+    /// that was not is `started: false`; the one that ran out of its time is told apart.
+    #[test]
+    fn only_a_launch_that_was_not_started_is_said_not_to_have_run() {
+        let io = || std::io::Error::other("x");
+        for (stopped, timed_out, started, detail) in [
+            (
+                Stopped::Spawn(io()),
+                false,
+                false,
+                "could not run `git version`: x",
+            ),
+            (
+                Stopped::Io(io()),
+                false,
+                true,
+                "`git version` was started, but its result could not be read: x",
+            ),
+            (
+                Stopped::OutputLimit { limit_bytes: 1 },
+                false,
+                true,
+                "`git version` wrote more than its output limit",
+            ),
+            (
+                Stopped::TimedOut {
+                    limit: std::time::Duration::ZERO,
+                },
+                true,
+                true,
+                "`git version` ran past its time limit",
+            ),
+        ] {
+            let expected = NotAdmitted::Launch {
+                timed_out,
+                started,
+                detail: detail.to_owned(),
+            };
+            assert_eq!(launch_failed("git version", &stopped), expected);
+        }
     }
 }
 

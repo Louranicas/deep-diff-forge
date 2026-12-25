@@ -3591,7 +3591,7 @@ mod tests {
                     let command = "git diff";
                     let error = deep_diff_forge_patch::GitAcquireError::Spawn {
                         command,
-                        started: false,
+                        stage: deep_diff_forge_patch::SpawnStage::NotStarted,
                         detail,
                     };
                     acquire_error(error, Wording::Released).message
