@@ -274,7 +274,7 @@ note = "code under #[cfg(test)] in this file"
 file = "crates/deep-diff-forge-daemon/src/inspect.rs"
 symbol = "#[cfg(test)]"
 primitive = "*"
-count = 2
+count = 4
 class = "test-only"
 note = "code under #[cfg(test)] in this file"
 

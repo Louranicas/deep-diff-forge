@@ -292,6 +292,11 @@ mod tests {
         );
     }
 
+    /// On Linux only (lane PDOOR, ruling 18): the socket is close-on-exec from its creation, not
+    /// made so later (Vesper's answer 12, section 1), so that no Git another test starts is
+    /// refused for it; macOS has no flag for that. [`a_socket_an_ended_process_left_is_stale`]
+    /// asserts the same of a socket this process never held, on macOS too.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_socket_nothing_answers_on_is_stale() {
         let dir = private_dir("stale");
@@ -311,6 +316,111 @@ mod tests {
         rustix::net::bind(&socket, &rustix::net::SocketAddrUnix::new(&path).unwrap()).unwrap();
         drop(socket);
         assert_eq!(socket_state(&SocketLocation::at(&path)), SocketState::Stale);
+    }
+
+    /// The socket path [`stale_socket_helper`] binds; set only by the test that starts it.
+    const STALE_SOCKET_ENV: &str = "DDF_TEST_STALE_SOCKET";
+    /// The one way [`stale_socket_helper`] is started: that test alone, by its exact name.
+    const STALE_SOCKET_ARGS: [&str; 4] = [
+        "--exact",
+        "inspect::tests::stale_socket_helper",
+        "--ignored",
+        "--test-threads=1",
+    ];
+    /// The helper's socket is close-on-exec from its creation where the system has a flag for
+    /// that. On macOS it may be inheritable: no other test runs in the helper's process, and it
+    /// starts no program (Vesper's answer 25).
+    #[cfg(target_os = "linux")]
+    const STALE_SOCKET_FLAGS: rustix::net::SocketFlags = rustix::net::SocketFlags::CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    const STALE_SOCKET_FLAGS: rustix::net::SocketFlags = rustix::net::SocketFlags::empty();
+
+    /// The device and inode of the socket at `path`, itself and not what a link names.
+    fn socket_identity(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt as _;
+        let found = std::fs::symlink_metadata(path).expect("a socket at the path");
+        assert!(found.file_type().is_socket(), "not a socket: {found:?}");
+        (found.dev(), found.ino())
+    }
+
+    // Child half of `a_socket_an_ended_process_left_is_stale`: it binds a socket, never listens on
+    // it, writes down its process and the socket it bound, and ends. It starts nothing, and it
+    // refuses to make its socket in a process that may run another test.
+    #[test]
+    #[ignore = "run only as the child of a_socket_an_ended_process_left_is_stale"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the child half reads its socket path from the environment"
+    )]
+    fn stale_socket_helper() {
+        let Some(path) = std::env::var_os(STALE_SOCKET_ENV).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        assert_eq!(args, STALE_SOCKET_ARGS, "the helper was not started alone");
+        let socket = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            STALE_SOCKET_FLAGS,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&socket, &rustix::net::SocketAddrUnix::new(&path).unwrap()).unwrap();
+        let (device, inode) = socket_identity(&path);
+        let bound = format!("{} {device} {inode}", std::process::id());
+        std::fs::write(path.with_extension("bound"), bound).unwrap();
+    }
+
+    /// A socket bound and never listened on by a process that has ended is stale (lane PDOOR,
+    /// ruling 19; Vesper's answer 25). The process is [`stale_socket_helper`], alone in this test
+    /// binary started again, so this process, whose other tests start Git, never holds the
+    /// socket. Its end is waited for under a bound and reaped before the socket is read; that it
+    /// ran, and bound this socket, is read from what it wrote down.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: starts this test binary again as the helper, under a bound"
+    )]
+    fn a_socket_an_ended_process_left_is_stale() {
+        use deep_diff_forge_core::process::{Limits, run_bounded};
+        let dir = private_dir("left");
+        let path = dir.join("d.sock");
+        let limits = Limits {
+            time: BOUND,
+            stdout_bytes: 64 * 1024,
+            stderr_bytes: 64 * 1024,
+        };
+        let mut helper = std::process::Command::new(std::env::current_exe().unwrap());
+        helper.args(STALE_SOCKET_ARGS).env(STALE_SOCKET_ENV, &path);
+        let done = run_bounded(&mut helper, b"", limits)
+            .unwrap_or_else(|stopped| panic!("the helper did not end by itself: {stopped}"));
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success(), "the helper failed: {said}");
+        assert!(
+            said.contains("test result: ok. 1 passed;"),
+            "the helper's run ran no helper: {said}"
+        );
+        let bound = std::fs::read_to_string(path.with_extension("bound"))
+            .expect("the helper wrote down no socket");
+        let (device, inode) = socket_identity(&path);
+        let (pid, socket) = bound.split_once(' ').unwrap();
+        assert_eq!(
+            socket,
+            format!("{device} {inode}"),
+            "the socket at the path is not the one the helper bound"
+        );
+        let process = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+        assert_eq!(
+            rustix::process::test_kill_process(process),
+            Err(rustix::io::Errno::SRCH),
+            "the helper has not ended"
+        );
+        assert_eq!(socket_state(&SocketLocation::at(&path)), SocketState::Stale);
+        deep_diff_forge_testkit::rerun::record(&format!(
+            "PDOOR-OBSERVED stale-socket os={}: one start of this test binary, helper {pid} ran 1 test, bound the socket and ended ({}); the socket it left reads Stale",
+            std::env::consts::OS,
+            done.status
+        ));
     }
 
     #[test]
