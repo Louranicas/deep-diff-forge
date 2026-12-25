@@ -3288,6 +3288,7 @@ mod tests {
         fn in_rerun(test: &str) -> bool {
             #[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
             if std::env::var_os(rerun::MARKER).is_some() {
+                rerun::started_clean();
                 return true;
             }
             let name = rerun::test_name(test);
@@ -3296,7 +3297,7 @@ mod tests {
             path.push(":");
             path.push(search_path());
             let env = [(OsString::from("PATH"), path)];
-            let (code, stdout, stderr) = rerun::rerun_with(name, &rerun::close_plan(), &env);
+            let (code, stdout, stderr) = rerun::rerun_with(name, &env, None);
             assert!(
                 code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
                 "the re-run of {name} failed or did not run ({code:?}):\n{stdout}\n{stderr}"

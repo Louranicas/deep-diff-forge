@@ -21919,6 +21919,7 @@ mod descriptor_hold_tests {
     /// `false`: the caller returns.
     fn in_rerun(test: &str) -> bool {
         if var(rerun::MARKER).is_some() {
+            rerun::started_clean();
             return true;
         }
         let (_scratch, base) = place();
@@ -21955,7 +21956,7 @@ mod descriptor_hold_tests {
         .map(|(name, value)| (OsString::from(name), value));
         let more = more.iter().map(|(name, value)| (name.into(), value.into()));
         let env: Vec<_> = env.into_iter().chain(more).collect();
-        rerun::rerun_with(rerun::test_name(test), &rerun::close_plan(), &env)
+        rerun::rerun_with(rerun::test_name(test), &env, None)
     }
 
     const PLACE: &str = r#"set -e
@@ -22714,6 +22715,7 @@ echo '# a later policy' >>warden.toml
     /// otherwise is no hold.
     fn command_is_held(test: &str, command: &Command) {
         if var(rerun::MARKER).is_some() {
+            rerun::started_clean();
             command_in_rerun(command);
             return;
         }
@@ -22827,6 +22829,7 @@ echo '# a later policy' >>warden.toml
         let name = "::policy_accept_refused_after_its_append_says_that_the_record_remains";
         let test = format!("{}{name}", module_path!());
         if var(rerun::MARKER).is_some() {
+            rerun::started_clean();
             if var(LATER).is_some() {
                 the_acceptance_applies();
             } else {

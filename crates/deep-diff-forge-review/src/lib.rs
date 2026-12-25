@@ -214,9 +214,14 @@ pub(crate) mod child_programs_testing {
             Err(error) => panic!("{name}.log: {error}"),
         }
     }
-    /// Whether this process is the re-run of the test `name` ([`rerun_alone`]).
+    /// Whether this process is the re-run of the test `name` ([`rerun_alone`]): called first in
+    /// it, where the re-run reads its own table before its body.
     pub(crate) fn is_rerun_of(name: &str) -> bool {
-        std::env::var_os(RERUN).is_some_and(|value| value == name)
+        let here = std::env::var_os(RERUN).is_some_and(|value| value == name);
+        if here {
+            deep_diff_forge_testkit::rerun::started_clean();
+        }
+        here
     }
     /// Whether this process is a test's re-run, alone, with no inheritable descriptor of the
     /// process that started it.
@@ -259,15 +264,11 @@ pub(crate) mod child_programs_testing {
                 .map(|(key, value)| ((*key).into(), value.clone())),
         )
         .collect();
-        // Off Linux (no `/proc` to list) no close action: no door reads descriptors there (the
-        // council refuses first, KI-454), and a re-run is started as before lane GDOOR.
-        let close = if cfg!(target_os = "linux") {
-            deep_diff_forge_testkit::rerun::close_plan()
-        } else {
-            Vec::new()
-        };
+        // Off Linux (no `/proc` to list) the testkit plans no close action: no door reads
+        // descriptors there (the council refuses first, KI-454), and a re-run is started as before
+        // lane GDOOR.
         let (status, stdout, stderr) =
-            deep_diff_forge_testkit::rerun::rerun_with(name, &close, &vars);
+            deep_diff_forge_testkit::rerun::rerun_with(name, &vars, None);
         (
             status == Some(0) && stdout.lines().any(|line| line.ends_with("MACX-RERUN-DONE")),
             format!("the re-run of {name} failed or did not run: {status:?}\n{stdout}\n{stderr}"),
@@ -954,8 +955,11 @@ mod child_programs_tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_clean_rerun_holds_no_inheritable_descriptor() {
-        let held = (!child_programs_testing::in_rerun()).then(|| nix::unistd::pipe().unwrap());
-        crate::clean_rerun!(a_clean_rerun_holds_no_inheritable_descriptor);
+        let held = deep_diff_forge_testkit::rerun::hold(|| nix::unistd::pipe().unwrap());
+        deep_diff_forge_testkit::clean_rerun!(
+            a_clean_rerun_holds_no_inheritable_descriptor,
+            beside held
+        );
         assert_eq!(
             deep_diff_forge_core::descriptors::inheritable(
                 deep_diff_forge_core::descriptors::Mode::EntryStrict
@@ -964,6 +968,23 @@ mod child_programs_tests {
             "the re-run holds an inheritable descriptor"
         );
         drop(held);
+    }
+
+    /// Lane RERUN (Vesper's answer 15, section 2): the council's own way to a re-run
+    /// ([`child_programs_testing::rerun_outcome`]) lists and spawns under the testkit's guard.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_holder_waits_until_a_council_rerun_has_started() {
+        use child_programs_testing::{is_rerun_of, rerun_alone};
+        const NAME: &str = "child_programs_tests::a_holder_waits_until_a_council_rerun_has_started";
+        if is_rerun_of(NAME) {
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let bin = deep_diff_forge_testkit::Scratch::new("rerun-guard");
+        deep_diff_forge_testkit::rerun::handshake::a_holder_waits_for_the_spawn(|| {
+            rerun_alone(NAME, bin.path(), &[]);
+        });
     }
 }
 

@@ -20,17 +20,90 @@
 //! crate's council members, which need stand-ins first on `PATH` and an environment of their own,
 //! re-run through [`rerun_with`] with the same marker.
 //!
+//! Between the listing and the spawn, a sibling test of the same binary that makes an inheritable
+//! descriptor would hand it to the re-run (lane RERUN, KI-472: measured). One guard of this
+//! process stands between them: [`rerun_with`] holds it from before its listing until
+//! `posix_spawn` returns, and a test that holds an inheritable descriptor in the outer run makes
+//! it through [`hold`], which keeps the guard until the descriptor is closed. A re-run reads its
+//! own table before its body ([`started_clean`]) and refuses to run beside an inheritable one.
+//!
 //! It is a test helper only: this crate is never a normal dependency of a product crate.
 use std::ffi::{CString, OsString};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// The variable that marks a test's clean re-run: its value is the test's name.
 pub const MARKER: &str = "DDF_TEST_CLEAN_RERUN";
 
 /// How long a re-run may take.
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What a re-run prints once it has read its own table and found it clean ([`started_clean`]).
+const CLEAN_TABLE: &str = "DDF-CLEAN-RERUN-TABLE";
+
+/// Lane RERUN (Vesper's answer 12, section 5, and answer 15): held by a launcher from before its
+/// close plan until its spawn returned, and by a holder of an inheritable descriptor from before
+/// it is made until it is closed. A re-run never takes it: it is alone in its process.
+static INHERITABLE: Mutex<()> = Mutex::new(());
+
+/// The guard of [`INHERITABLE`]. A test that failed with it leaves it poisoned: it is recovered,
+/// so that failure is no other test's.
+#[derive(Debug)]
+pub struct Guard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Guard {
+    fn take() -> Self {
+        Self {
+            _lock: INHERITABLE.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// The guard, unless it is held now.
+    fn try_take() -> Option<Self> {
+        match INHERITABLE.try_lock() {
+            Ok(lock) => Some(Self { _lock: lock }),
+            Err(TryLockError::Poisoned(poisoned)) => Some(Self {
+                _lock: poisoned.into_inner(),
+            }),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
+/// What a test holds open across `exec` in the outer run, with the guard. The fields drop in
+/// this order: the descriptors close, then the guard goes.
+#[derive(Debug)]
+pub struct Held<T> {
+    made: T,
+    guard: Guard,
+}
+
+impl<T> Held<T> {
+    /// The guard, for the holder's own re-run ([`clean_here_beside`]).
+    #[must_use]
+    pub fn guard(&self) -> &Guard {
+        &self.guard
+    }
+}
+
+/// Take the guard, then `make` what is open across `exec`: every test that holds such a
+/// descriptor in the outer run makes it here. `None` in a re-run, before any lock.
+#[must_use]
+#[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
+pub fn hold<T>(make: impl FnOnce() -> T) -> Option<Held<T>> {
+    if std::env::var_os(MARKER).is_some() {
+        return None;
+    }
+    let guard = Guard::take();
+    Some(Held {
+        made: make(),
+        guard,
+    })
+}
 
 /// The test's name as the harness lists it: `path` (`module_path!()::name`) without its first
 /// segment, the crate's name.
@@ -47,8 +120,18 @@ pub fn test_name(path: &str) -> &str {
 /// In a re-run of another test (a malformed marker); when the close plan cannot be made; when the
 /// re-run fails, does not run the test, or passes its deadline.
 #[must_use]
-#[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
 pub fn clean_here(path: &str) -> bool {
+    clean_here_beside(path, None)
+}
+
+/// [`clean_here`] in a test that holds an inheritable descriptor ([`hold`]): its re-run is
+/// started under the holder's own guard, `beside`, which stays the holder's.
+///
+/// # Panics
+/// As [`clean_here`].
+#[must_use]
+#[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
+pub fn clean_here_beside(path: &str, beside: Option<&Guard>) -> bool {
     if !cfg!(target_os = "linux") {
         return true;
     }
@@ -59,10 +142,11 @@ pub fn clean_here(path: &str) -> bool {
             "a clean re-run of {} reached the test {name}: refused",
             running.to_string_lossy()
         );
+        started_clean();
         return true;
     }
     record(&format!("PDOOR-RECORD clean-rerun test={name}"));
-    let (code, stdout, stderr) = rerun(name, &close_plan());
+    let (code, stdout, stderr) = rerun_with(name, &[], beside);
     assert!(
         code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
         "the clean re-run of {name} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
@@ -94,13 +178,16 @@ fn forward_records(stdout: &str, stderr: &str) {
     }
 }
 
-/// Every descriptor above 2 this process lists, whatever its flags.
+/// Every descriptor above 2 this process lists, whatever its flags. Read only under the guard,
+/// or in a re-run, which is alone in its process. Off Linux (no `/proc` to list) none.
 ///
 /// # Panics
 /// Where `/proc/self/fd` cannot be read or holds a name that is not a descriptor number: the plan
 /// is refused, never made smaller.
-#[must_use]
-pub fn close_plan() -> Vec<RawFd> {
+fn close_plan() -> Vec<RawFd> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
     std::fs::read_dir("/proc/self/fd")
         .expect("the clean re-run's close plan: /proc/self/fd")
         .map(|entry| {
@@ -117,21 +204,62 @@ pub fn close_plan() -> Vec<RawFd> {
         .collect()
 }
 
-/// Run the test `name` of this binary again, alone, with a close action for each of `close`; its
-/// exit code (`None` for a signal or the deadline) and what it printed.
+/// This process's descriptors above 2 that are open across `exec`, each `NUMBER -> TARGET`.
 ///
 /// # Panics
-/// Where the re-run cannot be planned, started or waited for, or in a re-run.
-#[must_use]
-pub fn rerun(name: &str, close: &[RawFd]) -> (Option<i32>, String, String) {
-    rerun_with(name, close, &[])
+/// Where the table or a record cannot be read, but for a descriptor closed since the listing (the
+/// listing's own).
+fn inheritable_here() -> Vec<String> {
+    let mut found = Vec::new();
+    for number in close_plan() {
+        let record = match std::fs::read_to_string(format!("/proc/self/fdinfo/{number}")) {
+            Ok(record) => record,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => panic!("the re-run's table: descriptor {number}: {error}"),
+        };
+        let flags = record
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+            .unwrap_or_else(|| panic!("the re-run's table: descriptor {number}: {record:?}"));
+        if flags & nix::libc::O_CLOEXEC == 0 {
+            let target = std::fs::read_link(format!("/proc/self/fd/{number}"));
+            found.push(format!("{number} -> {target:?}"));
+        }
+    }
+    found
 }
 
-/// [`rerun`] with `env` set in the re-run's environment over this process's own (a later pair
-/// replaces an earlier one of the same name); [`MARKER`] is always the re-run's own.
+/// In a re-run, before the test's body: read this process's own table, once, and say that it is
+/// clean, which [`rerun_with`] requires of a re-run that passed. A test that reads the marker
+/// itself calls this first.
 ///
 /// # Panics
-/// Where the re-run cannot be planned, started or waited for, or in a re-run.
+/// Where the re-run holds an inheritable descriptor above 2, whatever its body would have said.
+pub fn started_clean() {
+    static READ: std::sync::Once = std::sync::Once::new();
+    READ.call_once(|| {
+        let found = inheritable_here();
+        assert!(
+            found.is_empty(),
+            "the clean re-run started with an inheritable descriptor: {found:?}"
+        );
+        println!("{CLEAN_TABLE}");
+    });
+}
+
+/// Run the test `name` of this binary again, alone, with a close action for every descriptor
+/// above 2 this process lists and with `env` set in its environment over this process's own (a
+/// later pair replaces an earlier one of the same name; [`MARKER`] is always the re-run's own);
+/// its exit code (`None` for a signal or the deadline) and what it printed.
+///
+/// The guard is held from before the listing until the spawn returned: a descriptor made after
+/// that cannot enter the started child. With `beside`, the guard of the holder that calls this,
+/// it is neither taken nor released here.
+///
+/// # Panics
+/// Where the re-run cannot be planned, started or waited for, or in a re-run; where it passed
+/// without having read its table ([`started_clean`]).
 #[must_use]
 #[expect(
     clippy::disallowed_methods,
@@ -139,8 +267,8 @@ pub fn rerun(name: &str, close: &[RawFd]) -> (Option<i32>, String, String) {
 )]
 pub fn rerun_with(
     name: &str,
-    close: &[RawFd],
     env: &[(OsString, OsString)],
+    beside: Option<&Guard>,
 ) -> (Option<i32>, String, String) {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
     use nix::sys::signal::{Signal, kill};
@@ -150,6 +278,7 @@ pub fn rerun_with(
         std::env::var_os(MARKER).is_none(),
         "a test's clean re-run started another re-run"
     );
+    let own = beside.is_none().then(Guard::take);
     let scratch = crate::Scratch::new("clean-rerun");
     let stdout = scratch.path().join("stdout");
     let stderr = scratch.path().join("stderr");
@@ -163,9 +292,10 @@ pub fn rerun_with(
             .add_dup2(file.as_raw_fd(), target)
             .expect("the re-run's standard streams");
     }
-    for descriptor in close {
+    handshake::step(handshake::At::Listing);
+    for descriptor in close_plan() {
         actions
-            .add_close(*descriptor)
+            .add_close(descriptor)
             .expect("the re-run's close plan: a close action");
     }
     let program = std::env::current_exe().expect("this test binary");
@@ -200,6 +330,7 @@ pub fn rerun_with(
             c_string(pair)
         })
         .collect();
+    handshake::step(handshake::At::Planned);
     let child = posix_spawn(
         program.as_path(),
         &actions,
@@ -208,6 +339,8 @@ pub fn rerun_with(
         &environment,
     )
     .expect("the re-run starts");
+    drop(own);
+    handshake::step(handshake::At::Spawned);
     let start = std::time::Instant::now();
     let code = loop {
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
@@ -225,15 +358,143 @@ pub fn rerun_with(
     };
     drop((null, out, err));
     let read = |path: &Path| String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
-    (code, read(&stdout), read(&stderr))
+    let (stdout, stderr) = (read(&stdout), read(&stderr));
+    assert!(
+        !cfg!(target_os = "linux") || code != Some(0) || stdout.contains(CLEAN_TABLE),
+        "the re-run of {name} ended well without reading its own table:\n{stdout}\n{stderr}"
+    );
+    (code, stdout, stderr)
+}
+
+/// A holder and a launcher brought to the race by hand (Vesper's answer 10, section 3, and answer
+/// 12, section 5): on the launcher's own thread, before its listing, between its close plan and
+/// its spawn, and again when the spawn returned.
+pub mod handshake {
+    use super::{Guard, Held};
+    use std::cell::{Cell, RefCell};
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::rc::Rc;
+
+    /// Where a launch is.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum At {
+        /// The table is about to be listed for the close plan.
+        Listing,
+        /// The close plan is made, nothing is spawned.
+        Planned,
+        /// The spawn returned and the launcher's own guard is gone; the child is not waited for.
+        Spawned,
+    }
+    type Step = Box<dyn FnMut(At)>;
+    thread_local! {
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    /// The launch of this thread is at `at`.
+    pub(super) fn step(at: At) {
+        // Taken while it runs: a step launches nothing.
+        let taken = STEP.take();
+        if let Some(mut run) = taken {
+            run(at);
+            STEP.set(Some(run));
+        }
+    }
+
+    type Pipe = (OwnedFd, OwnedFd);
+    /// An inheritable pipe made as [`super::hold`] makes one, but without waiting for the guard.
+    fn try_hold() -> Option<Held<Pipe>> {
+        let guard = Guard::try_take()?;
+        let made = nix::unistd::pipe().expect("an inheritable pipe");
+        Some(Held { made, guard })
+    }
+
+    /// `launch` starts one re-run. Between its close plan and its spawn a holder asks for the
+    /// guard, and gets it, with an inheritable pipe, only when the spawn returned, before the
+    /// child is waited for.
+    ///
+    /// # Panics
+    /// Where the holder made its pipe before the spawn (the words name the pipe, and what the
+    /// launch said then), where the launcher listed without the guard or kept it past the spawn,
+    /// or as `launch` does.
+    pub fn a_holder_waits_for_the_spawn(launch: impl FnOnce()) {
+        /// How long the holder asks after the spawn: siblings may hold the guard in turn.
+        const ASKED: u32 = 12_000;
+        let early: Rc<RefCell<Option<Held<Pipe>>>> = Rc::default();
+        // Did the launch reach its spawn; was the guard free at its listing, and after the spawn.
+        let planned = Rc::new(Cell::new(false));
+        let (listed, after) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let (at_plan, asked) = (Rc::clone(&early), Rc::clone(&planned));
+        let (free, got) = (Rc::clone(&listed), Rc::clone(&after));
+        STEP.set(Some(Box::new(move |at| match at {
+            At::Listing => free.set(Guard::try_take().is_some()),
+            At::Planned => {
+                *at_plan.borrow_mut() = try_hold();
+                asked.set(true);
+            }
+            At::Spawned => {
+                for _ in 0..ASKED {
+                    if at_plan.borrow().is_some() {
+                        break;
+                    }
+                    if try_hold().is_some() {
+                        got.set(true);
+                        break;
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(5));
+                }
+            }
+        })));
+        let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(launch));
+        STEP.set(None);
+        if let Some(held) = early.take() {
+            let (read, write) = &held.made;
+            let pipe = std::fs::read_link(format!("/proc/self/fd/{}", read.as_raw_fd()));
+            let said = launched.err().map(|panic| {
+                panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| "a panic without words".to_owned())
+            });
+            panic!(
+                "a holder made {pipe:?}, descriptors {} and {}, between a launcher's listing and its spawn; the launch said: {}",
+                read.as_raw_fd(),
+                write.as_raw_fd(),
+                said.as_deref().unwrap_or("nothing, it passed")
+            );
+        }
+        if let Err(panic) = launched {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(planned.get(), "nothing was launched");
+        assert!(
+            !listed.get(),
+            "the launcher listed its descriptors without its guard"
+        );
+        assert!(
+            after.get(),
+            "the launcher kept its guard after its spawn returned"
+        );
+    }
 }
 
 /// The start of a test whose body must run in its own clean re-run ([`rerun::clean_here`]):
 /// `clean_rerun!(the_test_s_name);` as the test's first line.
 ///
+/// A test that holds an inheritable descriptor in the outer run made it with [`rerun::hold`]:
+/// `clean_rerun!(the_test_s_name, beside held);`.
+///
 /// [`rerun::clean_here`]: crate::rerun::clean_here
+/// [`rerun::hold`]: crate::rerun::hold
 #[macro_export]
 macro_rules! clean_rerun {
+    ($test:ident, beside $held:expr) => {
+        if !$crate::rerun::clean_here_beside(
+            concat!(module_path!(), "::", stringify!($test)),
+            $held.as_ref().map($crate::rerun::Held::guard),
+        ) {
+            return;
+        }
+    };
     ($test:ident) => {
         if !$crate::rerun::clean_here(concat!(module_path!(), "::", stringify!($test))) {
             return;
@@ -273,6 +534,80 @@ mod tests {
             "a re-run of another test was not refused ({:?}):\n{text}",
             out.status.code()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    const PROBE: &str = concat!(module_path!(), "::refusal_probe");
+
+    /// A holder that asks for the guard between a launcher's close plan and its spawn waits, and
+    /// has it before the launcher waits for its child: both ways a re-run is started.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_holder_waits_until_a_sibling_s_rerun_has_started() {
+        super::handshake::a_holder_waits_for_the_spawn(|| {
+            assert!(!super::clean_here(PROBE), "the outer run");
+        });
+        super::handshake::a_holder_waits_for_the_spawn(|| {
+            let (code, stdout, stderr) = super::rerun_with(super::test_name(PROBE), &[], None);
+            assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        });
+    }
+
+    /// The holder's own re-run is started under the holder's guard, neither taken again nor
+    /// released there, and is clean; the guard goes when the descriptors are closed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_holder_s_own_rerun_borrows_its_guard() {
+        let held = super::hold(|| nix::unistd::pipe().unwrap());
+        let path = concat!(module_path!(), "::a_holder_s_own_rerun_borrows_its_guard");
+        if super::clean_here_beside(path, held.as_ref().map(super::Held::guard)) {
+            assert!(held.is_none(), "a re-run holds nothing and takes no guard");
+            return;
+        }
+        assert!(held.is_some(), "the outer run holds its pipe");
+        assert!(
+            super::Guard::try_take().is_none(),
+            "the holder's guard was released by its own re-run"
+        );
+        drop(held);
+        drop(super::hold(|| ()).expect("the outer run"));
+    }
+
+    /// A failure with the guard held, in a holder or in a launcher before its spawn, leaves it to
+    /// the next.
+    #[test]
+    fn a_failed_holder_or_launcher_leaves_the_guard() {
+        let failed = std::panic::catch_unwind(|| {
+            let _held = super::hold(|| ());
+            panic!("a holder fails");
+        });
+        assert!(failed.is_err());
+        drop(super::hold(|| ()).expect("the outer run"));
+        // A name with a NUL byte cannot be an argument: the launch fails after its close plan.
+        let failed = std::panic::catch_unwind(|| super::rerun_with("a\0b", &[], None));
+        assert!(failed.is_err());
+        drop(super::hold(|| ()).expect("the outer run"));
+    }
+
+    /// The table a re-run reads: an inheritable descriptor is named, a close-on-exec one is not.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_rerun_s_reading_names_an_inheritable_descriptor() {
+        use std::os::fd::AsRawFd as _;
+        crate::clean_rerun!(a_rerun_s_reading_names_an_inheritable_descriptor);
+        let _closed_at_exec = std::io::pipe().unwrap();
+        assert_eq!(super::inheritable_here(), Vec::<String>::new());
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut numbers: Vec<String> = [&read, &write]
+            .map(|end| format!("{} -> Ok(\"pipe:[", end.as_raw_fd()))
+            .into();
+        numbers.sort();
+        let mut found = super::inheritable_here();
+        found.sort();
+        assert_eq!(found.len(), 2, "{found:?}");
+        for (found, number) in found.iter().zip(&numbers) {
+            assert!(found.starts_with(number), "{found} {number}");
+        }
     }
 
     #[test]

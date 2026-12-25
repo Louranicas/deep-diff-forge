@@ -291,14 +291,25 @@ fn the_restarted_check_trusts_only_the_waiting_parent_and_a_clean_table() {
 /// dirty control: the outer run holds an inheritable pipe when it starts the re-run).
 #[cfg(target_os = "linux")]
 #[test]
-#[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
 fn a_clean_rerun_holds_no_inheritable_descriptor_of_its_starter() {
-    let held = std::env::var_os(deep_diff_forge_testkit::rerun::MARKER)
-        .is_none()
-        .then(|| nix::unistd::pipe().unwrap());
+    let held = deep_diff_forge_testkit::rerun::hold(|| nix::unistd::pipe().unwrap());
     deep_diff_forge_testkit::clean_rerun!(
-        a_clean_rerun_holds_no_inheritable_descriptor_of_its_starter
+        a_clean_rerun_holds_no_inheritable_descriptor_of_its_starter,
+        beside held
     );
     assert_eq!(super::reading(), Ok(vec![]));
     drop(held);
+}
+
+/// Lane RERUN (Vesper's answer 15, section 2): in this binary too, a holder that asks for the
+/// guard between a sibling's close plan and its spawn waits for the spawn.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_waits_until_a_clean_rerun_has_started() {
+    deep_diff_forge_testkit::rerun::handshake::a_holder_waits_for_the_spawn(|| {
+        assert!(!deep_diff_forge_testkit::rerun::clean_here(concat!(
+            module_path!(),
+            "::the_restarted_check_trusts_only_the_waiting_parent_and_a_clean_table"
+        )));
+    });
 }
