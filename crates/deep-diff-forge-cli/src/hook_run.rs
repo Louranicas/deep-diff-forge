@@ -21946,6 +21946,13 @@ echo 'fn b() {}' >>a.rs; g add -A; g commit -q -m second
 echo 'fn c() {}' >>a.rs
 "#;
 
+    /// The repository made again with no commit, a file in its working tree.
+    const UNBORN: &str = r#"set -e
+rm -rf "$0/repo/.git"
+cd "$0/repo"
+"$1" -c init.defaultBranch=main init -q
+"#;
+
     /// Where the descriptor comes: before a command that can run a hook starts, or before the
     /// listing after it.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22028,10 +22035,11 @@ echo 'fn c() {}' >>a.rs
             assert!(made.is_ok_and(|status| status.success()), "the place");
         }
 
-        /// What the hook of `event` says, in this process: with no version admitted before it,
-        /// as in a process of its own.
+        /// What the hook of `event` says, in this process: with no version admitted and no
+        /// refusal of a listing kept before it, as in a process of its own.
         fn event(&self, event: Event, active: bool) -> Result<Option<String>, String> {
             deep_diff_forge_core::git_admission::begin_request();
+            deep_diff_forge_patch::clear_configuration_refusal_met();
             let input = json!({
                 "hook_event_name": event.claude_name(),
                 "session_id": "pdoor-session",
@@ -22207,8 +22215,6 @@ echo 'fn c() {}' >>a.rs
             return;
         }
 
-        // Each later stop is a process of its own: it has no refusal of a listing yet.
-        deep_diff_forge_patch::clear_configuration_refusal_met();
         case.stand_in(0);
         let kept = held.hold(&case.base);
         for _ in 0..2 {
@@ -22249,6 +22255,69 @@ echo 'fn c() {}' >>a.rs
         a_session_start_whose_command_cannot_be_checked_is_held: SessionStart, Command, TooLong;
         a_tool_s_end_whose_command_is_refused_is_held: PostTool, Command, Inheritable;
         a_tool_s_end_whose_listing_is_refused_keeps_the_late_hold: PostTool, Listing, Inheritable;
+    }
+
+    /// The two other ways a stop ends, with a record of its own when nothing is held: each start
+    /// `at` picks of the clean stop, refused, holds it and leaves no record.
+    fn other_stop(case: &Case, before: impl Fn(), at: impl Fn(&str) -> bool) {
+        before();
+        case.stand_in(0);
+        let _ = case.event(Event::Stop, false).unwrap();
+        let clean = case.starts();
+        assert!(
+            case.recorded().iter().any(|outcome| outcome == "unjudged"),
+            "(control) the clean stop has no record of its own"
+        );
+        let picked: Vec<usize> = (1..clean.len()).filter(|n| at(&clean[*n])).collect();
+        assert!(!picked.is_empty(), "(control) {clean:#?}");
+        for after in picked {
+            before();
+            let said = case.held(Event::Stop, after, Held::Inheritable);
+            // (case A where the refused start is the listing after a command that can run a hook)
+            let refused = &clean[after];
+            let able = "status init read-tree add write-tree update-index diff";
+            let ran = able
+                .split(' ')
+                .any(|command| clean[after - 1].contains(&format!(" {command} ")));
+            let late = ran && refused.contains(" config --list ");
+            let words = if late { UNCHECKED } else { FOUND };
+            eprintln!("refused after {after} starts: {refused}");
+            is_held(Event::Stop, said.as_deref(), words, false);
+            assert_eq!(case.starts()[..after], clean[..after], "{refused}");
+            assert_eq!(case.recorded(), Vec::<String>::new(), "A RECORD: {refused}");
+        }
+    }
+
+    /// The stop that has no use of the session's state, another hook holding its lock.
+    #[test]
+    fn a_stop_without_its_state_is_held_and_records_nothing() {
+        let name = "::a_stop_without_its_state_is_held_and_records_nothing";
+        if !in_rerun(&format!("{}{name}", module_path!())) {
+            return;
+        }
+        let (case, turn) = (Case::new(), std::cell::RefCell::new(None));
+        let before = || {
+            drop(turn.take());
+            case.before(Event::Stop);
+            turn.replace(Some(session_lock("pdoor-session", Duration::from_secs(1))));
+        };
+        other_stop(&case, before, |start| start.contains(" read-tree "));
+    }
+
+    /// The stop in a repository with no commit yet, which judges nothing.
+    #[test]
+    fn a_stop_before_the_first_commit_is_held_and_records_nothing() {
+        let name = "::a_stop_before_the_first_commit_is_held_and_records_nothing";
+        if !in_rerun(&format!("{}{name}", module_path!())) {
+            return;
+        }
+        let case = Case::new();
+        let before = || {
+            case.fresh();
+            let git = case.git.to_str().unwrap();
+            case.shell(UNBORN, &[git]);
+        };
+        other_stop(&case, before, |_| true);
     }
 
     /// Before the event did anything: its first Git start, the version's, is refused. "This hook
