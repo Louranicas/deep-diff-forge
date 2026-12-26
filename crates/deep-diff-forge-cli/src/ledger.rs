@@ -528,18 +528,17 @@ impl Extent {
 /// Why the last start within an [`Extent`] is not known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StartUnknown {
-    /// The ledger cannot be read now, or a damaged line in the extent may be that start.
+    /// The ledger cannot be read now, or not under its lock.
     Unreadable(String),
     /// The ledger does not begin with what the extent holds: replaced, cut or removed.
     Changed,
-    /// The extent held damage, which is gone, and that start may be what it hid: a start of the
-    /// tree stands after what was sound, which cannot be told from one recorded since, or there is
-    /// none before it.
+    /// The extent holds, or held, damage that may be that start. Taking the damage out does not tell
+    /// what it was, so this stays however whole the ledger is since.
     Hidden,
 }
 
-/// The extent of the ledger in `own` now, read under its lock where that is had in a short wait (a
-/// line another hook is writing then reads as damage, and settles nothing it should not).
+/// The extent of the ledger in `own` now, read whole under its lock ([`whole_bytes`]); `Err` where
+/// that is not had: what is read beside a writer is no one moment's ledger.
 pub(crate) fn extent(own: &Path) -> Result<Extent, String> {
     Ok(whole_bytes(own)?.map_or_else(Extent::empty, |bytes| Extent::of(&bytes)))
 }
@@ -549,21 +548,21 @@ pub(crate) fn extent(own: &Path) -> Result<Extent, String> {
 /// the extent is whole and holds no such record. What was appended after the extent is not asked:
 /// a session that began since is not the one this resumption goes on with.
 ///
-/// The ledger must still begin with the extent, byte for byte. Where the extent held damage and no
-/// longer does, what was sound before the damage must stand unchanged and hold the start, and no
-/// start of the tree may stand after it.
+/// The ledger must still begin with the extent, byte for byte. Where the extent held damage that is
+/// gone, what is left cannot show that the damage was no later start of the tree (one under a
+/// stricter policy, say, behind an older loose one), and nothing is taken from it
+/// ([`StartUnknown::Hidden`]).
 ///
 /// `Err` is no answer ([`StartUnknown`]), and never "there is none": [`frontier`] passes a damaged
 /// line over, which can only have a commit judged again; here it would have a session take an older
-/// base, or `HEAD`, for the one that line may name. Damage older than the record found cannot hide
-/// a later one.
+/// base, or `HEAD`, for the one that line may name. Damage older than the record found, in an extent
+/// that stands unchanged, cannot hide a later one.
 pub(crate) fn start_within(
     own: &Path,
     session: &str,
     worktree: &str,
     extent: &Extent,
 ) -> Result<Option<String>, StartUnknown> {
-    let key = session_key(session);
     let bytes = whole_bytes(own)
         .map_err(StartUnknown::Unreadable)?
         .unwrap_or_default();
@@ -573,31 +572,18 @@ pub(crate) fn start_within(
         let (first, rest) = bytes.split_at_checked(count)?;
         let ends = first.last().is_none_or(|last| *last == b'\n')
             || rest.first().is_none_or(|next| *next == b'\n');
-        (ends && deep_diff_forge_core::sha256_hex(first) == sha256).then_some((first, rest))
+        (ends && deep_diff_forge_core::sha256_hex(first) == sha256).then_some(first)
     };
-    let damaged = || StartUnknown::Unreadable(NOT_A_RECORD.to_owned());
-    if let Some((within, _)) = prefix(extent.bytes, &extent.sha256) {
-        return last_start(within, &key, worktree).map_err(|Damaged| damaged());
+    if let Some(within) = prefix(extent.bytes, &extent.sha256) {
+        return last_start(within, &session_key(session), worktree)
+            .map_err(|Damaged| StartUnknown::Hidden);
     }
-    if extent.sound_bytes == extent.bytes {
-        return Err(StartUnknown::Changed);
+    let was_damaged = extent.sound_bytes != extent.bytes;
+    if was_damaged && prefix(extent.sound_bytes, &extent.sound_sha256).is_some() {
+        return Err(StartUnknown::Hidden);
     }
-    let (sound, rest) =
-        prefix(extent.sound_bytes, &extent.sound_sha256).ok_or(StartUnknown::Changed)?;
-    if Extent::of(rest).sound_bytes != rest.len() as u64 {
-        return Err(damaged());
-    }
-    match (
-        last_start(rest, &key, worktree),
-        last_start(sound, &key, worktree),
-    ) {
-        (Ok(None), Ok(Some(base))) => Ok(Some(base)),
-        _ => Err(StartUnknown::Hidden),
-    }
+    Err(StartUnknown::Changed)
 }
-
-/// What is said of a line of the ledger that [`known`] does not take.
-const NOT_A_RECORD: &str = "a line of the ledger is not a record of this build";
 
 /// One line of the ledger as a record this build can tell is, or is not, a `start`: `None` for what
 /// is not a record, one of another version, one of a kind it does not know and a `start` that is
@@ -1156,39 +1142,70 @@ fn whole_text(own: &Path) -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
-/// How long a reader waits for a writer of the ledger to end its line ([`whole_bytes`]).
+/// How long a reader waits for the writers of the ledger ([`whole_bytes`]).
 const READ_WAIT: Duration = Duration::from_millis(200);
 
-/// The bytes of the ledger in `own`, whatever they are; `None` when there is none ([`opened`]).
-/// They are read under a shared lock where one is had within [`READ_WAIT`].
+/// What `flock` answered for the ledger: the lock, or the file back with the errno.
+type Flocked = Result<nix::fcntl::Flock<std::fs::File>, (std::fs::File, nix::errno::Errno)>;
+
+/// The bytes of the ledger in `own`, whatever they are, as they were at one moment; `None` when
+/// there is none ([`opened`]). They are read under a shared lock, had within [`READ_WAIT`]: a writer
+/// takes the exclusive one for its whole append ([`append`]). `Err` where the lock is not had, for
+/// whatever cause, a file system without locks among them, and where what was read is not the whole
+/// of the file at the ledger's name.
+fn whole_bytes(own: &Path) -> Result<Option<Vec<u8>>, String> {
+    whole_bytes_by(own, |file| {
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockSharedNonblock)
+    })
+}
+
+/// [`whole_bytes`], with `flock` for the call that locks the ledger (a test puts an errno there).
 #[expect(
     clippy::disallowed_methods,
     reason = "the ledger door: a hook waits a bounded time, in short sleeps, for a writer of the ledger"
 )]
-fn whole_bytes(own: &Path) -> Result<Option<Vec<u8>>, String> {
+fn whole_bytes_by(
+    own: &Path,
+    mut flock: impl FnMut(std::fs::File) -> Flocked,
+) -> Result<Option<Vec<u8>>, String> {
     use nix::errno::Errno;
-    use nix::fcntl::{Flock, FlockArg};
+    use std::os::unix::fs::MetadataExt as _;
     let Some(mut file) = opened(own)? else {
         return Ok(None);
     };
-    let read = |file: &std::fs::File| {
-        let mut bytes = Vec::new();
-        let read = file.take(WHOLE).read_to_end(&mut bytes);
-        read.map(|_| Some(bytes))
-            .map_err(|e| format!("the ledger could not be read: {e}"))
-    };
-    let mut waited = Duration::ZERO;
-    loop {
-        match Flock::lock(file, FlockArg::LockSharedNonblock) {
-            Ok(lock) => return read(&lock),
-            Err((back, Errno::EWOULDBLOCK)) if waited < READ_WAIT => {
+    let until = std::time::Instant::now() + READ_WAIT;
+    let lock = loop {
+        match flock(file) {
+            Ok(lock) => break lock,
+            Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err("another hook held the ledger's lock".to_owned());
+                }
                 file = back;
-                std::thread::sleep(Duration::from_millis(10));
-                waited += Duration::from_millis(10);
+                std::thread::sleep(left.min(Duration::from_millis(10)));
             }
-            Err((back, _)) => return read(&back),
+            Err((_, errno)) => {
+                return Err(format!("the ledger's lock could not be taken: {errno}"));
+            }
         }
+    };
+    let failed = |e: std::io::Error| format!("the ledger could not be read: {e}");
+    let mut bytes = Vec::new();
+    let file: &std::fs::File = &lock;
+    file.take(WHOLE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    // (what holds to no lock may still have cut it, added to it or put another in its place)
+    let (read, named) = (
+        file.metadata().map_err(failed)?,
+        std::fs::symlink_metadata(own.join(FILE)).map_err(failed)?,
+    );
+    let whole = bytes.len() as u64 <= WHOLE && bytes.len() as u64 == read.len();
+    if !whole || (read.dev(), read.ino()) != (named.dev(), named.ino()) {
+        return Err("the ledger was changed while it was read".to_owned());
     }
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
@@ -1766,13 +1783,13 @@ mod tests {
         write(&format!("{first}{cut}"));
         let hidden = extent(own).unwrap();
         assert_eq!(hidden.sound_bytes, first.len() as u64);
-        assert!(matches!(within(&hidden), Err(StartUnknown::Unreadable(_))));
-        write(&first);
-        assert_eq!(within(&hidden), found(ID), "the damage is taken out");
-        write(&format!("{first}{}", start("b", "0123456789abcdef", OTHER)));
-        assert_eq!(within(&hidden), found(ID), "a start of another tree");
-        write(&format!("{first}{second}"));
-        assert_eq!(within(&hidden), Err(StartUnknown::Hidden), "a start since");
+        assert_eq!(within(&hidden), Err(StartUnknown::Hidden), "it stands");
+        let elsewhere = start("b", "0123456789abcdef", OTHER);
+        for since in ["", elsewhere.as_str(), second.as_str(), cut] {
+            write(&format!("{first}{since}"));
+            let now = within(&hidden);
+            assert_eq!(now, Err(StartUnknown::Hidden), "TAKEN OUT, then {since:?}");
+        }
         for gone in ["", second.as_str()] {
             write(gone);
             assert_eq!(within(&hidden), Err(StartUnknown::Changed), "replaced");
@@ -1793,16 +1810,84 @@ mod tests {
             Err(StartUnknown::Changed),
             "its line went on"
         );
-        // (a writer that keeps its lock longer than the wait does not keep the ledger from being
-        // read)
-        let file = std::fs::File::open(own.join(FILE)).unwrap();
-        let exclusive = nix::fcntl::FlockArg::LockExclusive;
-        let lock = nix::fcntl::Flock::lock(file, exclusive).map_err(|(_, e)| e);
-        let (now, there) = (extent(own).unwrap(), std::fs::read(own.join(FILE)).unwrap());
-        assert_eq!(now, Extent::of(&there), "the lock is held");
-        drop(lock.unwrap());
         // (the session's own start is not an earlier one)
         write(&format!("{first}{}", start("s", "m", OTHER)));
         assert_eq!(within(&extent(own).unwrap()), found(ID));
+    }
+
+    /// Package RBASE (Vesper's answer 35, point 1): what is read of a ledger whose lock is not had,
+    /// or that is not whole when it was read, is no extent of it and no answer of a look-up; with the
+    /// lock had, at once or after an interruption (the controls), it is the ledger's bytes.
+    #[test]
+    fn a_ledger_read_without_its_lock_or_in_part_is_not_read() {
+        use nix::errno::Errno;
+        use nix::fcntl::{Flock, FlockArg};
+        let scratch = Scratch::new("ledger-unit-lock");
+        let own = scratch.path();
+        let file = own.join(FILE);
+        let line = "{\"v\":1,\"kind\":\"stop\"}\n";
+        std::fs::write(&file, line).unwrap();
+        let shared = |file| Flock::lock(file, FlockArg::LockSharedNonblock);
+        let whole = Ok(Some(line.as_bytes().to_vec()));
+        for (errno, words) in [
+            (Errno::EWOULDBLOCK, "another hook held the ledger's lock"),
+            (Errno::EINTR, "another hook held the ledger's lock"),
+            (
+                Errno::ENOLCK,
+                "the ledger's lock could not be taken: ENOLCK",
+            ),
+            (Errno::EOPNOTSUPP, "the ledger's lock could not be taken: "),
+            (
+                Errno::ENOSYS,
+                "the ledger's lock could not be taken: ENOSYS",
+            ),
+            (Errno::EIO, "the ledger's lock could not be taken: EIO"),
+        ] {
+            let read = whole_bytes_by(own, |file| Err((file, errno)));
+            assert!(
+                read.as_ref().is_err_and(|why| why.starts_with(words)),
+                "{errno}: READ WITHOUT ITS LOCK: {read:?}"
+            );
+        }
+        let mut asked = 0;
+        let read = whole_bytes_by(own, |file| {
+            asked += 1;
+            if asked == 1 {
+                Err((file, Errno::EINTR))
+            } else {
+                shared(file)
+            }
+        });
+        assert_eq!((read, asked), (whole.clone(), 2), "(control)");
+        let writer = Flock::lock(std::fs::File::open(&file).unwrap(), FlockArg::LockExclusive);
+        let writer = writer.map_err(|(_, errno)| errno).unwrap();
+        assert!(extent(own).is_err(), "READ WITHOUT ITS LOCK");
+        let empty = start_within(own, "s", "m", &Extent::empty());
+        assert!(
+            matches!(empty, Err(StartUnknown::Unreadable(_))),
+            "{empty:?}"
+        );
+        drop(writer);
+        assert_eq!(whole_bytes(own), whole, "(control)");
+        assert_eq!(extent(own), Ok(Extent::of(line.as_bytes())), "(control)");
+        // (what takes no lock: it grows past what is read, another is put at its name, it is gone)
+        for what in ["grown", "another", "gone"] {
+            let read = whole_bytes_by(own, |held| {
+                match what {
+                    "grown" => {
+                        let long = std::fs::File::options().append(true).open(&file).unwrap();
+                        long.set_len(WHOLE + 1).unwrap();
+                    }
+                    "another" => {
+                        std::fs::write(own.join("other"), line).unwrap();
+                        std::fs::rename(own.join("other"), &file).unwrap();
+                    }
+                    _ => std::fs::remove_file(&file).unwrap(),
+                }
+                shared(held)
+            });
+            assert!(read.is_err(), "{what}: A PART READ AS THE WHOLE");
+            std::fs::write(&file, line).unwrap();
+        }
     }
 }
