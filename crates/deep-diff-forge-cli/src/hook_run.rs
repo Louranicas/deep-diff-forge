@@ -24932,14 +24932,21 @@ echo '# a later policy' >>warden.toml
     /// tool's end or the stop that comes next, with nothing refused, records the earlier base.
     #[test]
     fn a_resumed_start_refused_at_its_entry_look_leaves_no_way_to_head() {
+        const PARTS: usize = 6;
         let name = "::a_resumed_start_refused_at_its_entry_look_leaves_no_way_to_head";
-        if !in_rerun(&format!("{}{name}", module_path!())) {
+        let Some(part) = in_part(&format!("{}{name}", module_path!()), 0..PARTS) else {
             return;
-        }
+        };
         let (case, base, clean, _) = resumed_place();
+        let (mut row, mut refused) = (0, 0);
         for (held, words) in [(Held::Inheritable, FOUND), (Held::TooLong, INCOMPLETE)] {
             for (after, start) in clean.iter().enumerate().take(ENTRY_LOOK) {
                 for next in [Event::PostTool, Event::Stop] {
+                    row += 1;
+                    if row % PARTS != part {
+                        continue;
+                    }
+                    refused += 1;
                     let shown = format!("{held:?} at {after}, then {next:?}, {start}");
                     let session = format!("entry-{held:?}-{after}-{next:?}");
                     let first = (Event::SessionStart, after, held);
@@ -24947,9 +24954,11 @@ echo '# a later policy' >>warden.toml
                         case.refused_then_clean(&session, first, next, &base, &shown);
                     is_held_saying(Event::SessionStart, Some(&said), words, KEPT);
                     assert!(!recorded, "A BASE of a held start: {shown}");
+                    eprintln!("refused: {shown}");
                 }
             }
         }
+        assert!(refused > 0, "part {part}: nothing was refused");
     }
 
     /// The Git starts of an event's entry look in this place: the version, the repository and the
