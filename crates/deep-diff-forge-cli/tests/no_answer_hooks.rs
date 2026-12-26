@@ -112,7 +112,9 @@ done < "$policy"
 if [ "$failed" -gt 0 ]; then verdict=fail; code=7; name=policy_fail; action=change_input
 elif [ "$held" -gt 0 ]; then verdict=hold; code=8; name=policy_hold; action=review_evidence
 else verdict=pass; code=0; name=pass; action=proceed; fi
-printf '%s %s\n' "${base:--}..${head:--}" "$verdict" >> "$d/judged"
+what="${base:--}..${head:--}"
+if grep -q '^+# deep-diff-forge doctor probe$' "$patch"; then what=probe; fi
+printf '%s %s\n' "$what" "$verdict" >> "$d/judged"
 claims=; v=v2
 if [ -n "$repo" ]; then v=v3; claims=",\"claims\":{\"base\":\"$base\",\"head\":\"$head\",\"merge_base\":\"$base\",\"verified\":true}"; fi
 seals="{\"policy_sha256\":\"$p\",\"rank_sha256\":\"$f\",\"patch_sha256\":\"$f\",\"patch_facts_sha256\":null,\"provenance\":\"produced\",\"ranked_by\":{\"version\":\"stand-in\",\"sha256\":\"$r\"},\"git\":{\"path\":\"/usr/bin/git\",\"version\":\"git version 2.56.0\",\"sha256\":\"$p\",\"admission\":\"approved\",\"allowlist_sha256\":\"$f\"}$claims}"

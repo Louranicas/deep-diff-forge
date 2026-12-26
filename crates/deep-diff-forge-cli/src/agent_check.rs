@@ -27,12 +27,16 @@ fn frontier_said(
     mine: Option<&[String]>,
     args: &[String],
 ) -> Option<String> {
-    let left = crate::hook_run::frontier_left(top, mine?, args);
-    (left > 0).then(|| {
-        format!(
+    match crate::hook_run::frontier_left(top, mine?, args) {
+        Ok(0) => None,
+        Ok(left) => Some(format!(
             "a stop of this session also judges {left} commits the project's ledger has no verdict for, made after it first recorded the project (a session that ended before its stop left them); this check does not"
-        )
-    })
+        )),
+        Err(cause) => Some(format!(
+            "This check could not determine which commits lack a verdict in the project's ledger ({}). It cannot tell whether a stop of this session would judge additional commits.",
+            display_safe(&cause)
+        )),
+    }
 }
 
 pub(crate) fn run(args: &[String]) {
@@ -266,8 +270,13 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
             differs.push(format!("{stands} of the commits that pass here have an answer an earlier stop of this session recorded that is not a pass (a hold, a fail, a final UNJUDGED, or no verdict yet): a stop reports a final answer without asking the judge again, and asks about a commit with no verdict again only in its turn, so it can be UNJUDGED at the next stop"));
         }
     }
-    if checked.linked {
-        differs.push("the project has linked working trees: a stop from inside one also judges that tree's changes, which this check does not".to_owned());
+    match &checked.linked {
+        Ok(false) => {}
+        Ok(true) => differs.push("the project has linked working trees: a stop from inside one also judges that tree's changes, which this check does not".to_owned()),
+        Err(cause) => differs.push(format!(
+            "This check could not get a complete list of the project's working trees ({}). It cannot tell whether a stop of this session would judge more than this check did.",
+            display_safe(cause)
+        )),
     }
     // (after the last Git start of the check: a held one records nothing)
     doc["ledger"] = match crate::hook_run::record_check(&checked, session) {

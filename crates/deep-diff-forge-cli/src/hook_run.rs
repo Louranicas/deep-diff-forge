@@ -51,9 +51,10 @@ use deep_diff_forge_core::PatchLineKind;
 use deep_diff_forge_core::process::{Limits, run_bounded};
 use deep_diff_forge_patch::{
     CommitAndParent, GitAcquireError, GitAcquireOptions, HeadState, InputGuards, JudgePatchError,
-    Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
-    commits_beyond_whole, dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains,
-    head_state, judge_patch_probed, named_commits, repository_dirs, staged_patch, worktrees,
+    Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond_whole,
+    dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains, head_state,
+    judge_patch_probed, named_commits, named_commits_whole, registered_trees, repository_dirs,
+    staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -8583,8 +8584,8 @@ fn session_commits(stopping: &Stopping<'_>, tips: &[String]) -> Result<Vec<Commi
         )
     };
     let sources =
-        named_commits(top, Named::Own, &stopping.deadline.git()).map_err(|e| words(&e))?;
-    commits_beyond(
+        named_commits_whole(top, Named::Own, &stopping.deadline.git()).map_err(|e| words(&e))?;
+    commits_beyond_whole(
         top,
         &sources,
         tips,
@@ -8617,9 +8618,9 @@ fn with_frontier(
     };
     let top = &stopping.work.place.top;
     let git = stopping.deadline.git();
-    let wider = named_commits(top, Named::Own, &git).and_then(|sources| {
+    let wider = named_commits_whole(top, Named::Own, &git).and_then(|sources| {
         let list = stopping.scratch.0.join("frontier.list");
-        commits_beyond(top, &sources, &baseline.tips, &list, &git)
+        commits_beyond_whole(top, &sources, &baseline.tips, &list, &git)
     });
     let wider = match wider {
         Ok(wider) => wider,
@@ -14311,8 +14312,15 @@ pub(crate) fn accepted_differs(
     commits: &[String],
 ) -> Vec<String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let Ok(place) = place_of(top, deadline) else {
-        return Vec::new();
+    let unread = |why: &str| {
+        format!(
+            "a stop of this session cannot read the project's accepted policy ({}), so a unit that passes here is UNJUDGED at the stop",
+            deep_diff_forge_core::display_safe(why)
+        )
+    };
+    let place = match place_of(top, deadline) {
+        Ok(place) => place,
+        Err(why) => return vec![unread(&why)],
     };
     let mut said = Vec::new();
     // (P5e: a stop that cannot take the project lock has no accepted policy, so what the policy
@@ -14342,10 +14350,7 @@ pub(crate) fn accepted_differs(
             "a stop of this session also judges every unit under the project's accepted policy (the one at commit {}), whose file differs from the one at the session's base, and the stricter answer stands; this check judges under the policy at the session's base alone",
             hook::short_id(&commit, 7)
         )),
-        Some(SecondHalf::Unreadable(why)) => said.push(format!(
-            "a stop of this session cannot read the project's accepted policy ({}), so a unit that passes here is UNJUDGED at the stop",
-            deep_diff_forge_core::display_safe(&why.text)
-        )),
+        Some(SecondHalf::Unreadable(why)) => said.push(unread(&why.text)),
         None => {}
     }
     // (a commit at the edge of a shallow clone: its own change cannot be read, and a stop gives it
@@ -14369,11 +14374,6 @@ pub(crate) fn accepted_differs(
     said
 }
 
-/// How many commits a stop of a session at `top` judges by the project's frontier (F13.b) that
-/// are not among `mine`, the session's own: those the project's sources lead to that its
-/// ledger's baseline does not and that have no stop's verdict there (a pass counting only as a
-/// stop counts it: release 0.11.1, R10; `args` name the policy as the hooks are given it). Zero
-/// with no baseline, and when anything cannot be read (`agent check` then says nothing of them).
 /// [`project_policy`] for a reader given no policy name (`agent verify-branch`, `agent
 /// policy-accept`): under the name the project's policy record binds after its acceptances, else
 /// the default name. With that name.
@@ -14928,41 +14928,31 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<Appended, AcceptR
     }))
 }
 
-pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> usize {
+/// How many commits a stop of a session at `top` judges by the project's frontier (F13.b) that
+/// are not among `mine`, the session's own: those the project's sources lead to that its
+/// ledger's baseline does not and that have no stop's verdict there (a pass counting only as a
+/// stop counts it: release 0.11.1, R10; `args` name the policy as the hooks are given it). Zero
+/// with no baseline. `Err`: something of it could not be read, which is not that none is left
+/// (package NOANS of 0.11.2, register KI-489).
+pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> Result<usize, String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let Ok(place) = place_of(top, deadline) else {
-        return 0;
-    };
-    let Ok(mut frontier) = crate::ledger::frontier(&place.own) else {
-        return 0;
-    };
+    let place = place_of(top, deadline)?;
+    let mut frontier = crate::ledger::frontier(&place.own)?;
     let accepted =
         project_policy(&place, Some(&frontier), &policy_name(args), deadline, None).accepted;
     if let Some(sealed_to) = accepted.sealed_to() {
         frontier.passes_sealed_to(&sealed_to);
     }
     let Some(baseline) = &frontier.baseline else {
-        return 0;
+        return Ok(0);
     };
-    let Ok(scratch) = Scratch::new(&place, None) else {
-        return 0;
-    };
-    let git = deadline.git();
-    let wider = named_commits(&place.top, Named::Own, &git).and_then(|sources| {
-        commits_beyond(
-            &place.top,
-            &sources,
-            &baseline.tips,
-            &scratch.0.join("frontier.list"),
-            &git,
-        )
-    });
-    wider.map_or(0, |wider| {
-        wider
-            .iter()
-            .filter(|(id, _)| !mine.contains(id) && !frontier.judged.contains(id))
-            .count()
-    })
+    let scratch = Scratch::new(&place, None)?;
+    let (list, git) = (scratch.0.join("frontier.list"), deadline.git());
+    let wider = named_commits_whole(&place.top, Named::Own, &git)
+        .and_then(|sources| commits_beyond_whole(&place.top, &sources, &baseline.tips, &list, &git))
+        .map_err(|error| git_words(&error))?;
+    let theirs = |id: &String| !mine.contains(id) && !frontier.judged.contains(id);
+    Ok(wider.iter().filter(|(id, _)| theirs(id)).count())
 }
 
 fn place_of(dir: &Path, deadline: Deadline) -> Result<Place, String> {
@@ -14988,12 +14978,12 @@ pub(crate) type Admitted = (PathBuf, Result<Vec<(String, String)>, String>);
 
 /// What `agent check` judged: each unit (`uncommitted`, `staged`, `commit`) with its commit and
 /// answer, the commit the policy was read from, the session's commits (when its list was read)
-/// and whether the project has linked working trees.
+/// and whether the project has linked working trees, or why that is not known.
 pub(crate) struct Checked {
     pub(crate) base: String,
     pub(crate) units: Vec<CheckedUnit>,
     pub(crate) session_commits: Option<Vec<String>>,
-    pub(crate) linked: bool,
+    pub(crate) linked: Result<bool, String>,
     /// Whether there was a judge to run: without one nothing is recorded (F11).
     judged: bool,
     /// The hooks' own directory in the repository.
@@ -15070,11 +15060,11 @@ pub(crate) fn check_units(
             return Err(CheckFailed::Scratch(why));
         }
     };
-    let linked = worktrees(&place.top, &deadline.git()).is_ok_and(|trees| trees.len() > 1);
+    let linked = has_linked_trees(&place, deadline);
     let checked = (|| {
         let session = match tips {
             Some(tips) => {
-                let own = named_commits(&place.top, Named::Own, &deadline.git())
+                let own = named_commits_whole(&place.top, Named::Own, &deadline.git())
                     .map_err(|e| format!("the commits could not be listed: {}", git_words(&e)))?;
                 Some(listed(
                     &place,
@@ -15211,6 +15201,24 @@ pub(crate) fn check_units(
     checked.map_err(CheckFailed::Unjudged)
 }
 
+/// Whether the project at `place` has linked working trees: by what Git lists and by what the
+/// repository registers, which must agree, since Git leaves out an entry that it cannot read and
+/// succeeds.
+fn has_linked_trees(place: &Place, deadline: Deadline) -> Result<bool, String> {
+    let words = |error: &GitAcquireError| git_words(error);
+    let registered = registered_trees(&place.common).map_err(|error| words(&error))?;
+    let listed = worktrees(&place.top, &deadline.git()).map_err(|error| words(&error))?;
+    let linked = listed.len().saturating_sub(1);
+    if registered.agrees_with(linked) {
+        return Ok(linked > 0);
+    }
+    Err(format!(
+        "Git lists {linked} linked working trees, and the repository registers {} and has {} entries that could not be read",
+        registered.trees.len(),
+        registered.unresolved.len()
+    ))
+}
+
 /// Why [`check_units`] judged nothing.
 pub(crate) enum CheckFailed {
     /// A reason the check's document reports (`unjudged`).
@@ -15290,7 +15298,7 @@ fn listed(
     (sources, known): (&[String], &[String]),
     name: &str,
 ) -> Result<Vec<CommitAndParent>, String> {
-    commits_beyond(
+    commits_beyond_whole(
         &place.top,
         sources,
         known,
