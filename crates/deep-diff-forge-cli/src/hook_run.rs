@@ -2597,14 +2597,13 @@ fn publish_ignore(
 /// Remove from `at` the partial files of [`publish_ignore`] that hooks which were killed left
 /// (directly in it, by their name only; at most [`STALE_LOOKED_AT`] entries looked at). One of a
 /// hook still at work is removed too: its link then fails, and the name it would have made is
-/// there already. The directory is listed by its name, which the caller found still names it;
-/// what is removed is removed through `at`.
+/// there already. The names are listed in the directory that is open, and removed from it (package
+/// SCRDIR of 0.11.2, KI-494: it was listed by its name, which could name another directory by then).
 fn clear_stale_ignores(at: &At) {
-    let Ok(entries) = std::fs::read_dir(at.path(Path::new("."))) else {
+    let Ok(names) = at.names(STALE_LOOKED_AT) else {
         return;
     };
-    for entry in entries.filter_map(Result::ok).take(STALE_LOOKED_AT) {
-        let name = entry.file_name();
+    for name in names {
         let stale = name
             .to_str()
             .and_then(|name| name.strip_prefix(".gitignore."))
@@ -23339,6 +23338,87 @@ mod tests {
         assert!(at.remove_directory(Path::new("full")).is_err());
         at.remove_directory(Path::new("new")).unwrap();
         assert_eq!(names_of(&dir), ["file", "full", "link"]);
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-494): the partial files of killed hooks are listed in the
+    /// directory they are removed from, the opened one, also where another directory has its name by
+    /// then: that one stays as it was. Only a file of the exact form is removed: a link of that form
+    /// goes and its target stays, a directory of it stays. The counterpart: in its place.
+    #[test]
+    fn stale_ignores_are_listed_in_the_directory_they_are_removed_from() {
+        const OPENED: &str = ".gitignore.0123456789abcdef.partial";
+        const LINK: &str = ".gitignore.00000000000000aa.partial";
+        const DIRECTORY: &str = ".gitignore.00000000000000bb.partial";
+        const OTHER: &str = ".gitignore.fedcba9876543210.partial";
+        const UPPER: &str = ".gitignore.0123456789ABCDEF.partial";
+        for replaced in [false, true] {
+            let scratch =
+                deep_diff_forge_testkit::Scratch::new(&format!("scrdir-ignores-{replaced}"));
+            let (name, had) = (scratch.join("name"), scratch.join("had"));
+            let (takes, target) = (scratch.join("takes"), scratch.join("target"));
+            std::fs::create_dir_all(name.join(DIRECTORY)).unwrap();
+            std::fs::create_dir(name.join("directory")).unwrap();
+            std::fs::create_dir(&takes).unwrap();
+            std::fs::write(&target, "the target").unwrap();
+            for file in [OPENED, UPPER, ".gitignore.other.partial", "file"] {
+                std::fs::write(name.join(file), "opened").unwrap();
+            }
+            std::os::unix::fs::symlink(&target, name.join(LINK)).unwrap();
+            for file in [OTHER, UPPER, "file"] {
+                std::fs::write(takes.join(file), "takes").unwrap();
+            }
+            let at = At::open(&name, false).unwrap();
+            if replaced {
+                std::fs::rename(&name, &had).unwrap();
+                std::fs::rename(&takes, &name).unwrap();
+            }
+            let (opened, other) = if replaced {
+                (&had, &name)
+            } else {
+                (&name, &takes)
+            };
+            let before = whole(other);
+            clear_stale_ignores(&at);
+            assert_eq!(
+                names_of(opened),
+                [
+                    DIRECTORY,
+                    UPPER,
+                    ".gitignore.other.partial",
+                    "directory",
+                    "file"
+                ],
+                "replaced {replaced}: not the opened directory's partial files were removed"
+            );
+            assert_eq!(
+                whole(other),
+                before,
+                "replaced {replaced}: the other directory"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"the target");
+        }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-494): an open directory that cannot be listed is left as it is, and
+    /// nothing is said; what has its name by then is not listed instead.
+    #[test]
+    fn stale_ignores_that_cannot_be_listed_are_left() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-unlisted");
+        let (name, had) = (scratch.join("name"), scratch.join("had"));
+        used_scratch(&name, 0o700, "had");
+        let before = whole(&name);
+        let at = At::open(&name, false).unwrap();
+        std::fs::rename(&name, &had).unwrap();
+        used_scratch(&name, 0o700, "takes");
+        mode_of(&had, 0o300);
+        let denied = At::open(&had, false).is_err();
+        clear_stale_ignores(&at);
+        mode_of(&had, 0o700);
+        if !denied {
+            eprintln!("SKIPPED: a directory of mode 0300 can be read here (as root)");
+            return;
+        }
+        assert_eq!(whole(&had), before);
     }
 
     /// Mutation run on the 0.9.0 code (S3.34.b), `trees_from`: a state's member `trees` with
