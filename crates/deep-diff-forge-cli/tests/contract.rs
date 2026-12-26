@@ -4100,7 +4100,7 @@ fn rbase_texts_are_placed() {
 
 /// Ruling 2 of package SCRDIR (KI-493, KI-494): Astra's texts on the hooks' scratch directory, each
 /// with its document, a paragraph a row.
-const SCRDIR_TEXTS: [(&str, &str); 14] = [
+const SCRDIR_TEXTS: [(&str, &str); 16] = [
     // D1
     (
         "docs/release-notes/0.11.2.md",
@@ -4124,17 +4124,17 @@ const SCRDIR_TEXTS: [(&str, &str); 14] = [
     // D3
     (
         "SECURITY.md",
-        r"Keep the hooks' state in a location whose path untrusted users and processes cannot change. DDF checks containment before creating directories. It opens `deep-diff-forge/scratch` for reading without following a final symbolic link, checks that the effective user owns the open directory and that neither its group nor others can write it, and verifies its location and pathname identity before publishing `.gitignore` or clearing stale entries there. If DDF cannot open or verify the directory, it refuses. It uses the open directory to publish `.gitignore`, list and open stale candidates without following their final links, and create and open a new mode-0700 directory for the hook. Before returning the path, DDF checks the new directory's type, owner and mode and verifies that both paths still identify the open directories, even where locking is unavailable.",
+        r"Keep the hooks' state in a location whose path untrusted users and processes cannot change. DDF checks containment before creating directories. It opens `deep-diff-forge/scratch` for reading without following a final symbolic link, checks that the effective user owns the open directory and that neither its group nor others can write it, and verifies its location and pathname identity before publishing `.gitignore` or clearing stale entries there. When allocating scratch space for a hook, DDF refuses to proceed if it cannot open the scratch directory for reading or verify its location and identity. It uses the open directory to publish `.gitignore`, list and open stale candidates without following their final links, and create and open a new mode-0700 directory for the hook. Before returning the path, DDF checks the new directory's type, owner and mode and verifies that both paths still identify the open directories, even where locking is unavailable.",
     ),
     // D3
     (
         "SECURITY.md",
-        r"A scratch allocation examines up to 4,096 entries in each applicable directory. A hook holds a lock on its `tmp-r…` directory while it works where the file system supports locks. Cleanup skips a current-format entry if it cannot acquire the lock without waiting (`a_check_of_another_repository_leaves_a_live_stop_s_scratch`). For pre-0.11.0 names (`tmp-<pid>`), cleanup relies on `/proc` to report that the process is gone. Hooks in different process ID namespaces can mistake a live process for a dead one. A hook that loses its directory then reports UNJUDGED.",
+        r"A scratch allocation examines up to 4,096 entries in each applicable directory. A hook holds a lock on its `tmp-r…` directory while it works where the file system supports locks. Cleanup skips a current-format entry if it cannot acquire the lock without waiting (`a_check_of_another_repository_leaves_a_live_stop_s_scratch`). For pre-0.11.0 names (`tmp-<pid>`), cleanup relies on `/proc` to report that the process is gone. Hooks in different process ID namespaces can mistake a live process for a dead one. Cleanup can then remove a legacy `tmp-<pid>` directory that a hook in another process ID namespace is still using.",
     ),
     // D3
     (
         "SECURITY.md",
-        r"Before recursively removing a stale directory under the open scratch directory, DDF checks that the base path still names the open base and that the entry, checked without following a link, still matches the opened directory's device, inode and type. If either check fails, DDF skips that removal. It keeps any lock through removal, but the lock cannot prevent a name change. Removal uses the path in a separate step. Anyone able to replace the entry, the base or an ancestor after the check can redirect it.",
+        r"DDF opens the stale entry as a directory without following a final symbolic link. Before recursive removal, it checks that the base path still names the open base and that the entry at the stale path, again without following a final link, has the same device and inode numbers as the directory it opened. If either check fails, DDF skips that removal. It keeps any lock through removal, but the lock cannot prevent a name change. Removal uses the path in a separate step. Anyone able to replace the entry, the base or an ancestor after the check can redirect it.",
     ),
     // D3
     (
@@ -4159,17 +4159,27 @@ const SCRDIR_TEXTS: [(&str, &str); 14] = [
     // D6
     (
         "docs/reference/agent-hooks.md",
-        r"DDF refuses a scratch directory it cannot open for reading or whose location or identity it cannot verify. Check that you own the directory, can read and write it and can traverse its parents. If necessary, set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own outside the judged trees and Git directories, then retry.",
+        r"When allocating scratch space for a hook, DDF refuses to proceed if it cannot open the scratch directory for reading or verify its location and identity. Check that you own the directory, can read and write it and can traverse its parents. If necessary, set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own outside the judged trees and Git directories, then retry.",
     ),
     // D7
     (
         "docs/release-notes/0.11.2.md",
         r"- **Apple Git capability probe (KI-496, open in 0.11.2).** The probe still needs a protected state location because anyone who can replace a path component after the probe checks ownership, mode and location by path (including the allowed roots and current directory) can redirect creation of `git-probe-…`, file operations, Git runs, size checks or removal.",
     ),
+    // before KI-494
+    (
+        "SECURITY.md",
+        r"Before KI-494, DDF listed the state or scratch directory by path but removed only matching `.gitignore.<hex>.partial` entries through the directory it already held open. By replacing the directory at that path, a process running under the same account could cause DDF to remove a matching partial file in the open directory and interrupt publication. It could neither redirect removal into the replacement directory nor select a name outside that pattern.",
+    ),
+    // before KI-494
+    (
+        "docs/advisories/DDF-2026-013.md",
+        r"Before KI-494, DDF listed the state or scratch directory by path but removed only matching `.gitignore.<hex>.partial` entries through the directory it already held open. By replacing the directory at that path, a process running under the same account could cause DDF to remove a matching partial file in the open directory and interrupt publication. It could neither redirect removal into the replacement directory nor select a name outside that pattern.",
+    ),
     // the state files' paragraph
     (
         "SECURITY.md",
-        r"The scratch checks above use an open directory, but anyone who can change a name or a parent directory can still redirect the operations that use paths after those checks.",
+        r"When allocating scratch space for a hook, DDF checks the location and looks for a file or symbolic link by path before opening the scratch directory. It checks ownership and permissions on the open directory. Anyone who can replace a name or a parent directory can still redirect later operations that use the path.",
     ),
 ];
 
@@ -4188,7 +4198,7 @@ fn scrdir_texts_are_placed() {
     for (name, text) in [
         (
             "SCRATCH_MOVED",
-            r"could not be used because the path no longer referred to the directory DDF checked. Restore a private, readable directory you own at that path, or set XDG_STATE_HOME to the absolute path of a private, writable directory you own. Then retry",
+            r"could not be used because the system reported that the path was missing or that the entry at that path did not match the directory DDF opened. Restore a private, readable directory you own at that path, or set XDG_STATE_HOME to the absolute path of a private, writable directory you own. Then retry",
         ),
         (
             "SCRATCH_UNREADABLE",
@@ -4216,12 +4226,13 @@ fn scrdir_texts_are_placed() {
             "so a live hook's is never taken",
             "These are checks by path: whoever can swap the directory",
             "its parent's owner and mode are not checked and the check is by name",
+            "Before KI-494, discovery of stale",
+            "A hook that loses its directory then reports UNJUDGED",
+            "still matches the opened directory's device, inode and type",
+            "The scratch checks above use an open directory",
         ] {
             assert!(!words.contains(former), "{document} still says: {former}");
         }
-        let limited = words.matches("Before KI-494, discovery of stale").count();
-        let has_it = ["SECURITY.md", "docs/advisories/DDF-2026-013.md"].contains(&document);
-        assert_eq!(limited, usize::from(has_it), "{document}");
     }
 }
 

@@ -576,7 +576,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   refusal has `systemMessage` alone; the normal first policy failure has `decision:"block"` and
   `reason`. Both exit 0. A process of the same user can still
   write the scratch directory, and the scratch repository borrows the repository's object
-  store through its alternates file. DDF refuses a scratch directory it cannot open for reading or whose location or identity it cannot verify. Check that you own the directory, can read and write it and can traverse its parents. If necessary, set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own outside the judged trees and Git directories, then retry.
+  store through its alternates file. When allocating scratch space for a hook, DDF refuses to proceed if it cannot open the scratch directory for reading or verify its location and identity. Check that you own the directory, can read and write it and can traverse its parents. If necessary, set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own outside the judged trees and Git directories, then retry.
   Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
   the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have

@@ -1809,7 +1809,7 @@ fn users_alone(found: &std::fs::Metadata, base: &Path, euid: u32) -> Result<(), 
 
 /// What is said where the name of the hooks' scratch directory no longer names the directory that was
 /// opened and checked.
-const SCRATCH_MOVED: &str = "could not be used because the path no longer referred to the directory DDF checked. Restore a private, readable directory you own at that path, or set XDG_STATE_HOME to the absolute path of a private, writable directory you own. Then retry";
+const SCRATCH_MOVED: &str = "could not be used because the system reported that the path was missing or that the entry at that path did not match the directory DDF opened. Restore a private, readable directory you own at that path, or set XDG_STATE_HOME to the absolute path of a private, writable directory you own. Then retry";
 
 /// What is said where the hooks' scratch directory may not be opened for reading.
 const SCRATCH_UNREADABLE: &str = "could not be opened for reading (permission denied). Check that you can read the directory and traverse its parent directories. Restore those permissions on a private directory you own, or set XDG_STATE_HOME to the absolute path of a private, writable directory you own. Then retry";
