@@ -88,7 +88,10 @@ const BLOCKED_CAP: usize = 2_048;
 /// The most rankers a stop tries before it gives up on finding one the policy admits.
 const RANKERS_TRIED: usize = 8;
 
-/// Everything an advice hook does must be done in this time: its client waits five seconds.
+/// The ordinary budget for advice work. A required post-command configuration listing can use the
+/// look's shared one-second extension. Entry checks and process/cleanup/scheduling overhead can add
+/// elapsed time. The client is configured to wait five seconds; this constant is not an end-to-end
+/// response bound.
 const ADVICE_LIMIT: Duration = Duration::from_secs(4);
 /// Everything a session's start does must be done in this time: its client waits ten seconds.
 const START_LIMIT: Duration = Duration::from_secs(8);

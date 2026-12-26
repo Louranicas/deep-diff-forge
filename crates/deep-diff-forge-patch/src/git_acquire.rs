@@ -643,15 +643,15 @@ impl Runner<'_> {
     /// output cap: clear, the command's own timeout is returned; a hook, or a listing not in Git's
     /// form, is that refusal; a listing that does not complete in the allowance is
     /// `ConfigurationUnchecked`. A listing after a command that ended in time follows the KI-468
-    /// deadline rule below. A command the descriptor reading refused never started, and has no listing
-    /// after it (lane PDOOR); nor has the second reading of a binary change ([`TEXT_READING`]) that
-    /// could not be started for an ordinary reason: its own failed start is the cause, and a listing
-    /// that does not complete must not replace it (lane SPAWNF; Vesper's answer 17, B). A listing
-    /// before a command that never started keeps its own error. A clear listing after a timed-out
-    /// command necessarily completes at or after that runner's ordinary deadline and consumes the
-    /// top-level look's shared extension; after that, no later hook-capable command in the look
-    /// starts. A pre-command listing whose spawn races the deadline can start and be killed at its
-    /// first deadline poll; that listing is not event-capable and returns no answer.
+    /// deadline rule below. A command the descriptor reading refused never started, and has no
+    /// listing after it (lane PDOOR); nor has the second reading of a binary change
+    /// ([`TEXT_READING`]) that could not be started for an ordinary reason: its own failed start is
+    /// the cause, and a listing that does not complete must not replace it (lane SPAWNF; Vesper's
+    /// answer 17, B). A clear listing after a timed-out command necessarily completes at or after
+    /// that runner's ordinary deadline and consumes the top-level look's shared extension; after
+    /// that, no later hook-capable command in the look starts. A pre-command listing whose spawn
+    /// races the deadline can start and be killed at its first deadline poll; that listing is not
+    /// event-capable and returns no answer.
     ///
     /// The listing after a command that ended in time has the read's deadline when at least
     /// [`POST_TIMEOUT_LISTING_ALLOWANCE`] of it is left; with less, that one listing has the
