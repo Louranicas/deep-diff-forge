@@ -1972,6 +1972,21 @@ mod tests {
     impl Dripping {
         const PACE: Duration = Duration::from_millis(1);
         const LINE: Duration = Duration::from_millis(50);
+
+        /// Hold one arming of the socket to the line's deadline and to the arming before it.
+        fn hold_to_the_deadline(&self, timeout: Duration) {
+            assert!(
+                timeout <= Self::LINE,
+                "a read was armed past the line's deadline: {timeout:?} of {:?}",
+                Self::LINE
+            );
+            if let Some(before) = self.armed.replace(Some(timeout)) {
+                assert!(
+                    timeout < before,
+                    "a read was armed with no less than the read before it: {timeout:?} after {before:?}"
+                );
+            }
+        }
     }
 
     impl std::io::Read for Dripping {
@@ -1989,17 +2004,7 @@ mod tests {
 
     impl ReadDeadline for Dripping {
         fn set_read_deadline(&self, timeout: Duration) -> std::io::Result<()> {
-            assert!(
-                timeout <= Self::LINE,
-                "a read was armed past the line's deadline: {timeout:?} of {:?}",
-                Self::LINE
-            );
-            if let Some(before) = self.armed.replace(Some(timeout)) {
-                assert!(
-                    timeout < before,
-                    "a read was armed with no less than the read before it: {timeout:?} after {before:?}"
-                );
-            }
+            self.hold_to_the_deadline(timeout);
             self.server.set_read_deadline(timeout)
         }
     }
