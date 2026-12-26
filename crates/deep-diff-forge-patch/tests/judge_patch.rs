@@ -1837,6 +1837,18 @@ fn a_listing_with_a_part_that_cannot_be_read_is_not_a_shorter_one() {
     assert!(list().is_err(), "a damaged branch was left out");
     std::fs::write(&branch, format!("{}\n", made.work)).unwrap();
 
+    // a registration that Git cannot read is a working tree it does not list
+    let gitdir = common.join("worktrees/linked/gitdir");
+    for (part, bits) in [(gitdir.as_path(), 0), (&common.join("worktrees"), 0o444)] {
+        let found = with_mode(part, bits, list);
+        assert!(found.is_err(), "{} {bits:o}: {found:?}", part.display());
+    }
+    let registered = std::fs::read(&gitdir).unwrap();
+    std::fs::write(&gitdir, "").unwrap();
+    assert!(list().is_err(), "an empty registration was left out");
+    std::fs::write(&gitdir, registered).unwrap();
+    assert_eq!(list().unwrap(), healthy);
+
     // the commit that the detached HEAD of a linked tree names is gone
     let head = common.join("worktrees/linked/HEAD");
     let before = std::fs::read(&head).unwrap();

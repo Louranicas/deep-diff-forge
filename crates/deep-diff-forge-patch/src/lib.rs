@@ -31,6 +31,7 @@ mod guards;
 mod judge_patch;
 mod parser;
 mod paths;
+mod places;
 mod ref_store;
 mod render;
 mod sealed;
@@ -62,6 +63,7 @@ pub use judge_patch::{
     ref_tips, staged_patch, worktrees,
 };
 pub use parser::{ParseOptions, parse, parse_decoded, parse_with};
+pub use places::{Presence, RegisteredTree, TreeInventory, directory_at, registered_trees};
 pub use render::{old_path, render_unified};
 pub use sealed::{ReviewError, SealedReview};
 

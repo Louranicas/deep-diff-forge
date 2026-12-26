@@ -50,6 +50,7 @@ use crate::git_acquire::{
     AllowanceScope, Runner, deadline_after, index_record, neutral_filters, path_from_bytes,
     repository_filters_off, too_large, unprotected_filter_names,
 };
+use crate::places::registered_trees;
 use crate::ref_store::{Unseen, logs_seen, refs_seen};
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
@@ -1429,6 +1430,8 @@ pub fn named_commits(
 /// the reflogs could not be read (package NOANS of 0.11.2, register KI-489): Git leaves such a part
 /// out and succeeds, with a warning or with none (`ref_store.rs`).
 ///
+/// The list of the working trees has to agree with what the repository registers
+/// ([`registered_trees`]): Git leaves out one whose registration it cannot read, and succeeds.
 /// A working tree whose place is gone or cannot be looked at ([`Worktree::usable`]) is passed over
 /// as before, for the caller to name.
 ///
@@ -1555,6 +1558,15 @@ fn names(
         return Err(refused(
             "the repository has more working trees than a hook reads the history of (256 at most; `git worktree prune` forgets the entries of trees that are gone)",
         ));
+    }
+    // (the main working tree, or the bare repository, is always the first of the list)
+    if let Some(common) = &common
+        && !registered_trees(common)?.agrees_with(places.len().saturating_sub(1))
+    {
+        return Err(GitAcquireError::NoAnswer {
+            command: "git worktree list",
+            detail: "its list and the working trees the repository registers do not agree",
+        });
     }
     // The reflog is read with `rev-list`, which prints ids and nothing else: `git log` adds
     // what the user's configuration asks for (`log.showSignature`), and a line that was no id
