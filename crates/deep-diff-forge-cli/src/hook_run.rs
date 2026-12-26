@@ -1809,13 +1809,13 @@ fn users_alone(found: &std::fs::Metadata, base: &Path, euid: u32) -> Result<(), 
 
 /// What is said where the name of the hooks' scratch directory no longer names the directory that was
 /// opened and checked.
-const SCRATCH_MOVED: &str = "could not be used any further: its name no longer names the directory that was checked. Put a directory of the user's alone that this user can read (chmod 0700) there, or set XDG_STATE_HOME to a writable absolute directory of the user's, then retry";
+const SCRATCH_MOVED: &str = "could not be used because the path no longer referred to the directory DDF checked. Restore a private, readable directory you own at that path, or set XDG_STATE_HOME to the absolute path of a private, writable directory you own. Then retry";
 
 /// What is said where the hooks' scratch directory may not be opened for reading.
-const SCRATCH_UNREADABLE: &str = "could not be opened for reading (permission denied), so it could not be checked: give this user read access to it (chmod 0700) and search access to the directories above it, or set XDG_STATE_HOME to a writable absolute directory of the user's, then retry";
+const SCRATCH_UNREADABLE: &str = "could not be opened for reading (permission denied). Check that you can read the directory and traverse its parent directories. Restore those permissions on a private directory you own, or set XDG_STATE_HOME to the absolute path of a private, writable directory you own. Then retry";
 
 /// What to do where the hooks' scratch directory could not be checked for another cause.
-const SCRATCH_UNVERIFIED: &str = "Make it a directory of the user's alone that this user can read (chmod 0700), or set XDG_STATE_HOME to a writable absolute directory of the user's, then retry";
+const SCRATCH_UNVERIFIED: &str = "Resolve the reported error and retry with a private, readable directory you own. To use another location, set XDG_STATE_HOME to the absolute path of a private, writable directory you own";
 
 /// What is said of the hooks' scratch directory `base`: `said`, one of the texts above.
 fn scratch_words(base: &Path, said: &str) -> String {

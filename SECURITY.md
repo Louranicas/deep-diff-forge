@@ -1132,18 +1132,13 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   the repository's index when a tracked file's time changed and its content did not, as a
   plain `git diff` does (no content, nothing staged, no ref; it takes `index.lock` for that
   moment, so a Git command of the user's at the same instant can fail on the lock; threat table,
-  row 6). For a scratch directory a killed hook left (`tmp-r…`, mode 0700), a later scratch
-  allocation of any repository examines up to 4,096 entries in each applicable directory and
-  attempts to remove eligible stale scratch, under that directory's lock: a hook holds a lock (`flock`) on its own
-  while it works, so a live hook's is never taken, also from another repository
-  (`a_check_of_another_repository_leaves_a_live_stop_s_scratch`). What a build before 0.11.2
-  left under `deep-diff-forge/` in the Git common directory is treated the same way by the next
-  scratch allocation of that repository. For scratch names created before 0.11.0: a scratch directory that a
-  killed hook left (`tmp-<pid>`) is removed once `/proc` says its process is gone. Only a
-  directory directly under the scratch directory is removed, never what a link of that name
-  points at. Two hooks in different process-id namespaces that share one repository can take
-  each other's process for gone by that rule; the hook that loses its directory then reports
-  UNJUDGED, not a pass.
+  row 6). Keep the hooks' state in a location whose path untrusted users and processes cannot change. DDF checks containment before creating directories. It opens `deep-diff-forge/scratch` for reading without following a final symbolic link, checks that the effective user owns the open directory and that neither its group nor others can write it, and verifies its location and pathname identity before publishing `.gitignore` or clearing stale entries there. If DDF cannot open or verify the directory, it refuses. It uses the open directory to publish `.gitignore`, list and open stale candidates without following their final links, and create and open a new mode-0700 directory for the hook. Before returning the path, DDF checks the new directory's type, owner and mode and verifies that both paths still identify the open directories, even where locking is unavailable.
+
+  A scratch allocation examines up to 4,096 entries in each applicable directory. A hook holds a lock on its `tmp-r…` directory while it works where the file system supports locks. Cleanup skips a current-format entry if it cannot acquire the lock without waiting (`a_check_of_another_repository_leaves_a_live_stop_s_scratch`). For pre-0.11.0 names (`tmp-<pid>`), cleanup relies on `/proc` to report that the process is gone. Hooks in different process ID namespaces can mistake a live process for a dead one. A hook that loses its directory then reports UNJUDGED.
+
+  Before recursively removing a stale directory under the open scratch directory, DDF checks that the base path still names the open base and that the entry, checked without following a link, still matches the opened directory's device, inode and type. If either check fails, DDF skips that removal. It keeps any lock through removal, but the lock cannot prevent a name change. Removal uses the path in a separate step. Anyone able to replace the entry, the base or an ancestor after the check can redirect it.
+
+  DDF also uses paths to find and create parents, without checking each parent's owner and mode. Git, the judge, later reads and writes of commit lists, policies and patches, and cleanup at normal exit still use paths that can be redirected. Mode 0700 on the final directory alone cannot prevent this. DDF separately checks for scratch directories left by pre-0.11.2 builds under `deep-diff-forge/` in the Git common directory before opening the scratch directory in the user's state directory. A refusal after setup can leave a published `.gitignore` or an unused directory, and earlier removals still stand.
 - **Four files per session, and two shared by the account, in the user's state directory.**
   `deep-diff-forge/hooks` under an absolute `$XDG_STATE_HOME`, else under `~/.local/state`: a
   session's state, the list of commits named when it began, the list of judged commits and its
@@ -1194,7 +1189,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   Where the file cannot be made (no room, no permission), the state is kept as before and the
   hooks' files are judged as before 0.11.1. Files a repository already tracks are not
   ignored: untrack them (`git rm -r --cached` of the directory).
-  In the released hook implementation, discovery of stale `.gitignore.<hex>.partial` names lists the state or scratch directory again by its pathname, although removal is through the directory already held open and accepts only that partial-name form. A same-account process that replaces the pathname can cause a matching partial in the held directory to be removed and the current publication to fail; it cannot redirect the removal into the replacement or select another filename. The next release lists through the held directory.
+  Before KI-494, discovery of stale `.gitignore.<hex>.partial` names lists the state or scratch directory again by its pathname, although removal is through the directory already held open and accepts only that partial-name form. A same-account process that replaces the pathname can cause a matching partial in the held directory to be removed and the current publication to fail; it cannot redirect the removal into the replacement or select another filename. In 0.11.2 DDF lists `.gitignore.<hex>.partial` names in the state or scratch directory it holds open and removes matching entries through that same open directory. A matching name does not establish that the publisher has stopped. Cleanup can still remove a partial file another hook is publishing and cause that publication to fail.
   Every hook that writes a session's state
   holds that session's lock, the first hook of an account too, whatever repository stands
   above the state directory (before 0.11.1 a hook that found no state directory under a `.git`
@@ -1276,9 +1271,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   does not run and says so. A
   state file is opened without following a link, must be a regular file of at most 4 MiB
   (the list of commits beside it: 67 MiB), and is written to a new file of mode 0600 that
-  is moved into place. These are checks by
-  path: whoever can swap the directory between a check and a use can already write wherever
-  this account can.
+  is moved into place. The scratch checks above use an open directory, but anyone who can change a name or a parent directory can still redirect the operations that use paths after those checks.
 - **The policy is never read from the working tree**, and only when it is a regular file in a
   commit. A stop judges under the policy at the session's base and under the project's accepted
   policy (the ledger's first commit, or the commit an acceptance names); a stop whose state
