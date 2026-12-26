@@ -3873,9 +3873,9 @@ fn spawnf_texts_are_placed() {
     assert!(SPAWNF_R85.contains(&format!("message. \"{printed}\"")));
 }
 
-/// Package RBASE (register KI-487): the documents' texts of rulings 4, 4a and 5a, Astra's words with
-/// Vesper's replacements, each with its document.
-const RBASE_TEXTS: [(&str, &str); 34] = [
+/// Package RBASE (register KI-487): the documents' texts of rulings 4, 4a, 5a and 7, Astra's words
+/// with Vesper's replacements, each with its document.
+const RBASE_TEXTS: [(&str, &str); 35] = [
     // W1
     (
         "docs/reference/agent-hooks.md",
@@ -3900,7 +3900,7 @@ If the hold message names a note file, the owner can deliberately abandon that r
     // W4
     (
         "docs/reference/agent-hooks.md",
-        r"A session-start hook holds the lock while it reads and records session state. If it cannot get the lock in two seconds, a first start records no session base and says so. A resumed start can still leave a pending-resumption note before it tries to acquire the lock. If the earlier base cannot be verified, the resumption stays held while the lookup is unresolved. A repeated start of a session that already has a baseline keeps it and reports it.",
+        r"A session-start hook holds the lock while it reads and records session state. If it cannot get the lock in two seconds, a first start records no session base and says so. A resumed start can still leave a pending-resumption note before it tries to acquire the lock. If the earlier base cannot be verified, the resumption stays held while the lookup is unresolved. A repeated start preserves the session's recorded baseline and can report it even when another hook holds the session lock. For `resume`, `compact` or `clear`, DDF opens the session's state directory and keeps it open. Before using the baseline, DDF checks that the path still names that directory. If DDF can look up files by name but cannot open the directory for reading, the resumed start cannot complete. Unless another hold takes precedence, DDF reports that it could not save the pending-resumption note, even if a baseline is already recorded. The saved baseline remains unchanged. Restore read access to the state directory, then retry the resumed start.",
     ),
     // W5
     (
@@ -4060,10 +4060,16 @@ If the hold message names a note file, the owner can deliberately abandon that r
         "docs/reference/agent-hooks.md",
         r"With `startup`, the session can begin at `HEAD` if the required project-history, policy and initialization checks permit it.",
     ),
+    // ruling 7, the end of R86
+    (
+        "docs/release-notes/0.11.2.md",
+        r"For `resume`, `compact` or `clear`, DDF can refuse the start even when the session already has a recorded baseline. Reading individual files by name is insufficient. DDF must open the state directory for reading and verify that it is still using the same directory. If DDF cannot open the directory, the saved baseline remains unchanged. Restore access to the original directory and retry the resumed start. If another directory takes its place during the start, DDF cannot substitute the replacement's base or pending note for the original. A replacement detected at the directory check can put the start on hold. If the directory is replaced later, DDF can record the original verified base in the ledger and still report that it could not save the session state.",
+    ),
 ];
 
 /// Each of those texts stands once in its document; the hold sentence the hooks' reference quotes
-/// is the constant the product prints (Vesper's, answer 26, point 2).
+/// is the constant the product prints (Vesper's, answer 26, point 2). The last of them ends the
+/// entry R86, and the register's row 27 says where its words were narrowed since (ruling 7).
 #[test]
 fn rbase_texts_are_placed() {
     for (document, text) in RBASE_TEXTS {
@@ -4078,6 +4084,18 @@ fn rbase_texts_are_placed() {
     let quoted = printed.trim_start_matches("HOLD (this stop is blocked): ");
     let (_, reference) = RBASE_TEXTS[1];
     assert!(reference.contains(&format!("includes \"{quoted}\"")));
+
+    let notes = repo_text("docs/release-notes/0.11.2.md");
+    let ((_, before), (_, last)) = (RBASE_TEXTS[27], RBASE_TEXTS[34]);
+    let end = format!("\n  {before}\n\n  {last}\n\n### Accepts where 0.11.1 refused\n");
+    assert_eq!(notes.matches(&end).count(), 1, "THE END OF R86 is another");
+    let narrowed = r"*(Lane snapshot. For `resume`, `compact` or `clear`, DDF can preserve the baseline without reporting it if it cannot open the state directory for reading. See R86 for the release behaviour.)*";
+    let row = "| 27 | a first session start under a held session lock records nothing and says so ";
+    let cell = format!(
+        "\n{row}(a repeated start with a saved baseline reports the baseline) {narrowed}; "
+    );
+    assert_eq!(notes.matches(narrowed).count(), 1, "THE NOTE ON ROW 27");
+    assert_eq!(notes.matches(&cell).count(), 1, "ROW 27 has it elsewhere");
 }
 
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
