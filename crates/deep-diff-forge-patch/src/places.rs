@@ -165,6 +165,74 @@ fn registered_path(admin: &Path) -> Option<PathBuf> {
     git.parent().map(Path::to_path_buf)
 }
 
+/// A `.git` that Git passed over on its way up to the repository it found, or to none.
+#[derive(Debug)]
+pub enum PassedOver {
+    /// An empty directory, not a link: a sandbox puts one there for a moment, and it names no
+    /// repository. Whether a repository stood there before is for the caller to know.
+    Placeholder(PathBuf),
+    /// Something is there that Git did not take for a repository.
+    Damaged(PathBuf),
+    /// Whether something is there could not be looked at.
+    Unavailable(PathBuf, std::io::Error),
+}
+
+/// Each `.git` in `from` and the directories above it that Git looked at before it settled on the
+/// top level `top`, or found no repository (`None`), the nearest first. Git gives the same answer
+/// for a directory with a damaged `.git` as for one with none, and goes on to the repository around
+/// it.
+///
+/// The look ends where Git's does: at `top`, before a directory in `ceilings`
+/// (`GIT_CEILING_DIRECTORIES`; `from` itself is always looked at), and at the boundary of a file
+/// system unless `across` (`GIT_DISCOVERY_ACROSS_FILESYSTEM`). A repository above such an end is not
+/// one that was passed over.
+///
+/// # Errors
+/// `from`, or a directory above it, cannot be looked at.
+pub fn passed_over(
+    from: &Path,
+    top: Option<&Path>,
+    ceilings: &[PathBuf],
+    across: bool,
+) -> std::io::Result<Vec<PassedOver>> {
+    use std::os::unix::fs::MetadataExt as _;
+    // (Git goes up from the directory it is in, which has no link in its name)
+    let from = std::fs::canonicalize(from)?;
+    let top = top.map(std::fs::canonicalize).transpose()?;
+    let device = std::fs::metadata(&from)?.dev();
+    let mut found = Vec::new();
+    for dir in from.ancestors() {
+        if top.as_deref() == Some(dir) {
+            break;
+        }
+        if dir != from
+            && (ceilings.iter().any(|ceiling| ceiling == dir)
+                || (!across && std::fs::metadata(dir)?.dev() != device))
+        {
+            break;
+        }
+        let git = dir.join(".git");
+        match std::fs::symlink_metadata(&git) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => found.push(PassedOver::Unavailable(git, error)),
+            Ok(entry) if entry.is_dir() => found.push(match is_empty(&git) {
+                Ok(true) => PassedOver::Placeholder(git),
+                Ok(false) => PassedOver::Damaged(git),
+                Err(error) => PassedOver::Unavailable(git, error),
+            }),
+            Ok(_) => found.push(PassedOver::Damaged(git)),
+        }
+    }
+    Ok(found)
+}
+
+fn is_empty(dir: &Path) -> std::io::Result<bool> {
+    std::fs::read_dir(dir)?
+        .next()
+        .transpose()
+        .map(|entry| entry.is_none())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -286,5 +354,55 @@ mod tests {
         assert_eq!(found.unresolved.len(), TREES);
         std::fs::create_dir(trees.join("one-more")).unwrap();
         assert!(registered_trees(scratch.path()).is_err());
+    }
+
+    /// A file system of its own is not made here: that the look ends at its boundary is held by
+    /// the member `a_nested_tree_whose_record_cannot_be_read_is_not_silent_at_a_mount_point` once
+    /// the hook calls this.
+    #[test]
+    fn what_git_passed_over_is_told_apart() {
+        let scratch = Scratch::new("places-passed");
+        let outer = std::fs::canonicalize(scratch.path()).unwrap().join("outer");
+        let inner = outer.join("inner");
+        let from = inner.join("sub");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(outer.join(".git/objects")).unwrap();
+        let seen = || passed_over(&from, Some(&outer), &[], false).unwrap();
+        assert!(seen().is_empty(), "the top's own .git was not passed over");
+        let git = inner.join(".git");
+        std::fs::create_dir(&git).unwrap();
+        assert!(matches!(&seen()[..], [PassedOver::Placeholder(at)] if *at == git));
+        let found = shut(&git, seen);
+        assert!(matches!(&found[..], [PassedOver::Unavailable(at, _)] if *at == git));
+        std::fs::write(git.join("HEAD"), "x").unwrap();
+        assert!(matches!(&seen()[..], [PassedOver::Damaged(at)] if *at == git));
+        std::fs::remove_dir_all(&git).unwrap();
+        // a file, a link to an empty directory, a link that leads nowhere: no placeholder
+        std::fs::write(&git, "").unwrap();
+        assert!(matches!(&seen()[..], [PassedOver::Damaged(_)]));
+        for to in [&from, &scratch.join("none")] {
+            std::fs::remove_file(&git).unwrap();
+            std::os::unix::fs::symlink(to, &git).unwrap();
+            assert!(matches!(&seen()[..], [PassedOver::Damaged(_)]));
+        }
+
+        // no repository found: the one around it counts, up to a ceiling, the nearest first
+        let ceiling = [outer.clone()];
+        let below = passed_over(&from, None, &ceiling, false).unwrap();
+        assert!(matches!(&below[..], [PassedOver::Damaged(at)] if *at == git));
+        let above = [
+            scratch.path().to_path_buf(),
+            outer.parent().unwrap().to_path_buf(),
+        ];
+        let both = passed_over(&from, None, &above, false).unwrap();
+        assert!(
+            matches!(&both[..], [PassedOver::Damaged(near), PassedOver::Damaged(far)]
+                if *near == git && *far == outer.join(".git")),
+            "{both:?}"
+        );
+        // the directory itself is looked at although it is a ceiling
+        let own = passed_over(&inner, None, &[inner.clone(), outer.clone()], false).unwrap();
+        assert!(matches!(&own[..], [PassedOver::Damaged(_)]));
+        assert!(passed_over(&inner.join("none"), None, &above, false).is_err());
     }
 }

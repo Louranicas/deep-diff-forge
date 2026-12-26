@@ -63,7 +63,10 @@ pub use judge_patch::{
     ref_tips, staged_patch, worktrees,
 };
 pub use parser::{ParseOptions, parse, parse_decoded, parse_with};
-pub use places::{Presence, RegisteredTree, TreeInventory, directory_at, registered_trees};
+pub use places::{
+    PassedOver, Presence, RegisteredTree, TreeInventory, directory_at, passed_over,
+    registered_trees,
+};
 pub use render::{old_path, render_unified};
 pub use sealed::{ReviewError, SealedReview};
 
