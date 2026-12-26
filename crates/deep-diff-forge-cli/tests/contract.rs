@@ -3875,7 +3875,7 @@ fn spawnf_texts_are_placed() {
 
 /// Package RBASE (register KI-487): the documents' texts of ruling 4, Astra's words with Vesper's
 /// replacements, each with its document.
-const RBASE_TEXTS: [(&str, &str); 19] = [
+const RBASE_TEXTS: [(&str, &str); 25] = [
     // W1
     (
         "docs/reference/agent-hooks.md",
@@ -3924,7 +3924,7 @@ If the hold message names a note file, the owner can deliberately abandon that r
 
   Until the session has a base, a hook that finds the note must resolve the resumption before relying on a new base. Where the note identifies the repository, working tree and original ledger history, DDF checks that history and restricts the lookup to starts eligible at the time. Later appends cannot move the selection forward. An unreadable or unrecognized note, a note without a usable history boundary, or a mismatch in the required history keeps the resumption held. Damage that could hide the applicable start cannot be ignored. If the note records a failed lookup, finding no earlier start does not release the hold. A Stop that reaches this check and cannot resolve it blocks and records no pass. A readable, intact history showing no earlier start for this working tree allows a session with a `begun` note to use the current `HEAD`. A `held` note requires the earlier start to be verified.
 
-  This protection requires a note saved in the same supported state directory and a compatible build. It cannot cover a start that never ran, a failed publication, a different state directory, an older build that ignores the note or removal of the note by the same account. Failure to inspect the directory does not establish that the note is absent.
+  This protection requires a note saved in the same supported state directory and a compatible build. It cannot cover a start that never ran, a failed publication, a different state directory, an older build that ignores the note or removal of the note by the same account. Failure to inspect the directory does not establish that the note is absent. If DDF cannot inspect the state directory to determine whether a pending-resumption note exists, it cannot safely establish the base to use. `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass. This can also affect a new session. Restore access to the state directory and retry.
 
   When the initial hold leaves neither a recorded base nor a pending-resumption note, DDF can lose the distinction between that start and a missing start hook (BASE-1). Without other evidence of the start, a later unheld hook can record the project and the then-current base with `by_start` false. Work already present then lies outside this session's range. The hook reports the gap. The project ledger may independently identify commits still due for judgement. A repository writer who can introduce a hold, make commits and remove the hold can therefore move the unprotected session's base forward. Resolve the hold before starting a fresh session. That session does not recover the earlier range.",
     ),
@@ -3984,6 +3984,36 @@ If the hold message names a note file, the owner can deliberately abandon that r
     (
         "docs/CLAUDE_CODE_BASH_CLI.md",
         r"A failing verdict can block once per failing line. A Git hold or an unresolved resumption can block repeated Stop invocations without a failing verdict.",
+    ),
+    // ruling 4a, q1
+    (
+        "SECURITY.md",
+        r"If DDF cannot inspect the state directory to determine whether a pending-resumption note exists, it cannot safely establish the base to use. `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass. This can also affect a new session. Restore access to the state directory and retry.",
+    ),
+    // ruling 4a, q2
+    (
+        "docs/reference/agent-hooks.md",
+        r"**Exception for unknown pending-resumption status.** If DDF cannot inspect the state directory to determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass, even for a new session. A Stop that reaches a known resumption's check and cannot resolve it also blocks. The stateless fallback below does not apply in either case. An unusable session-state file alone does not trigger this exception when DDF can establish that no pending-resumption note exists.",
+    ),
+    // ruling 4a, q3
+    (
+        "docs/reference/agent-hooks.md",
+        r"- **A stop whose state cannot be used can still judge the tree** (0.11.0, F12.d; owner decision OD-J, with the pending-resumption exception added in 0.11.2, KI-487). This stateless fallback applies only when no unresolved pending-resumption note or unknown note-presence condition requires a hold as described above. An unusable state file, a schema this build cannot read, an unusable directory where note absence can be established, an invalid key, mismatched lists or another hook holding the session's lock can still take this fallback. It judges without using the session's saved memory or lists and does not write those state files. Checking whether a pending note exists precedes that fallback; failure to inspect its directory is not proof of absence. With no session memory, it finds the project from its input as a new session does,",
+    ),
+    // ruling 4a, q4
+    (
+        "docs/reference/agent-hooks.md",
+        r"A Stop whose session state cannot be used follows the stateless judging and recording rules above only when the pending-resumption check permits that fallback. An unresolved known resumption or unknown pending-note status takes the hold path first; it is not one of these once-per-turn stateless outcomes.",
+    ),
+    // ruling 4a, q5
+    (
+        "docs/release-notes/0.11.2.md",
+        r"Since 0.11.2, if DDF cannot inspect the state directory to determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks without judging or recording a pass, even for a new session. This narrows the stateless-stop fallback documented in 0.11.0 under OD-J for an unusable state directory. An unusable state file alone still permits that fallback when no pending note exists and its absence can be established.",
+    ),
+    // ruling 4a, q6
+    (
+        "CHANGELOG.md",
+        r"The stateless-stop fallback now excludes an uninspectable state directory when DDF cannot determine whether a pending-resumption note exists; Stop blocks in that case, including for a new session. An unusable state file with verified absence of a note retains the stateless fallback.",
     ),
 ];
 

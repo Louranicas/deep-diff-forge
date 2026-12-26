@@ -24,6 +24,9 @@ use std::process::{Child, Command, Stdio};
 const CAUSE: &str = "DDF could not verify the recorded base of this resumed session. No new session start or base was recorded. Earlier history remains unchanged. Resolve the Git or history-reading failure, then retry the resumed start.";
 const NO_PASS: &str = "DDF recorded no pass. Each later Stop invocation that reaches this hook is blocked while the cause stands; the client may cap or override repeated blocks.";
 
+/// What a later hook says that cannot look for its session's note.
+const UNKNOWN: &str = "DDF could not inspect the state directory to determine whether a pending-resumption note exists. It cannot safely establish the base to use. No session base or ledger record was written. Restore access to the state directory, then retry.";
+
 /// What a resumed start held at its first look adds to its cause (Vesper's ruling on the fix round
 /// of package RBASE, point 1), and what any other event held there adds.
 const KEPT: &str = "No session base or ledger record was written. DDF kept a pending-resumption note for later hooks.";
@@ -494,6 +497,19 @@ impl Project {
         assert_eq!(words, expected, "{what}: NO HOLD, or other words: {said}");
         assert_eq!(self.ledger_text(), before, "{what}: THE LEDGER was changed");
         assert_eq!(self.kept_base(RESUMED), None, "{what}: A BASE was kept");
+    }
+
+    /// `said` is the hold of a hook that could not look for its session's note, which says nothing
+    /// of a resumption or of a recorded base.
+    fn is_unknown(&self, next: Next, said: &str, before: &str, what: &str) {
+        let doc: Value = serde_json::from_str(said).unwrap_or(Value::Null);
+        let expected = if next == Next::Stop {
+            json!({"decision": "block", "reason": format!("HOLD (this stop is blocked): {UNKNOWN}")})
+        } else {
+            json!({"systemMessage": format!("deep-diff-forge: HOLD. {UNKNOWN} {NO_PASS}")})
+        };
+        assert_eq!(doc, expected, "{what}: ANOTHER CAUSE, or no hold: {said}");
+        assert_eq!(self.ledger_text(), before, "{what}: THE LEDGER was changed");
     }
 
     /// The directory the hooks keep the sessions' state in.
@@ -1196,19 +1212,25 @@ fn a_note_that_cannot_be_kept_is_said_and_nothing_begins() {
     }
 }
 
-/// Point 3: a state directory that cannot be looked into is not one with no note: the resumed start
-/// says that it could keep none. Then the earlier base is recorded.
+/// Point 3: a state directory that cannot be looked into is not one with no note. While it cannot,
+/// each later hook of the session is held, for that and not for a base it does not know of (Vesper's
+/// answer 35, point 5); the resumed start knows that it is one. Then the earlier base is recorded.
 #[test]
 fn a_note_that_cannot_be_looked_for_is_not_an_absent_one() {
     for next in [Next::Tool, Next::Stop] {
         let p = finding("unread-note");
+        let ledger = p.ledger_text();
         p.entry_held(Entry::Definition, "resume", "begun");
         let above = p.sessions().parent().unwrap().to_path_buf();
         for (dir, mode) in [(p.sessions(), 0o000), (above, 0o000), (p.sessions(), 0o600)] {
             allow(&dir, mode);
+            let tool = p.next(Next::Tool, RESUMED);
+            let stop = p.next(Next::Stop, RESUMED);
             let start = message(&p.start(RESUMED, "resume"));
             allow(&dir, 0o700);
             let what = format!("{}, {mode:o}", dir.display());
+            p.is_unknown(Next::Tool, &tool, &ledger, &what);
+            p.is_unknown(Next::Stop, &stop, &ledger, &what);
             let cause = format!("deep-diff-forge: HOLD. {CAUSE} {NOT_KEPT}");
             assert!(
                 start.starts_with(&cause),
@@ -2322,4 +2344,57 @@ fn an_unusable_state_with_no_note_still_judges_the_tree() {
     }
     assert_eq!(p.judged_under().len(), runs, "a held stop judged");
     assert_eq!(std::fs::read_to_string(&state).unwrap(), "{", "THE STATE");
+}
+
+/// Answers 35, point 5, and 36, point 3: a session no hook has seen, in whose state directory no name
+/// can be looked up (its own mode, or that of the one above it), is held for that after a tool and at
+/// each stop, also where the client says that a block came before; it is not said to be a resumed one,
+/// nothing is judged and nothing is recorded. A hold met at the first look keeps its own cause. With
+/// the directory back the same tree is judged, and a session whose base is recorded is never asked for
+/// its note (the controls).
+#[test]
+fn a_session_that_cannot_be_looked_for_is_held_for_that() {
+    for (what, mode) in [
+        ("the directory", 0o000),
+        ("the directory", 0o600),
+        ("the one above", 0o000),
+    ] {
+        let p = failing("unknown");
+        let ledger = p.ledger_text();
+        let runs = p.judged_under().len();
+        let shut = match what {
+            "the directory" => p.sessions(),
+            _ => p.sessions().parent().unwrap().to_path_buf(),
+        };
+        allow(&shut, mode);
+        let tool = p.next(Next::Tool, "k2");
+        let stops = [false, true, false].map(|active| p.stop("k2", active).to_string());
+        p.entry(Entry::Definition, true);
+        let first = p.next(Next::Stop, "k2");
+        p.entry(Entry::Definition, false);
+        allow(&shut, 0o700);
+        p.is_unknown(Next::Tool, &tool, &ledger, what);
+        for stop in stops {
+            p.is_unknown(Next::Stop, &stop, &ledger, what);
+        }
+        assert_eq!(p.judged_under().len(), runs, "{what}: a held stop judged");
+        assert!(first.contains(DEFINITION), "{what}: {first}");
+        assert!(!first.contains(UNKNOWN), "{what}: {first}");
+        let said = p.stop("k2", false).to_string();
+        assert!(
+            said.contains("no-secrets") && !said.contains("HOLD"),
+            "(control) {what}: {said}"
+        );
+        assert_eq!(p.kept_base("k2").as_ref(), Some(&p.head), "(control)");
+        std::fs::create_dir(p.state_file("k2", "resuming")).unwrap();
+        let said = p.next(Next::Tool, "k2");
+        assert!(!said.contains("HOLD"), "(control) a recorded base: {said}");
+        let other = locked(&p.state_file("k2", "lock"));
+        let said = p.next(Next::Stop, "k2");
+        drop(other);
+        assert!(
+            !said.contains("HOLD") && said.contains("another hook of this session is running"),
+            "(control) a recorded base, the lock taken: {said}"
+        );
+    }
 }

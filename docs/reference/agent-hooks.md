@@ -704,12 +704,8 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   twice running: when the client says that it is continuing because a stop hook has just
   blocked (`stop_hook_active`), and only when the state could not be kept, the stop is
   allowed and says FAIL STANDS with the reason.
-- **A stop whose state cannot be used still judges the tree** (0.11.0, F12.d; owner decision
-  OD-J). When the session's state is damaged, newer or older than this build reads, its
-  directory cannot be used, its key file is no key, its lists are not the ones it names, or
-  another hook of the session holds its lock, the stop no longer says only that it did not
-  run. It reads no file of the state directory and writes none: with an empty memory, it
-  finds the project from its input as a new session does, judges the uncommitted and staged
+- **Exception for unknown pending-resumption status.** If DDF cannot inspect the state directory to determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass, even for a new session. A Stop that reaches a known resumption's check and cannot resolve it also blocks. The stateless fallback below does not apply in either case. An unusable session-state file alone does not trigger this exception when DDF can establish that no pending-resumption note exists.
+- **A stop whose state cannot be used can still judge the tree** (0.11.0, F12.d; owner decision OD-J, with the pending-resumption exception added in 0.11.2, KI-487). This stateless fallback applies only when no unresolved pending-resumption note or unknown note-presence condition requires a hold as described above. An unusable state file, a schema this build cannot read, an unusable directory where note absence can be established, an invalid key, mismatched lists or another hook holding the session's lock can still take this fallback. It judges without using the session's saved memory or lists and does not write those state files. Checking whether a pending note exists precedes that fallback; failure to inspect its directory is not proof of absence. With no session memory, it finds the project from its input as a new session does, judges the uncommitted and staged
   changes of the working trees (their patches against `HEAD`) under the policy at the commit the project's ledger names as its baseline, as 0.11.0 judged them
   (where that commit has no policy file, nothing passes: UNJUDGED), and, where the policy at
   `HEAD` is there and its file differs, under that one too (from 0.11.1), the stricter answer
@@ -1342,8 +1338,7 @@ project and not judged at every stop while it is true, as stated above):
   and named, as above: whether the session made it cannot be told), a hold for any other note
   (`unknown_status` included), and every cause of the machine, the clock, the judge's chain,
   the state or the place (a judge or policy that is missing, a time-out, a lock another hook
-  holds, a damaged state). A stop whose state cannot be used judges the tree without it
-  (below) and records what it judged.
+  holds, a damaged state). A Stop whose session state cannot be used follows the stateless judging and recording rules above only when the pending-resumption check permits that fallback. An unresolved known resumption or unknown pending-note status takes the hold path first; it is not one of these once-per-turn stateless outcomes.
 
   How "once" is kept: each cause is remembered in the session's state by a name (its class
   and a digest of its paths) and a state (the inode, size, modification and change times and
