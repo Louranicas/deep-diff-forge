@@ -1219,6 +1219,25 @@ const STALE_LOOKED_AT: usize = 4096;
 /// PID namespaces (F3.a).
 const SCRATCH_PREFIX: &str = "tmp-r";
 
+/// A scratch directory's name, as a hook that was killed left it.
+enum StaleName<'a> {
+    /// `tmp-r` and 16 hex digits ([`SCRATCH_PREFIX`]): locked for as long as it is used.
+    Locked,
+    /// `tmp-<pid>`, a build's before 0.11.0, with the process id: never locked.
+    Pid(&'a str),
+}
+
+/// The kind of scratch directory `name` is a name of, where it is one.
+fn stale_name(name: &OsStr) -> Option<StaleName<'_>> {
+    let rest = name.to_str()?.strip_prefix("tmp-")?;
+    if rest.strip_prefix('r').is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Some(StaleName::Locked);
+    }
+    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(StaleName::Pid(rest))
+}
+
 /// Remove the scratch directories that hooks which were killed left behind, directly under
 /// `own`. One this build makes is locked by its process for as long as it is used
 /// ([`Scratch::new`]): a lock that can be taken means its owner is gone, and only then is it
@@ -1236,40 +1255,132 @@ fn clear_stale(own: &Path) {
     let proc = Path::new("/proc/self").exists();
     for entry in entries.filter_map(Result::ok).take(STALE_LOOKED_AT) {
         let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("tmp-")) else {
+        let Some(stale) = stale_name(&name) else {
             continue;
         };
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let ours = rest.strip_prefix('r').is_some_and(|hex| {
-            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        });
-        if ours {
-            if let Ok(lock) = lock_directory(&entry.path()) {
-                let _ = std::fs::remove_dir_all(entry.path());
-                drop(lock);
+        match stale {
+            StaleName::Locked => {
+                if let Ok(lock) = lock_directory(&entry.path()) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                    drop(lock);
+                }
             }
-        } else if proc
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-            && !Path::new("/proc").join(rest).exists()
+            StaleName::Pid(id) => {
+                if proc && !Path::new("/proc").join(id).exists() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+}
+
+/// [`clear_stale`] for the hooks' scratch directory, in the directory `base` that was opened and
+/// checked (package SCRDIR of 0.11.2, KI-493): its names are listed in what is open, and a stale
+/// entry is opened, and locked where its kind is, through it and through no link.
+///
+/// The removal itself is by path, as `remove_dir_all` takes one: it is made only while `base`'s name
+/// names what is open and the entry's name names the entry that was opened, and the entry's lock is
+/// kept through it. That comparison and the removal are two steps. Whoever can change `base`, a
+/// directory above it or the entry between the two can still send the removal elsewhere: the lock
+/// holds the entry that was opened, not its name. A comparison that fails removes nothing.
+fn clear_stale_in(base: &At, moment: &mut dyn FnMut(Moment)) {
+    let Ok(names) = base.names(STALE_LOOKED_AT) else {
+        return;
+    };
+    let proc = Path::new("/proc/self").exists();
+    for name in names {
+        let Some(stale) = stale_name(&name) else {
+            continue;
+        };
+        let name = Path::new(&name);
+        let Ok(entry) = base.file(name, At::DIRECTORY) else {
+            continue;
+        };
+        let held = match stale {
+            StaleName::Locked => match lock_opened(entry) {
+                Ok(lock) => HeldDirectory::Locked(lock),
+                Err(_) => continue,
+            },
+            StaleName::Pid(id) if proc && !Path::new("/proc").join(id).exists() => {
+                HeldDirectory::Opened(entry)
+            }
+            StaleName::Pid(_) => continue,
+        };
+        moment(Moment::StaleHeld);
+        let at = base.path(name);
+        if base.still_named()
+            && held
+                .id()
+                .is_ok_and(|id| still_there(&at, id, &base.name).is_ok())
         {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = std::fs::remove_dir_all(&at);
+        }
+        drop(held);
+    }
+}
+
+/// A directory in the hooks' scratch directory that is open.
+enum HeldDirectory {
+    /// With its lock.
+    Locked(nix::fcntl::Flock<std::fs::File>),
+    /// Without one: the file system has no locks, or the name is of a build that locked nothing.
+    Opened(std::fs::File),
+}
+
+impl HeldDirectory {
+    /// What was opened.
+    fn found(&self) -> std::io::Result<std::fs::Metadata> {
+        match self {
+            Self::Locked(lock) => lock.metadata(),
+            Self::Opened(file) => file.metadata(),
+        }
+    }
+
+    /// Its device and inode.
+    fn id(&self) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        self.found().map(|found| (found.dev(), found.ino()))
+    }
+
+    /// The lock, where there is one.
+    fn into_lock(self) -> Option<nix::fcntl::Flock<std::fs::File>> {
+        match self {
+            Self::Locked(lock) => Some(lock),
+            Self::Opened(_) => None,
         }
     }
 }
 
 /// Take the lock of the directory at `dir` without waiting, never through a link.
 fn lock_directory(dir: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, nix::errno::Errno> {
-    use nix::fcntl::{Flock, FlockArg};
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
         .open(dir)
         .map_err(|e| nix::errno::Errno::from_raw(e.raw_os_error().unwrap_or(0)))?;
-    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| errno)
+    lock_opened(file).map_err(|(_, errno)| errno)
+}
+
+/// Take the lock of the open directory `dir` without waiting; without it `dir` is given back.
+fn lock_opened(
+    dir: std::fs::File,
+) -> Result<nix::fcntl::Flock<std::fs::File>, (std::fs::File, nix::errno::Errno)> {
+    use nix::fcntl::{Flock, FlockArg};
+    #[cfg(test)]
+    if NO_LOCKS.get() {
+        return Err((dir, nix::errno::Errno::ENOLCK));
+    }
+    Flock::lock(dir, FlockArg::LockExclusiveNonblock)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`lock_opened`] finds a file system without locks on this thread (for the tests).
+    static NO_LOCKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// 16 hex digits no other process can foresee: the keys of the standard library's hasher are
@@ -1301,44 +1412,62 @@ impl Scratch {
         own_directory(&place.own)?;
         clear_stale(&place.own);
         // (an existing scratch directory that is not the user's alone is refused in
-        // [`scratch_base`], before anything is written into it: [`existing_scratch_alone`])
+        // [`scratch_base`], before anything is written into it: [`open_scratch`])
         let base = scratch_base(place, cwd)?;
         Self::new_in(&base)
     }
 
-    /// A scratch directory of this process directly in `own`, a directory of the hooks' own.
-    fn new_in(own: &Path) -> Result<Self, String> {
+    /// A scratch directory of this process directly in `base`, the hooks' scratch directory as it was
+    /// opened and checked ([`open_scratch`]).
+    fn new_in(base: &At) -> Result<Self, String> {
+        Self::new_between(base, &mut |_| {})
+    }
+
+    /// [`Scratch::new_in`], with `moment` told of each [`Moment`] (for the tests).
+    ///
+    /// The directory is made, opened and locked through `base` (package SCRDIR of 0.11.2, KI-493),
+    /// and its name is returned once that name and `base`'s are found to name what is open. From
+    /// then on it is used by its name, by Git and the judge too: whoever can change a directory above
+    /// it later can still send those elsewhere.
+    fn new_between(base: &At, moment: &mut dyn FnMut(Moment)) -> Result<Self, String> {
         use nix::errno::Errno;
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-        own_directory(own)?;
-        clear_stale(own);
+        // (a base whose name was given to another directory: nothing is cleared or made)
+        still_there(&base.name, base.id, &base.name)?;
+        clear_stale_in(base, moment);
         let made =
             |e: &dyn std::fmt::Display| format!("its scratch directory could not be made: {e}");
         for _ in 0..8 {
-            let dir = own.join(format!("{SCRATCH_PREFIX}{}", random_hex()));
-            // `create`, not `create_dir_all`: a name that is taken is never used again, and a
-            // link standing there is not followed. Mode 0700: the user's alone.
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            let name = PathBuf::from(format!("{SCRATCH_PREFIX}{}", random_hex()));
+            // A name that is taken is never used again, and a link standing there is not followed.
+            // Mode 0700: the user's alone.
+            match base.make_directory(&name) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(made(&e)),
             }
-            match lock_directory(&dir) {
-                // The directory locked must be the one at the name: a hook clearing what was
-                // left may have taken the lock between `create_dir` and here, and removed it.
-                Ok(lock)
-                    if std::fs::symlink_metadata(&dir).is_ok_and(|there| {
-                        lock.metadata().is_ok_and(|held| {
-                            held.ino() == there.ino() && held.dev() == there.dev()
-                        })
-                    }) =>
-                {
-                    return Ok(Self(dir, Some(lock)));
-                }
-                Ok(_) | Err(Errno::EWOULDBLOCK | Errno::ENOENT) => {}
+            moment(Moment::Made);
+            let opened = match base.file(&name, At::DIRECTORY) {
+                Ok(opened) => opened,
+                // a hook clearing what was left had its lock first, and removed it
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(made(&e)),
+            };
+            let held = match lock_opened(opened) {
+                Ok(lock) => HeldDirectory::Locked(lock),
+                Err((_, Errno::EWOULDBLOCK)) => continue,
                 // a file system with no locks: as before 0.11.0, with no owner to tell
-                Err(errno) if no_locks_here(errno) => return Ok(Self(dir, None)),
-                Err(errno) => return Err(made(&errno)),
+                Err((opened, errno)) if no_locks_here(errno) => HeldDirectory::Opened(opened),
+                Err((_, errno)) => return Err(made(&errno)),
+            };
+            moment(Moment::Held);
+            match own_scratch_checked(base, &name, &held) {
+                Ok(true) => return Ok(Self(base.path(&name), held.into_lock())),
+                // (removed by a hook clearing what was left, as above, before it was locked here)
+                Ok(false) => {}
+                Err(words) => {
+                    remove_unused(base, &name, &held);
+                    return Err(words);
+                }
             }
         }
         Err(made(&"every name drawn was taken"))
@@ -1350,6 +1479,35 @@ impl Scratch {
         std::fs::create_dir(&dir)
             .map_err(|e| format!("its scratch directory could not be made: {e}"))?;
         Ok(dir)
+    }
+}
+
+/// Whether the hook's own directory `name` in `base`, just made and `held` open, can be used by its
+/// name: `base`'s name still names `base`, the directory is the user's alone ([`users_alone`]), and
+/// its name names it. `Ok(false)` where nothing stands at its name any more. `Err` with the words
+/// where it cannot be used; what stands at its name instead is not looked at further.
+fn own_scratch_checked(base: &At, name: &Path, held: &HeldDirectory) -> Result<bool, String> {
+    let at = base.path(name);
+    still_there(&base.name, base.id, &base.name)?;
+    let found = held
+        .found()
+        .map_err(|error| scratch_unverified(&at, &error))?;
+    users_alone(&found, &at, nix::unistd::geteuid().as_raw())?;
+    if !base.has(name) {
+        return Ok(false);
+    }
+    let id = held.id().map_err(|error| scratch_unverified(&at, &error))?;
+    still_there(&at, id, &at)?;
+    Ok(true)
+}
+
+/// Remove the hook's own directory `name` from `base` again, where that name still names in `base`
+/// what is `held` open, and it is empty. Where that is not so, or cannot be told, it is left.
+fn remove_unused(base: &At, name: &Path, held: &HeldDirectory) {
+    if let (Ok(there), Ok((device, inode))) = (base.identity_of(name), held.id())
+        && there == (i128::from(device), i128::from(inode))
+    {
+        let _ = base.remove_directory(name);
     }
 }
 
@@ -1383,7 +1541,10 @@ const SCRATCH_DIR: &str = "scratch";
 /// it. A process of the same user can still write it: it is out of an
 /// agent's reach only where the agent cannot write the user's state directory. The scratch
 /// repository still borrows the judged repository's object store (its alternates file).
-fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
+///
+/// What is returned is the directory that was checked, open ([`open_scratch`]): the hook's own
+/// scratch directory is made through it ([`Scratch::new_in`]).
+fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<At, String> {
     let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
     scratch_base_at(place, cwd, &named, nix::unistd::geteuid().as_raw())
 }
@@ -1413,7 +1574,7 @@ fn scratch_base_at(
     cwd: Option<&Path>,
     named: &Path,
     euid: u32,
-) -> Result<PathBuf, String> {
+) -> Result<At, String> {
     scratch_base_between(place, cwd, named, euid, &mut |_| {})
 }
 
@@ -1425,6 +1586,13 @@ enum Moment {
     BeforeOpen,
     /// It was opened, and nothing was asked of it yet.
     Opened,
+    /// A stale entry of it was opened, and locked where it is of a kind that is locked; its name is
+    /// compared next.
+    StaleHeld,
+    /// The hook's own directory was made in it, and is opened next.
+    Made,
+    /// That directory was opened, and locked where the file system has locks; it is checked next.
+    Held,
 }
 
 /// [`scratch_base_at`], with `moment` told of each [`Moment`] (for the tests).
@@ -1434,7 +1602,7 @@ fn scratch_base_between(
     named: &Path,
     euid: u32,
     moment: &mut dyn FnMut(Moment),
-) -> Result<PathBuf, String> {
+) -> Result<At, String> {
     let named = named.to_path_buf();
     // (the project's directories are as Git named them, resolved: `repository_dirs`; the linked
     // trees as the repository records them, resolved as far as they exist: `linked_instances`)
@@ -1532,7 +1700,7 @@ fn scratch_base_between(
     // leaves the scratch repositories, the patches given to the judge and the policies out of
     // `git status` and `git add --all` of that tree. A directory that holds a `.git` gets none.
     ignore_everything_at(&at);
-    Ok(base)
+    Ok(at)
 }
 
 /// Open the hooks' scratch directory `base`, which exists, and check the directory that was opened,
@@ -2457,6 +2625,7 @@ fn clear_stale_ignores(at: &At) {
 /// moves the state directory away and puts another at its name while a hook holds the lock
 /// gets nothing written into the other. (The writes went by the directory's name, so they
 /// went into the other, while the lock stayed in the one moved away.)
+#[derive(Debug)]
 pub(crate) struct At {
     dir: std::fs::File,
     /// The name it was opened by: for what is said, and for [`At::still_named`].
@@ -2478,6 +2647,12 @@ impl At {
     /// How a file is read: without waiting on a FIFO.
     const READ: (nix::fcntl::OFlag, nix::sys::stat::Mode) = (
         nix::fcntl::OFlag::O_RDONLY.union(nix::fcntl::OFlag::O_NONBLOCK),
+        nix::sys::stat::Mode::empty(),
+    );
+
+    /// How a directory is opened to be listed, looked at and locked.
+    const DIRECTORY: (nix::fcntl::OFlag, nix::sys::stat::Mode) = (
+        nix::fcntl::OFlag::O_RDONLY.union(nix::fcntl::OFlag::O_DIRECTORY),
         nix::sys::stat::Mode::empty(),
     );
 
@@ -2560,6 +2735,43 @@ impl At {
             file,
             nix::unistd::UnlinkatFlags::NoRemoveDir,
         )?)
+    }
+
+    /// Remove the empty directory `name` from it.
+    fn remove_directory(&self, name: &Path) -> std::io::Result<()> {
+        Ok(nix::unistd::unlinkat(
+            &self.dir,
+            name,
+            nix::unistd::UnlinkatFlags::RemoveDir,
+        )?)
+    }
+
+    /// Make the directory `name` in it, of mode 0700; refused where any name stands.
+    fn make_directory(&self, name: &Path) -> std::io::Result<()> {
+        Ok(nix::sys::stat::mkdirat(
+            &self.dir,
+            name,
+            nix::sys::stat::Mode::S_IRWXU,
+        )?)
+    }
+
+    /// The names in it, at most `most` of them, read from what is open, whatever its name names by
+    /// then. It is opened once more for that, relative to itself, so that a listing has a reading
+    /// position of its own and begins at the first name. What cannot be read after a first name ends
+    /// the listing there.
+    fn names(&self, most: usize) -> std::io::Result<Vec<OsString>> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let listed = self.file(Path::new("."), Self::DIRECTORY)?;
+        let mut listed = nix::dir::Dir::from_fd(listed.into())?;
+        Ok(listed
+            .iter()
+            // (`.` and `..` are among what is read)
+            .take(most.saturating_add(2))
+            .map_while(Result::ok)
+            .map(|entry| OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())
+            .filter(|name| name != "." && name != "..")
+            .take(most)
+            .collect())
     }
 
     /// The directory's write turn (P5e, V2): an exclusive `flock` on the directory itself, waited
@@ -22295,7 +22507,7 @@ mod tests {
             std::fs::create_dir(own.join(other)).unwrap();
         }
 
-        let made = Scratch::new_in(&own).unwrap();
+        let made = Scratch::new_in(&At::open(&own, false).unwrap()).unwrap();
         // a new directory of its own under `own`, named `tmp-…` (the rest of the name is the
         // build's: a process id before 0.11.0, drawn at random since, F3.a)
         let mine = made.0.clone();
@@ -22331,10 +22543,10 @@ mod tests {
         let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-lock");
         let own = scratch.join("own");
         std::fs::create_dir(&own).unwrap();
-        let held = Scratch::new_in(&own).unwrap();
+        let held = Scratch::new_in(&At::open(&own, false).unwrap()).unwrap();
         let left = own.join(format!("{SCRATCH_PREFIX}0123456789abcdef"));
         std::fs::create_dir_all(left.join("work")).unwrap();
-        let other = Scratch::new_in(&own).unwrap();
+        let other = Scratch::new_in(&At::open(&own, false).unwrap()).unwrap();
         assert!(
             held.0.is_dir(),
             "a scratch directory whose lock is held was removed"
@@ -22365,7 +22577,7 @@ mod tests {
         let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-mode");
         let own = scratch.join("own");
         std::fs::create_dir(&own).unwrap();
-        let made = Scratch::new_in(&own).unwrap();
+        let made = Scratch::new_in(&At::open(&own, false).unwrap()).unwrap();
         assert_eq!(
             std::fs::metadata(&made.0).unwrap().permissions().mode() & 0o777,
             0o700,
@@ -22781,6 +22993,352 @@ mod tests {
                 "{row}: {said}"
             );
         }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493), after the scratch directory was checked: another directory
+    /// of the user's takes its name before the hook clears what is stale and makes its own. The hook
+    /// refuses, and both directories are as they were. The counterpart: in its place, what is stale
+    /// is cleared, the rest is left, and the hook's own directory is made in it.
+    #[test]
+    fn a_directory_that_takes_the_checked_scratch_directorys_name_is_left_as_it_was() {
+        for replaced in [false, true] {
+            let scratch =
+                deep_diff_forge_testkit::Scratch::new(&format!("scrdir-later-{replaced}"));
+            let (place, named, owner) = scratch_case(scratch.path());
+            let (had, takes) = (scratch.join("had"), scratch.join("takes"));
+            used_scratch(&named, 0o700, "had");
+            used_scratch(&takes, 0o700, "takes");
+            let base = scratch_base_at(&place, None, &named, owner).unwrap();
+            let before = [whole(&named), whole(&takes)];
+            if replaced {
+                std::fs::rename(&named, &had).unwrap();
+                std::fs::rename(&takes, &named).unwrap();
+            }
+            let made = Scratch::new_in(&base);
+            if replaced {
+                assert_eq!(
+                    [whole(&had), whole(&named)],
+                    before,
+                    "a directory was written into or cleared"
+                );
+                let refused = made.err().expect("the other directory was used");
+                assert!(refused.contains(SCRATCH_MOVED), "{refused}");
+            } else {
+                let made = made.expect("(control) the directory in its place");
+                assert_eq!(made.0.parent(), Some(named.as_path()));
+                let own = made.0.file_name().unwrap().to_string_lossy().into_owned();
+                let mut left = vec![".gitignore".to_owned(), "sentinel".to_owned(), own];
+                if !Path::new("/proc/self").exists() {
+                    left.push(LEFT_PID.to_owned());
+                }
+                left.sort();
+                assert_eq!(names_of(&named), left, "(control)");
+            }
+        }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): what takes the name of a stale entry, or of the scratch
+    /// directory it is in, after the entry was opened is not removed in its place. (What takes it
+    /// after the names were compared still can be: [`clear_stale_in`] says so.)
+    #[test]
+    fn what_takes_a_stale_entrys_name_is_not_removed_in_its_place() {
+        for (left, whole_base) in [
+            (LEFT_SCRATCH, false),
+            (LEFT_SCRATCH, true),
+            (LEFT_PID, false),
+            (LEFT_PID, true),
+        ] {
+            if left == LEFT_PID && !Path::new("/proc/self").exists() {
+                continue;
+            }
+            let row = format!("{left}, the directory they are in: {whole_base}");
+            let scratch =
+                deep_diff_forge_testkit::Scratch::new(&format!("scrdir-stale-{left}-{whole_base}"));
+            let (place, named, owner) = scratch_case(scratch.path());
+            let (had, takes) = (scratch.join("had"), scratch.join("takes"));
+            for (dir, whose) in [(&named, "had"), (&takes, "takes")] {
+                std::fs::create_dir_all(dir.join(left).join("work")).unwrap();
+                std::fs::write(dir.join(left).join("work/file"), whose).unwrap();
+                mode_of(dir, 0o700);
+            }
+            let base = scratch_base_at(&place, None, &named, owner).unwrap();
+            let before = [whole(&named.join(left)), whole(&takes.join(left))];
+            let mut held = 0;
+            let made = Scratch::new_between(&base, &mut |moment| {
+                if moment == Moment::StaleHeld {
+                    held += 1;
+                    if whole_base {
+                        std::fs::rename(&named, &had).unwrap();
+                        std::fs::rename(&takes, &named).unwrap();
+                    } else {
+                        std::fs::rename(named.join(left), &had).unwrap();
+                        std::fs::rename(takes.join(left), named.join(left)).unwrap();
+                    }
+                }
+            });
+            assert_eq!(held, 1, "{row}: (control) the stale entry was not opened");
+            let kept = if whole_base {
+                had.join(left)
+            } else {
+                had.clone()
+            };
+            assert!(
+                named.join(left).exists() && kept.exists(),
+                "{row}: what took the name was removed"
+            );
+            assert_eq!([whole(&kept), whole(&named.join(left))], before, "{row}");
+            if whole_base {
+                let refused = made.err().unwrap_or_else(|| panic!("{row}: was used"));
+                assert!(refused.contains(SCRATCH_MOVED), "{row}: {refused}");
+                assert_eq!(names_of(&named), [left], "{row}: something was made in it");
+                assert_eq!(
+                    names_of(&had),
+                    [".gitignore", left],
+                    "{row}: something was left"
+                );
+            } else {
+                assert!(made.is_ok(), "{row}: {:?}", made.err());
+            }
+        }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): a stale entry is not removed under another directory either,
+    /// where the scratch directory's name goes to that one and the entry is moved into it: both names
+    /// are compared, the directory's and the entry's.
+    #[test]
+    fn a_stale_entry_moved_with_the_scratch_directorys_name_is_not_removed() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-stale-moved");
+        let (place, named, owner) = scratch_case(scratch.path());
+        let (had, takes) = (scratch.join("had"), scratch.join("takes"));
+        std::fs::create_dir_all(named.join(LEFT_SCRATCH).join("work")).unwrap();
+        mode_of(&named, 0o700);
+        std::fs::create_dir(&takes).unwrap();
+        let base = scratch_base_at(&place, None, &named, owner).unwrap();
+        let before = whole(&named.join(LEFT_SCRATCH));
+        let made = Scratch::new_between(&base, &mut |moment| {
+            if moment == Moment::StaleHeld {
+                std::fs::rename(named.join(LEFT_SCRATCH), takes.join(LEFT_SCRATCH)).unwrap();
+                std::fs::rename(&named, &had).unwrap();
+                std::fs::rename(&takes, &named).unwrap();
+            }
+        });
+        assert_eq!(names_of(&named), [LEFT_SCRATCH], "it was removed there");
+        assert_eq!(whole(&named.join(LEFT_SCRATCH)), before);
+        assert!(made.is_err(), "the other directory was used");
+    }
+
+    /// What is done to the hook's own directory before it is checked.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Done {
+        Nothing,
+        BaseReplaced,
+        OwnReplaced,
+        OwnReplacedByAnEmptyOne,
+        OwnMovedWithTheBase,
+        OpenToOthers,
+    }
+
+    impl Done {
+        /// `own` is the hook's own directory in `named`; `named` may go to `had`, and `takes` there.
+        fn act(self, own: &str, [named, had, takes]: [&Path; 3]) {
+            match self {
+                Self::Nothing => {}
+                Self::BaseReplaced => {
+                    std::fs::rename(named, had).unwrap();
+                    std::fs::rename(takes, named).unwrap();
+                    // (the other has a directory of the same name too)
+                    std::fs::create_dir(named.join(own)).unwrap();
+                }
+                Self::OwnReplaced => {
+                    std::fs::rename(named.join(own), had).unwrap();
+                    std::fs::rename(takes, named.join(own)).unwrap();
+                }
+                Self::OwnReplacedByAnEmptyOne => {
+                    std::fs::rename(named.join(own), had).unwrap();
+                    std::fs::create_dir(named.join(own)).unwrap();
+                }
+                Self::OwnMovedWithTheBase => {
+                    std::fs::rename(named.join(own), takes.join(own)).unwrap();
+                    // (the checked one has a directory of the same name too: the names alone agree)
+                    std::fs::create_dir(named.join(own)).unwrap();
+                    std::fs::rename(named, had).unwrap();
+                    std::fs::rename(takes, named).unwrap();
+                }
+                Self::OpenToOthers => mode_of(&named.join(own), 0o777),
+            }
+        }
+    }
+
+    /// The one directory a hook made for itself in the scratch directory `at`.
+    fn own_scratch_name(at: &Path) -> String {
+        let mut names = names_of(at);
+        names.retain(|name| name.starts_with(SCRATCH_PREFIX));
+        assert_eq!(names.len(), 1, "{names:?}");
+        names.remove(0)
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): the hook's own directory is checked before its name is
+    /// used, also on a file system without locks. Where the scratch directory's name or its own goes
+    /// to another directory the hook refuses, the other is left as it was, and its own, still empty,
+    /// is removed where it can be told to be its own. Where others can write it, it is refused.
+    #[test]
+    fn the_hooks_own_scratch_directory_is_checked_before_its_name_is_used() {
+        for no_locks in [false, true] {
+            for done in [
+                Done::Nothing,
+                Done::BaseReplaced,
+                Done::OwnReplaced,
+                Done::OwnReplacedByAnEmptyOne,
+                Done::OwnMovedWithTheBase,
+                Done::OpenToOthers,
+            ] {
+                let row = format!("{done:?}, no locks: {no_locks}");
+                let scratch = deep_diff_forge_testkit::Scratch::new(&format!(
+                    "scrdir-own-{done:?}-{no_locks}"
+                ));
+                let (place, named, owner) = scratch_case(scratch.path());
+                let (had, takes) = (scratch.join("had"), scratch.join("takes"));
+                std::fs::create_dir_all(&named).unwrap();
+                mode_of(&named, 0o700);
+                std::fs::create_dir(&takes).unwrap();
+                mode_of(&takes, 0o700);
+                std::fs::write(takes.join("sentinel"), "takes").unwrap();
+                let before = whole(&takes);
+                let base = scratch_base_at(&place, None, &named, owner).unwrap();
+                let mut own = String::new();
+                NO_LOCKS.set(no_locks);
+                let made = Scratch::new_between(&base, &mut |moment| {
+                    // (once: the hook may make another after it)
+                    if moment != Moment::Held || !own.is_empty() {
+                        return;
+                    }
+                    own = own_scratch_name(&named);
+                    done.act(&own, [&named, &had, &takes]);
+                });
+                NO_LOCKS.set(false);
+                let refused = |words: &str| {
+                    let said = made.as_ref().err();
+                    assert!(
+                        said.is_some_and(|said| said.contains(words)),
+                        "{row}: not refused with {words:?}: {said:?}"
+                    );
+                };
+                match done {
+                    Done::Nothing => {
+                        let made = made.as_ref().unwrap_or_else(|why| panic!("{row}: {why}"));
+                        assert_eq!(made.0, named.join(&own), "{row}");
+                        let free = lock_directory(&made.0).is_ok();
+                        assert_eq!(free, no_locks, "{row}: its lock is not held");
+                    }
+                    Done::BaseReplaced => {
+                        refused(SCRATCH_MOVED);
+                        assert_eq!(names_of(&named), ["sentinel", own.as_str()], "{row}");
+                        assert_eq!(names_of(&had), [".gitignore"], "{row}: its own was left");
+                    }
+                    Done::OwnReplaced => {
+                        refused(SCRATCH_MOVED);
+                        assert_eq!(whole(&named.join(&own)), before, "{row}");
+                    }
+                    Done::OwnReplacedByAnEmptyOne => {
+                        refused(SCRATCH_MOVED);
+                        assert!(
+                            named.join(&own).is_dir(),
+                            "{row}: what took its name was removed"
+                        );
+                    }
+                    Done::OwnMovedWithTheBase => {
+                        refused(SCRATCH_MOVED);
+                        assert_eq!(names_of(&named), ["sentinel", own.as_str()], "{row}");
+                    }
+                    Done::OpenToOthers => {
+                        refused("is not the user's alone");
+                        assert_eq!(names_of(&named), [".gitignore"], "{row}: its own was left");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493), what stays: a hook that clears stale entries may take the
+    /// new directory of another before that one has locked it, and remove it; the other then makes
+    /// one of another name. A hook never tries more than eight names.
+    #[test]
+    fn a_new_scratch_directory_that_was_cleared_is_made_again_under_another_name() {
+        for (at, removed, taken) in [
+            (Moment::Made, 1, true),
+            (Moment::Held, 1, true),
+            (Moment::Made, 7, true),
+            (Moment::Made, 8, false),
+        ] {
+            let scratch =
+                deep_diff_forge_testkit::Scratch::new(&format!("scrdir-again-{removed}-{at:?}"));
+            let (place, named, owner) = scratch_case(scratch.path());
+            let base = scratch_base_at(&place, None, &named, owner).unwrap();
+            let mut made = 0;
+            let own = Scratch::new_between(&base, &mut |moment| {
+                if moment == at {
+                    made += 1;
+                    if made <= removed {
+                        for name in names_of(&named) {
+                            if name.starts_with(SCRATCH_PREFIX) {
+                                std::fs::remove_dir(named.join(name)).unwrap();
+                            }
+                        }
+                    }
+                }
+            });
+            assert_eq!(own.is_ok(), taken, "{removed} removed: {:?}", own.err());
+            assert_eq!(
+                made,
+                if taken { removed + 1 } else { 8 },
+                "{removed} removed"
+            );
+        }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493), the open directory's own operations: a directory is made
+    /// under a new name only (a directory, a file or a link that stands there is left as it is); its
+    /// names are read up to the bound and from the first one each time; and only an empty directory
+    /// is removed.
+    #[test]
+    fn the_open_directory_makes_lists_and_removes_directories() {
+        use std::io::Seek as _;
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-at");
+        let dir = scratch.join("dir");
+        std::fs::create_dir_all(dir.join("full/inner")).unwrap();
+        std::fs::write(dir.join("file"), "a file").unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.join("link")).unwrap();
+        let at = At::open(&dir, false).unwrap();
+        for stands in ["full", "file", "link"] {
+            let refused = at.make_directory(Path::new(stands)).unwrap_err();
+            assert_eq!(
+                refused.kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "{stands}"
+            );
+        }
+        assert_eq!(names_of(&dir), ["file", "full", "link"]);
+        at.make_directory(Path::new("new")).unwrap();
+        for _ in 0..2 {
+            let mut all = at.names(4).unwrap();
+            all.sort();
+            assert_eq!(all, ["file", "full", "link", "new"]);
+            assert!(at.names(3).unwrap().len() <= 3, "the bound was passed");
+        }
+        // (another reader of the same open directory is not moved on, or back, by a listing)
+        let mut reader = nix::dir::Dir::from_fd(at.dir.try_clone().unwrap().into()).unwrap();
+        let mut begun = reader.iter();
+        begun.next().unwrap().unwrap();
+        let stands = (&at.dir).stream_position().unwrap();
+        assert_ne!(stands, 0, "(control) the reader did not begin");
+        let beside = at.names(4).unwrap().len();
+        assert_eq!(beside, 4, "the listing began where the other reader stands");
+        let now = (&at.dir).stream_position().unwrap();
+        assert_eq!(now, stands, "the other reader's position was moved");
+        drop(begun);
+        assert!(at.remove_directory(Path::new("full")).is_err());
+        at.remove_directory(Path::new("new")).unwrap();
+        assert_eq!(names_of(&dir), ["file", "full", "link"]);
     }
 
     /// Mutation run on the 0.9.0 code (S3.34.b), `trees_from`: a state's member `trees` with
