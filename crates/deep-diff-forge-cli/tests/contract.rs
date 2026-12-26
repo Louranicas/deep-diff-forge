@@ -3875,7 +3875,7 @@ fn spawnf_texts_are_placed() {
 
 /// Package RBASE (register KI-487): the documents' texts of ruling 4, Astra's words with Vesper's
 /// replacements, each with its document.
-const RBASE_TEXTS: [(&str, &str); 20] = [
+const RBASE_TEXTS: [(&str, &str); 19] = [
     // W1
     (
         "docs/reference/agent-hooks.md",
@@ -3917,21 +3917,16 @@ If the hold message names a note file, the owner can deliberately abandon that r
         "docs/reference/agent-hooks.md",
         r"The pending-resumption note is one line of JSON with a 4,096-byte read limit. It identifies the session and records how far the resumption got. When possible it identifies the repository and working tree and records byte counts and SHA-256 digests for the ledger and its readable prefix as the resumption began. Otherwise it records why DDF could not establish that history. The note establishes neither a session base nor a ledger `start` record.",
     ),
-    // W7 with W12
+    // W7
     (
         "SECURITY.md",
         r"A `SessionStart` held at the initial Git check writes no session base or ledger record. For `resume`, `compact` or `clear` without a recorded base, DDF first tries to save a pending-resumption note in the user's state directory (`session-<hash>.resuming`). This requires no Git command. The note can survive an initial Git hold. The hook reports a failure to save it. In that case, make the state directory usable and retry the resumed start. A later hook cannot infer a resumption from evidence that was never saved.
 
   Until the session has a base, a hook that finds the note must resolve the resumption before relying on a new base. Where the note identifies the repository, working tree and original ledger history, DDF checks that history and restricts the lookup to starts eligible at the time. Later appends cannot move the selection forward. An unreadable or unrecognized note, a note without a usable history boundary, or a mismatch in the required history keeps the resumption held. Damage that could hide the applicable start cannot be ignored. If the note records a failed lookup, finding no earlier start does not release the hold. A Stop that reaches this check and cannot resolve it blocks and records no pass. A readable, intact history showing no earlier start for this working tree allows a session with a `begun` note to use the current `HEAD`. A `held` note requires the earlier start to be verified.
 
-  This protection requires a note saved in the same supported state directory and a compatible build. It cannot cover a start that never ran, a failed publication, a different state directory, an older build that ignores the note or removal of the note by the same account. Failure to inspect the directory does not establish that the note is absent. If DDF cannot inspect the required session state or determine whether a pending-resumption note exists, it cannot safely establish the base to use. `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass. This can also affect a new session. Restore access to the state directory and retry.
+  This protection requires a note saved in the same supported state directory and a compatible build. It cannot cover a start that never ran, a failed publication, a different state directory, an older build that ignores the note or removal of the note by the same account. Failure to inspect the directory does not establish that the note is absent.
 
   When the initial hold leaves neither a recorded base nor a pending-resumption note, DDF can lose the distinction between that start and a missing start hook (BASE-1). Without other evidence of the start, a later unheld hook can record the project and the then-current base with `by_start` false. Work already present then lies outside this session's range. The hook reports the gap. The project ledger may independently identify commits still due for judgement. A repository writer who can introduce a hold, make commits and remove the hold can therefore move the unprotected session's base forward. Resolve the hold before starting a fresh session. That session does not recover the earlier range.",
-    ),
-    // W12 companion
-    (
-        "docs/reference/agent-hooks.md",
-        r"**Exception for unavailable initialization state.** If DDF cannot inspect the required session state or determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass, even for a new session. A Stop that reaches a known resumption's check and cannot resolve it also blocks. The stateless fallback below does not apply in either case.",
     ),
     // W8 in SECURITY.md
     (

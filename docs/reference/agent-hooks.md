@@ -704,7 +704,6 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   twice running: when the client says that it is continuing because a stop hook has just
   blocked (`stop_hook_active`), and only when the state could not be kept, the stop is
   allowed and says FAIL STANDS with the reason.
-- **Exception for unavailable initialization state.** If DDF cannot inspect the required session state or determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass, even for a new session. A Stop that reaches a known resumption's check and cannot resolve it also blocks. The stateless fallback below does not apply in either case.
 - **A stop whose state cannot be used still judges the tree** (0.11.0, F12.d; owner decision
   OD-J). When the session's state is damaged, newer or older than this build reads, its
   directory cannot be used, its key file is no key, its lists are not the ones it names, or
@@ -1011,8 +1010,8 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `{"v":1,"kind":"start","session":…,"worktree":…,"base":…}` for each session when its first
   hook finds the project (an advice hook or a session's start included). A stop reads the
   whole ledger (at most 64 MiB) for the frontier; a line that is not a record of this build
-  is passed over there, which can only judge more. A stop whose state cannot be used
-  (the exception for unavailable initialization state comes first) records the units it judged and one `stop` record `unjudged` with the state's class (the session's
+  is passed over there, which can only judge more. A stop whose state cannot be used records
+  the units it judged and one `stop` record `unjudged` with the state's class (the session's
   state was not used). **The ledger is not a boundary**: it is a file in
   the repository's Git directory with the permissions of whoever works there, the agent
   included, so a record is evidence that a stop decided so, not proof, and a missing or edited
@@ -1344,7 +1343,7 @@ project and not judged at every stop while it is true, as stated above):
   (`unknown_status` included), and every cause of the machine, the clock, the judge's chain,
   the state or the place (a judge or policy that is missing, a time-out, a lock another hook
   holds, a damaged state). A stop whose state cannot be used judges the tree without it
-  (above; the exception for unavailable initialization state comes first) and records what it judged.
+  (below) and records what it judged.
 
   How "once" is kept: each cause is remembered in the session's state by a name (its class
   and a digest of its paths) and a state (the inode, size, modification and change times and
