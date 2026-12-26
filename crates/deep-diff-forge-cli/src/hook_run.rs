@@ -24728,6 +24728,80 @@ echo '# a later policy' >>warden.toml
         }
     }
 
+    /// Vesper's report 6 on the package, row B: a resumed start beside a state that could not be read
+    /// keeps a note that says so; a state with no project put in that one's place, in the form this
+    /// build writes and reads, does not discharge it. Each later hook of the session is held, a stop
+    /// also where the client says that a block came before; what the note fixes and that state stay,
+    /// nothing is recorded and no judge runs. Beside the same state and no note (the control) a session
+    /// is judged as any other.
+    #[test]
+    fn an_empty_replacement_state_does_not_discharge_a_pending_resumption() {
+        let name = "::an_empty_replacement_state_does_not_discharge_a_pending_resumption";
+        if !in_rerun(&format!("{}{name}", module_path!())) {
+            return;
+        }
+        let case = Case::new();
+        case.before(Event::Stop);
+        case.stand_in(0);
+        let dir = case.base.join("state/deep-diff-forge/hooks");
+        let (file, plain) = (state_file(&dir, "resumed"), state_file(&dir, "plain"));
+        let empty = state_text(&super::State::default());
+        std::fs::write(&file, "{").unwrap();
+        let said = case.resume("resumed");
+        let why = "DDF could not read this session's state when the resumption began";
+        assert!(said.contains("HOLD") && said.contains(why), "{said}");
+        let target = || {
+            let note: Value =
+                serde_json::from_str(&case.note("resumed").expect("NO NOTE")).unwrap();
+            note["target"].clone()
+        };
+        let fixed = target();
+        assert_eq!(fixed, json!({"kind": "unanchored", "why": "state_unread"}));
+
+        for file in [&file, &plain] {
+            std::fs::write(file, &empty).unwrap();
+            assert_eq!(
+                load(file),
+                Ok(Some(super::State::default())),
+                "(control) not read"
+            );
+        }
+        let judged = || std::fs::read_to_string(case.base.join("judged")).unwrap_or_default();
+        let (ledger, runs) = (case.record(crate::ledger::FILE), judged());
+        let hold = Hold::unsettled(
+            Unsettled::Untargeted(Untargeted::StateUnread),
+            &resuming_file(&file),
+        );
+        for (event, active) in [
+            (Event::PostTool, false),
+            (Event::SessionStart, false),
+            (Event::Stop, false),
+            (Event::Stop, true),
+            (Event::PostTool, false),
+            (Event::Stop, false),
+        ] {
+            let what = format!("{event:?}, {active}");
+            let said = case.event_of(event, ("resumed", "resume"), active);
+            is_held(event, said.unwrap().as_deref(), &hold.stop_words(), false);
+            assert_eq!(target(), fixed, "THE TARGET: {what}");
+            let state = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(state, empty, "THE STATE: {what}");
+            let now = case.record(crate::ledger::FILE);
+            assert_eq!(now, ledger, "A RECORD: {what}");
+            assert_eq!(judged(), runs, "A JUDGE RAN: {what}");
+        }
+        for event in [Event::PostTool, Event::Stop] {
+            let said = case.event_of(event, ("plain", ""), false).unwrap();
+            let said = said.unwrap_or_default();
+            assert!(
+                !said.contains("HOLD"),
+                "NO NOTE, and held: {event:?} {said}"
+            );
+        }
+        assert!(case.kept_base("plain").is_some(), "(control) no base");
+        assert!(judged() != runs, "(control) no judge ran");
+    }
+
     /// Every start of a resumed start, its first among them, refused once, then the same start with
     /// nothing refused (Vesper's answer 26, point 5: "Read the persisted base and ledger, not merely
     /// the outward HOLD"): each is held, a base it recorded is the earlier session's, and after the
