@@ -175,21 +175,27 @@ fn run(
     clippy::disallowed_methods,
     reason = "the council execution door: names the program a job starts"
 )]
-fn job_command(
+pub(crate) fn job_command(
     program: &str,
     gate: bool,
     provider_env: &[(OsString, OsString)],
     stderr: &Path,
 ) -> Result<Option<Command>> {
     crate::child_programs_admitted()?;
+    // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before the job's command is made.
+    crate::descriptors::refuse_inheritable()?;
     if gate {
         let mut command = Command::new(program);
-        command.env_remove(crate::cli::RESTARTED_BY);
+        command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
         return Ok(Some(command));
     }
     if let Some(path) = crate::program(program) {
         let mut command = Command::new(path);
         command.env_clear().envs(provider_env.iter().cloned());
+        // The product door's restart marker reaches no provider, even one the operator listed it
+        // for: removed last, after the provider's overlay (Vesper's answer 3 on lane PDOOR,
+        // reviewer L2).
+        command.env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
         return Ok(Some(command));
     }
     let mut log = OpenOptions::new().append(true).open(stderr)?;
@@ -360,6 +366,10 @@ fn prompt(
 /// # Errors
 /// Refuses changed sources, invalid rounds/reports, incomplete blind round or duplicate execution;
 /// off Linux, every call (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Execution> {
     // Off Linux, refused before the run directory is read (KI-454, lane MACX).
     crate::child_programs_admitted()?;
@@ -520,6 +530,10 @@ const CLAUDE_ENV: [&str; 4] = [
 /// The operator's closed list of further exact names a provider gets (comma or space separated);
 /// each is passed to both providers, whatever it is.
 pub(crate) const PROVIDER_ENV_VARIABLE: &str = "DDF_COUNCIL_PROVIDER_ENV";
+/// The fixed configuration error for the product door's restart marker named in
+/// [`PROVIDER_ENV_VARIABLE`]: the marker reaches no provider, so the operator is not told it was
+/// passed (reviewer L2; Vesper's answer 8 on lane PDOOR, section 3, verbatim).
+pub(crate) const RESERVED_PROVIDER_NAME: &str = "DDF_COUNCIL_PROVIDER_ENV holds DDF_RESTARTED_BY, which is reserved for DDF and cannot be passed to a provider";
 /// The job record of what a provider was started with.
 const PROVIDER_RECORD: &str = "provider-environment.json";
 fn provider_passes(provider: Provider, name: &str, operator: &[String]) -> bool {
@@ -551,7 +565,9 @@ pub(crate) fn operator_provider_names(value: Option<&std::ffi::OsStr>) -> Result
         .split([',', ' ', '\t', '\n'])
         .filter(|name| !name.is_empty())
         .map(|name| {
-            if sandbox::variable_name(name) {
+            if name == deep_diff_forge_core::descriptors::RESTARTED_BY {
+                Err(ReviewFailure(RESERVED_PROVIDER_NAME.to_owned()))
+            } else if sandbox::variable_name(name) {
                 Ok(name.to_owned())
             } else {
                 Err(ReviewFailure(format!(
@@ -586,7 +602,7 @@ pub(crate) fn provider_environment(provider: Provider) -> Result<Vec<(OsString, 
     clippy::disallowed_methods,
     reason = "the provider door: runs the provider's `--version` under a deadline"
 )]
-fn record_provider(
+pub(crate) fn record_provider(
     jobdir: &Path,
     name: &str,
     cwd: &Path,
@@ -594,6 +610,8 @@ fn record_provider(
 ) -> Result<()> {
     use deep_diff_forge_core::process::{Limits, run_bounded};
     crate::child_programs_admitted()?;
+    // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before the probe's command is made.
+    crate::descriptors::refuse_inheritable()?;
     let mut names = environment
         .iter()
         .map(|(key, _)| key.to_string_lossy().into_owned())
@@ -607,7 +625,9 @@ fn record_provider(
                 .arg("--version")
                 .current_dir(cwd)
                 .env_clear()
-                .envs(environment.iter().cloned());
+                .envs(environment.iter().cloned())
+                // As the job's command: the marker removed last (reviewer L2).
+                .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
             let limits = Limits {
                 time: Duration::from_secs(10),
                 stdout_bytes: 4096,
@@ -1380,6 +1400,10 @@ fn refuse_another_image(directory: &Path, image_id: &str) -> Result<()> {
 /// # Errors
 /// Refuses stale sources, duplicate jobs and malformed mutation coverage results; off Linux, every
 /// call (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
     // Off Linux, refused before the run directory is read (KI-454, lane MACX).
     crate::child_programs_admitted()?;
@@ -1509,6 +1533,7 @@ mod child_programs_tests {
     /// is made, and the `--version` run starts the stand-in, which logs it.
     #[test]
     fn the_job_and_version_doors_refuse_off_linux() {
+        crate::clean_rerun!(the_job_and_version_doors_refuse_off_linux);
         let scratch = deep_diff_forge_testkit::Scratch::new("macx-exec-doors");
         let bin = scratch.path().join("bin");
         fs::create_dir(&bin).unwrap();
@@ -1556,5 +1581,54 @@ mod child_programs_tests {
             record_provider(&jobdir, provider, scratch.path(), &[]).unwrap();
             assert_eq!(calls(&bin, "codex"), ["--version"], "control");
         }
+    }
+
+    /// Lane GDOOR (KI-457; Vesper's answer 0, D6 and section 4, item 4): on Linux, the job door
+    /// (a gate's program and a provider's) and the provider's `--version` door refuse beside an
+    /// inheritable descriptor and on each fault of the reading, before the command is made: the
+    /// stand-in logs nothing and the job directory stays empty; beside a close-on-exec pipe only,
+    /// each proceeds (the command is made; the stand-in logs `--version`).
+    #[test]
+    fn the_job_and_version_doors_refuse_an_inherited_descriptor() {
+        use std::cell::Cell;
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        crate::clean_rerun!(the_job_and_version_doors_refuse_an_inherited_descriptor);
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-exec-doors");
+        let bin = scratch.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let provider = bin.join("codex");
+        let provider = provider.to_str().unwrap();
+        let stderr = scratch.path().join("stderr.log");
+        fs::write(&stderr, "").unwrap();
+        let jobdir = scratch.path().join("job");
+        fs::create_dir(&jobdir).unwrap();
+        let words = |failure: ReviewFailure| failure.0;
+        for gate in [true, false] {
+            let made = Cell::new(false);
+            crate::descriptors::testing::door_member(
+                &format!("the job door (gate {gate})"),
+                || {
+                    let command = job_command(provider, gate, &[], &stderr).map_err(words)?;
+                    made.set(command.is_some());
+                    Ok(())
+                },
+                || made.get(),
+                || assert_eq!(fs::read_to_string(&stderr).unwrap(), ""),
+            );
+        }
+        crate::descriptors::testing::door_member(
+            "the provider's --version door",
+            || record_provider(&jobdir, provider, scratch.path(), &[]).map_err(words),
+            || !calls(&bin, "codex").is_empty(),
+            || {
+                assert!(
+                    fs::read_dir(&jobdir).unwrap().next().is_none(),
+                    "the job directory was written"
+                );
+            },
+        );
     }
 }

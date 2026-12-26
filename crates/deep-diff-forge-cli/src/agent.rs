@@ -423,6 +423,12 @@ fn checks() -> Vec<Check> {
     checks
 }
 
+/// Whether `agent doctor`'s arguments ask for `--gate`: only then does it start a program (the
+/// descriptor door reads it the same way: lane PDOOR, KI-460).
+pub(crate) fn gated(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--gate")
+}
+
 fn doctor(args: &[String]) {
     crate::args::admit_or_exit(
         args,
@@ -436,11 +442,11 @@ fn doctor(args: &[String]) {
     // Lane CFGHOOK of 0.11.2 (Vesper's answer 10, point 1): the refusal mark is cleared once, at
     // this request's entry, before any check that may start Git; nothing clears it again before
     // the gate's guard below reads it (point 2).
-    deep_diff_forge_patch::clear_configuration_refusal_met();
+    crate::hook_run::Hold::begin_request();
     let mut checks = checks();
     let surfaces_agree = checks.iter().all(|c| c.ok);
     // `--gate`: also every link a judged stop depends on, in this directory's repository.
-    if args.iter().any(|a| a == "--gate") {
+    if gated(args) {
         let cwd = std::env::current_dir().unwrap_or_else(|e| {
             eprintln!("error: cannot find the current directory: {e}");
             std::process::exit(exit::IO);
@@ -468,13 +474,11 @@ fn doctor(args: &[String]) {
         // definition, an unreadable listing or a refused Git first met during the gate is a hold
         // with its late words: exit 3, nothing on stdout, one line on stderr. It is read at once
         // after the gate returns, before the checks are extended, readiness is decided, a refusal
-        // is pending or anything is written (point 3); only those three refusals are kept in the
-        // mark, and an ordinary failed link is not promoted (point 4); the mark is this one-shot
-        // process's own, and no server request reads it (point 5).
-        if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
-            .as_ref()
-            .and_then(crate::hook_run::Hold::met_on_the_way)
-        {
+        // is pending or anything is written (point 3); only those three refusals, and a start the
+        // descriptor reading refused (lane PDOOR), are kept in the marks, and an ordinary failed
+        // link is not promoted (point 4); the marks are this one-shot process's own, and no server
+        // request reads them (point 5).
+        if let Some(hold) = crate::hook_run::Hold::met() {
             eprintln!(
                 "error: agent doctor --gate could not complete its repository checks: HOLD: {}",
                 hold.cause_words()

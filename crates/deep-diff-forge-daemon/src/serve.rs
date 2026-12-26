@@ -1958,30 +1958,104 @@ mod tests {
         assert_eq!(read_capped_line(&mut cur, &mut buf, 8).expect("read"), 0);
     }
 
+    /// The daemon's end of a socket pair whose client never stops dripping: before each read the
+    /// clock moves on by [`Dripping::PACE`] and the client sends one more byte, so a byte is
+    /// always there to read and no read waits for another thread. Each arming of the socket is
+    /// held to the line's deadline: at most [`Dripping::LINE`], and less than the one before,
+    /// since the clock moved on by [`Dripping::PACE`] at least in the read between them.
+    struct Dripping {
+        client: UnixStream,
+        server: UnixStream,
+        armed: std::cell::Cell<Option<Duration>>,
+    }
+
+    impl Dripping {
+        const PACE: Duration = Duration::from_millis(1);
+        const LINE: Duration = Duration::from_millis(50);
+
+        /// Hold one arming of the socket to the line's deadline and to the arming before it.
+        fn hold_to_the_deadline(&self, timeout: Duration) {
+            assert!(
+                timeout <= Self::LINE,
+                "a read was armed past the line's deadline: {timeout:?} of {:?}",
+                Self::LINE
+            );
+            if let Some(before) = self.armed.replace(Some(timeout)) {
+                assert!(
+                    timeout < before,
+                    "a read was armed with no less than the read before it: {timeout:?} after {before:?}"
+                );
+            }
+        }
+    }
+
+    impl std::io::Read for Dripping {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: moves the clock on before each byte"
+        )]
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let from = Instant::now();
+            while from.elapsed() < Self::PACE {}
+            self.client.write_all(b"a")?;
+            self.server.read(buf)
+        }
+    }
+
+    impl ReadDeadline for Dripping {
+        fn set_read_deadline(&self, timeout: Duration) -> std::io::Result<()> {
+            self.hold_to_the_deadline(timeout);
+            self.server.set_read_deadline(timeout)
+        }
+    }
+
+    /// The deadline is absolute over a real socket: bytes that keep arriving do not extend it.
+    /// The client drips for as long as it is read (KI-488: before, it sent the line's end after
+    /// 60 ms, and a reader that started 10 ms late had a whole line before its deadline of 50 ms).
+    /// Nothing here depends on the scheduler: each byte takes at least [`Dripping::PACE`], so at
+    /// most `timeout / PACE` of them fit before the deadline, and a delay only makes them fewer.
+    /// A deadline renewed by each byte reads on to the cap instead.
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test: drips bytes in real time to check the absolute deadline"
-    )]
     fn socket_line_deadline_is_absolute_across_dripped_bytes() {
-        let (mut client, server) = UnixStream::pair().expect("socketpair");
-        let drip = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            let _ = client.write_all(b"a");
-            thread::sleep(Duration::from_millis(20));
-            let _ = client.write_all(b"b");
-            thread::sleep(Duration::from_millis(20));
-            let _ = client.write_all(b"\n");
+        let timeout = Dripping::LINE;
+        let (client, server) = UnixStream::pair().expect("socketpair");
+        let mut reader = BufReader::new(Dripping {
+            client,
+            server,
+            armed: std::cell::Cell::new(None),
         });
-        let mut reader = BufReader::new(server);
         let mut line = Vec::new();
-        let started = Instant::now();
-        let err =
-            read_capped_line_deadline(&mut reader, &mut line, 1024, Duration::from_millis(50))
-                .expect_err("drip feed must not extend the absolute deadline");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_millis(200));
-        joined(drip).unwrap();
+        let read = read_capped_line_deadline(&mut reader, &mut line, 1024, timeout);
+        assert_eq!(
+            read.map_err(|err| err.kind()),
+            Err(std::io::ErrorKind::TimedOut),
+            "drip feed must not extend the absolute deadline: {} bytes were read",
+            line.len()
+        );
+        let most = timeout.as_millis() / Dripping::PACE.as_millis();
+        assert!(
+            line.len() as u128 <= most,
+            "drip feed must not extend the absolute deadline: {} bytes were read, and only {most} fit before it",
+            line.len()
+        );
+    }
+
+    /// The other end of that deadline: a client that sends part of a line and then nothing, its
+    /// connection open. The read waits in the socket, and the socket's own timeout ends it as the
+    /// line's deadline.
+    #[test]
+    fn a_socket_that_falls_silent_ends_the_line_at_its_deadline() {
+        let (mut client, server) = UnixStream::pair().expect("socketpair");
+        client.write_all(b"ab").unwrap();
+        let reading = thread::spawn(move || {
+            let mut line = Vec::new();
+            let timeout = Duration::from_millis(50);
+            read_capped_line_deadline(&mut BufReader::new(server), &mut line, 1024, timeout)
+                .map_err(|err| err.kind())
+        });
+        let read = finished(reading, BOUND, "the deadline of a silent client's line");
+        assert_eq!(read, Err(std::io::ErrorKind::TimedOut));
+        drop(client);
     }
 
     /// A reader that hands out one byte per read and records each read deadline it is armed
@@ -2603,9 +2677,7 @@ mod tests {
 
     /// A socket path in a Scratch whose parent directory does not exist yet.
     fn scratch_socket(name: &str) -> (Scratch, std::path::PathBuf) {
-        let scratch = Scratch::new(name);
-        let sock = scratch.join("s").join("deep-diff-forge.sock");
-        (scratch, sock)
+        Scratch::for_socket(name, "s/d.sock")
     }
 
     #[test]
@@ -2629,7 +2701,7 @@ mod tests {
             0o700,
             "the managed directory is not mode 0700"
         );
-        let lock = std::fs::symlink_metadata(sock.with_file_name("deep-diff-forge.sock.lock"))
+        let lock = std::fs::symlink_metadata(sock.with_file_name("d.sock.lock"))
             .expect("the start lock sits beside the socket");
         assert!(lock.is_file());
         assert_eq!(
@@ -2885,10 +2957,9 @@ mod tests {
 
     /// A Scratch parent directory at the given mode, and the socket path inside it.
     fn scratch_socket_with_parent(name: &str, parent_mode: u32) -> (Scratch, std::path::PathBuf) {
-        let parent = Scratch::new(name);
+        let (parent, sock) = Scratch::for_socket(name, "d.sock");
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(parent_mode))
             .expect("chmod parent");
-        let sock = parent.join("deep-diff-forge.sock");
         (parent, sock)
     }
 
@@ -3459,7 +3530,7 @@ mod tests {
         let (_scratch, sock) = scratch_socket_with_parent("waitlink", 0o700);
         let location = SocketLocation::at(sock.clone());
         let bound = location.bind().unwrap();
-        let link = sock.with_file_name("link.sock");
+        let link = sock.with_file_name("l.sock");
         std::os::unix::fs::symlink(&sock, &link).unwrap();
         let waiter = SocketLocation::at(link).stop_waiter().unwrap();
         assert!(
@@ -3685,10 +3756,9 @@ mod tests {
 
     // Build a Scratch parent dir at the given mode and return (parent, sock_path).
     fn explicit_scratch(label: &str, mode: u32) -> (Scratch, std::path::PathBuf) {
-        let parent = Scratch::new(label);
+        let (parent, sock) = Scratch::for_socket(label, "d.sock");
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(mode))
             .expect("chmod parent");
-        let sock = parent.join("test.sock");
         (parent, sock)
     }
 
@@ -3733,7 +3803,7 @@ mod tests {
         let (parent, sock) = explicit_scratch("lock-link", 0o700);
         let target = parent.join("elsewhere");
         std::fs::write(&target, b"keep").unwrap();
-        std::os::unix::fs::symlink(&target, parent.join("test.sock.lock")).unwrap();
+        std::os::unix::fs::symlink(&target, parent.join("d.sock.lock")).unwrap();
         let bound = bind_explicit(&sock);
         assert!(
             bound.is_err(),
@@ -3754,7 +3824,7 @@ mod tests {
         let (parent, sock) = explicit_scratch("lock-fifo", 0o700);
         rustix::fs::mknodat(
             rustix::fs::CWD,
-            parent.join("test.sock.lock"),
+            parent.join("d.sock.lock"),
             rustix::fs::FileType::Fifo,
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
             0,
@@ -3891,10 +3961,9 @@ mod tests {
     // not mutating any pre-existing directory.
     #[test]
     fn explicit_bind_creates_missing_parent_at_0700() {
-        let scratch = Scratch::new("mkparent");
-        let parent = scratch.join("absent");
+        let (scratch, sock) = Scratch::for_socket("mkparent", "a/d.sock");
+        let parent = scratch.join("a");
         assert!(!parent.exists(), "precondition: parent must be absent");
-        let sock = parent.join("test.sock");
         let listener = bind_explicit(&sock);
         // Asserted, not unwrapped: a parent created at the umask's mode is refused by the
         // validation that follows, and that must fail here by name (U1, lane T3b). Under a umask
@@ -4721,8 +4790,7 @@ mod tests {
         reason = "test: waits, bounded, until nothing listens"
     )]
     fn only_a_socket_nothing_listens_on_is_removed() {
-        let (parent, _) = explicit_scratch("stale-live", 0o700);
-        let sock = parent.join("d.sock");
+        let (_parent, sock) = explicit_scratch("stale-live", 0o700);
         let live = UnixListener::bind(&sock).unwrap();
         let err = remove_stale_socket(&sock).expect_err("a live daemon owns it");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
@@ -4758,8 +4826,7 @@ mod tests {
         if rustix::process::geteuid().is_root() {
             return;
         }
-        let (parent, _) = explicit_scratch("unprobed", 0o700);
-        let sock = parent.join("d.sock");
+        let (_parent, sock) = explicit_scratch("unprobed", 0o700);
         drop(UnixListener::bind(&sock).unwrap());
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).unwrap();
         let err = remove_stale_socket(&sock).expect_err("the probe was refused, not answered");
@@ -4777,9 +4844,9 @@ mod tests {
         // lstat through a regular file fails with ENOTDIR. Only ENOENT means
         // "nothing to remove"; anything else must surface as an error.
         let (parent, _) = explicit_scratch("stale-nd", 0o700);
-        let file = parent.join("file");
+        let file = parent.join("f");
         std::fs::write(&file, b"keep").unwrap();
-        let err = remove_stale_socket(&file.join("d.sock")).expect_err("ENOTDIR");
+        let err = remove_stale_socket(&file.join("d")).expect_err("ENOTDIR");
         assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }
@@ -4788,9 +4855,9 @@ mod tests {
     fn explicit_bind_propagates_non_missing_parent_errors() {
         // A parent below a regular file is not "missing"; nothing is created.
         let (parent, _) = explicit_scratch("parent-nd", 0o700);
-        let file = parent.join("file");
+        let file = parent.join("f");
         std::fs::write(&file, b"keep").unwrap();
-        let err = bind_explicit(&file.join("sub").join("d.sock")).expect_err("ENOTDIR");
+        let err = bind_explicit(&file.join("s").join("d")).expect_err("ENOTDIR");
         assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }
@@ -5007,10 +5074,9 @@ mod ds_tests {
         name: &str,
         engine: Engine,
     ) -> (Scratch, PathBuf, thread::JoinHandle<std::io::Result<()>>) {
-        let scratch = Scratch::new(name);
+        let (scratch, sock) = Scratch::for_socket(name, "d.sock");
         std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
             .expect("chmod scratch");
-        let sock = scratch.join("d.sock");
         let at = SocketLocation::at(sock.clone());
         let handle = thread::spawn(move || run_server_with(&at, engine));
         for _ in 0..500 {
@@ -5494,18 +5560,19 @@ mod ds_tests {
     /// the target to 0700 (the validation after it then refused the path).
     #[test]
     fn a_new_socket_parent_replaced_by_a_link_is_not_chmodded_through_it() {
-        let scratch = Scratch::new("ds5");
+        let (scratch, sock) = Scratch::for_socket("ds5", "f/g/d");
         let target = scratch.join("target");
         std::fs::create_dir(&target).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let parent = scratch.join("new");
+        let parent = scratch.join("n");
         let moved = scratch.join("moved");
         let link_to = target.clone();
         test_hooks::set_after_create(Some(Box::new(move |made: &Path| {
             std::fs::rename(made, &moved).expect("move the new directory away");
             std::os::unix::fs::symlink(&link_to, made).expect("a link in its place");
         })));
-        let bound = bind_explicit(&parent.join("d.sock"));
+        // (within the scratch's fit: a path too long for a socket would be refused for its length)
+        let bound = bind_explicit(&parent.join("d"));
         test_hooks::set_after_create(None);
         assert!(bound.is_err(), "a socket was bound through the link");
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
@@ -5513,10 +5580,10 @@ mod ds_tests {
             mode, 0o755,
             "the link's target was chmodded through the link"
         );
-        assert!(!target.join("d.sock").exists());
+        assert!(!target.join("d").exists());
         // Without the swap, the new parent is made 0700 and bound.
-        let fresh = scratch.join("fresh").join("deeper");
-        let listener = bind_explicit(&fresh.join("d.sock")).expect("bound");
+        let fresh = scratch.join("f/g");
+        let listener = bind_explicit(&sock).expect("bound");
         let mode = std::fs::symlink_metadata(&fresh)
             .unwrap()
             .permissions()
@@ -5572,21 +5639,17 @@ mod ds_tests {
         reason = "test: spawns itself as a child that sets its own umask, and waits on a deadline"
     )]
     fn a_new_socket_parent_under_each_umask() {
-        let scratch = Scratch::new("ds-umask");
+        let (scratch, _) = Scratch::for_socket("ds-umask", "0/n/s");
         std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        for (mask, nested, served) in [
-            ("077", false, true),
-            ("277", false, true),
-            ("477", false, false),
-            ("477", true, false),
+        for (case, mask, nested, served) in [
+            ("0", "077", false, true),
+            ("1", "277", false, true),
+            ("2", "477", false, false),
+            ("3", "477", true, false),
         ] {
-            let top = scratch.join(format!("m{mask}-{nested}"));
-            let parent = if nested {
-                top.join("deeper")
-            } else {
-                top.clone()
-            };
-            let sock = parent.join("d.sock");
+            let top = scratch.join(case);
+            let parent = if nested { top.join("n") } else { top.clone() };
+            let sock = parent.join("s");
             let outcome = scratch.join(format!("outcome-{mask}-{nested}"));
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -5684,7 +5747,7 @@ mod ds_tests {
         reason = "test: spawns itself as the child server and waits on a deadline"
     )]
     fn with_json_logs_a_panic_is_one_json_line() {
-        let scratch = Scratch::new("ds7");
+        let (scratch, sock) = Scratch::for_socket("ds7", "d.sock");
         std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let log = scratch.join("stderr");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -5695,7 +5758,7 @@ mod ds_tests {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(PANIC_CHILD_ENV, scratch.join("d.sock"))
+            .env(PANIC_CHILD_ENV, &sock)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())

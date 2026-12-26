@@ -483,7 +483,7 @@ fn carried(text: &str, markers: &[String]) -> Vec<String> {
 /// or Git's words in 23 of the 33 answers and messages.
 #[test]
 fn three_members_put_no_outside_marker_in_a_hunks_answer_or_a_hook_message() {
-    let scratch = Scratch::new("h1-canary");
+    let (scratch, _) = Scratch::for_socket("h1-canary", "s/d.sock");
     let top = std::fs::canonicalize(scratch.path()).unwrap();
     let members = [sd1(&top), words(&top), submodule(&top)];
     let clean = top.join("roots/clean");
@@ -792,7 +792,7 @@ impl Drop for Feeder {
     reason = "the members, then one table of reads over three transports, then the hooks"
 )]
 fn links_out_of_the_working_tree_put_no_outside_marker_in_an_answer() {
-    let scratch = Scratch::new("c210-canary");
+    let (scratch, _) = Scratch::for_socket("c210-canary", "s/d.sock");
     let top = std::fs::canonicalize(scratch.path()).unwrap();
     std::fs::create_dir_all(top.join("outside")).unwrap();
     let mut members = Vec::new();

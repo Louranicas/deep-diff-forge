@@ -169,6 +169,17 @@ impl GitChange {
     }
 }
 
+/// How far a Git command that ended as [`GitAcquireError::Spawn`] got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnStage {
+    /// No process was started: neither the command nor the admission's `git version` before it.
+    NotStarted,
+    /// The admission's `git version` ran and failed; the command itself was not started.
+    VersionCheck,
+    /// The command was started; it could not be waited for, or its output could not be read.
+    Started,
+}
+
 /// Typed, non-panicking errors from structured Git acquisition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitAcquireError {
@@ -181,10 +192,12 @@ pub enum GitAcquireError {
     /// The Git version is not admitted for hook-free repository reads (lane CFGHOOK of 0.11.2):
     /// no repository command ran.
     GitNotAdmitted(deep_diff_forge_core::git_admission::Refusal),
-    /// Git could not be started.
+    /// Git could not be started, or what it did could not be read.
     Spawn {
         /// The Git subcommand that was being run.
         command: &'static str,
+        /// How far it got.
+        stage: SpawnStage,
         /// The operating-system error.
         detail: String,
     },
@@ -272,8 +285,15 @@ pub enum GitAcquireError {
     /// that command, and the read has no answer (lane CFGHOOK of 0.11.2, ruling 8: Vesper's
     /// answer 18). A listing that completed in a form that is not Git's is
     /// [`Self::ConfigurationUnreadable`]; a listing before a command that never started keeps
-    /// its own error.
+    /// its own error (before a second reading, [`Self::RequiredStartFailed`]).
     ConfigurationUnchecked,
+    /// The second reading of a binary change, as text, could not be started: its own start failed,
+    /// or that of the configuration listing or of the admission's `git version` before it (one of
+    /// those two that ran and failed keeps its own error, which refuses the read too). The
+    /// read has no answer: one without the reading would show the file with no line and no hazard
+    /// (lane SPAWNF of 0.11.2, KI-479; Vesper's answer 16). The words are fixed and name no
+    /// command, path or system error.
+    RequiredStartFailed,
     /// A side of a direct file comparison could not be inspected (missing, unreadable).
     FileUnreadable {
         /// `old` or `new`.
@@ -295,14 +315,16 @@ pub enum GitAcquireError {
 
 pub use deep_diff_forge_core::git::{
     CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNCHECKED,
-    CONFIGURATION_UNREADABLE,
+    CONFIGURATION_UNREADABLE, REQUIRED_START_FAILED,
 };
 
 impl std::fmt::Display for GitAcquireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidSelection { detail } => write!(f, "invalid Git selection: {detail}"),
-            Self::Spawn { command, detail } => write!(f, "could not run `{command}`: {detail}"),
+            Self::Spawn {
+                command, detail, ..
+            } => write!(f, "could not run `{command}`: {detail}"),
             Self::CommandFailed {
                 command,
                 code,
@@ -351,6 +373,7 @@ impl std::fmt::Display for GitAcquireError {
             Self::ConfigurationHook { after: true } => f.write_str(CONFIGURATION_HOOK_AFTER),
             Self::ConfigurationUnreadable => f.write_str(CONFIGURATION_UNREADABLE),
             Self::ConfigurationUnchecked => f.write_str(CONFIGURATION_UNCHECKED),
+            Self::RequiredStartFailed => f.write_str(REQUIRED_START_FAILED),
             Self::GitNotAdmitted(refusal) => write!(f, "{refusal}"),
             Self::FileUnreadable { side, detail } => {
                 write!(f, "cannot read the {side} file: {detail}")
@@ -362,22 +385,73 @@ impl std::fmt::Display for GitAcquireError {
 
 impl std::error::Error for GitAcquireError {}
 
+/// Why the descriptor reading before a Git start refused it ([`GitAcquireError::descriptor_cause`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorCause {
+    /// It found an inheritable descriptor above 2.
+    Found,
+    /// It did not complete.
+    Unchecked,
+}
+
 impl GitAcquireError {
     /// Whether this refusal says that a hook may run or that the Git is not admitted
     /// ([`Self::ConfigurationHook`], before or after a command, [`Self::ConfigurationUnreadable`],
-    /// [`Self::ConfigurationUnchecked`], [`Self::GitNotAdmitted`]; lane CFGHOOK of 0.11.2). Such a refusal is returned to the
+    /// [`Self::ConfigurationUnchecked`], [`Self::GitNotAdmitted`]; lane CFGHOOK of 0.11.2), or that
+    /// the descriptor reading refused the Git start ([`Self::descriptor_refusal`]; lane PDOOR,
+    /// Vesper's answer 13, section 1), or that a second reading could not be started
+    /// ([`Self::RequiredStartFailed`]; lane SPAWNF). Such a refusal is returned to the
     /// caller wherever it is met: it is never read as a failed second reading, an attribute, a
     /// directory not looked at or an empty listing (review of lane CFGHOOK, the Claude
     /// reviewer's M1: the second reading's listings were swallowed and the answer returned).
     #[must_use]
-    pub const fn refuses_the_read(&self) -> bool {
-        matches!(
-            self,
-            Self::ConfigurationHook { .. }
-                | Self::ConfigurationUnreadable
-                | Self::ConfigurationUnchecked
-                | Self::GitNotAdmitted(_)
-        )
+    pub fn refuses_the_read(&self) -> bool {
+        self.descriptor_refusal().is_some()
+            || matches!(
+                self,
+                Self::ConfigurationHook { .. }
+                    | Self::ConfigurationUnreadable
+                    | Self::ConfigurationUnchecked
+                    | Self::GitNotAdmitted(_)
+                    | Self::RequiredStartFailed
+            )
+    }
+
+    /// The fixed message of a refused Git start whose reason is the descriptor reading: one of the
+    /// admission's two ([`DESCRIPTOR_FOUND`](deep_diff_forge_core::git_admission::DESCRIPTOR_FOUND),
+    /// [`DESCRIPTORS_UNCHECKED`](deep_diff_forge_core::git_admission::DESCRIPTORS_UNCHECKED)) or
+    /// this crate's two, each with its own prefix (lane PDOOR; Vesper's answer 12, section 4).
+    /// `None` for every other error: a [`Self::Spawn`] is recognised only when its whole detail
+    /// equals one of the four, and what is returned is that constant, never the detail, so no
+    /// operating-system or Git text passes through here.
+    #[must_use]
+    pub fn descriptor_refusal(&self) -> Option<&'static str> {
+        self.descriptor_refused().map(|(fixed, _)| fixed)
+    }
+
+    /// What the descriptor reading of [`Self::descriptor_refusal`] ended with; `None` where that is.
+    #[must_use]
+    pub fn descriptor_cause(&self) -> Option<DescriptorCause> {
+        self.descriptor_refused().map(|(_, cause)| cause)
+    }
+
+    fn descriptor_refused(&self) -> Option<(&'static str, DescriptorCause)> {
+        use crate::git_acquire::{DESCRIPTOR_FOUND, DESCRIPTORS_UNCHECKED};
+        use deep_diff_forge_core::git_admission;
+        let Self::Spawn { detail, .. } = self else {
+            return None;
+        };
+        [
+            (git_admission::DESCRIPTOR_FOUND, DescriptorCause::Found),
+            (
+                git_admission::DESCRIPTORS_UNCHECKED,
+                DescriptorCause::Unchecked,
+            ),
+            (DESCRIPTOR_FOUND, DescriptorCause::Found),
+            (DESCRIPTORS_UNCHECKED, DescriptorCause::Unchecked),
+        ]
+        .into_iter()
+        .find(|(fixed, _)| detail == fixed)
     }
 }
 

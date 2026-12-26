@@ -2685,7 +2685,7 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
             }
             "a socket at .git" => {
                 std::fs::remove_dir_all(sub.join(".git")).unwrap();
-                drop(std::os::unix::net::UnixListener::bind(sub.join(".git")).unwrap());
+                socket_at(&sub.join(".git"));
             }
             "an unreadable directory above the gitlink" => {
                 use std::os::unix::fs::PermissionsExt as _;

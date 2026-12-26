@@ -2,6 +2,7 @@
 // Design/status: docs/RECOMMENDATION_INTEGRATION.md#patch-truth
 // Module index: docs/RECOMMENDATION_INTEGRATION.md#patch-truth
 mod deploy;
+pub mod descriptors;
 pub mod exit;
 pub mod file;
 pub mod git;

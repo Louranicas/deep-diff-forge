@@ -10,13 +10,18 @@
 //! into `sleep` by `exec`, so the process DDF kills is the whole of it; each such process id is
 //! kept, and every member checks that none of them is left. The surfaces of each member run side
 //! by side, so a member takes about the longest limit, 120 s.
+//!
+//! Lane SPAWNF (KI-479; Vesper's answer 16) uses the same surfaces for a second reading that cannot
+//! be started: every one of them refuses with her message, code 3 over JSON-RPC, and no answer.
 #![cfg(unix)]
 #![expect(
     clippy::disallowed_methods,
     reason = "integration test: drives the binary, a daemon, real Git and temporary repositories"
 )]
 
-use deep_diff_forge_patch::{CONFIGURATION_HOOK_AFTER, CONFIGURATION_UNCHECKED};
+use deep_diff_forge_patch::{
+    CONFIGURATION_HOOK_AFTER, CONFIGURATION_UNCHECKED, REQUIRED_START_FAILED,
+};
 use deep_diff_forge_testkit::Scratch;
 use serde_json::{Value, json};
 use std::io::{BufRead as _, Write as _};
@@ -128,14 +133,25 @@ enum Said {
 /// hangs, writes two million bytes, or exits 1); with `near-end` (lane POSTL of 0.11.2, KI-468)
 /// it keeps the wall-clock time of its first call in `bin/t0`, and a second reading sleeps until
 /// 0.6 s before that time and the seconds in `bin/limit` before it runs (GNU `date +%N`: Linux).
+/// It makes itself unrunnable too at `git check-attr` with `unrun-at-attr` (every start after that
+/// one fails), and at the listing after the first patch reading with `unrun-before-attr` (every
+/// start from `git check-attr` on fails). With `u.bin` in the working tree, the read takes the
+/// untracked files with it. With `list-fail-at-attr` the listings after `git check-attr` exit 1
+/// with words of their own.
 struct Stand {
     root: PathBuf,
     allowed: PathBuf,
     home: PathBuf,
     state: PathBuf,
     bin: PathBuf,
+    /// Bytes of environment DDF, and so every Git it starts, is given beside the rest
+    /// ([`Stand::command`]).
+    pad: std::cell::Cell<usize>,
     _scratch: Scratch,
 }
+
+/// The variables that hold [`Stand::pad`], each below the system's limit for one string.
+const PADS: [&str; 6] = ["PAD0", "PAD1", "PAD2", "PAD3", "PAD4", "PAD5"];
 
 impl Stand {
     fn new(name: &str) -> Self {
@@ -164,15 +180,19 @@ impl Stand {
         let script = format!(
             r#"#!/bin/sh
 o='{bin}'
+unset {pads}
 printf '%s\n' "$*" >> "$o/calls"
 if [ -f "$o/near-end" ] && [ ! -f "$o/t0" ]; then '{date}' +%s.%N > "$o/t0"; fi
 case " $* " in
   *" version "*) exec '{real}' "$@";;
   *" --list "*"--show-scope"*)
+    if [ -f "$o/patched" ] && [ -f "$o/unrun-before-attr" ]; then '{chmod}' 000 "$o/git"; fi
+    if [ -f "$o/list-fail" ]; then printf 'fatal: SECRET \033[31m\n' >&2; exit 1; fi
     if [ -f "$o/list-hang" ]; then echo $$ >> "$o/pids"; exec '{sleep}' 600; fi
     if [ -f "$o/list-big" ]; then exec '{head}' -c 2000000 /dev/zero; fi
-    if [ -f "$o/list-fail" ]; then exit 1; fi
     exec '{real}' "$@";;
+  *" check-attr "*) if [ -f "$o/list-fail-at-attr" ]; then : > "$o/list-fail"; fi
+    if [ -f "$o/unrun-at-attr" ]; then '{chmod}' 000 "$o/git"; fi;;
   *" --no-index "*) ;;
   *" --text "*)
     if [ -f "$o/list-hang-at-text" ]; then : > "$o/list-hang"; fi
@@ -189,6 +209,7 @@ case " $* " in
       echo $$ >> "$o/pids"
       exec '{sleep}' 600
     fi;;
+  *" --patch "*) : > "$o/patched";;
 esac
 exec '{real}' "$@"
 "#,
@@ -199,6 +220,7 @@ exec '{real}' "$@"
             chmod = program_path("chmod"),
             date = program_path("date"),
             awk = program_path("awk"),
+            pads = PADS.join(" "),
         );
         program(&bin.join("git"), &script);
         Self {
@@ -207,6 +229,7 @@ exec '{real}' "$@"
             home,
             state,
             bin,
+            pad: std::cell::Cell::new(0),
             _scratch: scratch,
         }
     }
@@ -216,9 +239,17 @@ exec '{real}' "$@"
     }
 
     /// The binary with this stand's environment: nothing inherited, the stand-in alone on
-    /// `PATH`.
+    /// `PATH`. With [`Stand::pad`], under a stack limit of 2 MiB, so the system refuses to start a
+    /// program whose arguments and environment are over 512 KiB.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(bin());
+        let pad = self.pad.get();
+        let mut command = if pad == 0 {
+            Command::new(bin())
+        } else {
+            let mut limited = Command::new(program_path("sh"));
+            limited.args(["-c", "ulimit -S -s 2048 && exec \"$0\" \"$@\"", bin()]);
+            limited
+        };
         command
             .current_dir(&self.root)
             .env_clear()
@@ -227,7 +258,27 @@ exec '{real}' "$@"
             .env("XDG_STATE_HOME", &self.state)
             .env("PATH", &self.bin)
             .args(args);
+        for (at, name) in PADS.iter().enumerate() {
+            let bytes = pad.saturating_sub(at * 100_000).min(100_000);
+            if bytes > 0 {
+                command.env(name, "x".repeat(bytes));
+            }
+        }
         command
+    }
+
+    /// Undo the tracked change and add the untracked binary file `u.bin`.
+    fn add_untracked(&self) {
+        git(&self.root, &["reset", "-q", "--hard"]);
+        std::fs::write(self.root.join("u.bin"), b"a\0c\n").unwrap();
+    }
+
+    /// [`Stand::ask`]; `None` where the environment is too large for DDF itself.
+    #[cfg(target_os = "linux")]
+    fn ask_padded(&self, surface: Surface) -> Option<Said> {
+        // (126: the shell could not start it, asked with more arguments than any surface has)
+        let tried = self.run(&["--version", &"x".repeat(1000)], "");
+        (tried.status.code() != Some(126)).then(|| self.ask(surface))
     }
 
     /// The second readings the stand-in saw.
@@ -254,9 +305,31 @@ exec '{real}' "$@"
         }
     }
 
+    /// The stand-in's calls, each in a word: `check-attr`, `listing`, `text` (a second reading) or
+    /// `other`.
+    fn call_words(&self) -> Vec<&'static str> {
+        std::fs::read_to_string(self.bin.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(|call| {
+                if call.contains(" check-attr ") {
+                    "check-attr"
+                } else if call.contains("--show-scope") {
+                    "listing"
+                } else if call.contains("--text") {
+                    "text"
+                } else {
+                    "other"
+                }
+            })
+            .collect()
+    }
+
     /// `review.change` of the working tree at `surface`.
     fn ask(&self, surface: Surface) -> Said {
-        let params = json!({"repo": self.root, "selection": "working_tree"});
+        let whole = self.root.join("u.bin").exists();
+        let params =
+            json!({"repo": self.root, "selection": "working_tree", "include_untracked": whole});
         let allowed = self.allowed.to_str().unwrap();
         match surface {
             Surface::Rpc => {
@@ -295,7 +368,11 @@ exec '{real}' "$@"
                 }
             }
             Surface::OneShot => {
-                let out = self.run(&["--git-working-tree", "--acquisition-json"], "");
+                let mut args = vec!["--git-working-tree", "--acquisition-json"];
+                if whole {
+                    args.push("--include-untracked");
+                }
+                let out = self.run(&args, "");
                 if out.status.code() == Some(0) {
                     Said::Answered
                 } else {
@@ -345,12 +422,11 @@ struct Daemon(
 
 impl Daemon {
     fn start(stand: &Stand) -> Self {
-        let short = Scratch::new("cfd");
+        let (short, socket) = Scratch::for_socket("cfd", "d/d.sock");
         let dir = short.join("d");
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
-        let socket = dir.join("d.sock");
         let child = stand
             .command(&["daemon", "start", "--foreground", "--socket"])
             .arg(&socket)
@@ -397,13 +473,17 @@ impl Drop for Daemon {
     }
 }
 
-/// Each surface's refusal with `words` and no answer: RPC and the daemon error -32602 with the
-/// words, MCP a tool error with the words, the one-shot read exit 3, nothing on standard output
-/// and the words on standard error. `None` when it is so, else what the surface did instead.
-fn refused_with(surface: Surface, said: &Said, words: &str) -> Option<String> {
+/// Each surface's refusal with `words` and no answer: RPC and the daemon error `error` with the
+/// words, MCP a tool error with the words (after `daemon error N: ` for a code of DDF's own), the
+/// one-shot read exit 3, nothing on standard output and the words on standard error. `None` when it
+/// is so, else what the surface did instead.
+fn refused_with(surface: Surface, said: &Said, error: i64, words: &str) -> Option<String> {
     let right = match (surface, said) {
         (Surface::Rpc | Surface::Daemon, Said::Error { code, words: got }) => {
-            *code == -32602 && got == words
+            *code == error && got == words
+        }
+        (Surface::Mcp, Said::ToolError(text)) if error > 0 => {
+            *text == format!("daemon error {error}: {words}")
         }
         (Surface::Mcp, Said::ToolError(text)) => text == words,
         (
@@ -457,7 +537,9 @@ fn a_timed_out_second_reading_with_a_persistent_definition_gives_no_answer_at_an
     eprintln!("N5 SURFACES, HOOK: {:?} side by side", started.elapsed());
     let wrong: Vec<String> = said
         .iter()
-        .filter_map(|(surface, said, _)| refused_with(*surface, said, CONFIGURATION_HOOK_AFTER))
+        .filter_map(|(surface, said, _)| {
+            refused_with(*surface, said, -32602, CONFIGURATION_HOOK_AFTER)
+        })
         .collect();
     assert!(
         wrong.is_empty(),
@@ -503,7 +585,7 @@ fn a_completed_second_reading_whose_listing_does_not_complete_gives_no_answer_at
         .iter()
         .flat_map(|(row, said)| {
             said.iter().filter_map(move |(surface, said, _)| {
-                refused_with(*surface, said, CONFIGURATION_UNCHECKED)
+                refused_with(*surface, said, -32602, CONFIGURATION_UNCHECKED)
                     .map(|why| format!("{row}, {why}"))
             })
         })
@@ -597,7 +679,7 @@ fn an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_
     for (row, said) in &rows {
         for (surface, said, since, stand) in said {
             eprintln!("KI468 {row}, {surface:?}: answered {since:.3} s after the first call");
-            if let Some(why) = refused_with(*surface, said, CONFIGURATION_UNCHECKED) {
+            if let Some(why) = refused_with(*surface, said, -32602, CONFIGURATION_UNCHECKED) {
                 wrong.push(format!("{row}, {why}"));
             }
             assert_eq!(
@@ -622,5 +704,172 @@ fn an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_
     assert!(
         wrong.is_empty(),
         "KI468: not ConfigurationUnchecked's refusal alone at {wrong:#?}"
+    );
+}
+
+/// JSON-RPC's code of a Git failure (`deep_diff_forge_daemon`'s `GIT_FAILED`).
+const GIT_FAILED: i64 = 3;
+
+/// The file at `path` in an answer of the outline or of `--json`: its hunks and whether a line's or
+/// a hunk's hazards hold `control`.
+fn text_of(answer: &Value, path: &str) -> (usize, bool) {
+    let files = answer["files"].as_array().unwrap();
+    let file = files.iter().find(|file| file["path"] == path);
+    let hunks = file.unwrap_or_else(|| panic!("no {path}: {answer}"))["hunks"]
+        .as_array()
+        .unwrap();
+    let told = |at: &Value| {
+        let hazards = at["hazards"].as_array();
+        hazards.is_some_and(|hazards| hazards.iter().any(|hazard| hazard == "control"))
+    };
+    let hazard = hunks
+        .iter()
+        .any(|hunk| told(hunk) || hunk["lines"].as_array().is_some_and(|l| l.iter().any(told)));
+    (hunks.len(), hazard)
+}
+
+/// Lane SPAWNF, the control: with nothing in the way the binary file's text and its hazard are in
+/// the one-shot answer and in the server's, tracked and untracked, and the server calls the file
+/// complete.
+#[test]
+fn the_text_and_the_hazard_of_a_binary_file_are_in_the_answer() {
+    for untracked in [false, true] {
+        let stand = Stand::new("whole");
+        let (path, mut args) = ("b.bin", vec!["--git-working-tree", "--json"]);
+        let path = if untracked {
+            stand.add_untracked();
+            args.push("--include-untracked");
+            "u.bin"
+        } else {
+            path
+        };
+        let out = stand.run(&args, "");
+        let one_shot: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(text_of(&one_shot, path), (1, true), "ONE SHOT: {one_shot}");
+        let params = json!({"repo": stand.root, "selection": "working_tree", "include_untracked": untracked});
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": params});
+        let allowed = stand.allowed.to_str().unwrap();
+        let out = stand.run(&["rpc", "--allow-repo", allowed], &format!("{request}\n"));
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let served = &answer["result"];
+        assert_eq!(text_of(served, path), (1, true), "RPC: {served}");
+        let mut files = served["files"].as_array().unwrap().iter();
+        let file = files.find(|file| file["path"] == path).unwrap();
+        assert_eq!(file["complete"], true, "RPC: {served}");
+    }
+}
+
+/// Lane SPAWNF: at every surface, the listing before the second reading cannot be started; nor can
+/// anything from `git check-attr` on (the one-run row of the measurement of KI-479); nor the
+/// untracked second reading: her message and no answer, and no second reading in the stand-in's
+/// notes. (The notes show what ran; that the start was asked for is held in the patch crate's
+/// `failed_start_tests`, and by the message, which only a refused start gives.)
+#[test]
+fn a_second_reading_that_cannot_be_started_gives_no_answer_at_any_surface() {
+    let mut wrong = Vec::new();
+    for (row, flag, untracked, tail) in [
+        ("before", "unrun-at-attr", false, "check-attr"),
+        ("rest", "unrun-before-attr", false, "listing"),
+        ("untracked", "unrun-at-attr", true, "check-attr"),
+    ] {
+        for surface in SURFACES {
+            let stand = Stand::new(&format!("spawnf-{row}-{surface:?}"));
+            if untracked {
+                stand.add_untracked();
+            }
+            assert_eq!(stand.ask(surface), Said::Answered, "(control) {row}");
+            assert!(stand.call_words().contains(&"text"), "(control) {row}");
+            for old in ["calls", "patched"] {
+                std::fs::remove_file(stand.bin.join(old)).unwrap();
+            }
+            stand.flag(flag);
+            let said = stand.ask(surface);
+            wrong.extend(
+                refused_with(surface, &said, GIT_FAILED, REQUIRED_START_FAILED)
+                    .map(|why| format!("{row}, {why}")),
+            );
+            let calls = stand.call_words();
+            assert!(!calls.contains(&"text"), "{row}, {surface:?}: {calls:?}");
+            assert_eq!(calls.last(), Some(&tail), "{row}, {surface:?}: {calls:?}");
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "SPAWNF: not the failed start's refusal alone at {wrong:#?}"
+    );
+}
+
+/// Lane SPAWNF: at every surface, the tracked second reading's own start alone fails: the listing
+/// before it runs and none follows it, though it could (Vesper's answer 17, B). Its command line is the longest of the read's, so with an environment of the right
+/// size the system refuses it (`E2BIG`) and starts every other; the size is found by halving, on
+/// what the stand-in noted, never on what the surface said.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_reading_whose_own_start_fails_gives_no_answer_at_any_surface() {
+    let mut wrong = Vec::new();
+    for surface in SURFACES {
+        let stand = Stand::new(&format!("spawnf-own-{surface:?}"));
+        assert_eq!(stand.ask(surface), Said::Answered, "(control)");
+        let (mut least, mut most) = (0, 600_000);
+        let (said, calls) = loop {
+            assert!(most - least > 1, "no size at which that start alone fails");
+            stand.pad.set(usize::midpoint(least, most));
+            let _ = std::fs::remove_file(stand.bin.join("calls"));
+            let said = stand.ask_padded(surface);
+            let calls = stand.call_words();
+            if calls.contains(&"text") {
+                least = stand.pad.get();
+            } else if let (Some(said), true) = (said, calls.contains(&"check-attr")) {
+                break (said, calls);
+            } else {
+                most = stand.pad.get();
+            }
+        };
+        wrong.extend(refused_with(
+            surface,
+            &said,
+            GIT_FAILED,
+            REQUIRED_START_FAILED,
+        ));
+        let query = calls.iter().position(|call| *call == "check-attr").unwrap();
+        assert_eq!(
+            calls[query + 1..],
+            ["listing"],
+            "{surface:?}: not the listing before it alone: {calls:?}"
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "SPAWNF OWN START: not the failed start's refusal alone at {wrong:#?}"
+    );
+}
+
+/// Lane SPAWNF (Vesper's answer 17, A): at every surface, the listing before the second reading
+/// runs and exits 1: its own error and no answer, not the words of a failed start, and the second
+/// reading does not run. A client is not told Git's own words; the one-shot command shows them
+/// with their control characters escaped.
+#[test]
+fn a_listing_that_fails_before_the_second_reading_gives_no_answer_at_any_surface() {
+    let mut wrong = Vec::new();
+    for (surface, said, stand) in at_every_surface("spawnf-listing", &["list-fail-at-attr"]) {
+        let words = if surface == Surface::OneShot {
+            "`git config` exited with status 1: fatal: SECRET"
+        } else {
+            "`git config` exited with status 1; Git's own words are not repeated to a client: run the command in the repository to see them"
+        };
+        wrong.extend(refused_with(surface, &said, GIT_FAILED, words));
+        if let Said::Exit { stderr, .. } = &said {
+            assert!(!stderr.contains('\u{1b}'), "ONE SHOT: {stderr:?}");
+        }
+        let calls = stand.call_words();
+        assert!(
+            calls.ends_with(&["check-attr", "listing"]),
+            "{surface:?}: {calls:?}"
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "SPAWNF LISTING: not the listing's own failure alone at {wrong:#?}"
     );
 }

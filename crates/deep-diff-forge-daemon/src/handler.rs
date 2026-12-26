@@ -933,6 +933,10 @@ const ECHO_BYTES: usize = 1024;
 
 /// A `review.change` acquisition error as the daemon answers it.
 fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) -> RpcError {
+    // One of the four fixed descriptor refusals (lane PDOOR; Vesper's answer 12, section 4).
+    if let Some(fixed) = e.descriptor_refusal() {
+        return RpcError::new(crate::protocol::GIT_FAILED, fixed);
+    }
     match e {
         // The configuration defines a hook, or its listing cannot be read for one, or did not
         // complete after a command that can run one (lane CFGHOOK of 0.11.2): a refusal of the repository as it stands, as the look inside it is; the
@@ -1173,6 +1177,7 @@ fn acquire_change(
         Foreign::NotAdmitted(refusal) => {
             RpcError::new(crate::protocol::GIT_FAILED, refusal.to_string())
         }
+        Foreign::Descriptors(fixed) => RpcError::new(crate::protocol::GIT_FAILED, fixed),
         // (Git's words, and a path Git named with the system's error, are not repeated)
         Foreign::Undiscovered => RpcError::new(
             crate::protocol::GIT_FAILED,
@@ -1272,6 +1277,9 @@ enum Foreign {
     Borrows,
     /// Git could not name its directories (Git's words are not repeated: review of C1).
     Undiscovered,
+    /// The descriptor reading before a Git start refused it, in this fixed message
+    /// ([`deep_diff_forge_patch::GitAcquireError::descriptor_refusal`]).
+    Descriptors(&'static str),
     /// The Git version is not admitted (lane CFGHOOK of 0.11.2): no repository command ran.
     NotAdmitted(deep_diff_forge_core::git_admission::Refusal),
     /// The look inside its Git directories refused it ([`deep_diff_forge_patch::look_inside`]).
@@ -1308,7 +1316,9 @@ fn refuse_foreign_git_dirs(
         deep_diff_forge_patch::GitAcquireError::GitNotAdmitted(refusal) => {
             Foreign::NotAdmitted(refusal)
         }
-        _ => Foreign::Undiscovered,
+        e => e
+            .descriptor_refusal()
+            .map_or(Foreign::Undiscovered, Foreign::Descriptors),
     })?;
     for (what, dir) in [
         ("top level", &dirs.top),
@@ -3173,5 +3183,470 @@ mod tests {
         assert_eq!(answer["selected_hunks"], 0);
         assert_eq!(answer["over_budget"], true);
         assert!(answer["next_cursor"].is_null());
+    }
+
+    /// The four descriptor refusals as `review.change` answers them (lane PDOOR; Vesper's answer
+    /// 11, section 2, and answer 12, section 4): each member runs alone in its own re-run, with a
+    /// stand-in `git` first on `PATH` that notes every start and then runs the real Git. At start
+    /// number `after` it waits until this process holds what the next reading refuses, so the
+    /// readings are the real ones, at a chosen Git start, and the note shows that the refused Git
+    /// was never started.
+    #[cfg(target_os = "linux")]
+    mod descriptor_refusals {
+        use super::*;
+        use deep_diff_forge_testkit::{Scratch, rerun};
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+        use std::time::Duration;
+
+        // Her four messages, written out here: the product's constants are held against them.
+        const W5: &str = "git admission: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started";
+        const W6: &str = "git admission: inherited descriptors could not be checked completely; the requested Git process was not started";
+        const D5A: &str = "patch: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started";
+        const D5B: &str = "patch: inherited descriptors could not be checked completely; the requested Git process was not started";
+
+        /// What stands in the way of the next Git start.
+        #[derive(Clone, Copy)]
+        enum Held {
+            /// One socket open across `exec`: the reading finds it.
+            Inheritable,
+            /// More close-on-exec descriptors than a reading's entry bound: it does not complete.
+            TooMany,
+            /// The stand-in, open for writing: its start fails, as "Text file busy" (a missing
+            /// program would not do: the search of `PATH` goes on to the real Git).
+            Busy,
+        }
+        /// What is held, until it is dropped.
+        type Kept = (Option<std::os::fd::OwnedFd>, Vec<std::fs::File>);
+
+        impl Held {
+            fn hold(self, bin: &Path) -> Kept {
+                match self {
+                    Self::Inheritable => {
+                        let socket = rustix::net::socket_with(
+                            rustix::net::AddressFamily::UNIX,
+                            rustix::net::SocketType::STREAM,
+                            rustix::net::SocketFlags::empty(),
+                            None,
+                        );
+                        (Some(socket.unwrap()), Vec::new())
+                    }
+                    Self::TooMany => {
+                        use rustix::process::{Resource, getrlimit, setrlimit};
+                        let most = deep_diff_forge_core::descriptors::BOUNDS.entries + 1;
+                        let mut limit = getrlimit(Resource::Nofile);
+                        limit.current = limit.maximum;
+                        setrlimit(Resource::Nofile, limit).unwrap();
+                        let null = || std::fs::File::open("/dev/null").expect("a descriptor");
+                        (None, std::iter::repeat_with(null).take(most).collect())
+                    }
+                    Self::Busy => {
+                        let mut open = std::fs::OpenOptions::new();
+                        let git = open.append(true).open(bin.join("git"));
+                        (None, vec![git.unwrap()])
+                    }
+                }
+            }
+        }
+
+        fn script(at: &Path, text: &str) {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(at, text).unwrap();
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// The stand-in, for the real Git `git`.
+        fn stand_in(bin: &Path, git: &Path, after: usize) {
+            let text = format!(
+                "#!/bin/sh\nd='{}'\necho \"$*\" >>\"$d/starts\"\nn=0\nwhile read -r _; do n=$((n+1)); done <\"$d/starts\"\nif [ $n -eq {after} ]; then\n: >\"$d/reached\"\ni=0\nwhile [ ! -e \"$d/held\" ] && [ $i -lt 2000 ]; do sleep 0.01; i=$((i+1)); done\nfi\nexec '{}' \"$@\"\n",
+                bin.display(),
+                git.display()
+            );
+            script(&bin.join("git"), &text);
+        }
+
+        fn wait_for(file: &Path) {
+            for _ in 0..2000 {
+                if file.exists() {
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            panic!("{} never came", file.display());
+        }
+
+        fn search_path() -> OsString {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test: where the stand-in goes first"
+            )]
+            std::env::var_os("PATH").expect("PATH")
+        }
+
+        /// `true` in the re-run of `test`; otherwise re-run it, with a directory for the stand-in
+        /// first on `PATH`, and `false`: the caller returns.
+        fn in_rerun(test: &str) -> bool {
+            #[expect(clippy::disallowed_methods, reason = "test: reads the re-run's marker")]
+            if std::env::var_os(rerun::MARKER).is_some() {
+                rerun::started_clean();
+                return true;
+            }
+            let name = rerun::test_name(test);
+            let bin = Scratch::new("descriptor-refusals");
+            let mut path = OsString::from(bin.path());
+            path.push(":");
+            path.push(search_path());
+            let env = [(OsString::from("PATH"), path)];
+            let (code, stdout, stderr) = rerun::rerun_with(name, &env, None);
+            assert!(
+                code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
+                "the re-run of {name} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
+            );
+            false
+        }
+
+        /// A repository, the request for it, and the directory of the stand-in, which is first on
+        /// `PATH` and has no `git` yet: the repository is made with the real Git.
+        struct Case {
+            _scratch: Scratch,
+            root: PathBuf,
+            params: Value,
+            bin: PathBuf,
+            git: PathBuf,
+        }
+
+        impl Case {
+            /// `staged` changes of the index, `untracked` files of the working tree beside them:
+            /// with any, the request reads the working tree with its untracked files.
+            fn new(staged: &[(&str, &str)], untracked: &[(&str, &str)]) -> Self {
+                let staged: Vec<_> = staged
+                    .iter()
+                    .map(|(at, text)| (*at, (*text).to_owned()))
+                    .collect();
+                let (scratch, root) = repository("refusals", &staged, true);
+                for (at, text) in untracked {
+                    let file = root.join(at);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, text).unwrap();
+                }
+                let dirs: Vec<PathBuf> = std::env::split_paths(&search_path()).collect();
+                let mut gits = dirs[1..].iter().map(|dir| dir.join("git"));
+                let git = gits.find(|git| git.is_file()).expect("the real Git");
+                let whole = !untracked.is_empty();
+                let selection = if whole { "working_tree" } else { "staged" };
+                let params = json!({"repo": root.to_str().unwrap(), "selection": selection,
+                    "include_untracked": whole});
+                Self {
+                    _scratch: scratch,
+                    root,
+                    params,
+                    bin: dirs[0].clone(),
+                    git,
+                }
+            }
+
+            /// The answer of the request whose Git start after the first `after` ones meets
+            /// `held` (none held: `None`), and the starts noted.
+            fn answer(
+                &self,
+                after: usize,
+                held: Option<Held>,
+            ) -> (Result<Value, RpcError>, Vec<String>) {
+                let bin = &self.bin;
+                deep_diff_forge_core::git_admission::begin_request();
+                for old in ["starts", "reached", "held"] {
+                    let _ = std::fs::remove_file(bin.join(old));
+                }
+                stand_in(bin, &self.git, if held.is_some() { after } else { 0 });
+                let review = || {
+                    review_change(
+                        &self.params,
+                        std::slice::from_ref(&self.root),
+                        Wording::Released,
+                    )
+                };
+                let answer = match held {
+                    None => review(),
+                    Some(held) => std::thread::scope(|threads| {
+                        let holder = threads.spawn(move || {
+                            if after > 0 {
+                                wait_for(&bin.join("reached"));
+                            }
+                            let kept = held.hold(bin);
+                            std::fs::write(bin.join("held"), "").unwrap();
+                            kept
+                        });
+                        if after == 0 {
+                            wait_for(&bin.join("held"));
+                        }
+                        let answer = review();
+                        drop(holder.join().unwrap());
+                        answer
+                    }),
+                };
+                // A Git started and then left would still be this process's child, and its note
+                // could come later: none is left before the notes are read.
+                while rustix::process::wait(rustix::process::WaitOptions::empty()).is_ok() {}
+                let starts = std::fs::read_to_string(bin.join("starts")).unwrap_or_default();
+                (answer, starts.lines().map(str::to_owned).collect())
+            }
+        }
+
+        /// In a re-run: the refusal of a staged `review.change` whose Git start after the first
+        /// `after` ones meets `held`, and the starts noted.
+        fn refused_after(after: usize, held: Held) -> (RpcError, Vec<String>) {
+            let case = Case::new(&[("f.rs", "fn a() {}\n")], &[]);
+            let (answer, starts) = case.answer(after, Some(held));
+            let refusal = answer.expect_err("the refused start got an answer");
+            (refusal, starts)
+        }
+
+        /// The answer is `words`, and the last of the `after` Git starts noted is `last`: the
+        /// refused Git was not started.
+        fn answers(test: &str, after: usize, last: &str, held: Held, words: &str) {
+            if !in_rerun(test) {
+                return;
+            }
+            let (refusal, starts) = refused_after(after, held);
+            assert_eq!(
+                refusal.message, words,
+                "the fixed message, after {starts:?}"
+            );
+            assert_eq!(refusal.code, crate::protocol::GIT_FAILED);
+            assert_eq!(
+                starts.len(),
+                after,
+                "the refused Git was started: {starts:?}"
+            );
+            assert!(
+                starts
+                    .last()
+                    .is_none_or(|start| start.split_whitespace().any(|word| word == last)),
+                "the start before it was not {last}: {starts:?}"
+            );
+        }
+
+        macro_rules! refusal {
+            ($($test:ident: $after:literal, $last:literal, $held:ident, $words:expr;)*) => {$(
+                #[test]
+                fn $test() {
+                    let test = concat!(module_path!(), "::", stringify!($test));
+                    answers(test, $after, $last, Held::$held, $words);
+                }
+            )*};
+        }
+        // Discovery: the admission reads before `git version`, and the patch crate before
+        // `git rev-parse`. Later: the patch crate before the listing of the configuration, and the
+        // admission before the command after it.
+        refusal! {
+            discovery_answers_w5_found_by_the_admission: 0, "", Inheritable, W5;
+            discovery_answers_w6_unchecked_by_the_admission: 0, "", TooMany, W6;
+            discovery_answers_d5a_found_by_the_patch_crate: 1, "version", Inheritable, D5A;
+            discovery_answers_d5b_unchecked_by_the_patch_crate: 1, "version", TooMany, D5B;
+            acquisition_answers_w5_found_by_the_admission: 3, "config", Inheritable, W5;
+            acquisition_answers_w6_unchecked_by_the_admission: 3, "config", TooMany, W6;
+            acquisition_answers_d5a_found_by_the_patch_crate: 2, "rev-parse", Inheritable, D5A;
+            acquisition_answers_d5b_unchecked_by_the_patch_crate: 2, "rev-parse", TooMany, D5B;
+        }
+
+        /// The change a member of ruling 12's row R8 asks for.
+        #[derive(Clone, Copy)]
+        enum Change {
+            /// Staged, with the binary file `b.bin`: Git reads it again as text.
+            Binary,
+            /// The working tree, with `b.bin` untracked.
+            UntrackedBinary,
+            /// The working tree, with an untracked directory the server looks into.
+            Directory,
+        }
+
+        /// Row R8 of ruling 12 (Vesper's answer 13): the request answers in full with nothing held
+        /// (a binary file with its hunk, hazard and score, so a shorter answer is no pass); with
+        /// `held` before the start `past` starts after the first whose arguments contain `named`,
+        /// it answers `words`, nothing else, and that Git and every later one is not started.
+        fn absorbs_nothing(
+            test: &str,
+            change: Change,
+            (named, past): (&str, usize),
+            held: Held,
+            words: &str,
+        ) {
+            if !in_rerun(test) {
+                return;
+            }
+            let (source, binary) = (("f.rs", "fn a() {}\n"), ("b.bin", "a\0b\n"));
+            let below = ("d/e/x.rs", "x\n");
+            let case = match change {
+                Change::Binary => Case::new(&[source, binary], &[]),
+                // (with a directory in both: the look at the directories asks `git check-ignore`
+                // about it and waits, so that Git's note comes before the next one's)
+                Change::UntrackedBinary => Case::new(&[source], &[binary, below]),
+                Change::Directory => Case::new(&[source], &[below]),
+            };
+            let (whole, clean) = case.answer(0, None);
+            let whole = whole.unwrap_or_else(|e| panic!("(control) no answer: {}", e.message));
+            if !matches!(change, Change::Directory) {
+                let files = whole["files"].as_array().unwrap();
+                let file = files.iter().find(|file| file["path"] == "b.bin").unwrap();
+                assert_eq!(
+                    (
+                        &file["hunk_count"],
+                        &file["hunks"][0]["hazards"],
+                        &file["score"]
+                    ),
+                    (&json!(1), &json!(["control"]), &json!(12)),
+                    "(control) the whole answer for b.bin: {file}"
+                );
+            }
+            let first = clean.iter().position(|start| start.contains(named));
+            let target = first.unwrap_or_else(|| panic!("no {named}: {clean:#?}")) + past;
+            assert!(target < clean.len(), "(control) no start there: {clean:#?}");
+            let (answer, starts) = case.answer(target, Some(held));
+            match answer {
+                Ok(short) => panic!("ANSWERED after a refused Git start: {}", short["files"]),
+                Err(refusal) => {
+                    assert_eq!(refusal.message, words, "NOT THE FIXED MESSAGE");
+                    assert_eq!(refusal.code, crate::protocol::GIT_FAILED);
+                }
+            }
+            assert_eq!(
+                starts,
+                clean[..target],
+                "the Git starts before the refused one"
+            );
+        }
+
+        macro_rules! absorbs_nothing {
+            ($($test:ident: $change:ident, $named:literal + $past:literal, $held:ident, $words:expr;)*) => {$(
+                #[test]
+                fn $test() {
+                    let test = concat!(module_path!(), "::", stringify!($test));
+                    absorbs_nothing(test, Change::$change, ($named, $past), Held::$held, $words);
+                }
+            )*};
+        }
+        absorbs_nothing! {
+            the_attribute_query_answers_w5: Binary, " check-attr " + 0, Inheritable, W5;
+            the_attribute_query_answers_w6: Binary, " check-attr " + 0, TooMany, W6;
+            the_listing_before_the_second_reading_answers_w5: Binary, " check-attr " + 1, Inheritable, W5;
+            the_second_reading_answers_d5a: Binary, " --text " + 0, Inheritable, D5A;
+            the_second_reading_answers_d5b: Binary, " --text " + 0, TooMany, D5B;
+            the_last_listing_answers_d5a: Binary, " --text " + 1, Inheritable, D5A;
+            the_last_listing_answers_d5b: Binary, " --text " + 1, TooMany, D5B;
+            the_listing_after_the_patch_answers_d5a: Binary, " --patch " + 1, Inheritable, D5A;
+            the_untracked_second_reading_answers_w5: UntrackedBinary, " --text --no-index " + 0, Inheritable, W5;
+            the_untracked_second_reading_answers_w6: UntrackedBinary, " --text --no-index " + 0, TooMany, W6;
+            the_look_at_directories_answers_w5: Directory, " check-ignore " + 0, Inheritable, W5;
+            the_look_at_directories_answers_w6: Directory, " check-ignore " + 0, TooMany, W6;
+        }
+
+        /// A start that fails for another reason, at the same two points: the general sentences,
+        /// and nothing of what the system said.
+        #[test]
+        fn discovery_repeats_nothing_of_an_ordinary_start_error() {
+            let test = concat!(
+                module_path!(),
+                "::discovery_repeats_nothing_of_an_ordinary_start_error"
+            );
+            if !in_rerun(test) {
+                return;
+            }
+            let (refusal, starts) = refused_after(0, Held::Busy);
+            assert!(
+                refusal.message.starts_with("repo ")
+                    && refusal.message.contains(": Git could not name the repository's directories (not a Git repository, or Git refused or failed); "),
+                "the general discovery sentence: {}",
+                refusal.message
+            );
+            unsaid(&refusal.message);
+            assert!(starts.is_empty(), "{starts:?}");
+        }
+
+        #[test]
+        fn acquisition_repeats_nothing_of_an_ordinary_start_error() {
+            let test = concat!(
+                module_path!(),
+                "::acquisition_repeats_nothing_of_an_ordinary_start_error"
+            );
+            let words =
+                "could not run `git config` (the system's words are not repeated to a client)";
+            answers(test, 2, "rev-parse", Held::Busy, words);
+            unsaid(words);
+        }
+
+        fn unsaid(message: &str) {
+            for system in ["os error", "busy", "descriptor"] {
+                assert!(
+                    !message.contains(system),
+                    "{system:?} is repeated: {message}"
+                );
+            }
+        }
+
+        /// Only a whole known message is recognised, and only as a failed start.
+        #[test]
+        fn a_detail_that_is_not_the_whole_message_is_not_repeated() {
+            for fixed in [W5, W6, D5A, D5B] {
+                let start = |detail: String| {
+                    let command = "git diff";
+                    let error = deep_diff_forge_patch::GitAcquireError::Spawn {
+                        command,
+                        stage: deep_diff_forge_patch::SpawnStage::NotStarted,
+                        detail,
+                    };
+                    acquire_error(error, Wording::Released).message
+                };
+                assert_eq!(start(fixed.to_owned()), fixed);
+                for near in [
+                    format!("{fixed}: 22"),
+                    format!("could not run: {fixed}"),
+                    format!("{fixed}\n"),
+                    fixed.to_uppercase(),
+                    fixed[1..].to_owned(),
+                ] {
+                    assert_eq!(
+                        start(near.clone()),
+                        "could not run `git diff` (the system's words are not repeated to a client)",
+                        "a near message was recognised: {near:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Lane SPAWNF (Vesper's answer 22): the errors of a `git version` that ran and failed before a
+/// second reading (what the patch crate's
+/// `a_version_check_that_ran_and_failed_before_a_second_reading_is_returned_and_no_answer` gets)
+/// follow the path of every Git failure: error 3, the general sentence, and nothing of the detail.
+/// `rpc`, the daemon and MCP answer with this error.
+#[cfg(test)]
+mod version_check_mapper_tests {
+    use super::{Wording, acquire_error};
+    use deep_diff_forge_patch::{GitAcquireError, SpawnStage};
+
+    #[test]
+    fn a_failed_version_check_before_a_second_reading_is_answered_as_a_git_failure() {
+        for command in ["git diff --text", "git diff --no-index --text"] {
+            for detail in [
+                "`git version` ended with exit status: 1",
+                "`git version` wrote more than its output limit",
+                "`git version` was started, but its result could not be read: x",
+            ] {
+                let error = GitAcquireError::Spawn {
+                    command,
+                    stage: SpawnStage::VersionCheck,
+                    detail: detail.to_owned(),
+                };
+                let answered = acquire_error(error, Wording::WithoutInput);
+                assert_eq!(answered.code, crate::protocol::GIT_FAILED);
+                assert_eq!(
+                    answered.message,
+                    format!(
+                        "could not run `{command}` (the system's words are not repeated to a client)"
+                    )
+                );
+            }
+        }
     }
 }

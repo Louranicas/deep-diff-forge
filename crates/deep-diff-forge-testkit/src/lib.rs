@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod rerun;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the review council may start a program on the system the tests run on: Linux only
@@ -58,6 +60,44 @@ pub fn council_off_linux_mismatches(
     wrong
 }
 
+/// The longest path a Unix socket's address holds on this system, its NUL not counted: 107 bytes on
+/// Linux, 103 on macOS.
+pub const SOCKET_PATH_MOST: usize = size_of::<nix::libc::sockaddr_un>()
+    - std::mem::offset_of!(nix::libc::sockaddr_un, sun_path)
+    - 1;
+
+/// The scratch directory of `label` under `root`, the `n`th of the process `pid`.
+fn scratch_at(root: &Path, label: &str, pid: u32, n: u64) -> PathBuf {
+    root.join(format!("ddf-{label}-{pid}-{n}"))
+}
+
+/// `label`, its end cut only where, and as far as, the socket at `inside` the scratch directory
+/// needs it to fit [`SOCKET_PATH_MOST`]; at least one letter of it stays, or the words that say
+/// why it cannot.
+fn socket_label<'a>(
+    root: &Path,
+    label: &'a str,
+    (pid, n): (u32, u64),
+    inside: &str,
+) -> Result<&'a str, String> {
+    let length = scratch_at(root, label, pid, n)
+        .join(inside)
+        .as_os_str()
+        .len();
+    match label
+        .len()
+        .checked_sub(length.saturating_sub(SOCKET_PATH_MOST))
+    {
+        Some(kept @ 1..) => Ok(&label[..kept]),
+        _ => Err(format!(
+            "the temp directory is too long for this test's Unix socket: {} is {} bytes, so the socket's shortest path is {} bytes, and a Unix socket path is at most {SOCKET_PATH_MOST} here; set TMPDIR to a shorter directory",
+            root.display(),
+            root.as_os_str().len(),
+            length - label.len() + 1
+        )),
+    }
+}
+
 /// A fresh, owner-private (0700) directory that is removed, contents and all, when dropped.
 ///
 /// Name it after the test (`Scratch::new("eval-fifo")`); the directory is
@@ -74,6 +114,31 @@ impl Scratch {
     /// If `label` is empty or holds anything but ASCII letters, digits, `-` and `_` (so it cannot
     /// name a path outside the temp dir), or if the directory cannot be created.
     pub fn new(label: &str) -> Self {
+        Self::made(label, NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Creates the directory for a test that binds or connects a Unix socket at `inside` it, and
+    /// that socket's path, which fits this system's socket address whatever the temp dir's length
+    /// within reason (KI-486): where the path would be too long, the label's end is cut. The path
+    /// also fits by the temp dir's name without links, which a test may use. Keep `inside` short:
+    /// with 8 bytes (`s/d.sock`) a temp dir of 80 still fits on Linux.
+    ///
+    /// # Panics
+    ///
+    /// As [`Scratch::new`]; where even one letter of the label does not fit, with words that say so.
+    pub fn for_socket(label: &str, inside: &str) -> (Self, PathBuf) {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let given = temp_root();
+        let real = std::fs::canonicalize(&given).unwrap_or_default();
+        let root = std::cmp::max_by_key(given, real, |root| root.as_os_str().len());
+        let label = socket_label(&root, label, (std::process::id(), n), inside)
+            .unwrap_or_else(|why| panic!("{why}"));
+        let scratch = Self::made(label, n);
+        let socket = scratch.join(inside);
+        (scratch, socket)
+    }
+
+    fn made(label: &str, n: u64) -> Self {
         assert!(
             !label.is_empty()
                 && label
@@ -81,8 +146,7 @@ impl Scratch {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
             "a Scratch label is ASCII letters, digits, `-` and `_`: {label:?}"
         );
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = temp_root().join(format!("ddf-{label}-{}-{n}", std::process::id()));
+        let path = scratch_at(&temp_root(), label, std::process::id(), n);
         // Left by an earlier process that had this pid and was killed before its guards ran.
         remove_tree(&path).unwrap_or_else(|e| panic!("clear stale {}: {e}", path.display()));
         let mut builder = std::fs::DirBuilder::new();
@@ -241,9 +305,133 @@ fn make_owner_writable(path: &Path) {
     }
 }
 
+/// The canary (lane GDOOR ruling 1, Part L; for lanes GDOOR and PDOOR): a native executable built
+/// for the target from `canary/canary.rs`. Started under any name, it appends its arguments to the
+/// file named as the file the kernel started with `.started` added and, where that is a loader, to
+/// the file named as the one `argv[0]` names from the working directory with `.started` added, and
+/// exits 97. [`place_canary`] puts it under a name; [`canaries_started`] reads what any placed
+/// canary recorded.
+pub const CANARY: &str = env!("DDF_TESTKIT_CANARY");
+
+/// [`CANARY`] as `dir/name`: a hard link where the two are on one file system, else a copy made
+/// by a child process (`cp`), so no writer of it is ever held in the calling process (a test that
+/// writes a file and then executes it can meet `ETXTBSY` under parallel forks).
+///
+/// # Panics
+/// If neither the link nor the copy can be made.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper: the copy is made by `cp` under a plain wait"
+)]
+#[must_use = "the canary's path names it"]
+pub fn place_canary(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    if std::fs::hard_link(CANARY, &path).is_err() {
+        let copied = std::process::Command::new("cp")
+            .arg(CANARY)
+            .arg(&path)
+            .status()
+            .expect("start cp for the canary");
+        assert!(
+            copied.success(),
+            "the canary could not be copied to {}",
+            path.display()
+        );
+    }
+    path
+}
+
+/// The lines every canary placed in `dirs` recorded (`NAME: ARGUMENTS`), empty when none of them
+/// was started.
+#[must_use]
+pub fn canaries_started(dirs: &[&Path]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(canary) = name.strip_suffix(".started") {
+                let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                lines.extend(text.lines().map(|line| format!("{canary}: {line}")));
+            }
+        }
+    }
+    lines
+}
+
+/// The program interpreter (the dynamic loader) a native 64-bit ELF executable names in its
+/// `PT_INTERP` segment, `None` where it names none or is not such a file (lane GDOOR ruling 1,
+/// Part L: a member runs DDF through it as an explicit loader).
+#[must_use]
+pub fn interpreter(program: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(program).ok()?;
+    let order_little = cfg!(target_endian = "little");
+    let number = |at: usize, size: usize| -> Option<u64> {
+        let raw = bytes.get(at..at.checked_add(size)?)?;
+        let mut value: u64 = 0;
+        for index in 0..size {
+            let byte = if order_little {
+                raw[size - 1 - index]
+            } else {
+                raw[index]
+            };
+            value = (value << 8) | u64::from(byte);
+        }
+        Some(value)
+    };
+    if bytes.get(..5) != Some(b"\x7fELF\x02".as_slice()) {
+        return None;
+    }
+    let table = usize::try_from(number(32, 8)?).ok()?;
+    let size = usize::try_from(number(54, 2)?).ok()?;
+    let count = usize::try_from(number(56, 2)?).ok()?;
+    for index in 0..count {
+        let at = table.checked_add(index.checked_mul(size)?)?;
+        if number(at, 4)? != 3 {
+            continue;
+        }
+        let offset = usize::try_from(number(at + 8, 8)?).ok()?;
+        let length = usize::try_from(number(at + 32, 8)?).ok()?;
+        let text = bytes.get(offset..offset.checked_add(length)?)?;
+        let text = text.strip_suffix(b"\0").unwrap_or(text);
+        return Some(PathBuf::from(std::str::from_utf8(text).ok()?));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The canary started through its own program interpreter as an explicit loader, as `./NAME`
+    /// from the directory it is placed in, leaves exactly one record there (lane GDOOR ruling 2,
+    /// L2: the kernel started the loader, so the record is the one beside `argv[0]`'s file).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: starts the canary through its loader and waits"
+    )]
+    fn a_canary_started_through_a_loader_leaves_its_record_beside_argv0() {
+        let scratch = Scratch::new("testkit-canary-loader");
+        let dir = scratch.path();
+        let _ = place_canary(dir, "council");
+        let loader =
+            interpreter(Path::new(CANARY)).expect("the canary names a program interpreter");
+        let status = std::process::Command::new(&loader)
+            .args(["./council", "x", "y"])
+            .current_dir(dir)
+            .status()
+            .expect("start the canary through its loader");
+        assert_eq!(status.code(), Some(97), "the canary's own exit");
+        assert_eq!(
+            canaries_started(&[dir]),
+            vec!["council: ./council x y".to_owned()],
+            "exactly one record beside the file argv[0] names"
+        );
+    }
 
     #[test]
     fn a_scratch_is_an_empty_private_directory_that_is_gone_after_drop() {
@@ -261,6 +449,47 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
         drop(scratch);
         assert!(!path.exists(), "{} survived its guard", path.display());
+    }
+
+    /// KI-486: a socket's scratch label is cut only as far as this system's socket path needs, and a
+    /// temp dir that leaves no letter of it is refused in words. The longest pid and a counter of
+    /// three digits; the path is 26 bytes beside the temp dir and the label.
+    #[test]
+    fn a_socket_s_label_is_cut_to_fit_and_a_temp_dir_too_long_is_named() {
+        const LABEL: &str = "client-cap";
+        let at = |root: usize| {
+            let root = PathBuf::from(format!("/{}", "t".repeat(root - 1)));
+            socket_label(&root, LABEL, (4_194_304, 999), "s/d.sock").map(|label| {
+                let path = scratch_at(&root, label, 4_194_304, 999).join("s/d.sock");
+                (label, path.as_os_str().len())
+            })
+        };
+        let last = SOCKET_PATH_MOST - 27;
+        for root in 2..=last {
+            let (label, length) = at(root).unwrap();
+            let whole = root + 26 + LABEL.len();
+            assert!(LABEL.starts_with(label) && !label.is_empty(), "{label:?}");
+            assert_eq!(length, whole.min(SOCKET_PATH_MOST), "a temp dir of {root}");
+        }
+        assert_eq!(
+            at(last + 1).unwrap_err().split_once(" is ").unwrap().1,
+            format!(
+                "too long for this test's Unix socket: /{} is {} bytes, so the socket's shortest path is {} bytes, and a Unix socket path is at most {SOCKET_PATH_MOST} here; set TMPDIR to a shorter directory",
+                "t".repeat(last),
+                last + 1,
+                SOCKET_PATH_MOST + 1
+            )
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!((SOCKET_PATH_MOST, last), (107, 80));
+    }
+
+    /// The path a test is given is one this system binds, inside the directory it is given.
+    #[test]
+    fn a_socket_s_scratch_binds() {
+        let (scratch, socket) = Scratch::for_socket("testkit-socket", "d.sock");
+        assert_eq!(socket, scratch.join("d.sock"));
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
     }
 
     #[test]

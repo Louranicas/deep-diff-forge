@@ -408,6 +408,8 @@ pub enum NotAdmitted {
     /// The launch's own failure, in the launcher's words (`what` failed: `detail`).
     Launch {
         timed_out: bool,
+        /// Whether a process was started; `false`: none was.
+        started: bool,
         detail: String,
     },
 }
@@ -481,6 +483,10 @@ fn version_output(
     for name in crate::git::ENV_REMOVED {
         command.env_remove(name);
     }
+    // A re-started caller's marker is not Git's (lane GDOOR, KI-457).
+    for name in crate::descriptors::reserved() {
+        command.env_remove(name);
+    }
     command.envs(crate::git::ENV_SET.iter().copied());
     command.args(crate::git::ARGS).arg("version");
     bounded(&mut command, "git version", time)
@@ -495,6 +501,82 @@ fn launcher(program: impl AsRef<OsStr>) -> std::process::Command {
     std::process::Command::new(program)
 }
 
+/// The admission's descriptor refusal when a reading finds a descriptor above 2 that is open across
+/// `exec` (lane PDOOR, KI-460; Vesper's answer 4 on the lane's three readers, section 2, line W5,
+/// verbatim).
+pub const DESCRIPTOR_FOUND: &str = "git admission: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started";
+/// The admission's refusal when that reading does not complete (her line W6 there, verbatim).
+pub const DESCRIPTORS_UNCHECKED: &str = "git admission: inherited descriptors could not be checked completely; the requested Git process was not started";
+
+/// The admission's descriptor reading (lane PDOOR, KI-460; Vesper's answer 0 on its plan,
+/// section 9), at every [`require`] and [`require_within`] call and again in [`bounded`],
+/// immediately before `git version` or a probe command starts: one
+/// [`Mode::ConcurrentSpawn`](crate::descriptors::Mode::ConcurrentSpawn) reading; a found
+/// descriptor or an incomplete reading is a launch failure with fixed words and no number. Off
+/// Linux it reads nothing.
+fn descriptors_checked() -> Result<(), NotAdmitted> {
+    let refused = |detail: &str| NotAdmitted::Launch {
+        timed_out: false,
+        started: false,
+        detail: detail.to_owned(),
+    };
+    #[cfg(test)]
+    match descriptor_testing::reached() {
+        descriptor_testing::Answer::Clean => return Ok(()),
+        descriptor_testing::Answer::Refuse(words) => return Err(refused(words)),
+        descriptor_testing::Answer::Real => {}
+    }
+    #[cfg(target_os = "linux")]
+    match crate::descriptors::inheritable(crate::descriptors::Mode::ConcurrentSpawn) {
+        Ok(found) if found.is_empty() => {}
+        Ok(_) => return Err(refused(DESCRIPTOR_FOUND)),
+        Err(_) => return Err(refused(DESCRIPTORS_UNCHECKED)),
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = refused;
+    Ok(())
+}
+
+/// A test's view of [`descriptors_checked`]: how many readings this thread made, and a refusal
+/// the next one answers with.
+#[cfg(test)]
+pub(crate) mod descriptor_testing {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    thread_local! {
+        static READINGS: Cell<usize> = const { Cell::new(0) };
+        static ANSWERS: RefCell<VecDeque<Option<&'static str>>> =
+            const { RefCell::new(VecDeque::new()) };
+    }
+    /// What a reading answers in a test.
+    pub(super) enum Answer {
+        /// A clean table, without the real reading.
+        Clean,
+        /// This refusal.
+        Refuse(&'static str),
+        /// Nothing queued: the real reading.
+        Real,
+    }
+    /// Count a reading; the answer queued for it, taken.
+    pub(super) fn reached() -> Answer {
+        READINGS.set(READINGS.get() + 1);
+        match ANSWERS.with_borrow_mut(VecDeque::pop_front) {
+            Some(None) => Answer::Clean,
+            Some(Some(words)) => Answer::Refuse(words),
+            None => Answer::Real,
+        }
+    }
+    /// The readings this thread made since the last call, taken.
+    pub(crate) fn readings() -> usize {
+        READINGS.take()
+    }
+    /// This thread's next readings answer `answers` in order (`None`: a clean table); after
+    /// them, the real reading.
+    pub(crate) fn answer(answers: &[Option<&'static str>]) {
+        ANSWERS.set(answers.iter().copied().collect());
+    }
+}
+
 /// The most time one command of the admission takes: `git version` and each of the probe's.
 const COMMAND_TIME: Duration = Duration::from_secs(10);
 
@@ -504,35 +586,106 @@ fn bounded(
     what: &str,
     time: Duration,
 ) -> Result<Vec<u8>, NotAdmitted> {
-    use crate::process::{Limits, Stopped, run_bounded};
+    use crate::process::{Limits, run_bounded};
     let limits = Limits {
         time,
         stdout_bytes: 4096,
         stderr_bytes: 0,
     };
+    // The door's restart marker is no program's (lane PDOOR, KI-460): removed last, after every
+    // overlay and the fixed Git environment, immediately before the start (Vesper's answer 3 on
+    // lane PDOOR, reviewer N1).
+    command.env_remove(crate::descriptors::RESTARTED_BY);
+    // The launcher's start: the last reading immediately before `git version` or the probe.
+    descriptors_checked()?;
     match run_bounded(command, &[], limits) {
         Ok(done) if done.status.success() => Ok(done.stdout),
         Ok(done) => Err(NotAdmitted::Launch {
             timed_out: false,
+            started: true,
             detail: format!("`{what}` ended with {}", done.status),
         }),
-        Err(Stopped::TimedOut { .. }) => Err(NotAdmitted::Launch {
-            timed_out: true,
-            detail: format!("`{what}` ran past its time limit"),
-        }),
-        Err(Stopped::OutputLimit { .. }) => Err(NotAdmitted::Launch {
-            timed_out: false,
-            detail: format!("`{what}` wrote more than its output limit"),
-        }),
-        Err(Stopped::Spawn(e) | Stopped::Io(e)) => Err(NotAdmitted::Launch {
-            timed_out: false,
-            detail: format!("could not run `{what}`: {e}"),
-        }),
+        Err(stopped) => Err(launch_failed(what, &stopped)),
+    }
+}
+
+/// The failure of a launch of `what` that gave no status. Only one that was not started is said to
+/// be one that could not be run (lane SPAWNF of 0.11.2; Vesper's answer 17, C).
+fn launch_failed(what: &str, stopped: &crate::process::Stopped) -> NotAdmitted {
+    use crate::process::Stopped;
+    let (timed_out, started, detail) = match stopped {
+        Stopped::Spawn(e) => (false, false, format!("could not run `{what}`: {e}")),
+        Stopped::TimedOut { .. } => (true, true, format!("`{what}` ran past its time limit")),
+        Stopped::OutputLimit { .. } => (
+            false,
+            true,
+            format!("`{what}` wrote more than its output limit"),
+        ),
+        Stopped::Io(e) => (
+            false,
+            true,
+            format!("`{what}` was started, but its result could not be read: {e}"),
+        ),
+    };
+    NotAdmitted::Launch {
+        timed_out,
+        started,
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod launch_failure_tests {
+    use super::{NotAdmitted, launch_failed};
+    use crate::process::Stopped;
+
+    /// Lane SPAWNF: a `git version` that was started is never said not to have run, and only one
+    /// that was not is `started: false`; the one that ran out of its time is told apart.
+    #[test]
+    fn only_a_launch_that_was_not_started_is_said_not_to_have_run() {
+        let io = || std::io::Error::other("x");
+        for (stopped, timed_out, started, detail) in [
+            (
+                Stopped::Spawn(io()),
+                false,
+                false,
+                "could not run `git version`: x",
+            ),
+            (
+                Stopped::Io(io()),
+                false,
+                true,
+                "`git version` was started, but its result could not be read: x",
+            ),
+            (
+                Stopped::OutputLimit { limit_bytes: 1 },
+                false,
+                true,
+                "`git version` wrote more than its output limit",
+            ),
+            (
+                Stopped::TimedOut {
+                    limit: std::time::Duration::ZERO,
+                },
+                true,
+                true,
+                "`git version` ran past its time limit",
+            ),
+        ] {
+            let expected = NotAdmitted::Launch {
+                timed_out,
+                started,
+                detail: detail.to_owned(),
+            };
+            assert_eq!(launch_failed("git version", &stopped), expected);
+        }
     }
 }
 
 /// Admission for a Git command the launcher is about to start: `program` with the extra
 /// environment `env`, decided once per request ([`begin_request`]).
+///
+/// See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.
 ///
 /// # Errors
 /// [`NotAdmitted`]: the refusal, or why `git version` could not be read.
@@ -543,6 +696,8 @@ pub fn require(program: &OsStr, env: &[(OsString, OsString)]) -> Result<Admitted
 /// [`require`] for a caller with `time` left: `git version` is stopped at the shorter of `time`
 /// and its own bound (the capability probe keeps its own bound per command).
 ///
+/// See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.
+///
 /// # Errors
 /// [`NotAdmitted`]: the refusal, or why `git version` could not be read.
 pub fn require_within(
@@ -550,6 +705,7 @@ pub fn require_within(
     env: &[(OsString, OsString)],
     time: Duration,
 ) -> Result<Admitted, NotAdmitted> {
+    descriptors_checked()?;
     let path = search_path(env);
     {
         let decided = REQUEST
@@ -995,5 +1151,302 @@ mod tests {
             "{}",
             refused.shown()
         );
+    }
+}
+
+/// Lane PDOOR (KI-460; Vesper's answer 0 on its plan, section 9, and section 10, note 2): the
+/// admission reads this process's descriptors at every `require`/`require_within` call and again
+/// in its one start, immediately before `git version`; each reading has its own member; a refused
+/// reading starts no program.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod descriptor_boundary_tests {
+    use super::{
+        DESCRIPTOR_FOUND, DESCRIPTORS_UNCHECKED, NotAdmitted, descriptor_testing, require,
+        require_within,
+    };
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// Vesper's two lines (her answer 2 on lane PDOOR's door, section 1 (b)), verbatim.
+    #[test]
+    fn the_admission_lines_are_hers() {
+        assert_eq!(
+            DESCRIPTOR_FOUND,
+            "git admission: this process holds an inheritable descriptor outside standard input, output and error; the requested Git process was not started"
+        );
+        assert_eq!(
+            DESCRIPTORS_UNCHECKED,
+            "git admission: inherited descriptors could not be checked completely; the requested Git process was not started"
+        );
+    }
+
+    /// A stand-in Git in a fresh directory (a fresh program: no decision of this request is kept
+    /// for it) that answers `git version` as an admitted upstream Git and notes each call.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes the stand-in Git from a child (no ETXTBSY) and waits for it"
+    )]
+    fn stand_in(dir: &Path) -> (OsString, PathBuf) {
+        let stub = dir.join("git");
+        let called = dir.join("called");
+        let made = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+                "sh",
+            ])
+            .arg(&stub)
+            .arg(format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho 'git version 2.50.1'\n",
+                called.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut child| child.wait());
+        assert!(made.is_ok_and(|status| status.success()));
+        (stub.into_os_string(), called)
+    }
+
+    fn refused_with(answer: Result<super::Admitted, NotAdmitted>, words: &str, place: &str) {
+        match answer {
+            Err(NotAdmitted::Launch {
+                timed_out: false,
+                started: false,
+                detail,
+            }) => assert_eq!(detail, words, "{place}"),
+            other => panic!("{place}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_admission_call_reads_first() {
+        for words in [DESCRIPTOR_FOUND, DESCRIPTORS_UNCHECKED] {
+            let dir = scratch("call");
+            let (stub, called) = stand_in(&dir);
+            descriptor_testing::readings();
+            descriptor_testing::answer(&[Some(words)]);
+            refused_with(require(&stub, &[]), words, "require");
+            assert_eq!(descriptor_testing::readings(), 1, "require: one reading");
+            descriptor_testing::answer(&[Some(words)]);
+            refused_with(
+                require_within(&stub, &[], Duration::from_secs(5)),
+                words,
+                "require_within",
+            );
+            assert_eq!(
+                descriptor_testing::readings(),
+                1,
+                "require_within: one reading"
+            );
+            assert!(!called.exists(), "a Git started after the refusal");
+            assert!(!words.bytes().any(|b| b.is_ascii_digit()), "{words}");
+        }
+    }
+
+    /// A call that finds this request's decision kept (no `git version` starts) reads too: the
+    /// call's own reading is the only one there, and it refuses (her answer 0, section 9: "on
+    /// every `require`/`require_within` call").
+    #[test]
+    fn a_kept_decision_s_call_reads_first() {
+        // A fresh program per case: the path of a stand-in names its kept decision.
+        for (case, words) in [
+            ("kept-found", DESCRIPTOR_FOUND),
+            ("kept-unchecked", DESCRIPTORS_UNCHECKED),
+        ] {
+            let dir = scratch(case);
+            let (stub, called) = stand_in(&dir);
+            descriptor_testing::readings();
+            descriptor_testing::answer(&[None, None]);
+            assert!(require(&stub, &[]).is_ok(), "(control) the first call");
+            assert_eq!(
+                descriptor_testing::readings(),
+                2,
+                "the first call's and its start's"
+            );
+            let versions = std::fs::read_to_string(&called).unwrap();
+            descriptor_testing::answer(&[Some(words)]);
+            refused_with(
+                require_within(&stub, &[], Duration::from_secs(5)),
+                words,
+                "the kept decision's call",
+            );
+            assert_eq!(
+                descriptor_testing::readings(),
+                1,
+                "the kept call's one reading"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&called).unwrap(),
+                versions,
+                "`git version` started again"
+            );
+        }
+    }
+
+    #[test]
+    fn the_start_of_git_version_reads_again() {
+        let dir = scratch("start");
+        let (stub, called) = stand_in(&dir);
+        descriptor_testing::readings();
+        descriptor_testing::answer(&[None, Some(DESCRIPTOR_FOUND)]);
+        refused_with(
+            require(&stub, &[]),
+            DESCRIPTOR_FOUND,
+            "the launcher's start",
+        );
+        assert_eq!(
+            descriptor_testing::readings(),
+            2,
+            "the call's and the start's"
+        );
+        assert!(!called.exists(), "`git version` started after the refusal");
+        // The control: both readings clean, `git version` runs once.
+        let dir = scratch("clean");
+        let (stub, called) = stand_in(&dir);
+        descriptor_testing::answer(&[None, None]);
+        assert!(require(&stub, &[]).is_ok());
+        assert_eq!(descriptor_testing::readings(), 2);
+        assert_eq!(std::fs::read_to_string(called).unwrap().lines().count(), 1);
+    }
+
+    /// The real reading, not the seam: with an inheritable pipe held the admission refuses
+    /// before `git version`. (Its clean control is the patch crate's members, in a clean re-run;
+    /// this test process may hold its runner's descriptors.)
+    #[test]
+    fn a_real_inheritable_pipe_refuses_the_admission() {
+        let _held = crate::descriptors::tests::inheritable_held();
+        let dir = scratch("real");
+        let (stub, called) = stand_in(&dir);
+        let (read, write) = nix::unistd::pipe().unwrap();
+        refused_with(require(&stub, &[]), DESCRIPTOR_FOUND, "a real pipe");
+        assert!(!called.exists());
+        drop((read, write));
+    }
+
+    /// The variable that tells [`the_marker_half`] where its recorder is.
+    const MARKER_HALF_DIR: &str = "DDF_PDOOR_N1_DIR";
+
+    /// The half of [`no_admission_git_gets_the_restart_marker`]: run with [`MARKER_HALF_DIR`] set
+    /// (and the marker in its own environment), it asks the admission for the recorder with the
+    /// marker in the caller's overlay, then runs Apple's capability probe with it; run by the
+    /// harness alone it does nothing. Its descriptor readings answer clean through the seam: the
+    /// member is about the environment.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads where its recorder is"
+    )]
+    fn the_marker_half() {
+        let Some(dir) = std::env::var_os(MARKER_HALF_DIR) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let stub = dir.join("git");
+        descriptor_testing::answer(&[None; 64]);
+        let overlay = [(
+            OsString::from(crate::descriptors::RESTARTED_BY),
+            OsString::from("1"),
+        )];
+        let _ = require(stub.as_os_str(), &overlay);
+        let probe = dir.join("probe");
+        std::fs::create_dir(&probe).unwrap();
+        let _ = super::apple_probe(&stub, &probe);
+    }
+
+    /// Reviewer N1 (Vesper's answer 3 on lane PDOOR, section 4): the restart marker reaches no
+    /// Git the admission starts, whether the caller's overlay names it or this process inherited
+    /// it: a recorder that answers as Apple's Git records `${DDF_RESTARTED_BY-unset}` for its
+    /// `git version` and for each command of the capability probe.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: runs this test binary's half once with the marker inherited"
+    )]
+    fn no_admission_git_gets_the_restart_marker() {
+        let dir = scratch("marker");
+        let log = dir.join("calls");
+        let real = std::process::Command::new("/bin/sh")
+            .args(["-c", "command -v git"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\t%s\\n' \"${{{marker}-unset}}\" \"$*\" >> '{log}'\ncase \" $* \" in *' version '*) echo 'git version 2.39.5 (Apple Git-154)'; exit 0;; esac\nexec '{real}' \"$@\"\n",
+            marker = crate::descriptors::RESTARTED_BY,
+            log = log.display(),
+            real = real.trim()
+        );
+        let made = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+                "sh",
+            ])
+            .arg(dir.join("git"))
+            .arg(script)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "git_admission::descriptor_boundary_tests::the_marker_half",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(MARKER_HALF_DIR, &*dir)
+            .env(crate::descriptors::RESTARTED_BY, "inherited")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the half: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<(&str, &str)> = calls
+            .lines()
+            .map(|line| line.split_once('\t').unwrap())
+            .collect();
+        assert!(
+            lines.iter().any(|(_, args)| args.ends_with(" version")),
+            "(control) `git version` ran: {calls}"
+        );
+        assert!(
+            lines.iter().any(|(_, args)| args.contains("init")),
+            "(control) the probe ran: {calls}"
+        );
+        for (marker, args) in &lines {
+            assert_eq!(*marker, "unset", "the marker reached `git {args}`");
+        }
+    }
+
+    /// A fresh directory beside this test binary (core has no dependency on the testkit),
+    /// removed when it drops.
+    struct Dir(PathBuf);
+    impl std::ops::Deref for Dir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn scratch(name: &str) -> Dir {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("pdoor-admission-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
     }
 }

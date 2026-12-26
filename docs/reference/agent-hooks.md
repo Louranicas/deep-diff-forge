@@ -281,6 +281,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   ledger record or binding yet, a record that cannot be read whole, or an accepted policy that
   cannot be read (a commit of the first record that is gone, a shallow history to it, a binding the
   ledger disagrees with); 6 the typed digest could not be read from the terminal.
+  An exit 3 can also follow a committed acceptance record: when the descriptor check refuses a Git start while the policy is read back after the append, the record remains and may already apply, and standard error says so. Resolve the refusal, then inspect the existing record before repeating acceptance; the command does not retry the append.
 - **Which commits of others are judged.** A commit that was already in the repository when
   the project's ledger first recorded the project (else when the session began), named by any
   ref (remote-tracking refs included) or by a reflog, or that was made before the session
@@ -716,8 +717,8 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   stop it blocks again, since nothing remembers that it blocked: a state that stays unusable
   blocks once in each turn while the tree fails. When the project's ledger has a baseline it
   then judges the frontier's commits, this session's own among them (which it cannot tell
-  apart, so none is marked), records each in the ledger and blocks on a failing one under the
-  same rule; the ledger keeps their verdicts, so each is judged once by such stops (a session
+  apart, so none is marked), records each in the ledger, unless the descriptor check refuses a Git start during this Stop, and blocks on a failing one under the
+  same rule; such stops can judge a commit again if a held Stop discarded its verdict. They can also judge it again if its only recorded verdicts are sealed passes and either the accepted policy cannot be read or all those passes were sealed to policies that were never accepted (a session
   whose lists come back as the state names them judges its own commits once more at its next
   stop, since its own list of judged commits does not have those verdicts). When another hook
   of the session holds its lock, only the tree is judged: that hook, when it is a stop,
@@ -803,8 +804,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   settings read are the project's `.claude/settings.local.json` and `.claude/settings.json`
   and the user's `~/.claude/settings.json`; settings an administrator manages are not read.
   A link that cannot be checked because an earlier one is missing is reported as not ready,
-  never as fine. Exit 0 only when every link is ready, otherwise 7 (the contract asked for is
-  not met). Stderr then carries `error: the chain is not ready: …` followed by
+  never as fine. If the descriptor check refuses a Git start, including during discovery, the gate exits 3 with HOLD and emits no readiness report. For a completed report, exit 0 means every link is ready and 7 means at least one is not. Stderr then carries `error: the chain is not ready: …` followed by
   `refused: N checks failed (agent doctor)`, also when the reader of stdout has gone. In `--json` the checks are named `git`, `repository`, `policy`, `judge`, `chain`,
   `policy_protects_itself`, `claims_verified`, `patch`, `commits`, `state_directory`, `hooks_enabled`,
   `hooks_registered`,
@@ -915,7 +915,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   "error: the check judged nothing: …" on stderr, exit 3, nothing on stdout (0.11.1 judged
   there). A check that reaches scratch allocation exits 3 on allocation refusal, including with
   these flags. If the session or base cannot be resolved first, it emits an UNJUDGED document;
-  with no units the exit is 0 normally or 7 with --require-pass. It
+  with no units the exit is 0 normally or 7 with --require-pass. If the descriptor check refuses a Git start, the check exits 3 without a judgement document. With `--session` it also withholds the pending check record, even if a judge already ran. It
   stages nothing and changes neither the working tree nor anything in the sessions' state
   (`deep-diff-forge/hooks`); where it makes a judge's patch, Git can refresh cached stat data in the index (the
   listing of intent-to-add entries, as at a stop). A check with `--session` that ran a judge
@@ -953,7 +953,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
 - **The project's ledger records what each stop decided** (0.11.0). Every stop that has a
   project appends one record for each unit it had something to judge to
   `deep-diff-forge/ledger.jsonl` under the repository's Git common directory (`.git/` of the
-  main tree; a linked tree's stops write to the same file), one JSON object a line: `v` (1),
+  main tree; a linked tree's stops write to the same file), unless the descriptor check refuses a Git start during this Stop. In that case DDF discards even completed units from this Stop before saving judging state or appending verdicts. One JSON object a line: `v` (1),
   `kind` (`stop`), `session` (16 hex digits of the SHA-256 of the session's id, which its state
   file's name begins with), `worktree` (`m` for the main tree, else the linked tree's 16 hex
   digits; null for a commit), `unit` (`commit:<id>`; `tree:<digest>:uncommitted` or
@@ -1037,7 +1037,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   every commit is verified (an empty range has none to refuse); exit 7 after the document when
   one is not, `refused: N of M commits are not verified by the ledger (verify-branch)`, or when
   the range or the ledger cannot be read, `refused: the range or the ledger could not be read
-  (verify-branch)` (class `branch_unverified`); a reader that has gone still gets exit 7. A
+  (verify-branch)` (class `branch_unverified`); a reader that has gone still gets exit 7. If the descriptor check refuses a Git start, `agent verify-branch` exits 3 with HOLD and emits no verification document. A
   ledger with a line that is not a record of this build, a record of a newer build, a last
   line that is not whole, more than 64 MiB, or anything but a regular file at its name is
   refused whole. What makes a line a record of this build is checked as follows, and a record
@@ -1101,9 +1101,23 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   cannot be read, an orphan branch, a patch that cannot be made. A stop then says UNJUDGED
   with the reason, a start says that stops will not be judged, and advice says each reason
   once in a session, not after every tool call.
+
+  A Git start refused by the descriptor check during the event is an exception. If the descriptor check refuses a Git start during an event, SessionStart and PostToolUse report HOLD. DDF blocks each Stop that encounters this refusal after dispatch. If the command never started, DDF schedules no following listing. If it ran and the check refused its required following configuration listing, the hook keeps the late hold for an incomplete check. In either case the held Stop discards all pending unit results, including earlier passes. It saves no judging results in session state and appends no verdicts to the ledger, even as UNJUDGED. Earlier history and project or base setup already written remain.
+
+  On Linux, if the initial check finds an inheritable descriptor above 2, the hook can restart once to close it before reading the event or changing hook state. Leave `DDF_RESTARTED_BY` unset. If the startup check refuses the hook, the hook exits 0 and returns a did-not-run document for SessionStart or PostToolUse, or an UNJUDGED document for Stop, with one of these reasons:
+
+  1. `the restarted hook found an inheritable descriptor outside standard input, output and error`
+  2. `inherited descriptors could not be checked completely`
+  3. `the hook could not complete restart or supervision`
+  4. `DDF_RESTARTED_BY does not name this hook's waiting controller; unset it`
+
+  These reasons contain no descriptor number, target, identity, raw operating-system error or caller-controlled marker value.
+
+  If DDF loses the result while waiting for a restarted process, the diagnostic alone cannot establish whether that process ran the command or wrote output. See `SECURITY.md`, “Patch and agent child descriptors,” for how DDF binds the replacement hook executable and which explicit-loader, emulator or instrumentation-wrapper invocations fail closed when a restart is required.
+
 - **One deadline for each hook.** Everything a stop does (Git, hashing the rankers, every
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
-  advice has 4 of 5 and a start 8 of 10. A step gets the time that is left, never a limit of
+  advice has 4 of 5 and a start 8 of 10. The Linux startup check and any restart precede these internal deadlines. The client can already be counting that time. A step gets the time that is left, never a limit of
   its own on top. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a

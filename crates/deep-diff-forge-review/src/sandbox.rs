@@ -106,7 +106,7 @@ impl Sandbox {
     /// Resolve the runtime's program to an absolute path once (KI-023): the gate command line
     /// starts it by that path, so neither it nor a control command looks in a relative `PATH`
     /// entry or the working directory.
-    fn with_runtime(mut runtime: Vec<String>, image: String) -> Result<Self> {
+    pub(crate) fn with_runtime(mut runtime: Vec<String>, image: String) -> Result<Self> {
         let program = crate::program(&runtime[0])
             .and_then(|path| path.to_str().map(str::to_owned))
             .ok_or_else(|| {
@@ -122,12 +122,15 @@ impl Sandbox {
         clippy::disallowed_methods,
         reason = "the gate-sandbox door: spawns the container runtime"
     )]
-    fn command(&self) -> Result<Command> {
+    pub(crate) fn command(&self) -> Result<Command> {
         crate::child_programs_admitted()?;
+        // Lane GDOOR (Vesper's answer 0, D6): the descriptor reading, before the runtime's command
+        // is made.
+        crate::descriptors::refuse_inheritable()?;
         let mut command = Command::new(&self.runtime[0]);
         command
             .args(&self.runtime[1..])
-            .env_remove(crate::cli::RESTARTED_BY);
+            .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY);
         Ok(command)
     }
     /// Run one runtime control command under [`CONTROL_DEADLINE`]; `None` means it did not finish.
@@ -1143,6 +1146,7 @@ mod tests {
     /// bound, and output inside the bound reaches the caller whole.
     #[test]
     fn control_output_is_kept_whole_up_to_64_kib_and_no_further() {
+        crate::clean_rerun!(control_output_is_kept_whole_up_to_64_kib_and_no_further);
         if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
             // Off Linux the runtime door refuses before a program starts (KI-454, lane MACX).
             assert!(
@@ -1676,6 +1680,7 @@ mod tests {
     #[test]
     fn image_environment_entries_are_name_equals_value() {
         use super::variable_name;
+        crate::clean_rerun!(image_environment_entries_are_name_equals_value);
         for good in ["PATH", "container", "_X1", "LC_ALL"] {
             assert!(variable_name(good), "{good}");
         }
@@ -1733,6 +1738,7 @@ mod child_programs_tests {
     /// test seam: the same control command starts the stand-in, which logs it.
     #[test]
     fn the_runtime_door_refuses_off_linux() {
+        crate::clean_rerun!(the_runtime_door_refuses_off_linux);
         let scratch = deep_diff_forge_testkit::Scratch::new("macx-runtime-door");
         let bin = scratch.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -1772,5 +1778,35 @@ mod child_programs_tests {
                 "control"
             );
         }
+    }
+
+    /// Lane GDOOR (KI-457; Vesper's answer 0, D6 and section 4, item 4): on Linux, the runtime's
+    /// door refuses beside an inheritable descriptor and on each fault of the reading, before its
+    /// command is made: the stand-in logs nothing; beside a close-on-exec pipe only, it runs.
+    #[test]
+    fn the_runtime_door_refuses_an_inherited_descriptor() {
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        crate::clean_rerun!(the_runtime_door_refuses_an_inherited_descriptor);
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-runtime-door");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let sandbox = Sandbox {
+            runtime: vec![bin.join("podman").to_str().unwrap().to_owned()],
+            image: "fake-gate".into(),
+        };
+        crate::descriptors::testing::door_member(
+            "the runtime's door",
+            || {
+                sandbox
+                    .control(&["image", "inspect", "fake-gate"])
+                    .map(drop)
+                    .map_err(|ReviewFailure(words)| words)
+            },
+            || !calls(&bin, "podman").is_empty(),
+            || {},
+        );
     }
 }

@@ -1,13 +1,13 @@
 {
   "SPDXID": "SPDXRef-DOCUMENT",
   "creationInfo": {
-    "created": "2026-12-13T07:29:44Z",
+    "created": "2026-12-14T09:59:31Z",
     "creators": [
       "Tool: deep-diff-forge scripts/security/generate_spdx_sbom.py"
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "https://github.com/Louranicas/deep-diff-forge/sbom/e472d2c1d14576deb22fd11337d04e0c",
+  "documentNamespace": "https://github.com/Louranicas/deep-diff-forge/sbom/6cc9fa1437bc82f0333866d0bd3f7343",
   "name": "deep-diff-forge-cargo-lock-sbom",
   "packages": [
     {
@@ -3365,6 +3365,11 @@
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e"
     },
     {
+      "relatedSpdxElement": "SPDXRef-Package-nix-160cb53764af1ae0",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e"
+    },
+    {
       "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1"
@@ -3478,6 +3483,11 @@
       "relatedSpdxElement": "SPDXRef-Package-tree-sitter-23c293f9d545b1fe",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc"
+    },
+    {
+      "relatedSpdxElement": "SPDXRef-Package-nix-160cb53764af1ae0",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30",

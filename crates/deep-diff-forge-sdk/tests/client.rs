@@ -13,8 +13,7 @@ use serde_json::{Value, json};
 
 #[test]
 fn the_client_and_the_facade_agree_with_a_live_daemon() {
-    let dir = Scratch::new("sdk");
-    let socket = dir.join("d.sock");
+    let (_dir, socket) = Scratch::for_socket("sdk", "d.sock");
     let location = deep_diff_forge_daemon::SocketLocation::at(&socket);
     let server = std::thread::spawn(move || deep_diff_forge_daemon::run_server(&location));
     let client = Client::at(&socket);
@@ -92,8 +91,7 @@ fn live_daemon(
     Client,
     std::thread::JoinHandle<std::io::Result<()>>,
 ) {
-    let dir = Scratch::new(name);
-    let socket = dir.join("d.sock");
+    let (dir, socket) = Scratch::for_socket(name, "d.sock");
     let location = deep_diff_forge_daemon::SocketLocation::at(&socket);
     let server = std::thread::spawn(move || deep_diff_forge_daemon::run_server(&location));
     let client = Client::at(&socket);
@@ -179,8 +177,7 @@ fn the_client_rebuilds_the_builders_document_from_the_pages() {
 /// with the request's id. It serves until the test ends.
 fn stub(name: &str, answer: impl Fn(&Value) -> Value + Send + 'static) -> (Scratch, Client) {
     use std::io::{BufRead as _, Write as _};
-    let dir = Scratch::new(name);
-    let socket = dir.join("stub.sock");
+    let (dir, socket) = Scratch::for_socket(name, "d.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {

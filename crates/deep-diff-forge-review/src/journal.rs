@@ -1368,6 +1368,10 @@ fn ledger_temporaries(directory: &Path, session_id: &str, execute: bool) -> Resu
 /// the sealed snapshot; reviewed marks without, or with a changed, tuicr content hash; unsafe
 /// session content; a malformed, rewritten, truncated or oversized journal; events that would take
 /// the journal past its 64 MiB cap; a held import lock; and, off Linux, every call (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn import_tuicr(
     directory: &Path,
     session_path: &Path,
@@ -1914,6 +1918,9 @@ mod tests {
     /// import appends after it.
     #[test]
     fn every_injected_io_error_refuses_before_the_append_or_is_recorded_after_it() {
+        crate::clean_rerun!(
+            every_injected_io_error_refuses_before_the_append_or_is_recorded_after_it
+        );
         for (step, recorded) in [
             ("stage-write", false),
             ("stage-sync", false),
@@ -1978,6 +1985,7 @@ mod tests {
     #[test]
     fn the_states_a_kill_or_an_older_version_leaves_are_repaired() {
         type Plant = fn(&Run);
+        crate::clean_rerun!(the_states_a_kill_or_an_older_version_leaves_are_repaired);
         let staged = |r: &Run| {
             let name = format!("{}{}.4242-0", storage::TEMPORARY_PREFIX, cp(1));
             fs::write(r.dir.join(CHECKPOINT_DIR).join(name), "{\"se").unwrap();
@@ -2084,6 +2092,7 @@ mod tests {
     /// checkpoint with malformed content other than none.
     #[test]
     fn a_torn_committed_record_and_a_malformed_checkpoint_stay_refused() {
+        crate::clean_rerun!(a_torn_committed_record_and_a_malformed_checkpoint_stay_refused);
         let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         r.import(&["h-1", "h-2"], true).unwrap();
@@ -2167,6 +2176,7 @@ mod tests {
     /// journal), is never appended through.
     #[test]
     fn a_symlinked_journal_is_never_appended_through() {
+        crate::clean_rerun!(a_symlinked_journal_is_never_appended_through);
         let Some(r) = Run::new() else { return };
         let target = r.root.join("elsewhere.jsonl");
         std::os::unix::fs::symlink(&target, r.dir.join(JOURNAL_FILE)).unwrap();
@@ -2187,6 +2197,7 @@ mod tests {
     /// it was, and the next import writes it and says so.
     #[test]
     fn a_failed_directory_sync_after_the_link_is_reported_as_decided() {
+        crate::clean_rerun!(a_failed_directory_sync_after_the_link_is_reported_as_decided);
         let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         let failed = failing("dir-sync", || r.import(&["h-1", "h-2"], true)).map(|i| i.events);
@@ -2216,6 +2227,7 @@ mod tests {
     /// them. The plant is the old announcement on standard error: the list stays empty.
     #[test]
     fn repairs_are_returned_not_printed() {
+        crate::clean_rerun!(repairs_are_returned_not_printed);
         let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         tear(&r);
@@ -2241,6 +2253,7 @@ mod tests {
     /// changes nothing, also with --execute.
     #[test]
     fn a_refused_import_repairs_nothing() {
+        crate::clean_rerun!(a_refused_import_repairs_nothing);
         let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         tear(&r);
@@ -2267,6 +2280,7 @@ mod tests {
     /// G-S313-2d: the I/O error of an incomplete import is its source, not only its text.
     #[test]
     fn an_incomplete_import_keeps_its_io_cause_as_source() {
+        crate::clean_rerun!(an_incomplete_import_keeps_its_io_cause_as_source);
         let Some(r) = Run::new() else { return };
         r.import(&["h-1"], true).unwrap();
         for (step, ids) in [
@@ -2288,6 +2302,7 @@ mod tests {
     /// jobs and reports); one with a running process's number is kept, and the import names it.
     #[test]
     fn temporaries_left_in_the_ledger_and_jobs_are_removed_or_reported() {
+        crate::clean_rerun!(temporaries_left_in_the_ledger_and_jobs_are_removed_or_reported);
         let Some(r) = Run::new() else { return };
         let dir = fs::canonicalize(&r.dir).unwrap();
         let ledger = dir

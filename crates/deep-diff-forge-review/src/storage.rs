@@ -279,7 +279,7 @@ fn git_command(repository: &Path) -> Result<Command> {
     crate::child_programs_admitted()?;
     let mut command = Command::new("git");
     command
-        .env_remove(crate::cli::RESTARTED_BY)
+        .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY)
         .args(deep_diff_forge_core::git::ARGS)
         .envs(deep_diff_forge_core::git::ENV_SET.iter().copied())
         .current_dir(repository);
@@ -377,13 +377,23 @@ fn refuse_configuration_hooks(repository: &Path, after: bool) -> Result<()> {
     }
 }
 /// [`git_input`] without the configuration listings.
-fn git_input_unlisted(repository: &Path, args: &[&str], input: &[u8], cap: u64) -> Result<Vec<u8>> {
+pub(crate) fn git_input_unlisted(
+    repository: &Path,
+    args: &[&str],
+    input: &[u8],
+    cap: u64,
+) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
     let limits = Limits {
         time: GIT_TIME_LIMIT,
         stdout_bytes: cap,
         stderr_bytes: 0,
     };
+    // Lane GDOOR (KI-457): no Git, the admission's `git version` included, starts while this
+    // process holds a descriptor above 2 that is open across `exec`, or while the reading of its
+    // descriptors is uncertain (`descriptors`). Off Linux the platform check refuses first.
+    crate::child_programs_admitted()?;
+    crate::descriptors::refuse_inheritable()?;
     let mut command = git_command(repository)?;
     // The admission of the Git this command runs (lane CFGHOOK), after the door's own check and
     // before the first council Git child, the configuration listing.
@@ -429,6 +439,10 @@ pub(crate) const MUTATION_WITNESS: &str = "work/mutation-results/mutants.out/out
 /// # Errors
 /// Rejects non-Git workspaces, symlinks, non-UTF-8 names and sources above 64 MiB; off Linux,
 /// every call, at its first Git (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn source_fingerprint(repository: &Path) -> Result<String> {
     fingerprint_tree(repository, &inventory(repository)?)
 }
@@ -746,6 +760,10 @@ fn mountable_run_path(directory: &Path) -> Result<()> {
 /// # Errors
 /// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs;
 /// off Linux, every call with a usable request, at its first Git (KI-454).
+/// # Security
+/// On Linux it makes the fail-closed descriptor reading before each child program it starts and
+/// is subject to the crate-level multithreaded-embedder limit ([Inherited
+/// descriptors](crate#inherited-descriptors)).
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
     validate_request(&request)?;
     crate::execution::operator_names()?; // the operator's names (KI-022), before any run
@@ -1145,6 +1163,7 @@ mod tests {
         reason = "test: makes a scratch repository with the real Git"
     )]
     fn a_configuration_hook_is_a_hold_and_a_missing_blob_is_not() {
+        crate::clean_rerun!(a_configuration_hook_is_a_hold_and_a_missing_blob_is_not);
         let scratch = Scratch::new("c1-hold");
         let repository = scratch.join("repo");
         fs::create_dir_all(&repository).unwrap();

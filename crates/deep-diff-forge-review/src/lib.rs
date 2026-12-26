@@ -3,7 +3,15 @@
 // Module index: docs/REVIEW_COUNCIL.md#cratesdeep-diff-forge-reviewsrclibrs
 //! Review roster and adversarial council, with controller-owned verification.
 //! Design: `docs/REVIEW_COUNCIL.md`.
+//!
+//! # Inherited descriptors
+//!
+//! Direct review-library calls check descriptors before each child-program operation. Another
+//! thread can change the descriptor table between the check and the launch, so a multithreaded
+//! embedder must serialize descriptor changes with child creation or invoke the council CLI, which
+//! checks before dispatch and checks again if it restarts.
 pub mod cli;
+mod descriptors;
 mod execution;
 mod journal;
 mod model;
@@ -147,8 +155,9 @@ pub(crate) mod child_programs_testing {
     use std::process::Command;
     /// The five program families a council door starts.
     pub(crate) const STAND_INS: [&str; 5] = ["git", "codex", "podman", "tuicr", "claude"];
-    /// The variable that marks a test's re-run in a child process: its value is the test's name.
-    const RERUN: &str = "DDF_MACX_RERUN";
+    /// The variable that marks a test's re-run in a child process: its value is the test's name
+    /// (the testkit's one marker, ruling 5 on lane PDOOR, A3.1).
+    const RERUN: &str = deep_diff_forge_testkit::rerun::MARKER;
     /// Run `f` as off Linux: on Linux through the test seam (as if on macOS), elsewhere as it is.
     pub(crate) fn off_linux<T>(f: impl FnOnce() -> T) -> T {
         if deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
@@ -205,9 +214,25 @@ pub(crate) mod child_programs_testing {
             Err(error) => panic!("{name}.log: {error}"),
         }
     }
-    /// Whether this process is the re-run of the test `name` ([`rerun_alone`]).
+    /// Whether this process is the re-run of the test `name` ([`rerun_alone`]): called first in
+    /// it, where the re-run reads its own table before its body.
     pub(crate) fn is_rerun_of(name: &str) -> bool {
-        std::env::var_os(RERUN).is_some_and(|value| value == name)
+        let here = std::env::var_os(RERUN).is_some_and(|value| value == name);
+        if here {
+            deep_diff_forge_testkit::rerun::started_clean();
+        }
+        here
+    }
+    /// Whether this process is a test's re-run, alone, with no inheritable descriptor of the
+    /// process that started it.
+    pub(crate) fn in_rerun() -> bool {
+        std::env::var_os(RERUN).is_some()
+    }
+    /// The start of a test that reaches a child-program door (lane GDOOR; Vesper's answer 0, D8):
+    /// the testkit's one helper ([`deep_diff_forge_testkit::rerun::clean_here`]). Use
+    /// [`crate::clean_rerun!`].
+    pub(crate) fn clean_here(path: &str) -> bool {
+        deep_diff_forge_testkit::rerun::clean_here(path)
     }
     /// Run the test `name` (its full path in this binary) again, alone and on one thread, in a
     /// child process with `stand_ins` first on PATH and as `DDF_COUNCIL_PODMAN`, and with `env`;
@@ -225,34 +250,48 @@ pub(crate) mod child_programs_testing {
         stand_ins: &Path,
         env: &[(&str, OsString)],
     ) -> (bool, String) {
-        use deep_diff_forge_core::process::{Limits, run_bounded};
+        assert!(!in_rerun(), "a test's re-run started another re-run");
         let mut path = OsString::from(stand_ins);
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_default());
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([name, "--exact", "--nocapture", "--test-threads=1"])
-            .env(RERUN, name)
-            .env("PATH", path)
-            .env("DDF_COUNCIL_PODMAN", stand_ins.join("podman"))
-            .envs(env.iter().map(|(key, value)| (key, value)));
-        let limits = Limits {
-            time: std::time::Duration::from_secs(120),
-            stdout_bytes: 1 << 20,
-            stderr_bytes: 1 << 20,
-        };
-        let done = run_bounded(&mut command, b"", limits).unwrap();
-        let stdout = String::from_utf8_lossy(&done.stdout);
+        let vars: Vec<(OsString, OsString)> = [
+            (OsString::from("PATH"), path),
+            ("DDF_COUNCIL_PODMAN".into(), stand_ins.join("podman").into()),
+        ]
+        .into_iter()
+        .chain(
+            env.iter()
+                .map(|(key, value)| ((*key).into(), value.clone())),
+        )
+        .collect();
+        // Off Linux (no `/proc` to list) the testkit plans no close action: no door reads
+        // descriptors there (the council refuses first, KI-454), and a re-run is started as before
+        // lane GDOOR.
+        let (status, stdout, stderr) =
+            deep_diff_forge_testkit::rerun::rerun_with(name, &vars, None);
         (
-            done.status.success() && stdout.lines().any(|line| line.ends_with("MACX-RERUN-DONE")),
-            format!(
-                "the re-run of {name} failed or did not run: {}\n{stdout}\n{}",
-                done.status,
-                String::from_utf8_lossy(&done.stderr)
-            ),
+            status == Some(0) && stdout.lines().any(|line| line.ends_with("MACX-RERUN-DONE")),
+            format!("the re-run of {name} failed or did not run: {status:?}\n{stdout}\n{stderr}"),
         )
     }
 }
+
+/// The start of a test that reaches a child-program door (lane GDOOR; Vesper's answer 0, D8): the
+/// test's body runs only in its own clean re-run ([`child_programs_testing::clean_here`]).
+#[cfg(test)]
+macro_rules! clean_rerun {
+    ($test:ident) => {
+        if !$crate::child_programs_testing::clean_here(concat!(
+            module_path!(),
+            "::",
+            stringify!($test)
+        )) {
+            return;
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use clean_rerun;
 
 /// Lane MACX (KI-454; Vesper's answer 0, member 1): the platform check, pure, with the system
 /// passed in.
@@ -472,6 +511,480 @@ mod child_programs_tests {
             }
             other => panic!("no entry point {other}"),
         }
+    }
+
+    const GDOOR_MEMBER: &str =
+        "child_programs_tests::every_published_entry_point_refuses_an_inherited_descriptor";
+    /// Each entry point's first child family: the stand-in whose log shows the clean control
+    /// reached it.
+    const GDOOR_FIRST: [(&str, &str); 6] = [
+        ("run_reviewer", "git"),
+        ("run_gate", "podman"),
+        ("export_tuicr", "tuicr"),
+        ("import_tuicr", "git"),
+        ("prepare", "git"),
+        ("source_fingerprint", "git"),
+    ];
+
+    /// Lane GDOOR (KI-457; Vesper's answer 0, section 4, items 4 and 5, and D5): on Linux, called
+    /// directly on a prepared run, each published entry point (`run_reviewer`, `run_gate`,
+    /// `export_tuicr`, `import_tuicr`, `prepare`, `source_fingerprint`) refuses beside an
+    /// inheritable pipe with the one found line and on each fault of the reading with the one
+    /// uncertainty line, before any program: none of the five stand-ins logs a call and the
+    /// scratch directory (the run, the session, the repository) is unchanged. Beside a
+    /// close-on-exec pipe only, each reaches its first child (the clean control). Each entry point
+    /// runs in a clean re-run of its own, with stand-ins of its own first on PATH.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables and makes a scratch repository with the real Git"
+    )]
+    fn every_published_entry_point_refuses_an_inherited_descriptor() {
+        use child_programs_testing::{is_rerun_of, make_stand_ins, rerun_alone};
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        if is_rerun_of(GDOOR_MEMBER) {
+            let entry = std::env::var("DDF_GDOOR_ENTRY").unwrap();
+            let dir = std::path::PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            gdoor_entry_point(&entry, &dir);
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        for (entry, _) in GDOOR_FIRST {
+            let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-entry");
+            let bin = scratch.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            make_stand_ins(&bin);
+            let repository = scratch.path().join("repo");
+            std::fs::create_dir(&repository).unwrap();
+            std::fs::write(repository.join("x.rs"), "fn b() {}\n").unwrap();
+            for args in [
+                &["init", "-q"][..],
+                &["add", "x.rs"],
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
+            ] {
+                // The real Git: the stand-ins' directory is not on this process's PATH.
+                let made = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repository)
+                    .status()
+                    .unwrap();
+                assert!(made.success(), "{args:?}");
+            }
+            rerun_alone(
+                GDOOR_MEMBER,
+                &bin,
+                &[
+                    ("DDF_GDOOR_ENTRY", entry.into()),
+                    ("DDF_MACX_DIR", scratch.path().into()),
+                    ("DDF_COUNCIL_GATE_IMAGE", "fake-gate".into()),
+                ],
+            );
+        }
+    }
+
+    /// Lane GDOOR ruling 1, L1 (the reviewer's low; Vesper's answer 2, section 2, item 1): the
+    /// first council Git operation of a process, a clean re-run with a cold admission cache, made
+    /// beside an inheritable pipe (bound by its identity: the reading finds exactly its two
+    /// numbers, each naming the pipe's inode), refuses with the exact found line, and the Git
+    /// stand-in first on PATH logs no call at all, the admission's `version` included.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables and makes a scratch repository with the real Git"
+    )]
+    fn the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version() {
+        use child_programs_testing::{calls, is_rerun_of, make_stand_ins, rerun_alone};
+        use std::os::fd::AsRawFd as _;
+        const NAME: &str = "child_programs_tests::the_first_council_git_beside_an_inheritable_pipe_starts_no_git_not_even_version";
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        if is_rerun_of(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            let bin = dir.join("bin");
+            let (read, write) = nix::unistd::pipe().unwrap();
+            let inode = nix::sys::stat::fstat(&read).unwrap().st_ino;
+            let mut pipe = vec![read.as_raw_fd(), write.as_raw_fd()];
+            pipe.sort_unstable();
+            let mut found = deep_diff_forge_core::descriptors::inheritable(
+                deep_diff_forge_core::descriptors::Mode::ConcurrentSpawn,
+            )
+            .unwrap();
+            found.sort_unstable();
+            assert_eq!(
+                found, pipe,
+                "the reading before the call finds exactly the pipe"
+            );
+            for number in &found {
+                assert_eq!(
+                    std::fs::read_link(format!("/proc/thread-self/fd/{number}"))
+                        .unwrap()
+                        .to_str(),
+                    Some(format!("pipe:[{inode}]").as_str()),
+                    "descriptor {number} is the pipe"
+                );
+            }
+            let answer = storage::git_bytes(&dir.join("repo"), &["rev-parse", "HEAD"], 1024)
+                .map(drop)
+                .map_err(|failure| failure.0);
+            assert_eq!(
+                calls(&bin, "git"),
+                Vec::<String>::new(),
+                "the first council Git beside an inheritable pipe: the Git stand-in logged a call"
+            );
+            assert_eq!(
+                answer,
+                Err(crate::descriptors::FOUND.to_owned()),
+                "the first council Git beside an inheritable pipe"
+            );
+            drop((read, write));
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let scratch = deep_diff_forge_testkit::Scratch::new("gdoor-first-git");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        std::fs::write(repository.join("x.rs"), "fn b() {}\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "x.rs"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            // The real Git: the stand-ins' directory is not on this process's PATH.
+            let made = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repository)
+                .status()
+                .unwrap();
+            assert!(made.success(), "{args:?}");
+        }
+        rerun_alone(NAME, &bin, &[("DDF_MACX_DIR", scratch.path().into())]);
+    }
+
+    /// [`each_program_door_reads_first_on_its_own`]'s six doors, each called once on `dir`: what
+    /// each answered (`Ok(())`, or its failure's words).
+    fn program_doors(
+        dir: &std::path::Path,
+    ) -> Vec<(&'static str, std::result::Result<(), String>)> {
+        let failure = |failure: ReviewFailure| failure.0;
+        vec![
+            (
+                "job_command (provider)",
+                execution::job_command("codex", false, &[], &dir.join("job/stderr"))
+                    .map(drop)
+                    .map_err(failure),
+            ),
+            (
+                "job_command (gate)",
+                execution::job_command("podman", true, &[], &dir.join("job/stderr"))
+                    .map(drop)
+                    .map_err(failure),
+            ),
+            (
+                "record_provider",
+                execution::record_provider(&dir.join("job"), "codex", dir, &[]).map_err(failure),
+            ),
+            (
+                "tuicr",
+                tuicr::tuicr(&dir.join("bin/tuicr"), dir, &["--version"], b"")
+                    .map(drop)
+                    .map_err(|error| match error {
+                        tuicr::TuicrExportError::Run(failure) => failure.0,
+                        other => other.to_string(),
+                    }),
+            ),
+            (
+                "git_input_unlisted",
+                storage::git_input_unlisted(&dir.join("repo"), &["rev-parse", "HEAD"], b"", 1024)
+                    .map(drop)
+                    .map_err(failure),
+            ),
+            (
+                "sandbox command",
+                sandbox::Sandbox::with_runtime(
+                    vec![dir.join("bin/podman").display().to_string()],
+                    "image".to_owned(),
+                )
+                .and_then(|sandbox| sandbox.command())
+                .map(drop)
+                .map_err(failure),
+            ),
+        ]
+    }
+
+    /// Lane PDOOR ruling 5 (the process-start manifest; Vesper's answer 8, section 1: a caller is
+    /// not collapsed behind a shared wrapper unless its own named assertion falls): each of the
+    /// crate's program doors, called on its own beside an inheritable pipe, refuses with the one
+    /// found line before its command is made, and no stand-in logs a call: the job's command
+    /// (provider and gate), the provider's `--version` record, tuicr, the unlisted Git input and
+    /// the gate sandbox's command. An entry point's first door (the storage Git) refuses before
+    /// the later ones are reached, so the entry-point member alone cannot show a later door's own
+    /// reading. After the pipe is closed each door reaches its command (the clean control).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: reads the re-run's variables and makes a scratch repository with the real Git"
+    )]
+    fn each_program_door_reads_first_on_its_own() {
+        use child_programs_testing::{STAND_INS, calls, is_rerun_of, make_stand_ins, rerun_alone};
+        const NAME: &str = "child_programs_tests::each_program_door_reads_first_on_its_own";
+        if !deep_diff_forge_testkit::COUNCIL_STARTS_PROGRAMS {
+            return;
+        }
+        if is_rerun_of(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os("DDF_MACX_DIR").unwrap());
+            let bin = dir.join("bin");
+            let repository = dir.join("repo");
+            let job = dir.join("job");
+            std::fs::create_dir_all(&job).unwrap();
+            let (read, write) = nix::unistd::pipe().unwrap();
+            for (door, outcome) in program_doors(&dir) {
+                assert_eq!(
+                    outcome,
+                    Err(crate::descriptors::FOUND.to_owned()),
+                    "{door} beside an inheritable pipe"
+                );
+            }
+            for name in STAND_INS {
+                assert_eq!(
+                    calls(&bin, name),
+                    Vec::<String>::new(),
+                    "{name} was started"
+                );
+            }
+            drop((read, write));
+            for (door, outcome) in program_doors(&dir) {
+                assert_eq!(outcome, Ok(()), "(control) {door} after the pipe is closed");
+            }
+            assert!(
+                !calls(&bin, "git").is_empty(),
+                "(control) the Git stand-in was started"
+            );
+            let _ = repository;
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let scratch = deep_diff_forge_testkit::Scratch::new("pdoor-each-door");
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make_stand_ins(&bin);
+        let repository = scratch.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        std::fs::write(repository.join("x.rs"), "fn b() {}\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "x.rs"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            // The real Git: the stand-ins' directory is not on this process's PATH.
+            let made = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repository)
+                .status()
+                .unwrap();
+            assert!(made.success(), "{args:?}");
+        }
+        rerun_alone(NAME, &bin, &[("DDF_MACX_DIR", scratch.path().into())]);
+    }
+
+    /// Every file under `dir` but its stand-ins' directory `bin`, with its length.
+    fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+        let mut files = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(next) = todo.pop() {
+            for entry in std::fs::read_dir(&next).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let kind = entry.file_type().unwrap();
+                if path == dir.join("bin") {
+                    continue;
+                }
+                if kind.is_dir() {
+                    todo.push(path.clone());
+                }
+                files.push((path, entry.metadata().unwrap().len()));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// In the re-run: prepare a run of `dir`'s repository and write a staged tuicr session with
+    /// one review-level comment, then hold `entry` to [`crate::descriptors::testing::door_member`].
+    fn gdoor_entry_point(entry: &str, dir: &std::path::Path) {
+        use child_programs_testing::calls;
+        let bin = dir.join("bin");
+        let repository = dir.join("repo");
+        let run = dir.join("run");
+        let session = dir.join("session.json");
+        let request = |dir: &std::path::Path| {
+            let analysis = dir.join("analysis.json");
+            std::fs::write(
+                &analysis,
+                include_str!("../../../fixtures/council/analysis.json"),
+            )
+            .unwrap();
+            let decision = dir.join("decision.md");
+            std::fs::write(&decision, "Assess the captured API boundary.\n").unwrap();
+            let mut request = cli::example();
+            request.profile = Profile::Roster;
+            request.reviewers.truncate(2);
+            request.repository = repository.display().to_string();
+            request.analysis_file = analysis.display().to_string();
+            request.decision_file = decision.display().to_string();
+            request
+        };
+        let manifest = prepare(request(dir), &run).unwrap();
+        let head = storage::git_bytes(&repository, &["rev-parse", "HEAD"], 1024).unwrap();
+        let tuicr_session = serde_json::json!({
+            "id": "00000000-0000-4000-8000-000000000001", "version": "1.3",
+            "repo_path": repository, "branch_name": null,
+            "base_commit": String::from_utf8(head).unwrap().trim(),
+            "diff_source": "staged", "commit_range": null, "pr_session_key": null,
+            "created_at": "2026-10-25T00:00:00Z", "updated_at": "2026-10-25T00:00:00Z",
+            "review_comments": [{"id": "c-1", "content": "decision c-1", "author": "Luke"}],
+            "files": {"x.rs": {"path": "x.rs", "reviewed": false, "status": "modified",
+                "file_comments": [], "line_comments": {}, "reviewed_hunks": [], "content_hash": 0}},
+            "session_notes": null
+        });
+        std::fs::write(&session, serde_json::to_vec(&tuicr_session).unwrap()).unwrap();
+        let reviewer = manifest.request.reviewers[0].id.clone();
+        for name in child_programs_testing::STAND_INS {
+            let _ = std::fs::remove_file(bin.join(format!("{name}.log")));
+        }
+        let before = files_under(dir);
+        let first = GDOOR_FIRST
+            .iter()
+            .find(|(name, _)| *name == entry)
+            .map(|(_, first)| *first)
+            .unwrap();
+        let reached = || !calls(&bin, first).is_empty();
+        let others_quiet = || {
+            for name in child_programs_testing::STAND_INS {
+                assert_eq!(
+                    calls(&bin, name),
+                    Vec::<String>::new(),
+                    "{entry}: the stand-in {name} was called"
+                );
+            }
+            assert_eq!(
+                files_under(dir),
+                before,
+                "{entry}: the scratch directory changed"
+            );
+        };
+        let words = |failure: ReviewFailure| failure.0;
+        let mut fresh = 0;
+        let call = || -> std::result::Result<(), String> {
+            match entry {
+                "run_reviewer" => run_reviewer(&run, &reviewer, Round::Independent)
+                    .map(drop)
+                    .map_err(words),
+                "run_gate" => run_gate(&run, Gate::Tests).map(drop).map_err(words),
+                "export_tuicr" => {
+                    let options = ExportOptions {
+                        execute: true,
+                        allow_review_level: false,
+                    };
+                    match export_tuicr(&run, &session, options) {
+                        Ok(_) => Ok(()),
+                        Err(TuicrExportError::Run(ReviewFailure(words))) => Err(words),
+                        Err(other) => Err(format!("{other:?}")),
+                    }
+                }
+                "import_tuicr" => {
+                    match import_tuicr(&run, &session, ImportOptions { execute: false }) {
+                        Ok(_) => Ok(()),
+                        Err(TuicrImportError::Session(TuicrExportError::Run(ReviewFailure(
+                            words,
+                        )))) => Err(words),
+                        Err(other) => Err(format!("{other:?}")),
+                    }
+                }
+                "prepare" => {
+                    fresh += 1;
+                    prepare(request(dir), &dir.join(format!("run-{fresh}")))
+                        .map(drop)
+                        .map_err(words)
+                }
+                "source_fingerprint" => source_fingerprint(&repository).map(drop).map_err(words),
+                other => panic!("no entry point {other}"),
+            }
+        };
+        crate::descriptors::testing::door_member(entry, call, reached, others_quiet);
+    }
+
+    /// Lane GDOOR (Vesper's answer 0, D8): a clean re-run closes the descriptors this process
+    /// holds when it starts it: beside an inheritable pipe held across the re-run's start, the
+    /// re-run's own complete reading finds none.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_clean_rerun_holds_no_inheritable_descriptor() {
+        let held = deep_diff_forge_testkit::rerun::hold(|| nix::unistd::pipe().unwrap());
+        deep_diff_forge_testkit::clean_rerun!(
+            a_clean_rerun_holds_no_inheritable_descriptor,
+            beside held
+        );
+        assert_eq!(
+            deep_diff_forge_core::descriptors::inheritable(
+                deep_diff_forge_core::descriptors::Mode::EntryStrict
+            ),
+            Ok(vec![]),
+            "the re-run holds an inheritable descriptor"
+        );
+        drop(held);
+    }
+
+    /// Lane RERUN (Vesper's answer 15, section 2): the council's own way to a re-run
+    /// ([`child_programs_testing::rerun_outcome`]) lists and spawns under the testkit's guard.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_holder_waits_until_a_council_rerun_has_started() {
+        use child_programs_testing::{is_rerun_of, rerun_alone};
+        const NAME: &str = "child_programs_tests::a_holder_waits_until_a_council_rerun_has_started";
+        if is_rerun_of(NAME) {
+            println!("MACX-RERUN-DONE");
+            return;
+        }
+        let bin = deep_diff_forge_testkit::Scratch::new("rerun-guard");
+        deep_diff_forge_testkit::rerun::handshake::a_holder_waits_for_the_spawn(|| {
+            rerun_alone(NAME, bin.path(), &[]);
+        });
     }
 }
 

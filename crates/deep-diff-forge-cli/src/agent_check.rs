@@ -61,15 +61,13 @@ pub(crate) fn run(args: &[String]) {
     }
     // A Git hold (lane CFGHOOK of 0.11.2): the check judges nothing and exits 3, before anything
     // is read, and where a launcher met one on the way.
+    crate::hook_run::Hold::begin_request();
     let here = std::env::current_dir().unwrap_or_default();
     if let Some(hold) = crate::hook_run::held_at(&[here]) {
         held(&hold);
     }
     let document = check(session.as_deref(), base.as_deref(), args);
-    if let Some(hold) = deep_diff_forge_patch::configuration_refusal_met()
-        .as_ref()
-        .and_then(crate::hook_run::Hold::met_on_the_way)
-    {
+    if let Some(hold) = crate::hook_run::Hold::met() {
         held(&hold);
     }
     // --require-pass: decided before the document is written, so a closed or full stdout keeps it.
@@ -188,18 +186,13 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         &bench,
         no_judge.as_deref(),
         range.as_deref(),
-        (tips, session),
+        tips,
     ) {
         Ok(checked) => checked,
         Err(crate::hook_run::CheckFailed::Unjudged(why)) => return unjudged(doc, &differs, &why),
         Err(crate::hook_run::CheckFailed::Scratch(why)) => scratch_refused(&why),
     };
     doc["base"] = json!({"commit": checked.base, "from": from});
-    doc["ledger"] = match &checked.recorded {
-        None => Value::Null,
-        Some(Ok(())) => json!({"written": true, "why": null}),
-        Some(Err(why)) => json!({"written": false, "why": why}),
-    };
     doc["units"] = checked
         .units
         .iter()
@@ -276,6 +269,12 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
     if checked.linked {
         differs.push("the project has linked working trees: a stop from inside one also judges that tree's changes, which this check does not".to_owned());
     }
+    // (after the last Git start of the check: a held one records nothing)
+    doc["ledger"] = match crate::hook_run::record_check(&checked, session) {
+        None => Value::Null,
+        Some(Ok(())) => json!({"written": true, "why": null}),
+        Some(Err(why)) => json!({"written": false, "why": why}),
+    };
     let whole = same_inputs && differs.is_empty() && session.is_some();
     let answered = lists.as_ref().map(|seen| seen.answered.as_slice());
     doc["stop"]["same_inputs"] = json!(same_inputs);

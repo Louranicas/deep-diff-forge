@@ -12,7 +12,9 @@
 //! not held while the command waits for it.
 
 use crate::emit;
+use crate::hook_run::Appended;
 use deep_diff_forge_core::exit;
+use deep_diff_forge_patch::DescriptorCause;
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
 pub(crate) const USAGE: &str = "deep-diff-forge agent policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe]";
@@ -25,6 +27,14 @@ pub(crate) const SCOPE: &str = "agent policy-accept records an acceptance of a p
 
 /// The usage a refusal of the command's arguments prints: the syntax, then what it is not.
 const USAGE_AND_SCOPE: &str = "deep-diff-forge agent policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe]\nagent policy-accept records an acceptance of a policy: a local convention that any process running as this user can invoke or write the record of, not authentication; the pull request's judge, under the target branch's policy, is the authority.";
+
+/// Vesper's line for a Git start refused after the append because the descriptor reading found one
+/// (answer 20 on lane PDOOR, section 2), verbatim.
+const APPENDED_DESCRIPTOR_FOUND: &str = "error: policy-accept appended an acceptance record, but could not read back the policy. The record remains and may already apply. HOLD: this process holds an inheritable descriptor outside standard input, output and error. The requested Git process was not started.";
+
+/// Vesper's line for a Git start refused after the append because that reading did not complete
+/// (there), verbatim.
+const APPENDED_DESCRIPTORS_UNCHECKED: &str = "error: policy-accept appended an acceptance record, but could not read back the policy. The record remains and may already apply. HOLD: inherited descriptors could not be checked completely. The requested Git process was not started.";
 
 /// The longest line read for the typed digest.
 const TYPED_BYTES: u64 = 1024;
@@ -47,6 +57,27 @@ fn refused(code: i32) -> ! {
         exit::USAGE | exit::IO | exit::INVALID_INPUT | exit::DAEMON_OR_TERMINAL
     ));
     std::process::exit(code)
+}
+
+/// The command under a hold, or refused at its door: nothing was appended.
+fn held(refused: &crate::hook_run::DoorRefused) -> ! {
+    eprintln!("error: policy-accept accepted nothing: {}", refused.words());
+    std::process::exit(exit::IO);
+}
+
+/// The hold of a Git start the descriptor reading refused after the door, whatever the reading it
+/// belonged to made of it (lane PDOOR; Vesper's answer 19, section 2): called where nothing was
+/// appended. The configuration's words come first where it left a refusal too
+/// ([`crate::hook_run::Hold::met`]). `asked`: after the prompt, which has no newline of its own.
+fn held_by_descriptors(asked: bool) {
+    if deep_diff_forge_patch::descriptor_refusal_met().is_some()
+        && let Some(hold) = crate::hook_run::Hold::met()
+    {
+        if asked {
+            eprintln!();
+        }
+        held(&crate::hook_run::DoorRefused::Hold(hold));
+    }
 }
 
 #[expect(
@@ -79,13 +110,12 @@ pub(crate) fn run(args: &[String]) {
     // Lane CFGHOOK of 0.11.2 (Vesper's answers 4 and 5): one discovery, and the door-wide
     // configuration listing of the repository it found, before the policy record, the commit or
     // the ledger is read; the plan reads the repository that discovery found and no other.
-    let door = crate::hook_run::door(&dir).unwrap_or_else(|refused| {
-        eprintln!("error: policy-accept accepted nothing: {}", refused.words());
-        std::process::exit(exit::IO);
-    });
+    crate::hook_run::Hold::begin_request();
+    let door = crate::hook_run::door(&dir).unwrap_or_else(|refused| held(&refused));
     let name = crate::flag_value(args, "--policy");
-    let plan = crate::hook_run::policy_accept_plan(&door, &commit, name.as_deref(), args)
-        .unwrap_or_else(|(code, why)| refused_as(code, &why, true));
+    let plan = crate::hook_run::policy_accept_plan(&door, &commit, name.as_deref(), args);
+    held_by_descriptors(false);
+    let plan = plan.unwrap_or_else(|(code, why)| refused_as(code, &why, true));
     let safe = |text: &str| deep_diff_forge_core::display_safe(text).into_owned();
     if plan.same {
         emitln!(
@@ -181,8 +211,23 @@ pub(crate) fn run(args: &[String]) {
         );
     }
     match crate::hook_run::policy_accept_write(&plan) {
-        Ok(words) => emitln!("{words}"),
+        Ok(Appended::ReadBack(words)) => emitln!("{words}"),
+        Ok(Appended::NotReadBack(cause)) => {
+            // (the prompt above has no newline of its own: Vesper's answer 21)
+            eprintln!();
+            eprintln!(
+                "{}",
+                match cause {
+                    DescriptorCause::Found => APPENDED_DESCRIPTOR_FOUND,
+                    DescriptorCause::Unchecked => APPENDED_DESCRIPTORS_UNCHECKED,
+                }
+            );
+            std::process::exit(exit::IO);
+        }
         // (the words say what is on disk: nothing, or a part of a record that readers pass over)
-        Err((code, why)) => refused_as(code, &why, false),
+        Err((code, why)) => {
+            held_by_descriptors(true);
+            refused_as(code, &why, false)
+        }
     }
 }

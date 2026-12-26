@@ -574,7 +574,8 @@ fn working_tree(
         64 * 1024,
     );
     if let Err(error) = added {
-        // (a configuration hook or a refused Git is returned as it is, and no later Git command
+        // (a configuration hook, a refused Git or a start the descriptor reading refused is
+        // returned as it is, and no later Git command
         // runs: review of lane CFGHOOK, Vesper's answer 9, conditions 1 and 3)
         if error.refuses_the_read() {
             return Err(JudgePatchError::Failed(error));
@@ -658,7 +659,8 @@ fn unreadable_paths(
             INDEX_LISTING_CAP,
         )
         .or_else(|error| {
-            // (a refused Git is the caller's refusal, never an empty listing)
+            // (a refused Git, or a start the descriptor reading refused, is the caller's refusal,
+            // never an empty listing)
             if error.refuses_the_read() {
                 Err(error)
             } else {

@@ -359,6 +359,11 @@ pub const CONFIGURATION_UNREADABLE: &str = "Git's configuration listing was not 
 /// ruling 8: Vesper's answer 18, section (c), verbatim).
 pub const CONFIGURATION_UNCHECKED: &str = "DDF could not complete Git's configuration listing after a command that can run a hook. DDF cannot establish that the configuration was hook-free after that command, so the repository read has no answer.";
 
+/// What `RequiredStartFailed` of the patch crate's `GitAcquireError` says: the second reading of a
+/// binary change, or the listing or `git version` before it, could not be started (lane SPAWNF of
+/// 0.11.2, KI-479: Vesper's answer 16, section 2, verbatim).
+pub const REQUIRED_START_FAILED: &str = "DDF could not start a Git process required for this repository read. The repository read has no answer.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
