@@ -105,10 +105,9 @@ fn the_metrics_units_write_a_textfile_the_cli_way() {
     );
     assert_eq!(unit_value(&timer, "OnUnitActiveSec"), "15s");
 
-    let dir = Scratch::new("units");
+    let (dir, socket) = Scratch::for_socket("units", "d.sock");
     let out = dir.join("deep-diff-forge.prom");
     let mut admitted = args[..4].to_vec();
-    let socket = dir.join("d.sock");
     let (out, socket) = (out.to_str().unwrap(), socket.to_str().unwrap());
     admitted.extend(["--out", out, "--socket", socket]);
     #[expect(

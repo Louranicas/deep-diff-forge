@@ -484,6 +484,9 @@ pub fn envelope(args: &[String]) -> Result<(String, i32), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate this executable: {e}"))?;
     let mut child = Command::new(exe)
         .args(command)
+        // The descriptor door's restart marker is not the wrapped command's: that command passes
+        // the door itself (lane PDOOR, KI-460).
+        .env_remove(deep_diff_forge_core::descriptors::RESTARTED_BY)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -503,8 +506,14 @@ pub fn envelope(args: &[String]) -> Result<(String, i32), String> {
         .map_err(|e| format!("waiting for the command: {e}"))?;
     let status: Result<i32, i32> = status.code().ok_or_else(|| signal_of(status));
     let value = wrap(command, status, (&out.0, out.1), (&err.0, err.1));
+    // Through the line-safe escape, as every JSON line the product writes (KI-028): before
+    // 0.11.2 this was the one writer that left DEL, C1, U+2028/9, bidi and invisible characters
+    // raw in a value (a wrapped stdout or stderr). The decoded value is the same.
     Ok((
-        format!("{value}\n"),
+        format!(
+            "{}\n",
+            deep_diff_forge_core::json_line_safe(&value.to_string())
+        ),
         status.unwrap_or_else(|signal| exit::SIGNAL_BASE + signal),
     ))
 }

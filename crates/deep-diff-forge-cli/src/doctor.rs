@@ -268,7 +268,23 @@ pub(crate) fn gather(explicit: Option<&std::path::Path>) -> Findings {
         version: env!("CARGO_PKG_VERSION"),
         daemon,
         git: deep_diff_forge_patch::git_version(&cwd, &git_options())
-            .map_err(|err| err.to_string()),
+            .map_err(|err| err.to_string())
+            .and_then(admitted),
+    }
+}
+
+/// `line`, where this Git is admitted for hook-free repository reads (lane CFGHOOK of 0.11.2:
+/// `deep_diff_forge_core::git_admission`); else the refusal's words.
+fn admitted(line: String) -> Result<String, String> {
+    use deep_diff_forge_core::git_admission::{How, NotAdmitted, require};
+    let options = git_options();
+    match require(&options.git_program, &options.env) {
+        Ok(admitted) if admitted.how == How::AppleChecked => Ok(format!(
+            "{line} (Apple's build: admitted after its capability probe, a behaviorally checked legacy family)"
+        )),
+        Ok(_) => Ok(line),
+        Err(NotAdmitted::Refused(refusal)) => Err(refusal.to_string()),
+        Err(NotAdmitted::Launch { detail, .. }) => Err(detail),
     }
 }
 

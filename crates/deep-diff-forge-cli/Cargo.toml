@@ -28,8 +28,10 @@ deep-diff-forge-tui.workspace = true
 deep-diff-forge-cluster.workspace = true
 deep-diff-forge-learning.workspace = true
 deep-diff-forge-daemon.workspace = true
-serde_json = "=1.0.154"
-nix = { version = "=0.31.3", default-features = false, features = ["fs"] }
+serde_json = "=1.0.157"
+# `process` and `signal`: the descriptor door's `pdeathsig` (door.rs, lane PDOOR); features the
+# core crate already enables for the same version, so the build is the same.
+nix = { version = "=0.32.0", default-features = false, features = ["fs", "process", "signal", "user"] }
 
 [lints]
 workspace = true
