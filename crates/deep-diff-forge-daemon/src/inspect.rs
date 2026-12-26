@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn an_unreadable_path_is_not_absent() {
         let dir = private_dir("unreadable");
-        let file = dir.join("file");
+        let file = dir.join("f");
         std::fs::write(&file, b"").unwrap();
         let under = file.join("d.sock");
         assert_eq!(

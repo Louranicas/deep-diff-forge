@@ -3525,7 +3525,7 @@ mod tests {
         let (_scratch, sock) = scratch_socket_with_parent("waitlink", 0o700);
         let location = SocketLocation::at(sock.clone());
         let bound = location.bind().unwrap();
-        let link = sock.with_file_name("link.sock");
+        let link = sock.with_file_name("l.sock");
         std::os::unix::fs::symlink(&sock, &link).unwrap();
         let waiter = SocketLocation::at(link).stop_waiter().unwrap();
         assert!(
@@ -4839,9 +4839,9 @@ mod tests {
         // lstat through a regular file fails with ENOTDIR. Only ENOENT means
         // "nothing to remove"; anything else must surface as an error.
         let (parent, _) = explicit_scratch("stale-nd", 0o700);
-        let file = parent.join("file");
+        let file = parent.join("f");
         std::fs::write(&file, b"keep").unwrap();
-        let err = remove_stale_socket(&file.join("d.sock")).expect_err("ENOTDIR");
+        let err = remove_stale_socket(&file.join("d")).expect_err("ENOTDIR");
         assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }
@@ -4850,9 +4850,9 @@ mod tests {
     fn explicit_bind_propagates_non_missing_parent_errors() {
         // A parent below a regular file is not "missing"; nothing is created.
         let (parent, _) = explicit_scratch("parent-nd", 0o700);
-        let file = parent.join("file");
+        let file = parent.join("f");
         std::fs::write(&file, b"keep").unwrap();
-        let err = bind_explicit(&file.join("sub").join("d.sock")).expect_err("ENOTDIR");
+        let err = bind_explicit(&file.join("s").join("d")).expect_err("ENOTDIR");
         assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }

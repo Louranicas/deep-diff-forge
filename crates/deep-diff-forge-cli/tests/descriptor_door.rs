@@ -239,7 +239,7 @@ exec '{real}' "$@"
 #[test]
 fn a_stray_marker_refuses_every_engine_surface_before_any_program() {
     let f = Fixture::new("stray-engine");
-    let socket = f.home.join("d.sock");
+    let socket = f.home.join("d");
     for args in [
         vec!["--git-working-tree"],
         vec!["rpc"],
@@ -310,7 +310,7 @@ fn a_stray_marker_gives_each_hook_event_its_did_not_run_document() {
 #[test]
 fn a_child_free_command_does_not_read_the_marker() {
     let f = Fixture::new("child-free");
-    let socket = f.home.join("d.sock");
+    let socket = f.home.join("d");
     for args in [
         vec!["--version"],
         vec!["schema", "exit-codes"],
@@ -492,7 +492,7 @@ fn child_free_forms(f: &Fixture) -> (Vec<Vec<String>>, String) {
     )
     .unwrap();
     std::fs::write(&patch_file, &patch).unwrap();
-    let socket = f.home.join("d.sock");
+    let socket = f.home.join("d");
     let text = |p: &Path| p.to_str().unwrap().to_owned();
     // Each command word of the door's table, with the arguments that run its body.
     let word_forms: Vec<(String, Vec<String>)> = door_list("CHILD_FREE")
@@ -1683,7 +1683,7 @@ fn hidden_procfs_answers(f: &Fixture) {
         }
         child.wait_with_output().unwrap()
     };
-    let socket = f.home.join("d.sock");
+    let socket = f.home.join("d");
     let root = f.root.to_str().unwrap();
     for args in [
         vec!["--git-working-tree"],
