@@ -4670,6 +4670,9 @@ fn begin_in_ledger(
             Ok(None) if session.not_held().is_err() || session.held_now() => {
                 Some(Unverified::Unsettled(Unsettled::NoStart))
             }
+            // (none in a history that is missing is no answer, and stays none when that is back: the
+            // note says from now on that a hook was held; Vesper's answer 42)
+            Ok(None) if history_gone(own) => Some(Unverified::Now),
             Ok(None) => {
                 session.no_candidate = true;
                 None

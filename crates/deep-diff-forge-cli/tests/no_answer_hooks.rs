@@ -3443,6 +3443,65 @@ fn lose_history(p: &Project, how: &str, whole: &[u8], left: &str) {
     }
 }
 
+/// Vesper's answer 42. A session that goes on with a conversation while the history is missing is held,
+/// and what its note fixes is an empty ledger. That no earlier start stands there is no answer: with
+/// the matching ledger back the session is not begun from `HEAD`, whose policy is another, at a start
+/// or at a stop, and nothing is recorded for it. Control: with the history there all along it goes on
+/// with the last session's base.
+#[test]
+fn a_resumption_beside_a_missing_history_is_not_begun_from_head_when_it_is_back() {
+    let mut row = Row::new("A42");
+    let path = |p: &Project| p.own().join("ledger.jsonl");
+    for how in ["there", "removed", "empty"] {
+        for next in ["start", "stop"] {
+            let p = project("a42", LOOSE);
+            continued(&p, |_| (), |_| ());
+            let earlier = p.recorded("k1")["base"].clone();
+            let whole = std::fs::read(path(&p)).unwrap();
+            if how != "there" {
+                lose_history(&p, how, &whole, "");
+            }
+            let first = p.go_on("k2", "resume");
+            if how == "there" {
+                let kept = p.recorded("k2")["base"].clone();
+                row.control(
+                    kept == earlier && !kept.is_null(),
+                    "the base is the last session's",
+                    &(&kept, &earlier, &first),
+                );
+                continue;
+            }
+            row.must(
+                p.recorded("k2").is_null() && first.text.contains("HOLD"),
+                &format!("{how}: the start is held"),
+                &first,
+            );
+            std::fs::write(path(&p), &whole).unwrap();
+            if next == "start" {
+                let said = p.go_on("k2", "resume");
+                row.must(
+                    said.text.contains("HOLD"),
+                    &format!("{how}: with the ledger back a start is held"),
+                    &said,
+                );
+            }
+            for said in [p.stop("k2"), p.stop_active("k2")] {
+                row.must(
+                    said.blocks && said.text.contains("could not verify an earlier start"),
+                    &format!("{how}, {next}: with the ledger back a stop is held"),
+                    &said,
+                );
+            }
+            row.must(
+                p.recorded("k2").is_null() && std::fs::read(path(&p)).unwrap() == whole,
+                &format!("{how}, {next}: no base is kept and nothing is recorded"),
+                &p.recorded("k2"),
+            );
+        }
+    }
+    row.done();
+}
+
 /// Vesper's answers 38 and 38a. The history the policy record names is no longer in the ledger while
 /// a session with a base goes on: LEFT, which only that history has the session look at, is on no
 /// list of its stop. Every stop is held for that, repeated and active ones too; no failure of LEFT is
