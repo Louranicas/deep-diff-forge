@@ -2952,11 +2952,11 @@ fn note_name(state_file: &Path) -> PathBuf {
     resuming_file(Path::new(state_file.file_name().unwrap_or_default()))
 }
 
-/// [`resuming_at`] of a note whose name was looked at with the answer `there`, and that `open` opens.
+/// [`resuming_at`] of a note whose name was looked at with the answer `there`, and that `opened` opens.
 fn resuming_read(
     state_file: &Path,
     there: std::io::Result<()>,
-    open: impl FnOnce() -> std::io::Result<std::fs::File>,
+    opened: impl FnOnce() -> std::io::Result<std::fs::File>,
 ) -> std::io::Result<Option<Resuming>> {
     use std::io::ErrorKind;
     match there {
@@ -2967,7 +2967,7 @@ fn resuming_read(
         Err(error) => return Err(error),
     }
     let mut text = String::new();
-    let read = open()
+    let read = opened()
         .and_then(|file| file.take(NOTE_CAP).read_to_string(&mut text))
         .ok()
         .and_then(|_| Resuming::from_text(&text, state_file));
