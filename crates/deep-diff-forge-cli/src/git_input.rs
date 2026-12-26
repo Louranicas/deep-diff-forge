@@ -48,6 +48,9 @@ pub(crate) fn exit_code(err: &GitAcquireError) -> i32 {
         GitAcquireError::Spawn { .. }
         | GitAcquireError::CommandFailed { .. }
         | GitAcquireError::TimedOut { .. }
+        // a reading that ended with no answer (package NOANS of 0.11.2): as a Git failure, never
+        // as an input that is not valid
+        | GitAcquireError::NoAnswer { .. }
         | GitAcquireError::NonUtf8Path { .. }
         | GitAcquireError::FileUnreadable { .. }
         // a hook the configuration defines, or a listing that cannot be read for one (lane
@@ -283,5 +286,31 @@ mod version_check_mapper_tests {
         }
         assert_eq!(exit_code(&GitAcquireError::RequiredStartFailed), exit::IO);
         assert_eq!(exit::IO, 3);
+    }
+}
+
+#[cfg(test)]
+mod no_answer_mapper_tests {
+    use super::{GitAcquireError, exit, exit_code};
+
+    /// Package NOANS of 0.11.2 (KI-489): a reading with no answer is Git's failure (3), not an
+    /// input that is not valid (4), which the catch-all below it gives; a selection that cannot be
+    /// used and a real size limit keep their exits.
+    #[test]
+    fn a_reading_with_no_answer_ends_as_a_git_failure() {
+        let unanswered = GitAcquireError::NoAnswer {
+            command: "git x",
+            detail: "y",
+        };
+        assert_eq!(exit_code(&unanswered), exit::IO);
+        let detail = String::new();
+        assert_eq!(
+            exit_code(&GitAcquireError::InvalidSelection { detail }),
+            exit::USAGE
+        );
+        assert_eq!(
+            exit_code(&GitAcquireError::BudgetExceeded { limit_bytes: 1 }),
+            exit::INVALID_INPUT
+        );
     }
 }

@@ -597,6 +597,43 @@ impl Runner<'_> {
             .map(|done| done.code)
     }
 
+    /// The answer of a listing that has to be whole (package NOANS of 0.11.2, register KI-489):
+    /// Git ended with 0 and wrote nothing but advice on its standard error. Git lists what it can
+    /// read, says there what it left out (`warning: ignoring broken ref …`), and ends with 0. Any
+    /// other word there is taken as something left out, so a warning that means nothing for the
+    /// listing refuses it too.
+    ///
+    /// The advice is Git's `hint:` lines: it gives some at every reading of a commit, because these
+    /// calls name a graft file (`GIT_GRAFT_FILE`). `GIT_ADVICE=0` turns it off where Git knows
+    /// that; the `C` locale keeps the word for the others.
+    pub(crate) fn run_whole(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        budget: usize,
+    ) -> Result<Vec<u8>, GitAcquireError> {
+        let mut plain = Runner {
+            options: self.options,
+            cwd: self.cwd.clone(),
+            deadline: self.deadline,
+            config_env: self.config_env.clone(),
+            scope: self.scope.clone(),
+        };
+        let quiet = [("LC_ALL", "C"), ("GIT_ADVICE", "0")];
+        let quiet = quiet.map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        plain.config_env.extend(quiet);
+        let done = plain.output(command, args, &[0], budget)?;
+        let advice = |line: &[u8]| line.is_empty() || line.starts_with(b"hint:");
+        if done.stderr.split(|byte| *byte == b'\n').all(advice) {
+            Ok(done.stdout)
+        } else {
+            Err(GitAcquireError::NoAnswer {
+                command,
+                detail: "Git warned that it left something out",
+            })
+        }
+    }
+
     /// Git with `args`, as every call of an acquisition runs it: from `cwd`, the hardening prefix
     /// of [`deep_diff_forge_core::git::ARGS`] and [`GLOBAL_ARGS`], the redirecting variables
     /// removed, then the options' and the call's own environment. Its standard streams are the

@@ -217,6 +217,17 @@ pub enum GitAcquireError {
         /// The limit for the whole acquisition, in milliseconds.
         limit_ms: u128,
     },
+    /// Git ended as a command that worked does, and did not answer what was asked: a commit it did
+    /// not resolve where nothing proves that there is none, or a listing that is not whole or not
+    /// in the form Git writes (package NOANS of 0.11.2, register KI-489). Never read as "there is
+    /// none". It may pass, so it can be asked again. The words are fixed and repeat nothing of
+    /// Git's, a path or the system.
+    NoAnswer {
+        /// The Git subcommand that was asked.
+        command: &'static str,
+        /// What is missing, in DDF's own words.
+        detail: &'static str,
+    },
     /// Git's output exceeded the byte budget and was not retained.
     BudgetExceeded {
         /// Configured limit in bytes.
@@ -337,6 +348,9 @@ impl std::fmt::Display for GitAcquireError {
                 f,
                 "`{command}` did not finish within the {limit_ms} ms Git time limit and was stopped"
             ),
+            Self::NoAnswer { command, detail } => {
+                write!(f, "`{command}` gave no answer DDF can use: {detail}")
+            }
             Self::BudgetExceeded { limit_bytes } => {
                 write!(f, "Git output exceeds the {limit_bytes}-byte budget")
             }
@@ -415,6 +429,13 @@ impl GitAcquireError {
                     | Self::GitNotAdmitted(_)
                     | Self::RequiredStartFailed
             )
+    }
+
+    /// Whether a required reading ended with no answer ([`Self::NoAnswer`]). A caller that goes on
+    /// without some readings that failed does not go on without this one (package NOANS).
+    #[must_use]
+    pub fn has_no_answer(&self) -> bool {
+        matches!(self, Self::NoAnswer { .. })
     }
 
     /// The fixed message of a refused Git start whose reason is the descriptor reading: one of the
@@ -1084,6 +1105,13 @@ mod tests {
             (
                 GitAcquireError::BudgetExceeded { limit_bytes: 8 },
                 "Git output exceeds the 8-byte budget",
+            ),
+            (
+                GitAcquireError::NoAnswer {
+                    command: "git x",
+                    detail: "why",
+                },
+                "`git x` gave no answer DDF can use: why",
             ),
             (
                 GitAcquireError::UnsupportedStatus {

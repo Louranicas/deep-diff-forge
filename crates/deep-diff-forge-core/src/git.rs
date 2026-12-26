@@ -282,7 +282,9 @@ pub fn hook_scan(listing: &[u8]) -> HookScan {
 /// list` (only `worktree add` writes a ref, `builtin/worktree.c` line 562); `diff --no-index`
 /// exits before the index refresh (`builtin/diff.c` lines 514 to 517, the refresh at line 650).
 /// Able: `diff`, `status`, `add`, `read-tree`, `write-tree`, `update-index`, `init`, and any
-/// other.
+/// other; among them `symbolic-ref`, whose form with two names writes a ref, and `show-ref`, which
+/// was not looked for in that source (package NOANS of 0.11.2 asks `symbolic-ref -q HEAD` and
+/// `show-ref --exists`, only where `HEAD` resolves to no commit).
 ///
 /// The rule (Vesper's answer 9, section 2, verbatim): Only the fixed option/subcommand prefix
 /// before the first `--` may classify a Git command as audited non-event-capable. Every word
@@ -555,6 +557,8 @@ mod tests {
             &["init", "--bare", "x"],
             &["worktree", "add", "x"],
             &["-c", "a.b=c", "diff", "--cached"],
+            &["symbolic-ref", "-q", "HEAD"],
+            &["show-ref", "--exists", "refs/heads/x"],
             &["gc", "--auto"],
             &["commit"],
             // (a path named `--no-index` after `--` is a path: review of lane CFGHOOK, L1)

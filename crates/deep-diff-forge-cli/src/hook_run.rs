@@ -26114,7 +26114,7 @@ cd "$0/repo"
 
     /// Whether the start is of a command that can run a hook.
     fn able(start: &str) -> bool {
-        "status init read-tree add write-tree update-index diff"
+        "status init read-tree add write-tree update-index diff symbolic-ref show-ref"
             .split(' ')
             .any(|command| format!("{start} ").contains(&format!(" {command} ")))
     }

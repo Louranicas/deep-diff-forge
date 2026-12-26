@@ -1095,6 +1095,72 @@ fn the_refs_that_name_commits_and_what_lies_beyond_the_known_ones() {
     assert!(merge_base(&root, &base, "no-such-commit", &options()).is_err());
 }
 
+/// `probe` with the permission bits of `path` set to `bits`, which are put back after it.
+fn with_mode<T>(path: &Path, bits: u32, probe: impl FnOnce() -> T) -> T {
+    let before = std::fs::metadata(path).unwrap().permissions();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    let found = probe();
+    std::fs::set_permissions(path, before).unwrap();
+    found
+}
+
+/// Package NOANS of 0.11.2 (register KI-489): a `HEAD` that does not resolve to a commit is one
+/// with no commit only where Git says that its branch does not exist. A branch that cannot be read,
+/// one whose commit is gone and a detached `HEAD` whose commit is gone are errors, for `head_state`
+/// and for `head_contains` (which said that the history does not contain the commit).
+#[test]
+fn a_head_that_cannot_be_read_is_not_an_unborn_one() {
+    use deep_diff_forge_patch::{HeadState, head_contains, head_state};
+    let scratch = Scratch::new("judge-patch-head");
+    let root = changed_repository(&scratch);
+    let base = text(git(&root, &["rev-parse", "HEAD"]));
+    let both = || {
+        (
+            head_state(&root, &options()),
+            head_contains(&root, &base, &options()),
+        )
+    };
+    let refused = |what: &str, found: &(_, _)| {
+        assert!(
+            matches!(found, (Err(_), Err(_))),
+            "{what} was taken for an answer: {found:?}"
+        );
+    };
+    git(&root, &["tag", "kept", &base]);
+    git(&root, &["checkout", "--quiet", "-b", "feature/a"]);
+    assert_eq!(both().0.unwrap(), HeadState::Commit(base.clone()));
+    assert!(both().1.unwrap());
+    let branch = root.join(".git/refs/heads/feature/a");
+    refused("a branch that cannot be read", &with_mode(&branch, 0, both));
+    let dir = branch.parent().unwrap();
+    refused("a directory of refs", &with_mode(dir, 0, both));
+
+    // a commit that is not there, first on a branch and then on a detached `HEAD`
+    git(&root, &["commit", "--quiet", "--allow-empty", "-m", "gone"]);
+    let gone = text(git(&root, &["rev-parse", "HEAD"]));
+    let object = root.join(".git/objects").join(&gone[..2]).join(&gone[2..]);
+    std::fs::rename(&object, scratch.join("object")).unwrap();
+    refused("a branch whose commit is gone", &both());
+    std::fs::rename(scratch.join("object"), &object).unwrap();
+    git(&root, &["checkout", "--quiet", "--detach"]);
+    std::fs::rename(&object, scratch.join("object")).unwrap();
+    refused("a detached HEAD whose commit is gone", &both());
+    std::fs::rename(scratch.join("object"), &object).unwrap();
+
+    // the answers that are answers stay: a branch that is not there, also where Git's advice comes
+    // in colour (these calls name a graft file, which Git advises against at each reading)
+    git(&root, &["config", "color.advice", "always"]);
+    git(&root, &["checkout", "--quiet", "--orphan", "not/yet"]);
+    let (state, contains) = both();
+    assert_eq!(
+        state.unwrap(),
+        HeadState::Unborn {
+            repository_has_commits: true
+        }
+    );
+    assert!(!contains.unwrap());
+}
+
 /// Second independent review of the hooks, HR2-M-3, at the patch crate: a submodule whose own
 /// working tree has changes that are not committed in it. The outer repository's patch shows a
 /// submodule only as the commit it is at, so these are found and named apart.

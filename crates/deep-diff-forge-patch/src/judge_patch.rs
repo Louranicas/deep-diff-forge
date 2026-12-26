@@ -659,9 +659,9 @@ fn unreadable_paths(
             INDEX_LISTING_CAP,
         )
         .or_else(|error| {
-            // (a refused Git, or a start the descriptor reading refused, is the caller's refusal,
-            // never an empty listing)
-            if error.refuses_the_read() {
+            // (a refused Git, a start the descriptor reading refused, or a reading with no answer
+            // is the caller's refusal, never an empty listing)
+            if error.refuses_the_read() || error.has_no_answer() {
                 Err(error)
             } else {
                 Ok(Vec::new())
@@ -1789,10 +1789,57 @@ pub enum HeadState {
     },
 }
 
+/// `Ok` when `HEAD`, which `runner` could not resolve to a commit, is on a branch that Git says
+/// does not exist (package NOANS of 0.11.2, register KI-489). Until then every `HEAD` that did not
+/// resolve was such a branch, one in a directory that cannot be read among them, and the project was
+/// recorded as one that had no commit.
+///
+/// Only the answer Git documents for a reference that is not there (`git show-ref --exists`, exit
+/// 2) is that proof. Exit 1 (the look-up failed) is not, nor is a Git that does not know the
+/// option (exit 129), a detached `HEAD`, or a branch that is there.
+fn unborn(runner: &Runner<'_>) -> Result<(), GitAcquireError> {
+    let mut name = runner.run(
+        "git symbolic-ref",
+        &[
+            OsStr::new("symbolic-ref"),
+            OsStr::new("-q"),
+            OsStr::new("HEAD"),
+        ],
+        &[0, 1],
+        4096,
+    )?;
+    if name.last() == Some(&b'\n') {
+        name.pop();
+    }
+    let unresolved = GitAcquireError::NoAnswer {
+        command: "git rev-parse",
+        detail: "HEAD did not resolve to a commit, and its branch is not known to be missing",
+    };
+    // (nothing, and exit 1, for a detached `HEAD`; a name that is not a full reference could be an
+    // option)
+    if !name.starts_with(b"refs/") {
+        return Err(unresolved);
+    }
+    let name = path_from_bytes(name);
+    match runner.output_code(
+        "git show-ref",
+        &[
+            OsStr::new("show-ref"),
+            OsStr::new("--exists"),
+            name.as_os_str(),
+        ],
+        &[0, 2],
+    )? {
+        2 => Ok(()),
+        _ => Err(unresolved),
+    }
+}
+
 /// What `HEAD` names in the repository containing `repo`.
 ///
 /// # Errors
-/// Any [`GitAcquireError`] from running Git.
+/// Any [`GitAcquireError`] from running Git; [`GitAcquireError::NoAnswer`] where `HEAD` does not
+/// resolve to a commit and is not on a branch that is verified not to exist.
 pub fn head_state(repo: &Path, options: &GitAcquireOptions) -> Result<HeadState, GitAcquireError> {
     let runner = Runner {
         options,
@@ -1804,14 +1851,14 @@ pub fn head_state(repo: &Path, options: &GitAcquireOptions) -> Result<HeadState,
     if let Some(id) = runner.commit_id("HEAD")? {
         return Ok(HeadState::Commit(id));
     }
-    let any = runner.run(
+    unborn(&runner)?;
+    let any = runner.run_whole(
         "git rev-list",
         &[
             OsStr::new("rev-list"),
             OsStr::new("--max-count=1"),
             OsStr::new("--all"),
         ],
-        &[0],
         4096,
     )?;
     Ok(HeadState::Unborn {
@@ -1819,11 +1866,12 @@ pub fn head_state(repo: &Path, options: &GitAcquireOptions) -> Result<HeadState,
     })
 }
 
-/// Whether the history of `HEAD` contains `commit` (or is it). `false` when `HEAD` names no
-/// commit.
+/// Whether the history of `HEAD` contains `commit` (or is it). `false` when `HEAD` is on a branch
+/// that is verified not to exist.
 ///
 /// # Errors
-/// Any [`GitAcquireError`] from running Git, or `commit` not naming a commit that can be read.
+/// Any [`GitAcquireError`] from running Git; `commit` not naming a commit that can be read;
+/// [`GitAcquireError::NoAnswer`] for a `HEAD` as in [`head_state`].
 pub fn head_contains(
     repo: &Path,
     commit: &str,
@@ -1840,7 +1888,7 @@ pub fn head_contains(
         .commit_id(commit)?
         .ok_or_else(|| refused(format!("`{commit}` does not name a commit")))?;
     let Some(head) = runner.commit_id("HEAD")? else {
-        return Ok(false);
+        return unborn(&runner).map(|()| false);
     };
     match runner.output_code(
         "git merge-base",
