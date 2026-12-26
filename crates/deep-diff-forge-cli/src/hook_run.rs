@@ -455,10 +455,6 @@ pub(crate) enum HoldCause {
     /// event ends with it ([`Ended::Held`]). With what is said beside it where retrying cannot
     /// settle which commit that is ([`Unsettled`]).
     UnverifiedBase(Option<String>),
-    /// Whether a resumed start of the session is pending, or what its state holds, could not be
-    /// looked at (Vesper's answer 35 on package RBASE, point 5): the session may be a new one, so
-    /// nothing is said of a recorded base.
-    UnknownInitialization,
 }
 
 /// When a [`Hold`] was first met.
@@ -502,10 +498,6 @@ const HOLD_DESCRIPTORS_UNCHECKED: &str = "HOLD (this stop is blocked): DDF could
 /// Vesper's words for the recorded base of a resumed session that could not be verified (answer 26
 /// on package RBASE, point 2), verbatim after the stop's prefix.
 const HOLD_UNVERIFIED_BASE: &str = "HOLD (this stop is blocked): DDF could not verify the recorded base of this resumed session. No new session start or base was recorded. Earlier history remains unchanged. Resolve the Git or history-reading failure, then retry the resumed start.";
-
-/// What a hook says that could not look at the session's state or for its note (the lane's words,
-/// after Vesper's answer 35 on package RBASE, point 5, for a reader's wording).
-const HOLD_UNKNOWN_INITIALIZATION: &str = "HOLD (this stop is blocked): DDF could not inspect this session's state or determine whether a pending-resumption note exists. It cannot safely establish the base to use. No session base or ledger record was written. Restore access to the state directory, then retry.";
 
 /// What the stop's words begin with; the other callers say the cause without it.
 const HOLD_STOP_PREFIX: &str = "HOLD (this stop is blocked): ";
@@ -575,15 +567,6 @@ impl Hold {
         }
     }
 
-    /// The hold of a later hook that cannot tell whether its session was resumed
-    /// ([`HoldCause::UnknownInitialization`]).
-    const fn unknown_initialization() -> Self {
-        Self {
-            cause: HoldCause::UnknownInitialization,
-            phase: HoldPhase::Late,
-        }
-    }
-
     /// The hold a refusal met on the way stands for: phase [`HoldPhase::Late`].
     pub(crate) fn met_on_the_way(error: &GitAcquireError) -> Option<Self> {
         Self::cause_of(error).map(|cause| Self {
@@ -633,7 +616,6 @@ impl Hold {
             }
             (HoldCause::UnverifiedBase(None), _) => HOLD_UNVERIFIED_BASE.to_owned(),
             (HoldCause::UnverifiedBase(Some(why)), _) => format!("{HOLD_UNVERIFIED_BASE} {why}"),
-            (HoldCause::UnknownInitialization, _) => HOLD_UNKNOWN_INITIALIZATION.to_owned(),
             (HoldCause::Version(Refusal::Newer { major, minor, .. }), _) => format!(
                 "HOLD (this stop is blocked): Git {major}.{minor} is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git {major}.{minor}, or use an audited Git version."
             ),
@@ -3057,11 +3039,9 @@ fn dirs_without_git(dir: &Path) -> Result<Option<RepositoryDirs>, Untargeted> {
 
 /// The hold of a hook that has no use of the session's state (another hook holds it, or it cannot be
 /// read), where a resumed start of its session is unresolved ([`resuming_file`]) or that cannot be
-/// told. A directory that cannot be looked into is not one with no note: a later hook is held there
-/// for that ([`Hold::unknown_initialization`]), as it cannot tell whether its session was resumed; a
-/// start that goes on with a conversation knows that it was; a new session's start is not held. A
-/// state file that cannot be read beside no note is a damaged state, whose stop judges the tree
-/// (F12.d).
+/// told by a start that goes on with a conversation. A state file that cannot be read beside no
+/// note is a damaged state, whose stop judges the tree (F12.d), and so does one whose directory
+/// cannot be looked into.
 fn unresolved(event: Event, input: &Input) -> Option<Hold> {
     let (StateDir::Own(dir) | StateDir::NotOwn { dir, .. }) = state_dir(false) else {
         return None;
@@ -3070,16 +3050,13 @@ fn unresolved(event: Event, input: &Input) -> Option<Hold> {
     if matches!(load_read(&file), Ok(Some((state, _))) if state.project.is_some()) {
         return None;
     }
-    let later = event != Event::SessionStart;
     match resuming_at(&file) {
         Ok(Some(note)) => Some(match note.target {
             Ok(_) => Hold::unverified_base(),
             Err(why) => Hold::unsettled(Unsettled::Untargeted(why), &resuming_file(&file)),
         }),
         Ok(None) => None,
-        Err(_) if later => Some(Hold::unknown_initialization()),
-        Err(_) => CONTINUING
-            .contains(&input.source.as_str())
+        Err(_) => (event == Event::SessionStart && CONTINUING.contains(&input.source.as_str()))
             .then(Hold::unverified_base),
     }
 }
