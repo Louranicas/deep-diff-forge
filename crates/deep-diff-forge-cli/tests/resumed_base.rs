@@ -295,6 +295,11 @@ fn key(session: &str) -> String {
 impl Project {
     /// The hook of `event`, started with `input` and not waited for.
     fn spawn(&self, event: &str, input: &Value) -> Child {
+        self.spawn_in(None, event, input)
+    }
+
+    /// [`Project::spawn`] with `state` for the user's state directory (none: the home's).
+    fn spawn_in(&self, state: Option<&Path>, event: &str, input: &Value) -> Child {
         let mut path = self.scratch.join("bin").into_os_string();
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap());
@@ -303,6 +308,7 @@ impl Project {
             .env("PATH", path)
             .env("HOME", self.scratch.join("home"))
             .env_remove("XDG_STATE_HOME")
+            .envs(state.map(|state| ("XDG_STATE_HOME", state)))
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("CLAUDE_PROJECT_DIR")
             .args(["agent", "hook", event, "--client", "claude", "--judge"])
@@ -323,7 +329,13 @@ impl Project {
     }
 
     fn hook(&self, event: &str, input: &Value) -> String {
-        let out = self.spawn(event, input).wait_with_output().unwrap();
+        self.hook_in(None, event, input)
+    }
+
+    /// [`Project::hook`] with `state` for the user's state directory (none: the home's).
+    fn hook_in(&self, state: Option<&Path>, event: &str, input: &Value) -> String {
+        let child = self.spawn_in(state, event, input);
+        let out = child.wait_with_output().unwrap();
         assert_eq!(
             (
                 out.status.code(),
@@ -346,19 +358,25 @@ impl Project {
 
     /// A hook of `session`: the resumed start, a tool's end or a stop.
     fn next(&self, next: Next, session: &str) -> String {
-        match next {
-            Next::Start => self.start(session, "resume"),
-            Next::Tool => self.hook(
+        self.next_in(None, next, session)
+    }
+
+    /// [`Project::next`] with `state` for the user's state directory (none: the home's).
+    fn next_in(&self, state: Option<&Path>, next: Next, session: &str) -> String {
+        let (event, input) = match next {
+            Next::Start => ("session-start", self.start_input(session, "resume")),
+            Next::Tool => (
                 "post-tool",
-                &json!({"hook_event_name": "PostToolUse", "session_id": session,
+                json!({"hook_event_name": "PostToolUse", "session_id": session,
                     "cwd": self.root, "tool_name": "Bash"}),
             ),
-            Next::Stop => self.hook(
+            Next::Stop => (
                 "stop",
-                &json!({"hook_event_name": "Stop", "session_id": session, "cwd": self.root,
+                json!({"hook_event_name": "Stop", "session_id": session, "cwd": self.root,
                     "stop_hook_active": false}),
             ),
-        }
+        };
+        self.hook_in(state, event, &input)
     }
 
     /// The answer of a stop of `session`; `active`: the client says that a block came before.
@@ -1529,6 +1547,136 @@ fn a_note_inside_the_project_is_hidden_and_taken_away() {
         said.contains("UNJUDGED") && !said.contains("HOLD"),
         "{said}"
     );
+}
+
+/// The counterpart of the member before it, for a note that says held (Vesper's answer 44, Q3): each
+/// hook of the session beside a state directory inside the project's tree is held, in its own
+/// event's words, and says nothing of the directory. The note keeps its phase and its target, the
+/// ledger and the directory are as they were, and nothing is judged.
+#[test]
+fn a_held_note_inside_the_project_holds_each_hook() {
+    let p = finding("inside-held");
+    let state = p.root.join("state");
+    let status = || git(&p.root, &["status", "--porcelain", "--untracked-files=all"]);
+    let before = status();
+    p.entry(Entry::Definition, true);
+    let said = p.next_in(Some(&state), Next::Start, RESUMED);
+    p.entry(Entry::Definition, false);
+    assert!(message(&said).contains(KEPT), "(control) {said}");
+
+    let dir = state.join("deep-diff-forge/hooks");
+    let note = dir.join(p.state_file(RESUMED, "resuming").file_name().unwrap());
+    let text = std::fs::read_to_string(&note).unwrap();
+    let held = text.replace("\"phase\":\"begun\"", "\"phase\":\"held\"");
+    assert_ne!(held, text, "(control) the note did not say begun");
+    std::fs::write(&note, &held).unwrap();
+    let (kept, ledger, judged) = (files(&dir), p.ledger_text(), p.judged_under());
+    assert!(
+        kept.iter().any(|(_, bytes)| bytes == held.as_bytes()),
+        "(control) no held note"
+    );
+    for next in [
+        Next::Tool,
+        Next::Start,
+        Next::Stop,
+        Next::Tool,
+        Next::Start,
+        Next::Stop,
+    ] {
+        let said = p.next_in(Some(&state), next, RESUMED);
+        p.is_held(next, &said, &ledger, &format!("{next:?}"));
+        assert_eq!(
+            files(&dir),
+            kept,
+            "{next:?}: THE NOTE, or a state beside it"
+        );
+        assert_eq!(p.judged_under(), judged, "{next:?}: A JUDGE RAN");
+        assert_eq!(status(), before, "{next:?}: a change of the project's tree");
+    }
+}
+
+/// A note that a failed verification makes held is kept out of the sight of the Git working tree its
+/// directory lies in (Vesper's answer 44, Q3): another repository's, which no hook of the session
+/// judges. When the verification fails the note says begun and no `.gitignore` is there, so the one
+/// found after it is that hold's. The counterpart: the start repeated with nothing in its way
+/// records the earlier base and takes the note away, and that repository's status is the same.
+#[test]
+fn a_note_made_held_is_hidden_from_the_other_tree_it_lies_in() {
+    let p = finding("other-tree");
+    let other = p.scratch.join("other");
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "--quiet"]);
+    std::fs::write(other.join("tracked"), "as committed\n").unwrap();
+    git(&other, &["add", "--all"]);
+    git(&other, &["commit", "--quiet", "-m", "another project"]);
+    std::fs::write(other.join("tracked"), "changed\n").unwrap();
+    std::fs::write(other.join("unrelated"), "not added\n").unwrap();
+    let status = |more: &[&str]| {
+        let args = ["status", "--porcelain", "--untracked-files=all"];
+        git(&other, &[&args[..], more].concat())
+    };
+    let before = status(&[]);
+    assert_eq!(before, " M tracked\n?? unrelated\n", "(control)");
+
+    let state = other.join("state");
+    let dir = state.join("deep-diff-forge/hooks");
+    let name = p.state_file(RESUMED, "resuming");
+    let name = name.file_name().unwrap().to_str().unwrap().to_owned();
+    let (ledger, judged) = (p.ledger_text(), p.judged_under());
+    let [(words, nth), ..] = p.verifying();
+    p.arm(&words, nth, "runs");
+    let script = format!(
+        "ls -A '{0}' >'{1}'\ncat '{0}/{name}' >'{2}'\nexit 1\n",
+        dir.display(),
+        p.at("listed").display(),
+        p.at("note").display()
+    );
+    std::fs::write(p.at("runs"), script).unwrap();
+    let said = p.next_in(Some(&state), Next::Start, RESUMED);
+    assert!(p.disarm(), "(control) the verification was not met");
+    p.is_held(Next::Start, &said, &ledger, "not verified");
+    let listed = std::fs::read_to_string(p.at("listed")).unwrap();
+    assert!(
+        listed.lines().any(|line| line == name),
+        "(control) {listed}"
+    );
+    assert!(
+        !listed.lines().any(|line| line == ".gitignore"),
+        "(control) a .gitignore was there before the hold: {listed}"
+    );
+    let begun = std::fs::read_to_string(p.at("note")).unwrap();
+    let held = begun.replace("\"phase\":\"begun\"", "\"phase\":\"held\"");
+    assert_ne!(held, begun, "(control) the note did not say begun");
+    let now = std::fs::read_to_string(dir.join(&name)).unwrap();
+    assert_eq!(now, held, "the note is not the same one, held");
+    assert_eq!(
+        status(&[]),
+        before,
+        "THE NOTE is a change of the other tree"
+    );
+    let shown = format!("!! state/deep-diff-forge/hooks/{name}\n");
+    let ignored = status(&["--ignored"]);
+    assert!(ignored.contains(&shown), "(control) {ignored}");
+    let own = p.state_file(RESUMED, "json");
+    let own = dir.join(own.file_name().unwrap());
+    assert!(!own.exists(), "A STATE of the held start");
+    assert_eq!(p.judged_under(), judged, "A JUDGE RAN");
+
+    let said = p.next_in(Some(&state), Next::Start, RESUMED);
+    assert!(!said.contains("HOLD"), "the repeated start: {said}");
+    assert_eq!(
+        p.starts(),
+        [
+            (EARLIER.to_owned(), p.base.clone()),
+            (RESUMED.to_owned(), p.base.clone())
+        ],
+        "the start records"
+    );
+    assert!(
+        own.exists() && !dir.join(&name).exists(),
+        "the note is left"
+    );
+    assert_eq!(status(&[]), before, "a change of the other tree");
 }
 
 /// What stops a resumed start of the sequence below, and the note it leaves.

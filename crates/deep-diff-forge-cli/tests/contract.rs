@@ -2924,6 +2924,263 @@ fn macx_neither_categorical_descriptor_sentence_is_retained() {
     }
 }
 
+// Lane POSTL of 0.11.2, ruling 3: the KI-468 texts of the fix round, each verbatim from Vesper's
+// answer 7a, section 3 (`carry-review/ruling-texts/fix-round/`).
+/// `docs/reference/commands.md`, the listing after a command that can run a hook.
+const POSTL_K1: &str = "During patch acquisition, DDF checks the Git configuration again after each command that can run a hook. If the command times out, or if less than one second remains when DDF prepares the check after a command that finished in time, the listing gets up to one second from its own start. Otherwise it uses the rest of the read's time. A listing that finishes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A clear listing preserves the command's result, including a timeout. A hook definition, a malformed listing or a listing that does not complete stops the read without a review. In a Stop, time spent on the listing counts against the shared deadline for looking at trees.";
+/// `SECURITY.md`, the listing after such a command (KI-451, KI-468).
+const POSTL_K2: &str = "Every acquisition command that can run a hook requires a configuration listing after it starts, including when the command times out (KI-451, KI-468). The listing follows the command and uses the same admitted Git, environment, directory and 1 MiB output cap. If the command timed out, DDF gives the listing a separate one-second deadline (`POST_TIMEOUT_LISTING_ALLOWANCE`). If the command ended in time, DDF uses the ordinary read deadline when at least one second remains. With less time left, including when that deadline has just passed, DDF gives that listing up to one second from its own start. Completing before the ordinary deadline consumes no extension. Completing at or after it consumes the top-level acquisition look's one extension, after which that look starts no later Git command that can run a hook. A clear listing preserves the command's result, including a timeout. If a binary file's second reading times out, the file stays `binary_changed` with the established `attribute` label if present, otherwise `unread`. A hook definition (`ConfigurationHook`), a malformed listing (`ConfigurationUnreadable`) or a listing that cannot start or complete within its time and output limits, be read or be waited for (`ConfigurationUnchecked`) refuses the read without an answer.";
+/// `SECURITY.md`, the first sentence group of the one extension per look.
+const POSTL_K3: &str = "Each top-level acquisition look can consume at most one separate one-second listing extension, whether the command timed out or finished in time. Selecting the one-second deadline does not consume the extension when the listing completes before the ordinary deadline; work may continue and a later listing may select it again. A listing that completes at or after the ordinary deadline consumes it. No later Git command that can run a hook starts in that look, including from another helper read; commands that cannot run a hook remain subject to the ordinary deadline. Related helper reads share an explicit private allowance scope.";
+
+/// Lane POSTL of 0.11.2, ruling 3: each KI-468 text of the fix round byte for byte in its place,
+/// the member sentence after the kept member list (her answer 7's sentence, amended by the lane in
+/// its member names only), and none of the strings they replaced, nor the granted form her answer
+/// 7a superseded, in the file that held or would have held it.
+#[test]
+fn lane_postl_ki468_texts_stand_and_what_they_replaced_is_gone() {
+    let commands = repo_text("docs/reference/commands.md");
+    let security = repo_text("SECURITY.md");
+    let members = "KI-468 is covered by `an_in_time_listing_cut_by_the_reads_deadline_has_the_allowance_once`, `a_definition_at_the_allowance_listing_is_the_answer`, `an_allowance_listing_that_does_not_complete_refuses_with_no_answer`, `an_allowance_listing_not_in_gits_form_is_unreadable`, `a_status_with_more_than_a_second_left_takes_no_allowance`, `a_listing_that_completes_before_the_deadline_consumes_no_extension`, `a_listing_that_completes_past_the_deadline_consumes_the_extension`, `the_second_keyed_read_of_a_look_whose_extension_is_consumed_starts_nothing`, `a_timed_out_command_s_clear_listing_consumes_the_look_s_extension`, `one_look_s_status_and_submodule_walk_share_one_extension` and `a_slow_listing_after_a_submodule_status_keeps_the_256_answer_and_a_hook_or_an_overlong_one_holds`. The control is `out_of_ordinary_time_leaves_commands_that_cannot_run_a_hook`. The Linux surface check is `an_in_time_second_reading_whose_allowance_listing_does_not_complete_gives_no_answer_at_any_surface`.";
+    assert_eq!(
+        commands
+            .matches(&format!("\n{POSTL_K1} A binary section stays\n"))
+            .count(),
+        1,
+        "commands.md: the KI-468 text not once in its place"
+    );
+    for place in [
+        format!("\n  {POSTL_K2} {SPAWNF_SECURITY} A Git command refused before launch"),
+        format!("_by_at_most_the_listing_allowance`. {members}\n"),
+        format!("\n  {POSTL_K3} In a Stop that looks at several trees,"),
+    ] {
+        assert_eq!(
+            security.matches(&place).count(),
+            1,
+            "SECURITY.md: not once in its place: {place}"
+        );
+    }
+    for (file, text, stale) in [
+        (
+            "commands.md",
+            &commands,
+            "DDF gives its required post-command configuration listing a separate one-second allowance, at most once per read",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Every command classed as able to run a hook has its listing after it",
+        ),
+        ("SECURITY.md", &security, "the documented `unread`"),
+        (
+            "SECURITY.md",
+            &security,
+            "A listing before a command that never started keeps its own error",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Each acquisition read can start at most one separate post-timeout listing",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Each acquisition read can use at most one separate one-second listing allowance",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "DDF records the in-time allowance by absolute deadline",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "a_read_that_took_the_allowance_starts_no_later_command_that_can_run_a_hook",
+        ),
+    ] {
+        assert!(
+            !text.contains(stale),
+            "{file}: a superseded string stands: {stale}"
+        );
+    }
+}
+
+// Lane POSTL of 0.11.2, brief 4: what the two documents say of a hook's time, each paragraph
+// verbatim from Astra's report 4 (`postl-review/ruling-texts/merge-5/`).
+/// `docs/reference/agent-hooks.md`, "One deadline for each hook."
+const POSTL_TIME_HOOKS: [&str; 3] = [
+    "A stop has a shared work budget of 45 seconds for Git, hashing the rankers and every run of the judge across all trees and commits. Advice has 4 seconds and a session start has 8. The client is configured to wait 60, 5 and 10 seconds respectively. Its clock may already be running during the Linux startup check and any restart, before the hook's budget begins.",
+    "Each step normally gets only the time left. During patch acquisition, DDF must list the Git configuration after a command that can run a hook. If the command times out or less than one second remains when DDF prepares the listing, the listing gets up to one second from its own start. All helper reads in a top-level acquisition look share one extension. Only a listing that finishes at or after the look's ordinary deadline uses it. In a stop, time spent on the listing counts against the time left for other trees.",
+    "Process startup, waiting, termination, cleanup and scheduling can add elapsed time. The client can time out and drop the response, even with the configured five-second wait for advice.",
+];
+/// `SECURITY.md`, "A stop has one deadline."
+const POSTL_TIME_STOP: [&str; 2] = [
+    "Git, the helper that hashes the rankers and every run of the judge across all working trees share a 45-second work budget. Each step normally gets only the time left. If a Git command that can run a hook times out or less than one second remains when DDF prepares the required post-command configuration listing, the listing gets up to one second from its own start. Only one listing per top-level acquisition look may finish at or after that look's ordinary deadline. Time spent on the listing counts against the time left for other trees.",
+    "The client is configured to wait 60 seconds. `agent doctor --gate` rejects a registered stop timeout below 50 seconds. Startup checks, a restart, process overhead, cleanup and scheduling can add elapsed time, so the client can still time out and drop the response.",
+];
+// Brief 5: four sentences verbatim from Vesper's report 6 (the same directory).
+/// The last sentence but one of both texts.
+const POSTL_TIME_WRITE_TURN: &str = "A wait for the state-directory write turn has a minimum even after the ordinary work deadline has passed.";
+/// The last sentence of the text in `docs/reference/agent-hooks.md`.
+const POSTL_TIME_HOOKS_POINTER: &str =
+    "See the detailed acquisition-listing rule in `SECURITY.md`, “Residual risks and non-goals.”";
+/// The last sentence of the text in `SECURITY.md`.
+const POSTL_TIME_STOP_POINTER: &str =
+    "See the detailed acquisition-listing rule under “Residual risks and non-goals” below.";
+/// `docs/release-notes/0.11.2.md`, before the exclude file's limits.
+const POSTL_TIME_NOTES: &str = "Ordinary subprocess time limits derive from the hook's remaining work budget; required post-command configuration listings have the shared extension described after R78 and in K16.";
+
+/// Lane POSTL of 0.11.2, briefs 4 and 5: the texts byte for byte between the words before them and
+/// the sentence they stand before, and in none of the files, however its lines are broken, an
+/// absolute sentence they replaced.
+#[test]
+fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
+    let hooks = repo_text("docs/reference/agent-hooks.md");
+    let security = repo_text("SECURITY.md");
+    let notes = repo_text("docs/release-notes/0.11.2.md");
+    for (file, text, place) in [
+        (
+            "agent-hooks.md",
+            &hooks,
+            format!(
+                "\n- **One deadline for each hook.** {} {POSTL_TIME_WRITE_TURN} {POSTL_TIME_HOOKS_POINTER}\n  The exclude-file read rejects",
+                POSTL_TIME_HOOKS.join("\n  ")
+            ),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!(
+                "\n- **A stop has one deadline.** {} {POSTL_TIME_WRITE_TURN} {POSTL_TIME_STOP_POINTER}\n  Before, the steps' own limits",
+                POSTL_TIME_STOP.join("\n  ")
+            ),
+        ),
+        (
+            "release notes",
+            &notes,
+            format!("patch crate's tests). {POSTL_TIME_NOTES} The exclude-file read rejects"),
+        ),
+    ] {
+        assert_eq!(
+            text.matches(&place).count(),
+            1,
+            "{file}: not once in its place: {place}"
+        );
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for stale in [
+            "never a limit of its own on top",
+            "advice has 4 of 5 and a start 8 of 10",
+            "Each step is given the time that is left.",
+            "The subprocess steps share the hook's deadline.",
+        ] {
+            assert!(
+                !joined.contains(stale),
+                "{file}: a superseded string stands: {stale}"
+            );
+        }
+    }
+}
+
+/// Lane POSTL of 0.11.2, ruling 1 (its one fix round; Vesper's answers 8 and 8b): the KI-451
+/// sentence of her answer 8 section A in `CHANGELOG.md` and R77; the unnumbered KI-468 paragraph
+/// after R78, K16 after K14 (her K15, renumbered at the merge of the release line, where K15 is lane
+/// PDOOR's) and the complete count line (her section B); the `CHANGELOG.md` entry
+/// after the KI-451 entry for a completed command (section C); "required" for "ordinary" in that
+/// entry and R78 (section D); and none of the strings they replaced, nor the sentence on failing to
+/// read or update the scope (her answer 8b point 3), in the file that held it.
+#[test]
+fn lane_postl_fix_round_texts_stand_and_what_they_replaced_is_gone() {
+    const KI451: &str = "When a Git command that can run a hook times out during patch acquisition, DDF gives its required post-command configuration listing up to one second from the listing's own start. A clear listing that finishes at or after the ordinary deadline consumes the one extension shared by all helper reads in that top-level acquisition look. The look then starts no further Git command that can run a hook.";
+    const AFTER_R78: &str = "**Changed behaviour (POSTL, KI-468).** In an earlier 0.11.2 candidate, a Git command could finish in time but leave too little time for its required post-command configuration listing. During a submodule check this could block the whole Stop. If less than one second remains when DDF prepares the listing, it now gives the listing up to one second from its own start. A clear listing that finishes before the ordinary deadline leaves the extension available and work may continue. A clear listing that finishes at or after the deadline consumes the one extension shared by the entire top-level acquisition look. No further Git command that can run a hook starts in that look. A hook definition, a malformed listing or an incomplete listing still refuses the read without an answer. See K16 for the time cost.";
+    const K16: &str = "- **K16.** (POSTL, KI-468) The required post-command configuration listing can extend a top-level acquisition look past its ordinary deadline. The listing has up to one second from its own start; the extension is shared by all helper reads in that look as described after R78. In a Stop, that time counts against the remaining time for other trees. Process termination, launch, waiting and scheduling can add wall time.";
+    const LINE_43: &str = "entry). Counts: 86 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 16 costs (175 entries). The [contract changes](#contract-changes) table covers the registered changes. See also the post-cut CFGHOOK entries R74–R78, A5, P67, P68 and K14, MACX R79, GDOOR R80, PDOOR R81–R84 and K15, SPAWNF R85, RBASE R86, and POSTL K16. The tree review's second pass";
+    const CHANGELOG_KI468: &str = "- **Changed behaviour (KI-468).** A Git command could finish in time but leave too little time for its required post-command configuration listing. That could block an entire Stop during the submodule check. If less than one second remains when DDF prepares the listing, it now gives that listing up to one second from its own start. A listing that still completes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A hook definition, a malformed listing or an incomplete listing still refuses the read without an answer.";
+    const REQUIRED: &str = "When an event-capable Git command completes but its required post-command configuration listing fails to launch";
+    let security = repo_text("SECURITY.md");
+    let changelog = repo_text("CHANGELOG.md");
+    let notes = repo_text("docs/release-notes/0.11.2.md");
+    let placed: [(&str, &str, String); 8] = [
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("still return a review. {KI451} A clear listing preserves"),
+        ),
+        (
+            "release notes R77",
+            &notes,
+            format!("still return a review. {KI451} A clear listing preserves"),
+        ),
+        (
+            "release notes R78",
+            &notes,
+            format!("(CFGHOOK, KI-451) {REQUIRED}"),
+        ),
+        (
+            "release notes after R78",
+            &notes,
+            format!("{PDOOR20_RPC}\n\n{AFTER_R78}\n\n- **R85.** (SPAWNF, KI-479)"),
+        ),
+        (
+            "release notes K16",
+            &notes,
+            format!("\n{K16}\n\n## How to upgrade\n"),
+        ),
+        ("release notes line 43", &notes, format!("\n{LINE_43}\n")),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!("after a completed command.** {REQUIRED}"),
+        ),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            format!(
+                "keeps its existing refusal.\n{CHANGELOG_KI468}\n{SPAWNF_CHANGELOG}\n- **Changed behaviour for resumed sessions (KI-487).**"
+            ),
+        ),
+    ];
+    for (file, text, place) in &placed {
+        assert_eq!(
+            text.matches(place.as_str()).count(),
+            1,
+            "{file}: not once in its place: {place}"
+        );
+    }
+    let gone: [(&str, &str, &str); 8] = [
+        ("CHANGELOG.md", &changelog, "at most once per read"),
+        ("release notes", &notes, "at most once per read"),
+        ("SECURITY.md", &security, "at most once per read"),
+        (
+            "CHANGELOG.md",
+            &changelog,
+            "its ordinary post-command configuration listing",
+        ),
+        (
+            "release notes",
+            &notes,
+            "its ordinary post-command configuration listing",
+        ),
+        ("release notes", &notes, "14 costs (166 entries)"),
+        (
+            "release notes",
+            &notes,
+            "and K14, and the post-cut MACX entry R79.",
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            "Failure to read or update that scope refuses later hook-capable work.",
+        ),
+    ];
+    for (file, text, stale) in gone {
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !joined.contains(stale),
+            "{file}: a superseded string stands: {stale}"
+        );
+    }
+}
+
 /// Lane GDOOR (KI-457), Vesper's answers 0, 1 and 2 (ruling 1: her F texts and Astra's G texts as
 /// she accepted them): the shipped texts, byte for byte.
 const GDOOR_SECURITY: &str = r"**Council child programs.** In 0.11.2, every council operation that may start Git, a reviewer, a provider probe, Podman or tuicr refuses on systems other than Linux before starting any program; council help and `example` remain available. On Linux, all seven child-producing council commands pass through the descriptor door before their first program. The controller lists `/proc/thread-self/fd` and reads the `flags` field in `/proc/thread-self/fdinfo` for each listed descriptor above 2. A listing, entry, open, read, parse or limit error at this check stops the command. If the initial check finds any such descriptors open across `exec`, the controller restarts once with a close action for each. The restarted controller must complete the same check and find no inheritable descriptor above 2 before it can proceed. On Linux, a descriptor-closing restart executes the same file that backs DDF's live code through a held, identity-checked descriptor; it does not re-execute a loader, use `argv[0]` as an executable path or search a program name. The restart proof compares at most 64 MiB of non-writable ELF load bytes and checks a five-second elapsed-time bound after each comparison chunk; excess or an incomplete comparison refuses the restart. With an explicit dynamic loader (including invocations with `--library-path`, `--preload` or `--argv0`), an emulator or an instrumentation wrapper, `/proc/thread-self/exe` may identify a different file from the one backing DDF's live code. If `/proc/thread-self/exe` is not the same file-backed object as the mapping that contains DDF's live code, or that identity cannot be proved, a required restart fails closed before a replacement process starts. Direct review-library calls check descriptors before each child-program operation. Another thread can change the descriptor table between the check and the launch, so a multithreaded embedder must serialize descriptor changes with child creation or invoke the council CLI, which checks before dispatch and checks again if it restarts. Do not pass secret- or authority-bearing descriptors to a council controller or direct library call.";
@@ -3485,7 +3742,8 @@ const PDOOR5_EXIT_3_CELL: &str = r"I/O or encoding failure: reading input (stdin
 const PDOOR5_WAIT_LOSS: &str = r"If DDF loses the result while waiting for a restarted process, the diagnostic alone cannot establish whether that process ran the command or wrote output.";
 const PDOOR5_EXIT_POINTER: &str = r"C3 includes failure to bind the replacement to the running DDF executable; see `SECURITY.md`, “Patch and agent child descriptors,” for the restart boundary and its explicit-loader and wrapper limit.";
 const PDOOR5_HOOKS_POINTER: &str = r"See `SECURITY.md`, “Patch and agent child descriptors,” for how DDF binds the replacement hook executable and which explicit-loader, emulator or instrumentation-wrapper invocations fail closed when a restart is required.";
-const PDOOR5_HOOK_DEADLINE: &str = r"The Linux startup check and any restart precede these internal deadlines. The client can already be counting that time.";
+/// (Replaced with the rest of its item by lane POSTL: this is the sentence that says the same now.)
+const PDOOR5_HOOK_DEADLINE: &str = r"Its clock may already be running during the Linux startup check and any restart, before the hook's budget begins.";
 const PDOOR5_COMMANDS: &str = r"On Linux, commands that may start a program require readable `/proc/thread-self/fd` and `/proc/thread-self/fdinfo`. This interface requires Linux 3.17 or later; an older, hidden, non-procfs or incompatible procfs fails closed for child-producing commands. Each descriptor reading has a five-second wall-time limit; exceeding it is an uncertain-reading refusal, including under host load. A caller's inheritable descriptor above 2 can cause one automatic restart before the command runs. The restart is attempted only after DDF binds the file backing its live code; inability to prove or launch that file refuses the command. Leave `DDF_RESTARTED_BY` unset. If the initial check cannot complete, engine commands exit 3, council commands exit 4 and hooks return an event document with exit 0. See [Exit codes](output-and-exit-codes.md#exit-codes) and [Agent hooks](agent-hooks.md).";
 const PDOOR5_R81: &str = r"- **R81.** (PDOOR, KI-460) On Linux, the CLI checks inherited descriptors before dispatching commands that may start a child. These include one-shot Git reads and file comparisons, `rpc`, `mcp`, `daemon start`, `bench`, `deploy doctor`, `agent check`, `agent doctor --gate`, agent hooks and the seven council commands in R79. An inheritable descriptor above 2 can cause one restart (K15). If the startup check cannot complete, including where procfs is hidden, or the restarted process still finds such a descriptor, engine commands exit 3, council commands exit 4 and hooks return a did-not-run or UNJUDGED document with exit 0. The check precedes the server protocol or hook event. Git admission, patch acquisition, the configured judge, policy checks, the ranker and the seal helper also check before child operations. Leave `DDF_RESTARTED_BY` unset. See the direct-library limit below.";
 const PDOOR5_R81_INSERT: &str = r"Before that restart, DDF binds the replacement to the file backing its live code; inability to prove or launch that file is a startup refusal.";
@@ -3537,7 +3795,7 @@ fn pdoor_ruling_5_texts_are_placed() {
         ("docs/release-notes/0.11.2.md", row_60.as_str()),
         (
             "docs/release-notes/0.11.2.md",
-            "86 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (174 entries)",
+            "86 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 16 costs (175 entries)",
         ),
         (
             "docs/release-notes/0.11.2.md",
@@ -3798,8 +4056,9 @@ fn pdoor_the_descriptor_refusal_rows_are_placed() {
 }
 
 // Lane SPAWNF (KI-479), rulings 4 to 6: the readers' final words, byte for byte, in the places they name.
-/// What `SECURITY.md` says of the listings around a command.
-const SPAWNF_SECURITY: &str = r"When a Git command classed as able to run a hook starts, DDF requires a configuration listing after it even if the command times out (KI-451, ruling 8 of lane CFGHOOK). After such a command reached the read's deadline, DDF runs that listing under one separate, fixed one-second allowance (`POST_TIMEOUT_LISTING_ALLOWANCE`) with the same admitted Git, environment, directory and 1 MiB output cap: a clear listing keeps the command's own timeout (for a binary second reading, the established `attribute` label if present, otherwise `unread`); a hook definition, a listing not in Git's form, or a listing that does not complete in the allowance refuses the read with no answer. After such a command that ended in time, a listing that does not complete (it cannot be started, runs out of the read's time, passes its output cap, or cannot be read or waited for) refuses the read with no answer (`ConfigurationUnchecked`). When an ordinary launch failure prevents Git from starting for a binary file's second reading, tracked or untracked, or for its required version check or pre-command configuration listing, DDF refuses the read with no answer and one fixed message that names no command, path or system error (`RequiredStartFailed`, KI-479). An ordinary failure to start `git check-attr` retains the attribute fallback and still requires the second reading, subject to the read's existing limits. A recognized descriptor or configuration refusal keeps its own refusal treatment. For `git version`, this fixed message applies to an ordinary launch failure when admission is being checked for the second reading itself. During initial repository discovery, a failed version start keeps discovery's own diagnostic. If another request clears the shared admission decision before `git check-attr`, an ordinary failed version start there can take the attribute fallback without a separate diagnostic. Any second reading that follows must still pass admission and its required configuration checks. If the second reading cannot start, DDF reports the failed start and schedules no listing after it. The refusal does not say that the configuration is free of hooks. If the required version check or pre-command configuration listing exits with an error, or if DDF encounters an I/O error while reading its output, DDF refuses the read with that check's own error. The same applies if the version check exceeds its 4 KiB output limit. If either prerequisite times out or the pre-command listing exceeds its output cap, DDF keeps the file's label as before. For commands other than the binary second reading, a pre-command listing that cannot start keeps its own error.";
+/// What `SECURITY.md` says of the listings around a second reading. (Its first three sentences, on
+/// the listing after a command, are [`POSTL_K2`]'s since the merge of lane POSTL.)
+const SPAWNF_SECURITY: &str = r"When an ordinary launch failure prevents Git from starting for a binary file's second reading, tracked or untracked, or for its required version check or pre-command configuration listing, DDF refuses the read with no answer and one fixed message that names no command, path or system error (`RequiredStartFailed`, KI-479). An ordinary failure to start `git check-attr` retains the attribute fallback and still requires the second reading, subject to the read's existing limits. A recognized descriptor or configuration refusal keeps its own refusal treatment. For `git version`, this fixed message applies to an ordinary launch failure when admission is being checked for the second reading itself. During initial repository discovery, a failed version start keeps discovery's own diagnostic. If another request clears the shared admission decision before `git check-attr`, an ordinary failed version start there can take the attribute fallback without a separate diagnostic. Any second reading that follows must still pass admission and its required configuration checks. If the second reading cannot start, DDF reports the failed start and schedules no listing after it. The refusal does not say that the configuration is free of hooks. If the required version check or pre-command configuration listing exits with an error, or if DDF encounters an I/O error while reading its output, DDF refuses the read with that check's own error. The same applies if the version check exceeds its 4 KiB output limit. If either prerequisite times out or the pre-command listing exceeds its output cap, DDF keeps the file's label as before. For commands other than the binary second reading, a pre-command listing that cannot start keeps its own error.";
 /// Row R85.
 const SPAWNF_R85: &str = r#"- **R85.** (SPAWNF, KI-479) DDF uses a second Git reading as text for binary changes when the existing read limits and path checks permit it. In 0.11.1, if Git failed to start for that second reading, DDF could return the file as a binary change without its lines or their hazards and without reporting the failed start. An ordinary failure to start Git for that second reading, or for the version check or configuration listing required before it, now refuses the repository read with this fixed message. "DDF could not start a Git process required for this repository read. The repository read has no answer." Recognized descriptor and configuration refusals keep their own messages. For `git version`, this fixed message applies to an ordinary launch failure when admission is being checked for the second reading itself. During initial repository discovery, a failed version start keeps discovery's own diagnostic. If another request clears the shared admission decision before `git check-attr`, an ordinary failed version start there can take the attribute fallback without a separate diagnostic. Any second reading that follows must still pass admission and its required configuration checks. If the required version check or pre-command configuration listing exits with an error, or if DDF encounters an I/O error while reading its output, DDF refuses the read with that check's own error. The same applies if the version check exceeds its 4 KiB output limit. For the ordinary start failures and prerequisite errors covered by R85, one-shot Git selections exit 3 with nothing on standard output, RPC and daemon requests return error 3 and MCP returns a tool error. A completed but malformed configuration listing remains a configuration refusal. RPC and daemon `review.change` return error -32602 in that case. Timeouts of either prerequisite and the pre-command listing's output limit keep their existing treatment. So do failures, timeouts and byte-budget cuts during a second reading that started. Ensure DDF can start Git or correct the reported error, then repeat the read."#;
 /// The server's reference.
@@ -3828,7 +4087,7 @@ fn spawnf_texts_are_placed() {
         (
             "SECURITY.md",
             format!(
-                "\n  {SPAWNF_SECURITY} A Git command refused before launch gets no post-command listing."
+                "\n  {POSTL_K2} {SPAWNF_SECURITY} A Git command refused before launch gets no post-command listing."
             ),
         ),
         (NOTES, format!("\n{SPAWNF_R85}\n")),
