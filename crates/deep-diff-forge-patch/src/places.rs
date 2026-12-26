@@ -303,7 +303,8 @@ mod tests {
             std::fs::write(&gitdir, damaged).unwrap();
             unresolved(damaged, &seen());
         }
-        let long = format!("/{}/.git\n", "a".repeat(17 * 1024));
+        // (cut at the bound it would name another tree: `/aa…/.git`)
+        let long = format!("/{}/.git/more/.git\n", "a".repeat(16 * 1024 - 5));
         std::fs::write(&gitdir, long).unwrap();
         unresolved("a path past the bound", &seen());
         std::fs::remove_file(&gitdir).unwrap();
