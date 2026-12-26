@@ -3005,6 +3005,64 @@ fn lane_postl_ki468_texts_stand_and_what_they_replaced_is_gone() {
     }
 }
 
+// Lane POSTL of 0.11.2, brief 4: what the two documents say of a hook's time, each paragraph
+// verbatim from Astra's report 4 (`postl-review/ruling-texts/merge-5/`).
+/// `docs/reference/agent-hooks.md`, "One deadline for each hook."
+const POSTL_TIME_HOOKS: [&str; 3] = [
+    "A stop has a shared work budget of 45 seconds for Git, hashing the rankers and every run of the judge across all trees and commits. Advice has 4 seconds and a session start has 8. The client is configured to wait 60, 5 and 10 seconds respectively. Its clock may already be running during the Linux startup check and any restart, before the hook's budget begins.",
+    "Each step normally gets only the time left. During patch acquisition, DDF must list the Git configuration after a command that can run a hook. If the command times out or less than one second remains when DDF prepares the listing, the listing gets up to one second from its own start. All helper reads in a top-level acquisition look share one extension. Only a listing that finishes at or after the look's ordinary deadline uses it. In a stop, time spent on the listing counts against the time left for other trees.",
+    "Process startup, waiting, termination, cleanup and scheduling can add elapsed time. The client can time out and drop the response, even with the configured five-second wait for advice.",
+];
+/// `SECURITY.md`, "A stop has one deadline."
+const POSTL_TIME_STOP: [&str; 2] = [
+    "Git, the helper that hashes the rankers and every run of the judge across all working trees share a 45-second work budget. Each step normally gets only the time left. If a Git command that can run a hook times out or less than one second remains when DDF prepares the required post-command configuration listing, the listing gets up to one second from its own start. Only one listing per top-level acquisition look may finish at or after that look's ordinary deadline. Time spent on the listing counts against the time left for other trees.",
+    "The client is configured to wait 60 seconds. `agent doctor --gate` rejects a registered stop timeout below 50 seconds. Startup checks, a restart, process overhead, cleanup and scheduling can add elapsed time, so the client can still time out and drop the response.",
+];
+
+/// Lane POSTL of 0.11.2, brief 4: both texts byte for byte between the lead-in and the sentence
+/// they stand before, and in neither file, however its lines are broken, an absolute sentence they
+/// replaced.
+#[test]
+fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
+    let hooks = repo_text("docs/reference/agent-hooks.md");
+    let security = repo_text("SECURITY.md");
+    for (file, text, place) in [
+        (
+            "agent-hooks.md",
+            &hooks,
+            format!(
+                "\n- **One deadline for each hook.** {}\n  The exclude-file read rejects",
+                POSTL_TIME_HOOKS.join("\n  ")
+            ),
+        ),
+        (
+            "SECURITY.md",
+            &security,
+            format!(
+                "\n- **A stop has one deadline.** {}\n  Before, the steps' own limits",
+                POSTL_TIME_STOP.join("\n  ")
+            ),
+        ),
+    ] {
+        assert_eq!(
+            text.matches(&place).count(),
+            1,
+            "{file}: not once in its place: {place}"
+        );
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for stale in [
+            "never a limit of its own on top",
+            "advice has 4 of 5 and a start 8 of 10",
+            "Each step is given the time that is left.",
+        ] {
+            assert!(
+                !joined.contains(stale),
+                "{file}: a superseded string stands: {stale}"
+            );
+        }
+    }
+}
+
 /// Lane POSTL of 0.11.2, ruling 1 (its one fix round; Vesper's answers 8 and 8b): the KI-451
 /// sentence of her answer 8 section A in `CHANGELOG.md` and R77; the unnumbered KI-468 paragraph
 /// after R78, K16 after K14 (her K15, renumbered at the merge of the release line, where K15 is lane
@@ -3666,7 +3724,8 @@ const PDOOR5_EXIT_3_CELL: &str = r"I/O or encoding failure: reading input (stdin
 const PDOOR5_WAIT_LOSS: &str = r"If DDF loses the result while waiting for a restarted process, the diagnostic alone cannot establish whether that process ran the command or wrote output.";
 const PDOOR5_EXIT_POINTER: &str = r"C3 includes failure to bind the replacement to the running DDF executable; see `SECURITY.md`, “Patch and agent child descriptors,” for the restart boundary and its explicit-loader and wrapper limit.";
 const PDOOR5_HOOKS_POINTER: &str = r"See `SECURITY.md`, “Patch and agent child descriptors,” for how DDF binds the replacement hook executable and which explicit-loader, emulator or instrumentation-wrapper invocations fail closed when a restart is required.";
-const PDOOR5_HOOK_DEADLINE: &str = r"The Linux startup check and any restart precede these internal deadlines. The client can already be counting that time.";
+/// (Replaced with the rest of its item by lane POSTL: this is the sentence that says the same now.)
+const PDOOR5_HOOK_DEADLINE: &str = r"Its clock may already be running during the Linux startup check and any restart, before the hook's budget begins.";
 const PDOOR5_COMMANDS: &str = r"On Linux, commands that may start a program require readable `/proc/thread-self/fd` and `/proc/thread-self/fdinfo`. This interface requires Linux 3.17 or later; an older, hidden, non-procfs or incompatible procfs fails closed for child-producing commands. Each descriptor reading has a five-second wall-time limit; exceeding it is an uncertain-reading refusal, including under host load. A caller's inheritable descriptor above 2 can cause one automatic restart before the command runs. The restart is attempted only after DDF binds the file backing its live code; inability to prove or launch that file refuses the command. Leave `DDF_RESTARTED_BY` unset. If the initial check cannot complete, engine commands exit 3, council commands exit 4 and hooks return an event document with exit 0. See [Exit codes](output-and-exit-codes.md#exit-codes) and [Agent hooks](agent-hooks.md).";
 const PDOOR5_R81: &str = r"- **R81.** (PDOOR, KI-460) On Linux, the CLI checks inherited descriptors before dispatching commands that may start a child. These include one-shot Git reads and file comparisons, `rpc`, `mcp`, `daemon start`, `bench`, `deploy doctor`, `agent check`, `agent doctor --gate`, agent hooks and the seven council commands in R79. An inheritable descriptor above 2 can cause one restart (K15). If the startup check cannot complete, including where procfs is hidden, or the restarted process still finds such a descriptor, engine commands exit 3, council commands exit 4 and hooks return a did-not-run or UNJUDGED document with exit 0. The check precedes the server protocol or hook event. Git admission, patch acquisition, the configured judge, policy checks, the ranker and the seal helper also check before child operations. Leave `DDF_RESTARTED_BY` unset. See the direct-library limit below.";
 const PDOOR5_R81_INSERT: &str = r"Before that restart, DDF binds the replacement to the file backing its live code; inability to prove or launch that file is a startup refusal.";
