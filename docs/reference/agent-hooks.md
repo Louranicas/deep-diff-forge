@@ -16,7 +16,15 @@ bounded form: what fails and blocks; what fails and stands; what the judge holds
 no verdict (a commit that waits, one that is asked about again, one that cannot be judged);
 and what is named beside the verdict.
 
-**A Git hold blocks each Stop invocation that reaches DDF (since 0.11.2, lane CFGHOOK, register KI-429).** A refused Git version or a configuration-hook definition found at the initial check puts the hook on HOLD before it runs a judge or records session or ledger state. Checking for a definition requires repository discovery and a configuration read. A hold first encountered during later work replaces the answer and leaves earlier work and records in place. Session start and post-tool report HOLD. For each Stop hook invocation that reaches DDF while the cause stands, DDF returns a blocking decision and records no pass. DDF does not control whether a client invokes another stop, caps retries or overrides repeated blocks. In the measured headless Claude Code 2.1.346 client, the client ended the turn after nine consecutive blocks; DDF recorded no pass and the configuration hook did not run. `agent check` exits 3 without a judgement document. The hooks have no override. Correct the configuration or select an admitted Git for the hook process and retry. No shipped client halt response is enabled in 0.11.2. A non-shipping build was measured with Claude Code 2.1.346 headless: `continue:false` ended the turn with `stop_hook_prevented`, but the stop reason was observed only in the hook event and its display to an interactive operator was not verified. Therefore 0.11.2 continues to return a block on every Stop invocation that reaches DDF while the cause stands, subject to the client's own retry or override policy.
+**A Git hold blocks each Stop invocation that reaches DDF (since 0.11.2, lane CFGHOOK, register KI-429).** A refused Git version or a configuration-hook definition found at the initial check puts the hook on HOLD before it runs a judge or records a session base or ledger state. Checking for a definition requires repository discovery and a configuration read. A hold first encountered during later work replaces the answer and leaves earlier work and records in place. Session start and post-tool report HOLD. For each Stop hook invocation that reaches DDF while the cause stands, DDF returns a blocking decision and records no pass. DDF does not control whether a client invokes another stop, caps retries or overrides repeated blocks. In the measured headless Claude Code 2.1.346 client, the client ended the turn after nine consecutive blocks; DDF recorded no pass and the configuration hook did not run. `agent check` exits 3 without a judgement document. The hooks have no override. Correct the configuration or select an admitted Git for the hook process and retry. No shipped client halt response is enabled in 0.11.2. A non-shipping build was measured with Claude Code 2.1.346 headless: `continue:false` ended the turn with `stop_hook_prevented`, but the stop reason was observed only in the hook event and its display to an interactive operator was not verified. Therefore 0.11.2 continues to return a block on every Stop invocation that reaches DDF while the cause stands, subject to the client's own retry or override policy.
+
+**A resumed session can be held before it has a base (since 0.11.2, KI-487).** If DDF cannot verify the earlier start, the hold message includes "DDF could not verify the recorded base of this resumed session. No new session start or base was recorded. Earlier history remains unchanged. Resolve the Git or history-reading failure, then retry the resumed start." A descriptor refusal, Git version refusal or configuration hold keeps its own message. Each Stop that reaches the check and cannot resolve the resumption blocks and records no pass, even after a previous block.
+
+DDF tries to save a pending-resumption note before the initial Git check. If it cannot save the note, make the state directory usable and retry the resumed start. A later hook may otherwise have no evidence of the resumption. The note can preserve which earlier start to check. If it does, resolve the Git or ledger problem and retry the resumed start. A later `PostToolUse` or `Stop` can also complete the check and record the earlier base without another `SessionStart`. No particular hook is guaranteed to do so. If DDF could not establish which history was eligible, today's ledger alone cannot settle the question. A changed or truncated ledger must match the required original history before DDF can use it again.
+
+DDF cannot tell a missing commit from one it cannot read. If the earlier commit is gone, the resumption stays held. New resumptions in that working tree can encounter the same hold. With a valid project baseline and readable ledger and accepted policy, a fresh `startup` session can record a later start for subsequent new resumptions. It cannot change the earlier start of a pending resumption or repair a damaged ledger.
+
+If the hold message names a note file, the owner can deliberately abandon that resumption. Removing just that note gives up protection against starting from a later commit. It recovers no earlier base. Start a new session with `source` `startup`, subject to the project's ledger, policy and initialization checks. Earlier work is outside its own session range, but the project ledger may still require that work to be judged. Repeating `resume` on the held session does not start a fresh session. DDF does not abandon the resumption automatically. These rules describe how a resumed session finds its base. A fresh start has separate checks on the project's ledger and policy record.
 
 A review at the end comes too late for an agent: it works one tool call at a time. With
 Claude Code's hooks, this binary tells the agent what its own change looks like while it is
@@ -141,7 +149,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `source` is `resume`, `compact` or `clear`, for a session with no record of its own, begins
   from the commit the last session of its working tree began from (the ledger's `start`
   records), not from `HEAD`: a policy the earlier conversation loosened in a commit does not
-  judge that commit. With `startup` it begins at `HEAD`, as before. **Two policies, from
+  judge that commit. Since 0.11.2 (KI-487), if DDF cannot verify that commit or read the ledger back to the required `start` record, it holds the resumption and records neither a session base nor a `start` record. While the note is present and the resumption is pending, later hooks that reach the check use only the history eligible when the resumption began. A later start cannot replace the earlier one. If the original history establishes that this working tree had no earlier start and the note records no failed lookup, the session can begin at the commit `HEAD` names when the check finishes. Once the session has a recorded base, these hooks do not repeat the resumption lookup. With `startup` it begins at `HEAD`, as before. **Two policies, from
   0.11.1.** Every unit of a stop (the working trees' changes, the session's own
   commits and the frontier's) is judged under the policy at the session's base, as before, and also
   under the project's **accepted policy** where its file differs: the policy file of the name the
@@ -499,12 +507,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   project's accepted policy where its file differs, the stricter answer standing, so a commit
   of the frontier (one a session left without its stop) that loosens the policy and removes its
   protection of its own file does not judge itself or the work of a session that begins at it
-  (the project's frontier, above; within what the ledger holds, which the agent can write). A
-  conversation that goes on under a new session
-  id with `source` `resume`, `compact` or `clear` keeps the base of the last session of its
-  working tree (the project's frontier, below), so it is judged under the policy at that
-  base, as the same session would have been: a policy a commit of that conversation
-  tightened does not apply to it either. The other half: the base and the ledger that carries
+  (the project's frontier, above; within what the ledger holds, which the agent can write). When a conversation resumes under a new session ID with `source` `resume`, `compact` or `clear`, DDF looks for the last eligible start of that working tree. If DDF cannot verify the earlier base, the resumption stays held while the lookup is unresolved. When the session takes that base, the policy there judges the conversation as it would have in the original session. A policy the conversation tightened later does not apply to that earlier work either. The other half: the base and the ledger that carries
   it are kept where the agent can write; the pull request's judge, which reads the policy at
   the base of the pull request, is the boundary.
 - **The patch is the one a judge would be given for the commit.** The working tree, with
@@ -701,6 +704,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   twice running: when the client says that it is continuing because a stop hook has just
   blocked (`stop_hook_active`), and only when the state could not be kept, the stop is
   allowed and says FAIL STANDS with the reason.
+- **Exception for unavailable initialization state.** If DDF cannot inspect the required session state or determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass, even for a new session. A Stop that reaches a known resumption's check and cannot resolve it also blocks. The stateless fallback below does not apply in either case.
 - **A stop whose state cannot be used still judges the tree** (0.11.0, F12.d; owner decision
   OD-J). When the session's state is damaged, newer or older than this build reads, its
   directory cannot be used, its key file is no key, its lists are not the ones it names, or
@@ -1007,8 +1011,8 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `{"v":1,"kind":"start","session":…,"worktree":…,"base":…}` for each session when its first
   hook finds the project (an advice hook or a session's start included). A stop reads the
   whole ledger (at most 64 MiB) for the frontier; a line that is not a record of this build
-  is passed over there, which can only judge more. A stop whose state cannot be used records
-  the units it judged and one `stop` record `unjudged` with the state's class (the session's
+  is passed over there, which can only judge more. A stop whose state cannot be used
+  (the exception for unavailable initialization state comes first) records the units it judged and one `stop` record `unjudged` with the state's class (the session's
   state was not used). **The ledger is not a boundary**: it is a file in
   the repository's Git directory with the permissions of whoever works there, the agent
   included, so a record is evidence that a stop decided so, not proof, and a missing or edited
@@ -1128,7 +1132,7 @@ Limits, sorted by the rule above.
 Ordinary workflows, which must never end in silence. These are said (a thing that is in the
 project and not judged at every stop while it is true, as stated above):
 
-- If no session-start hook recorded the project and base, a later hook can record them using the then-current `HEAD`. This can happen when the hook was absent, was installed late or encountered a Git hold at the initial check. A stop using that baseline reports the missing start, sometimes in a summary. Earlier commits are outside this session's range. The project ledger can still bring a commit to judgement if it shows the commit was made after the project was first recorded and has no stop verdict.
+- If no session-start hook recorded the project and base and no pending-resumption note or other start evidence remains, a later hook can record them using the then-current `HEAD`. This can happen when the hook was absent, was installed late or encountered a Git hold at the initial check. A stop using that baseline reports the missing start, sometimes in a summary. Earlier commits are outside this session's range. The project ledger can still bring a commit to judgement if it shows the commit was made after the project was first recorded and has no stop verdict.
 - Uncommitted work that was already in the tree when the session began is inside what is
   judged: start sessions on a clean tree. The start says so when the tree is not clean.
 - Another repository: when the session's directory is in a repository that is not its
@@ -1340,7 +1344,7 @@ project and not judged at every stop while it is true, as stated above):
   (`unknown_status` included), and every cause of the machine, the clock, the judge's chain,
   the state or the place (a judge or policy that is missing, a time-out, a lock another hook
   holds, a damaged state). A stop whose state cannot be used judges the tree without it
-  (below) and records what it judged.
+  (above; the exception for unavailable initialization state comes first) and records what it judged.
 
   How "once" is kept: each cause is remembered in the session's state by a name (its class
   and a digest of its paths) and a state (the inode, size, modification and change times and
@@ -1413,10 +1417,7 @@ Stated limits, which the judge on the pull request covers:
   too, holds a lock beside the session's state while it runs (`flock` on
   `session-<hash>.lock`), and a second one waits three seconds and then says UNJUDGED,
   "another hook of this session is running" (it may be the session's start that holds the
-  lock). A session-start hook holds the lock while it
-  reads and records; when it cannot have it in two seconds, a first session start records
-  nothing and says so; a repeated start of a session that has a baseline keeps it and
-  reports it. An advice hook works without the lock and takes it only to write, onto the state as
+  lock). A session-start hook holds the lock while it reads and records session state. If it cannot get the lock in two seconds, a first start records no session base and says so. A resumed start can still leave a pending-resumption note before it tries to acquire the lock. If the earlier base cannot be verified, the resumption stays held while the lookup is unresolved. A repeated start of a session that already has a baseline keeps it and reports it. An advice hook works without the lock and takes it only to write, onto the state as
   it is then, and only what it owns (what it has said): what a stop wrote in the meantime
   stays. When it cannot have the lock in three tenths of a second (0.3 s) it writes nothing and says
   nothing; the advice is new again after the next tool call. The lock ends with the
@@ -1523,14 +1524,7 @@ Stated limits, which the judge on the pull request covers:
   hooks are still 0.10.0 such a directory stays until a 0.11.0 hook or check runs there.
 - **A resumed conversation is a new session of the hooks** when its client gives it a new
   session id. From 0.11.0 the commits an earlier conversation left without a stop's verdict
-  are judged by the next stop of the project (the frontier, above), and a `SessionStart` with
-  `source` `resume`, `compact` or `clear` begins from the commit the last session of its tree
-  began from. The frontier is evidence kept where the agent can write: the ledger and its
-  `baseline` are files of the repository's Git directory, so an agent that removes or edits
-  them is judged as before 0.11.0 (its own range only; the stop says that no record was found),
-  and a conversation that goes on under `startup` begins at `HEAD`, whose policy a commit of
-  the earlier conversation can have loosened (from 0.11.1 the project's accepted policy judges
-  its work too, while the ledger holds its first record). Not a boundary: the judge on the pull request
+  are judged by the next stop of the project (the frontier, above), and a `SessionStart` with `source` `resume`, `compact` or `clear` looks for the last eligible start of that working tree if the session has no base yet. The resumption stays held if DDF cannot verify the earlier base. The agent can edit or remove the ledger and its project baseline. Removing the ledger after a failed lookup does not release the session while its pending-resumption note records that failure. DDF needs matching history and a verified earlier start. If the same account also removes the note, DDF can lose the evidence that the lookup failed. A genuinely fresh `startup` can choose `HEAD` as its session base only when the required project-history, policy and initialization checks permit it; that commit may contain a policy loosened earlier in the conversation. The project's accepted policy also applies where the ledger still establishes it. Not a boundary: the judge on the pull request
   reads the policy at the base and sees every commit.
 - **Linked working trees share branches.** A commit another session makes in another
   working tree of the project is on a branch this session's stops read, made during this
@@ -1620,12 +1614,12 @@ Stated limits, which the judge on the pull request covers:
 - **The state's schema** (from 0.11.0; the hook-state version policy):
   - Names. The files are `session-<the first 32 hex digits of the SHA-256 of the session's
     id>` with `.json` (the state), `.tips` (the commits there when the session began, one id
-    a line), `.judged` (the commits that have their answer) and `.lock` (an exclusive
+    a line), `.judged` (the commits that have their answer), `.resuming` (the pending-resumption note, since 0.11.2) and `.lock` (an exclusive
     `flock`), and one file `key` for all of the user's sessions (since v12), and the directory's
     `.gitignore` (since 0.11.1: `*`, made whole by any hook that keeps a state there while
     none is there, never written over; none where the directory is itself the top of a working
     tree). Names and the lock do not change from one schema to the next: two builds of
-    different versions share them.
+    different versions share them. The pending-resumption note is one line of JSON with a 4,096-byte read limit. It identifies the session and records how far the resumption got. When possible it identifies the repository and working tree and records byte counts and SHA-256 digests for the ledger and its readable prefix as the resumption began. Otherwise it records why DDF could not establish that history. The note establishes neither a session base nor a ledger `start` record.
   - The schema. The state's member `schema` is exactly `deep-diff-forge.hook-state.v<N>`,
     `N` in one to six decimal digits with no leading zero, read byte by byte; any other
     text is a damaged state. Any change to the state's members, to a member's type, grammar

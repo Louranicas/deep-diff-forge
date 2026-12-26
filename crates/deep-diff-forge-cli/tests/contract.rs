@@ -3537,7 +3537,7 @@ fn pdoor_ruling_5_texts_are_placed() {
         ("docs/release-notes/0.11.2.md", row_60.as_str()),
         (
             "docs/release-notes/0.11.2.md",
-            "85 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (173 entries)",
+            "86 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 15 costs (174 entries)",
         ),
         (
             "docs/release-notes/0.11.2.md",
@@ -3871,6 +3871,143 @@ fn spawnf_texts_are_placed() {
     let source = repo_text("crates/deep-diff-forge-core/src/git.rs");
     let printed = const_value(&source, "REQUIRED_START_FAILED");
     assert!(SPAWNF_R85.contains(&format!("message. \"{printed}\"")));
+}
+
+/// Package RBASE (register KI-487): the documents' texts of ruling 4, Astra's words with Vesper's
+/// replacements, each with its document.
+const RBASE_TEXTS: [(&str, &str); 20] = [
+    // W1
+    (
+        "docs/reference/agent-hooks.md",
+        r"Since 0.11.2 (KI-487), if DDF cannot verify that commit or read the ledger back to the required `start` record, it holds the resumption and records neither a session base nor a `start` record. While the note is present and the resumption is pending, later hooks that reach the check use only the history eligible when the resumption began. A later start cannot replace the earlier one. If the original history establishes that this working tree had no earlier start and the note records no failed lookup, the session can begin at the commit `HEAD` names when the check finishes. Once the session has a recorded base, these hooks do not repeat the resumption lookup.",
+    ),
+    // W2
+    (
+        "docs/reference/agent-hooks.md",
+        r#"**A resumed session can be held before it has a base (since 0.11.2, KI-487).** If DDF cannot verify the earlier start, the hold message includes "DDF could not verify the recorded base of this resumed session. No new session start or base was recorded. Earlier history remains unchanged. Resolve the Git or history-reading failure, then retry the resumed start." A descriptor refusal, Git version refusal or configuration hold keeps its own message. Each Stop that reaches the check and cannot resolve the resumption blocks and records no pass, even after a previous block.
+
+DDF tries to save a pending-resumption note before the initial Git check. If it cannot save the note, make the state directory usable and retry the resumed start. A later hook may otherwise have no evidence of the resumption. The note can preserve which earlier start to check. If it does, resolve the Git or ledger problem and retry the resumed start. A later `PostToolUse` or `Stop` can also complete the check and record the earlier base without another `SessionStart`. No particular hook is guaranteed to do so. If DDF could not establish which history was eligible, today's ledger alone cannot settle the question. A changed or truncated ledger must match the required original history before DDF can use it again.
+
+DDF cannot tell a missing commit from one it cannot read. If the earlier commit is gone, the resumption stays held. New resumptions in that working tree can encounter the same hold. With a valid project baseline and readable ledger and accepted policy, a fresh `startup` session can record a later start for subsequent new resumptions. It cannot change the earlier start of a pending resumption or repair a damaged ledger.
+
+If the hold message names a note file, the owner can deliberately abandon that resumption. Removing just that note gives up protection against starting from a later commit. It recovers no earlier base. Start a new session with `source` `startup`, subject to the project's ledger, policy and initialization checks. Earlier work is outside its own session range, but the project ledger may still require that work to be judged. Repeating `resume` on the held session does not start a fresh session. DDF does not abandon the resumption automatically. These rules describe how a resumed session finds its base. A fresh start has separate checks on the project's ledger and policy record."#,
+    ),
+    // W3
+    (
+        "docs/reference/agent-hooks.md",
+        r"When a conversation resumes under a new session ID with `source` `resume`, `compact` or `clear`, DDF looks for the last eligible start of that working tree. If DDF cannot verify the earlier base, the resumption stays held while the lookup is unresolved. When the session takes that base, the policy there judges the conversation as it would have in the original session. A policy the conversation tightened later does not apply to that earlier work either.",
+    ),
+    // W4
+    (
+        "docs/reference/agent-hooks.md",
+        r"A session-start hook holds the lock while it reads and records session state. If it cannot get the lock in two seconds, a first start records no session base and says so. A resumed start can still leave a pending-resumption note before it tries to acquire the lock. If the earlier base cannot be verified, the resumption stays held while the lookup is unresolved. A repeated start of a session that already has a baseline keeps it and reports it.",
+    ),
+    // W5
+    (
+        "docs/reference/agent-hooks.md",
+        r"and a `SessionStart` with `source` `resume`, `compact` or `clear` looks for the last eligible start of that working tree if the session has no base yet. The resumption stays held if DDF cannot verify the earlier base. The agent can edit or remove the ledger and its project baseline. Removing the ledger after a failed lookup does not release the session while its pending-resumption note records that failure. DDF needs matching history and a verified earlier start. If the same account also removes the note, DDF can lose the evidence that the lookup failed. A genuinely fresh `startup` can choose `HEAD` as its session base only when the required project-history, policy and initialization checks permit it; that commit may contain a policy loosened earlier in the conversation. The project's accepted policy also applies where the ledger still establishes it.",
+    ),
+    // W6a
+    (
+        "docs/reference/agent-hooks.md",
+        r", `.resuming` (the pending-resumption note, since 0.11.2)",
+    ),
+    // W6b
+    (
+        "docs/reference/agent-hooks.md",
+        r"The pending-resumption note is one line of JSON with a 4,096-byte read limit. It identifies the session and records how far the resumption got. When possible it identifies the repository and working tree and records byte counts and SHA-256 digests for the ledger and its readable prefix as the resumption began. Otherwise it records why DDF could not establish that history. The note establishes neither a session base nor a ledger `start` record.",
+    ),
+    // W7 with W12
+    (
+        "SECURITY.md",
+        r"A `SessionStart` held at the initial Git check writes no session base or ledger record. For `resume`, `compact` or `clear` without a recorded base, DDF first tries to save a pending-resumption note in the user's state directory (`session-<hash>.resuming`). This requires no Git command. The note can survive an initial Git hold. The hook reports a failure to save it. In that case, make the state directory usable and retry the resumed start. A later hook cannot infer a resumption from evidence that was never saved.
+
+  Until the session has a base, a hook that finds the note must resolve the resumption before relying on a new base. Where the note identifies the repository, working tree and original ledger history, DDF checks that history and restricts the lookup to starts eligible at the time. Later appends cannot move the selection forward. An unreadable or unrecognized note, a note without a usable history boundary, or a mismatch in the required history keeps the resumption held. Damage that could hide the applicable start cannot be ignored. If the note records a failed lookup, finding no earlier start does not release the hold. A Stop that reaches this check and cannot resolve it blocks and records no pass. A readable, intact history showing no earlier start for this working tree allows a session with a `begun` note to use the current `HEAD`. A `held` note requires the earlier start to be verified.
+
+  This protection requires a note saved in the same supported state directory and a compatible build. It cannot cover a start that never ran, a failed publication, a different state directory, an older build that ignores the note or removal of the note by the same account. Failure to inspect the directory does not establish that the note is absent. If DDF cannot inspect the required session state or determine whether a pending-resumption note exists, it cannot safely establish the base to use. `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass. This can also affect a new session. Restore access to the state directory and retry.
+
+  When the initial hold leaves neither a recorded base nor a pending-resumption note, DDF can lose the distinction between that start and a missing start hook (BASE-1). Without other evidence of the start, a later unheld hook can record the project and the then-current base with `by_start` false. Work already present then lies outside this session's range. The hook reports the gap. The project ledger may independently identify commits still due for judgement. A repository writer who can introduce a hold, make commits and remove the hold can therefore move the unprotected session's base forward. Resolve the hold before starting a fresh session. That session does not recover the earlier range.",
+    ),
+    // W12 companion
+    (
+        "docs/reference/agent-hooks.md",
+        r"**Exception for unavailable initialization state.** If DDF cannot inspect the required session state or determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass, even for a new session. A Stop that reaches a known resumption's check and cannot resolve it also blocks. The stateless fallback below does not apply in either case.",
+    ),
+    // W8 in SECURITY.md
+    (
+        "SECURITY.md",
+        r"before it runs a judge or records a session base or ledger state. ",
+    ),
+    // W8 in docs/reference/agent-hooks.md
+    (
+        "docs/reference/agent-hooks.md",
+        r"before it runs a judge or records a session base or ledger state. ",
+    ),
+    // W8 in docs/release-notes/0.11.2.md
+    (
+        "docs/release-notes/0.11.2.md",
+        r"before it runs a judge or records a session base or ledger state. ",
+    ),
+    // W8 in CHANGELOG.md
+    (
+        "CHANGELOG.md",
+        r"before it runs a judge or records a session base or ledger state. ",
+    ),
+    // W8 appended
+    (
+        "SECURITY.md",
+        r"Before the initial Git check, a resumed start without a recorded base can save a pending-resumption note even if the check then holds the hook (BASE-1). If DDF cannot verify the earlier base, it holds the resumption (KI-487).",
+    ),
+    // W8b
+    (
+        "docs/release-notes/0.11.2.md",
+        r"If a resumed start kept a pending-resumption note, later hooks that reach the check must resolve the resumption before taking a base (KI-487). The missing-start fallback described here applies when no such note or other start evidence remains.",
+    ),
+    // W8b companion
+    (
+        "docs/reference/agent-hooks.md",
+        r"If no session-start hook recorded the project and base and no pending-resumption note or other start evidence remains, a later hook can record them using the then-current `HEAD`.",
+    ),
+    // W9
+    (
+        "docs/release-notes/0.11.2.md",
+        r"- **R86.** (RBASE, KI-487) A session with no recorded base that starts with `source` `resume`, `compact` or `clear` looks for the last eligible start of its working tree. A reading of the 0.11.1 source shows that a failed lookup could be treated as no earlier start. The session could take `HEAD` permanently and a stop could pass under a policy committed during the conversation. DDF now holds the resumption if it cannot verify the earlier base or read the history needed to find it. It records neither a session base nor a ledger `start` record for that unresolved lookup. A damaged or unrecognized record encountered before the applicable start is found can prevent verification. If the original history establishes that there was no earlier start and the note records no failed lookup, the session can still begin at `HEAD`. An initial Git hold keeps its own message and can leave a pending-resumption note. Once that hold clears, DDF still has to resolve the pending resumption.
+
+  Resolve the Git or history problem and retry the resumed start. A later hook that reaches the check can also recover the earlier base if the note preserved enough evidence and verification succeeds. An intervening session cannot supply a substitute start. If the earlier commit is gone, the resumption remains held. With a sound project baseline, ledger and accepted policy, a fresh `startup` session can establish a later start for new resumptions. It cannot release the old one or repair unreadable history. If the message identifies a note file, the owner can deliberately abandon that resumption by removing only the named note and starting a fresh session. This gives up protection against a later base. A fresh session still has to satisfy the project's ledger, policy and initialization checks. Earlier work is outside its own session range, but the project ledger may still require that work to be judged.",
+    ),
+    // W10
+    (
+        "CHANGELOG.md",
+        r"- **Changed behaviour for resumed sessions (KI-487).** When a resumed session has no recorded base and DDF cannot verify the earlier base or read the history needed to find it, DDF holds the resumption and records no base. In 0.11.1 the session could instead begin at `HEAD`.",
+    ),
+    // W11
+    (
+        "docs/CLAUDE_CODE_BASH_CLI.md",
+        r"Establishes the session's project, base commit and baseline commit list and runs the `agent doctor --gate` readiness check. On `resume`, `compact` or `clear` without a recorded base, DDF looks for the earlier start of this working tree. An unresolved lookup holds the resumption. A fresh `startup` can begin at `HEAD` when the required project-history, policy and initialization checks permit it.",
+    ),
+    // W11 Stop
+    (
+        "docs/CLAUDE_CODE_BASH_CLI.md",
+        r"A failing verdict can block once per failing line. A Git hold or an unresolved resumption can block repeated Stop invocations without a failing verdict.",
+    ),
+];
+
+/// Each of those texts stands once in its document; the hold sentence the hooks' reference quotes
+/// is the constant the product prints (Vesper's, answer 26, point 2).
+#[test]
+fn rbase_texts_are_placed() {
+    for (document, text) in RBASE_TEXTS {
+        assert_eq!(
+            repo_text(document).matches(text).count(),
+            1,
+            "not once in {document}: {text}"
+        );
+    }
+    let source = repo_text("crates/deep-diff-forge-cli/src/hook_run.rs");
+    let printed = const_value(&source, "HOLD_UNVERIFIED_BASE");
+    let quoted = printed.trim_start_matches("HOLD (this stop is blocked): ");
+    let (_, reference) = RBASE_TEXTS[1];
+    assert!(reference.contains(&format!("includes \"{quoted}\"")));
 }
 
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
