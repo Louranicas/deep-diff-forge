@@ -187,9 +187,10 @@ jobs:
     # runner noise: the test step took 98 s on 2026-11-21 (run 44953015980) and 1,526 s on
     # 2026-11-24 (run 45449170576).
     # Raised from 60 on 2026-12-26: the job took 31.7, 53.3 and 56.6 minutes (runs 51893583340,
-    # 51882356917 and 51933858723). In the last, 54.6 of them were the test step, in which three
-    # members were stopped at their 120 s bound, and the ten steps after it did not run; with those
-    # a slow runner can pass 60. 90 is the macOS job's limit.
+    # its second attempt: the first, red, took 45.0; 51882356917; and 51933858723). In the last,
+    # 54.6 of them were the test step, in which three members were stopped at their 120 s bound,
+    # and the ten steps after it did not run; with those a slow runner can pass 60. 90 is the
+    # macOS job's limit.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
