@@ -8995,7 +8995,7 @@ fn accepted_policy(
                 }
                 Err(GitAcquireError::InvalidSelection { .. }) => {
                     return shallow(format!(
-                        "this clone is shallow and does not have the commit this project's ledger first recorded ({short}), so the accepted policy cannot be read (`git fetch --unshallow` gets it) (`place.shallow_parent`)"
+                        "this clone is shallow and the commit this project's ledger first recorded ({short}) could not be resolved in it, so the accepted policy cannot be read (`git fetch --unshallow` gets it where the cut took it away) (`place.shallow_parent`)"
                     ));
                 }
                 Err(error) => return (failed(&error), derived),
@@ -9008,14 +9008,15 @@ fn accepted_policy(
                 current = Some((sha256, head.clone(), bytes, None));
             }
             Ok(None) => none = NoAccepted::NoFile,
-            // the commit is no longer in the repository (R6 c1): never a fall back to HEAD
+            // the commit is no longer in the repository, or cannot be read, which Git answers alike
+            // (R6 c1): never a fall back to HEAD
             Err(GitAcquireError::InvalidSelection { detail })
                 if detail.ends_with("does not name a commit") =>
             {
                 let why = Why::new(
                     ReasonClass::PlaceBaseGone,
                     format!(
-                        "the commit this project's ledger first recorded, {short}, is no longer in this repository, so the accepted policy cannot be read (`place.base_gone`)"
+                        "DDF could not establish the project's accepted policy because it could not resolve or read commit {short} named by the first record in the project's ledger"
                     ),
                 );
                 return (Accepted::Unreadable(why), derived);
@@ -9061,12 +9062,16 @@ fn accepted_policy(
             Err(GitAcquireError::InvalidSelection { detail })
                 if detail.ends_with("does not name a commit") =>
             {
-                derived.ignored.push((
-                    acceptance.clone(),
-                    format!("its commit {short} is not in this repository"),
-                    true,
-                ));
-                continue;
+                // (Git answers alike for one that is gone and one that cannot be read: whether it is
+                // of this tree's history is not known, and neither is the accepted policy; package
+                // NOANS of 0.11.2, register KI-489)
+                let why = Why::new(
+                    ReasonClass::PlaceGitFailed,
+                    format!(
+                        "DDF could not establish the project's accepted policy because it could not resolve commit {short} in this repository. An acceptance in the project's policy record names that commit"
+                    ),
+                );
+                return (Accepted::Unreadable(why), derived);
             }
             Err(error) => return (failed(&error), derived),
         }
@@ -9648,10 +9653,18 @@ fn judge_commit(
         },
         Err(JudgePatchError::Failed(error)) => (
             Judged::Unjudged {
-                reason: format!(
-                    "the commit could not be read from Git: {}",
-                    git_words(&error)
-                ),
+                reason: match &error {
+                    GitAcquireError::ResponseTooLarge {
+                        reading,
+                        limit_bytes,
+                    } => format!(
+                        "DDF could not judge this commit because a required Git response ({reading}) exceeded the limit of {limit_bytes} bytes. This limit applies to that response and says nothing about the size of the commit's patch."
+                    ),
+                    _ => format!(
+                        "the commit could not be read from Git: {}",
+                        git_words(&error)
+                    ),
+                },
                 class: git_class(&error),
             },
             matches!(error, GitAcquireError::BudgetExceeded { .. }),

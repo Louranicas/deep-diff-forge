@@ -726,7 +726,7 @@ fn an_accepted_policy_that_cannot_be_read_lets_no_unit_pass() {
     assert!(!blocks(&decision), "{decision}");
     assert!(
         said.contains(&format!(
-            "the commit this project's ledger first recorded, {}, is no longer in this repository, so the accepted policy cannot be read (`place.base_gone`)",
+            "DDF could not establish the project's accepted policy because it could not resolve or read commit {} named by the first record in the project's ledger",
             &first[..12]
         )),
         "{said}"
