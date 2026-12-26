@@ -89,37 +89,44 @@ const BLOCKED_CAP: usize = 2_048;
 /// The most rankers a stop tries before it gives up on finding one the policy admits.
 const RANKERS_TRIED: usize = 8;
 
-/// Everything an advice hook does must be done in this time: its client waits five seconds.
+/// The ordinary budget for advice work. A required post-command configuration listing can use the
+/// look's shared one-second extension. Entry checks and process/cleanup/scheduling overhead can add
+/// elapsed time. The client is configured to wait five seconds; this constant is not an end-to-end
+/// response bound.
 const ADVICE_LIMIT: Duration = Duration::from_secs(4);
-/// Everything a session's start does must be done in this time: its client waits ten seconds.
+/// The ordinary work budget of a session's start. The client is configured to wait ten seconds;
+/// this constant does not prove that the hook returns before then.
 const START_LIMIT: Duration = Duration::from_secs(8);
-/// Everything a stop does must be done in this time: Git, the helper that hashes the rankers
-/// and every run of the judge, for every working tree. The limits used to be one for each
-/// step (20 s to find the repository, 20 s for the patch, 20 s for the policy, 8 s for
-/// hashing and 30 s for each of up to eight rankers), which added up to several times the
-/// sixty seconds the client waits; a stop that ran past them was ended by the client with its
-/// answer dropped (independent review of the hooks, HR-L-1).
+/// The ordinary work budget of a stop, shared by Git, the helper that hashes the rankers and every
+/// run of the judge, for every working tree. The client is configured to wait sixty seconds; this
+/// constant does not prove that the stop returns before then. The limits used to be one for each
+/// step (20 s to find the repository, 20 s for the patch, 20 s for the policy, 8 s for hashing and
+/// 30 s for each of up to eight rankers), which added up to several times the sixty seconds the
+/// client waits; a stop that ran past them was ended by the client with its answer dropped
+/// (independent review of the hooks, HR-L-1).
 const STOP_LIMIT: Duration = Duration::from_secs(45);
 /// The timeout, in seconds, a registered `Stop` hook needs at least: [`STOP_LIMIT`] and the
 /// time to say what was decided. `agent setup --hooks` prints sixty.
 pub(crate) const STOP_TIMEOUT_NEEDED: u32 = 50;
-/// Each event as Claude Code names it, with the time everything its hook does must be done in.
+/// Each event as Claude Code names it, with its ordinary work budget.
 #[cfg(test)]
 pub(crate) const LIMITS: [(&str, Duration); 3] = [
     ("SessionStart", START_LIMIT),
     ("PostToolUse", ADVICE_LIMIT),
     ("Stop", STOP_LIMIT),
 ];
-/// Everything `agent doctor --gate` does must be done in this time.
+/// The ordinary budget of `agent doctor --gate`.
 const GATE_LIMIT: Duration = Duration::from_secs(120);
 /// The judge may take this long for one verdict, if the hook's deadline leaves as much.
 const JUDGE_TIME: Duration = Duration::from_secs(30);
 const JUDGE_STDOUT: u64 = 4 * 1024 * 1024;
 const JUDGE_STDERR: u64 = 64 * 1024;
 
-/// When everything a hook does must be done. One deadline is shared by every step: each Git
-/// call, the helper and each run of the judge gets the time that is left, never a limit of its
-/// own on top of the others'.
+/// The ordinary work deadline a hook's steps share. The normal time limit of each Git call, the
+/// helper and each run of the judge derives from the time that is left, subject to smaller caps for
+/// a single call. A required post-command configuration listing has its own allowance, scoped to
+/// the look, and the least wait for the write turn is defined separately ([`WRITE_TURN_FLOOR`]).
+/// This is not a bound on the wall-clock time of the whole invocation.
 ///
 /// It also carries the ceiling every Git call of the hook has once the project is known
 /// ([`Deadline::with_project`]): `None` leaves the caller's `GIT_CEILING_DIRECTORIES` as it is.
@@ -12409,9 +12416,11 @@ fn turn_wait(left: Duration) -> Duration {
     WRITE_TURN_WAIT.min(left).max(WRITE_TURN_FLOOR)
 }
 
-/// The least [`write_wait`] gives: a stop past its time still waits this long for its write
-/// turn. With it an advice hook ends within [`ADVICE_LIMIT`], the session lock's
-/// [`ADVICE_LOCK_WAIT`] and this, under the five seconds its client waits (a test holds it).
+/// The least [`write_wait`] gives: even after the ordinary deadline, a hook may wait this long for
+/// its write turn. The arithmetic test checks only [`ADVICE_LIMIT`] plus [`ADVICE_LOCK_WAIT`] plus
+/// this floor. It excludes the listing extension, entry checks and other
+/// filesystem/process/scheduling time, so it does not prove return within the client's five-second
+/// timeout.
 const WRITE_TURN_FLOOR: Duration = Duration::from_millis(100);
 
 /// What a stop says in a repository that has no commit: it has no base, so nothing in it is
@@ -20949,10 +20958,12 @@ mod tests {
         );
     }
 
-    /// Review of P5e, D1: the wait for the write turn is a second, or what is left of the
-    /// hook's time when that is less, but never under [`WRITE_TURN_FLOOR`] (a stop past its time
-    /// still has its turn after another hook's write); and an advice hook still ends within the
-    /// five seconds its client waits (B3).
+    /// Review of P5e, D1: the wait for the write turn is a second, or what is left of the hook's
+    /// time when that is less, but never under [`WRITE_TURN_FLOOR`] (a stop past its time still has
+    /// its turn after another hook's write). The test checks the chosen wait values and that
+    /// `ADVICE_LIMIT + ADVICE_LOCK_WAIT + WRITE_TURN_FLOOR` is below five seconds (B3). It excludes
+    /// the listing extension, entry work and other overhead; it does not establish total hook
+    /// return time.
     #[test]
     fn the_write_turn_is_waited_for_within_the_hook_s_time_and_never_under_its_floor() {
         assert_eq!(
@@ -20972,7 +20983,7 @@ mod tests {
         );
         assert!(
             ADVICE_LIMIT + ADVICE_LOCK_WAIT + WRITE_TURN_FLOOR < Duration::from_secs(5),
-            "an advice hook can outlast the five seconds its client waits"
+            "ADVICE_LIMIT, ADVICE_LOCK_WAIT and WRITE_TURN_FLOOR add up to five seconds or more"
         );
     }
 
@@ -22082,8 +22093,10 @@ mod tests {
         assert!(state.noticed.iter().all(|key| key.len() == 64));
     }
 
-    /// Independent review of the hooks, HR-L-1: a step gets the time its hook has left, not a
-    /// limit of its own on top of the others'.
+    /// Independent review of the hooks, HR-L-1: this checks [`Deadline::left`] and the ordinary Git
+    /// time limit derived from it, including zero remaining time. It does not exercise or prohibit
+    /// the separate listing allowance (lane POSTL), and it proves no elapsed-time ceiling for a
+    /// whole event.
     #[test]
     fn a_step_gets_the_time_that_is_left() {
         let spent = Deadline::after(Duration::ZERO);
