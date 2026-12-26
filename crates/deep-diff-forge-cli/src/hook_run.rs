@@ -23844,13 +23844,14 @@ cd "$0/repo"
             assert!(said.get("continue").is_none(), "{said}");
             return;
         }
+        assert_eq!(said, held_says(words, recorded), "NO HOLD, or other words");
+    }
+
+    /// The whole answer of a start or a tool's end that is held with the stop's `words`.
+    fn held_says(words: &str, recorded: &str) -> Value {
         let cause = words.strip_prefix("HOLD (this stop is blocked): ").unwrap();
         let space = if recorded.is_empty() { "" } else { " " };
-        assert_eq!(
-            said,
-            json!({"systemMessage": format!("deep-diff-forge: HOLD. {cause}{space}{recorded} {NO_PASS}")}),
-            "NO HOLD, or other words"
-        );
+        json!({"systemMessage": format!("deep-diff-forge: HOLD. {cause}{space}{recorded} {NO_PASS}")})
     }
 
     /// Cases A ([`At::Listing`]) and B ([`At::Command`]) of answer 14, during `event`. The event
@@ -25118,7 +25119,7 @@ echo '# a later policy' >>warden.toml
         case.before(Event::Stop);
         case.stand_in(0);
         let dir = case.base.join("state/deep-diff-forge/hooks");
-        let (file, plain) = (state_file(&dir, "resumed"), state_file(&dir, "plain"));
+        let file = state_file(&dir, "resumed");
         let empty = state_text(&super::State::default());
         std::fs::write(&file, "{").unwrap();
         let said = case.resume("resumed");
@@ -25132,14 +25133,7 @@ echo '# a later policy' >>warden.toml
         let fixed = target();
         assert_eq!(fixed, json!({"kind": "unanchored", "why": "state_unread"}));
 
-        for file in [&file, &plain] {
-            std::fs::write(file, &empty).unwrap();
-            assert_eq!(
-                load(file),
-                Ok(Some(super::State::default())),
-                "(control) not read"
-            );
-        }
+        case.empty_state("resumed");
         let judged = || std::fs::read_to_string(case.base.join("judged")).unwrap_or_default();
         let (ledger, runs) = (case.record(crate::ledger::FILE), judged());
         let hold = Hold::unsettled(
@@ -25164,16 +25158,241 @@ echo '# a later policy' >>warden.toml
             assert_eq!(now, ledger, "A RECORD: {what}");
             assert_eq!(judged(), runs, "A JUDGE RAN: {what}");
         }
-        for event in [Event::PostTool, Event::Stop] {
-            let said = case.event_of(event, ("plain", ""), false).unwrap();
-            let said = said.unwrap_or_default();
-            assert!(
-                !said.contains("HOLD"),
-                "NO NOTE, and held: {event:?} {said}"
-            );
-        }
-        assert!(case.kept_base("plain").is_some(), "(control) no base");
+        let (plain, _) = case
+            .plain_end("plain", |_| {})
+            .unwrap_or_else(|why| panic!("NO NOTE, and {why}"));
+        let said = case.event_of(Event::Stop, (&plain, ""), false).unwrap();
+        let said = said.unwrap_or_default();
+        assert!(!said.contains("HOLD"), "NO NOTE, and held: Stop {said}");
+        assert_eq!(case.kept_base(&plain), Some(case.head()), "(control)");
         assert!(judged() != runs, "(control) no judge ran");
+    }
+
+    /// The file [`Case::plain_end`] adds to the change: one that a completed advice read names.
+    const NAMED: &str = "clippy.toml";
+    /// How often [`Case::plain_end`] tries.
+    const PLAIN_ATTEMPTS: usize = 3;
+
+    /// What the tool's end of a plain session did (Vesper's answer 45 on KI-498).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum End {
+        /// Its advice read was completed and recorded: it named [`NAMED`], and said nothing else.
+        Completed,
+        /// Held: a configuration listing was not completed.
+        Unlisted,
+        /// It gave no advice, because its own time ran out: the reason it said.
+        OutOfTime(String),
+    }
+
+    /// What `said`, the answer of a plain session's tool's end that took `took`, shows it did; `Err`:
+    /// anything else, an empty answer among it. Each answer is compared whole. A reason counts as time
+    /// that ran out only in the two forms the product has for it: the ranking's, and that of a Git
+    /// command of the change's own reading.
+    fn end_of(said: &str, took: Duration) -> Result<End, String> {
+        use super::hook;
+        let kind = deep_diff_forge_graph::guard_paths::GuardFile::LintConfig;
+        let named = hook::Guard {
+            path: NAMED.to_owned(),
+            kind,
+            key: String::new(),
+        };
+        let named = hook::with_guards(&hook::guard_notice(&named, true, super::GUARDS_CAP), None);
+        let refusals = (
+            deep_diff_forge_patch::descriptor_refusal_met(),
+            deep_diff_forge_patch::configuration_refusal_met(),
+        );
+        let answer: Value = serde_json::from_str(said).unwrap_or(Value::Null);
+        match refusals {
+            (None, None) if Some(said) == hook::post_tool_output(named.as_deref()).as_deref() => {
+                return Ok(End::Completed);
+            }
+            (None, Some(GitAcquireError::ConfigurationUnchecked))
+                if answer == held_says(UNCHECKED, "") =>
+            {
+                return Ok(End::Unlisted);
+            }
+            (None, None) => {}
+            _ => return Err(format!("another refusal: {refusals:?}: {said:?}")),
+        }
+        let message = answer["systemMessage"].as_str().unwrap_or_default();
+        let reason = message
+            .strip_prefix("deep-diff-forge: the hook did not run: ")
+            .and_then(|rest| rest.split_once(". Nothing was judged."))
+            .map_or("", |(reason, _)| reason);
+        let command = reason
+            .strip_prefix("the change could not be read from Git: `git ")
+            .and_then(|rest| {
+                rest.strip_suffix("` did not finish in the time a hook has and was stopped")
+            });
+        let timed = reason == super::ADVICE_CUT
+            || command.is_some_and(|name| !name.is_empty() && !name.contains('`'));
+        if timed && took >= super::ADVICE_LIMIT && said == hook::notice_output(reason, false) {
+            return Ok(End::OutOfTime(reason.to_owned()));
+        }
+        Err(format!("neither completed nor out of time: {said:?}"))
+    }
+
+    impl Case {
+        /// The commit the repository's branch is at.
+        fn head(&self) -> Base {
+            let head = std::fs::read_to_string(self.base.join("repo/.git/refs/heads/main"));
+            Base::Commit(head.unwrap().trim().to_owned())
+        }
+
+        /// A state of `session` with no project in it, in the form this build writes and reads.
+        fn empty_state(&self, session: &str) {
+            let empty = super::State::default();
+            let file = state_file(&self.base.join("state/deep-diff-forge/hooks"), session);
+            std::fs::write(&file, state_text(&empty)).unwrap();
+            assert_eq!(load(&file), Ok(Some(empty)), "(control) not read");
+        }
+
+        /// The plain session `session` before its first hook: its state is there and empty, it has no
+        /// note, and the change has [`NAMED`] in it beside a readable policy.
+        fn plain_session(&self, session: &str) {
+            self.empty_state(session);
+            assert_eq!(self.note(session), None, "(control) a note: {session}");
+            let policy = std::fs::read_to_string(self.base.join("repo/warden.toml"));
+            assert_eq!(policy.unwrap(), "# policy\n", "(control)");
+            std::fs::write(self.base.join("repo").join(NAMED), "# lints\n").unwrap();
+        }
+
+        /// What the tool's end of `session` did.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: how long the hook took is one of the facts a reason for time is held to"
+        )]
+        fn tool_end(&self, session: &str) -> Result<End, String> {
+            let began = std::time::Instant::now();
+            let said = self.event_of(Event::PostTool, (session, ""), false);
+            end_of(&said?.unwrap_or_default(), began.elapsed())
+        }
+
+        /// A tool's end of a plain session that is proved to have completed its advice read: its
+        /// session, and what the ends before it did. Each attempt is of a session of its own, since a
+        /// reason is said once in a session and an answer that is empty for that shows nothing. Only
+        /// the two ends [`end_of`] can tell from every other are tried again, [`PLAIN_ATTEMPTS`] in
+        /// all; any other is an error at once. `before` sees the number of each attempt.
+        fn plain_end(
+            &self,
+            name: &str,
+            mut before: impl FnMut(usize),
+        ) -> Result<(String, Vec<End>), String> {
+            let mut ends = Vec::new();
+            for attempt in 1..=PLAIN_ATTEMPTS {
+                let session = format!("{name}-{attempt}");
+                before(attempt);
+                self.plain_session(&session);
+                let end = self.tool_end(&session);
+                let starts = self.starts().len();
+                eprintln!(
+                    "{session}, of {PLAIN_ATTEMPTS} attempts: {end:?}, {starts} starts noted"
+                );
+                match end {
+                    Err(why) => return Err(format!("NOT TRIED AGAIN: {session}: {why}")),
+                    Ok(End::Completed) => {
+                        let base = self.kept_base(&session);
+                        if base != Some(self.head()) {
+                            return Err(format!("ANOTHER BASE: {session}: {base:?}"));
+                        }
+                        return Ok((session, ends));
+                    }
+                    Ok(end) => ends.push(end),
+                }
+            }
+            Err(format!(
+                "NO COMPLETED TOOL'S END in {PLAIN_ATTEMPTS} attempts: {ends:?}"
+            ))
+        }
+
+        /// The places, from 1, of the first of a completed tool's end's starts in its change's
+        /// reading that has no listing after it, and of the first listing after a command that can
+        /// run a hook.
+        fn stalls(&self) -> (usize, usize) {
+            self.stand_in(0);
+            let done = self.plain_end("clean", |_| self.stand_in(0));
+            let (_, ends) = done.unwrap_or_else(|why| panic!("(control) {why}"));
+            eprintln!("(control) before it: {ends:?}");
+            let starts = self.starts();
+            let able_at = starts.iter().position(|start| able(start)).unwrap();
+            assert!(
+                starts[able_at + 1].contains(" config --list "),
+                "{starts:#?}"
+            );
+            let plain = (able_at + 2..starts.len())
+                .find(|n| !able(&starts[*n]) && !able(&starts[n - 1]))
+                .unwrap_or_else(|| panic!("no other start: {starts:#?}"));
+            (plain + 1, able_at + 2)
+        }
+    }
+
+    /// Vesper's answer 45 on KI-498, the control's own cases: a tool's end out of its time and one
+    /// whose configuration listing did not complete are told from each other and tried again, and the
+    /// one that is completed is the answer. Git stands still at a start of its own until it is stopped.
+    #[test]
+    fn a_plain_tool_end_is_tried_again_after_a_timeout_and_a_listing_hold_only() {
+        let name = "::a_plain_tool_end_is_tried_again_after_a_timeout_and_a_listing_hold_only";
+        if !in_rerun(&format!("{}{name}", module_path!())) {
+            return;
+        }
+        let case = Case::new();
+        case.before(Event::Stop);
+        let (plain, listing) = case.stalls();
+        let done = case.plain_end("mixed", |attempt| {
+            case.stand_in([plain, listing, 0][attempt - 1]);
+        });
+        let (session, ends) = done.unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(session, "mixed-3");
+        assert!(
+            matches!(&ends[..], [End::OutOfTime(_), End::Unlisted]),
+            "{ends:?}"
+        );
+    }
+
+    /// The same: three ends out of time are no completed one; and where a session's reason was said
+    /// before, its next end says nothing, which is not taken for a completed one nor tried again.
+    #[test]
+    fn a_plain_tool_end_that_never_completes_or_says_nothing_is_no_clean_one() {
+        let name = "::a_plain_tool_end_that_never_completes_or_says_nothing_is_no_clean_one";
+        if !in_rerun(&format!("{}{name}", module_path!())) {
+            return;
+        }
+        let case = Case::new();
+        case.before(Event::Stop);
+        let (plain, listing) = case.stalls();
+        let never = case.plain_end("never", |_| case.stand_in(plain));
+        let never = never.expect_err("A STALLED END was taken for a completed one");
+        assert!(
+            never.starts_with("NO COMPLETED TOOL'S END in 3 attempts: ")
+                && never.matches("OutOfTime").count() == PLAIN_ATTEMPTS,
+            "{never}"
+        );
+        // (a later end of a session starts fewer commands than its first: the reason it says here can
+        // be a new one, and is the same at the end after it)
+        let again = [(); 2].map(|()| {
+            case.stand_in(plain);
+            case.tool_end("never-3")
+        });
+        eprintln!("never-3, again: {again:?}");
+        assert_eq!(
+            again[1],
+            Err("neither completed nor out of time: \"\"".to_owned()),
+            "AN EMPTY ANSWER was taken for an end that can be told"
+        );
+        // answers of the same forms that are not these two ends
+        let limit = super::ADVICE_LIMIT;
+        let notice = |reason| super::hook::notice_output(reason, false);
+        let failed = "the change could not be read from Git: `git diff` exited with status 128";
+        let other = end_of(&notice(failed), limit);
+        assert!(other.is_err(), "ANOTHER REASON was taken: {other:?}");
+        let quick = end_of(&notice(super::ADVICE_CUT), Duration::ZERO);
+        assert!(quick.is_err(), "A QUICK END was taken: {quick:?}");
+        case.stand_in(listing);
+        case.plain_session("held");
+        let held = case.tool_end("held");
+        assert_eq!(held, Ok(End::Unlisted), "(control)");
+        let other = end_of(&held_says(FOUND, "").to_string(), limit);
+        assert!(other.is_err(), "ANOTHER HOLD was taken: {other:?}");
     }
 
     /// Every start of a resumed start, its first among them, refused once, then the same start with
