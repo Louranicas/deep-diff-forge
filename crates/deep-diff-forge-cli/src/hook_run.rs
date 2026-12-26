@@ -22668,11 +22668,13 @@ mod tests {
     }
 
     /// A project in `scratch` whose working tree is `scratch/repo`, the name of a scratch directory
-    /// outside it (`scratch/state/deep-diff-forge/scratch`, not made), and this account.
+    /// outside it (`scratch/state/deep-diff-forge/scratch`, not made), and this account. The
+    /// project's directories are resolved, as a hook has them (`repository_dirs`): the temp directory
+    /// may be reached through a link, as macOS's is.
     fn scratch_case(scratch: &Path) -> (Place, PathBuf, u32) {
         use std::os::unix::fs::MetadataExt as _;
-        let repo = scratch.join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(scratch.join("repo/.git")).unwrap();
+        let repo = std::fs::canonicalize(scratch.join("repo")).unwrap();
         let place = Place {
             top: repo.clone(),
             own: repo.join(".git/deep-diff-forge"),
@@ -23343,14 +23345,15 @@ mod tests {
     /// Package SCRDIR of 0.11.2 (KI-494): the partial files of killed hooks are listed in the
     /// directory they are removed from, the opened one, also where another directory has its name by
     /// then: that one stays as it was. Only a file of the exact form is removed: a link of that form
-    /// goes and its target stays, a directory of it stays. The counterpart: in its place.
+    /// goes and its target stays, a directory of it stays. The counterpart: in its place. No two of
+    /// the names are one name where case is folded, as macOS's file system folds it.
     #[test]
     fn stale_ignores_are_listed_in_the_directory_they_are_removed_from() {
         const OPENED: &str = ".gitignore.0123456789abcdef.partial";
         const LINK: &str = ".gitignore.00000000000000aa.partial";
         const DIRECTORY: &str = ".gitignore.00000000000000bb.partial";
         const OTHER: &str = ".gitignore.fedcba9876543210.partial";
-        const UPPER: &str = ".gitignore.0123456789ABCDEF.partial";
+        const UPPER: &str = ".gitignore.00000000000000CC.partial";
         for replaced in [false, true] {
             let scratch =
                 deep_diff_forge_testkit::Scratch::new(&format!("scrdir-ignores-{replaced}"));
@@ -23382,8 +23385,8 @@ mod tests {
             assert_eq!(
                 names_of(opened),
                 [
-                    DIRECTORY,
                     UPPER,
+                    DIRECTORY,
                     ".gitignore.other.partial",
                     "directory",
                     "file"
