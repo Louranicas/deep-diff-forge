@@ -20,11 +20,12 @@ const ISOLATE: [(&str, &str); 2] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
 ];
 
-/// Everything a stop does must be done in this time (`STOP_LIMIT` in `hook_run.rs`, stated in
-/// `docs/reference/agent-hooks.md`). Here the judge exits at once and the stop takes about a
-/// second, so the bound leaves some 44 s of margin for a loaded machine; the grandchild sleeps
-/// longer than the bound and than the 50 s a registered Stop hook gets, so a stop that waits
-/// for it fails the bound whatever the load.
+/// This regression fixture's acceptance threshold, 45 s: the value of a stop's ordinary work budget
+/// (`STOP_LIMIT` in `hook_run.rs`, stated in `docs/reference/agent-hooks.md`). Here the judge exits
+/// at once and the stop takes about a second, so the threshold leaves some 44 s of margin for a
+/// loaded machine; the grandchild sleeps longer than the threshold and than the 50 s a registered
+/// Stop hook gets, so a stop that waits for it to end fails the threshold. This is not a general
+/// runtime guarantee under arbitrary load.
 const STOP_BOUND: Duration = Duration::from_secs(45);
 /// How long the judge's grandchild sleeps; also the mark that tells it from any other process.
 const GRANDCHILD_SLEEP: &str = "97";

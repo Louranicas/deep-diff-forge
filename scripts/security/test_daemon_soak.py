@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Regressions for the soak's leak checks (scripts/security/daemon_soak.py): each check must
 fail on the growth it names, pass on a flat run, and report a short run as unmeasured rather
-than passed."""
+than passed. And for the flood probe's decisions (lane GATE of 0.11.2): what a slot holder's
+answer shows, and what an answer past every slot shows, judged by the silent pair whenever it
+came."""
 
 from __future__ import annotations
 
@@ -70,6 +72,93 @@ class Growth(unittest.TestCase):
         rows = samples([5000] * N, [7] * N)
         rows[-1]["vm_rss"] = "unknown"
         self.assertIsNone(daemon_soak.growth(rows))
+
+
+class Clock:
+    """A monotonic clock a test moves: sleep advances it."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+class Silent:
+    """A silent connection as the probe reads it without blocking: open (nothing to read),
+    closed by the daemon (end of stream) or reset."""
+
+    def __init__(self, state: str) -> None:
+        self.state = state
+        self.reads = 0
+
+    def setblocking(self, flag: bool) -> None:
+        pass
+
+    def recv(self, size: int) -> bytes:
+        self.reads += 1
+        if self.state == "closed":
+            return b""
+        if self.state == "reset":
+            raise ConnectionResetError
+        raise BlockingIOError
+
+
+ANSWER = b'{"id":7,"jsonrpc":"2.0","result":{"status":"ok"}}\n'
+
+
+class FloodDecisions(unittest.TestCase):
+    def test_an_early_answer_with_the_pair_open_is_against_the_daemon(self) -> None:
+        clock, pair = Clock(100.0), [Silent("open"), Silent("open")]
+        clock.now = 100.01
+        with self.assertRaisesRegex(RuntimeError, "served past every slot, 0.01 s after"):
+            daemon_soak.excess_verdict(ANSWER, pair, 100.0, clock=clock, sleep=clock.sleep)
+        self.assertEqual([round(t, 2) for t in clock.slept], [3.99])
+        self.assertEqual([s.reads for s in pair], [1, 1])
+
+    def test_a_late_answer_with_the_pair_open_is_against_the_daemon(self) -> None:
+        # (Astra's GATE-A-M1: seen 4.1 s after the pair was made, the answer was made again
+        # with no look at the pair, and a later attempt passed)
+        clock, pair = Clock(104.1), [Silent("open"), Silent("open")]
+        with self.assertRaisesRegex(RuntimeError, "served past every slot, 4.10 s after"):
+            daemon_soak.excess_verdict(ANSWER, pair, 100.0, clock=clock, sleep=clock.sleep)
+        self.assertEqual([s.reads for s in pair], [1, 1])
+
+    def test_a_pair_the_daemon_closed_makes_the_attempt_inconclusive(self) -> None:
+        for state in ("closed", "reset"):
+            clock = Clock(100.2)
+            pair = [Silent("open"), Silent(state)]
+            self.assertEqual(
+                daemon_soak.excess_verdict(ANSWER, pair, 100.0, clock=clock, sleep=clock.sleep),
+                "inconclusive",
+                state,
+            )
+
+    def test_no_answer_is_only_no_answer(self) -> None:
+        clock, pair = Clock(100.0), [Silent("open"), Silent("open")]
+        self.assertEqual(daemon_soak.excess_verdict(b"", pair, 100.0, clock=clock, sleep=clock.sleep), "unanswered")
+        self.assertEqual([s.reads for s in pair], [0, 0])
+
+    def test_a_holder_answer_is_read_by_its_id_and_error_code(self) -> None:
+        nonesuch = b'{"id":9,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found: daemon.nonesuch"}}'
+        # (a control slot's refusal has a null id, as serve.rs's `refusal` writes it)
+        busy = b'{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}'
+        self.assertEqual(daemon_soak.holder_answer(nonesuch, 1), "data")
+        self.assertEqual(daemon_soak.holder_answer(busy, 1), "busy")
+        self.assertEqual(daemon_soak.holder_answer(busy.replace(b'"id":null,', b""), 1), "busy")
+        self.assertEqual(daemon_soak.holder_answer(b"", 1), "busy")
+        for wrong in (
+            b'{"id":9,"jsonrpc":"2.0","result":"method not found"}',
+            nonesuch.replace(b'"id":9', b'"id":8'),
+            b"not json",
+        ):
+            with self.assertRaisesRegex(RuntimeError, "holder 3: daemon.nonesuch was answered with neither"):
+                daemon_soak.holder_answer(wrong, 3)
 
 
 if __name__ == "__main__":

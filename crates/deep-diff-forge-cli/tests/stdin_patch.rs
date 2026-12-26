@@ -547,15 +547,21 @@ fn a_path_named_dash_h_is_selected_not_taken_for_help() {
 }
 
 /// `chain-contract` states what a closed or failing stdout does: a closed pipe exits 0 (before,
-/// it promised a non-zero exit, which `emit` deliberately does not give), and it names every
-/// command that reads stdin.
+/// it promised a non-zero exit, which `emit` deliberately does not give), any other write failure
+/// 3, with the three exceptions the code has (a pending verdict refusal exits 7 in both cases,
+/// held by `contract.rs`'s `a_pending_refusal_survives_a_closed_stdout`; `envelope` keeps the
+/// wrapped command's code on a closed pipe; the cockpit's terminal failure is 6); and it names
+/// every command that reads stdin. Until 0.11.2 it said "any other write failure exits 3"
+/// with no exception and left out `agent hook`, `agent policy-accept` and `envelope` (audit
+/// contracts RC-01, RC-02). The places in the source that read stdin or hand it to a child are
+/// counted per file, so a new one fails here until the contract names it.
 #[test]
 fn chain_contract_states_the_shipped_pipe_and_stdin_behaviour() {
     let (code, contract, _) = run(&["chain-contract"], "");
     assert_eq!(code, 0);
     assert!(
         contract.contains(
-            "  - a closed stdout pipe (`| head`) exits 0 and the reader keeps what it read;\n    any other write failure exits 3 (io).\n"
+            "  - a closed stdout pipe (`| head`) exits 0 and the reader keeps what it read;\n    any other write failure exits 3 (io). Except: a verdict refusal that is\n    pending exits 7 with its reasons in both cases; envelope keeps the wrapped\n    command's exit code when its reader closes the pipe; and the review cockpit\n    exits 6 when its terminal fails.\n"
         ),
         "{contract}"
     );
@@ -565,9 +571,43 @@ fn chain_contract_states_the_shipped_pipe_and_stdin_behaviour() {
         "findings verify",
         "review",
         "rpc and mcp",
+        "agent hook",
+        "agent policy-accept",
+        "--yes-from-pipe",
+        "envelope, which hands it to the command",
     ] {
         assert!(contract.contains(reader), "{reader}: {contract}");
     }
+    // Each file of the CLI's source that reads stdin (`io::stdin()`) or hands it to a child
+    // (`Stdio::inherit()`), with the count the contract's list above accounts for: main.rs's six
+    // (--stdin-patch, learn record, review, findings verify, rpc, mcp), the hook's one, the
+    // terminal check and the read of policy-accept, and envelope's child.
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let n = text.matches("io::stdin()").count() + text.matches("Stdio::inherit()").count();
+            if n > 0 {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                found.insert(name, n);
+            }
+        }
+    }
+    let expected: std::collections::BTreeMap<String, usize> = [
+        ("contract.rs", 1),
+        ("hook_run.rs", 1),
+        ("main.rs", 6),
+        ("policy_accept.rs", 2),
+    ]
+    .into_iter()
+    .map(|(name, n)| (name.to_owned(), n))
+    .collect();
+    assert_eq!(
+        found, expected,
+        "a place that reads stdin changed: name its command in chain-contract, then here"
+    );
     let patch = (0..3000).fold(String::new(), |mut patch, i| {
         use std::fmt::Write as _;
         let _ = write!(patch, "--- a/f{i}\n+++ b/f{i}\n@@ -1 +1 @@\n-a\n+b\n");

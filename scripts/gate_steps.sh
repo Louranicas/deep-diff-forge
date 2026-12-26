@@ -6,6 +6,14 @@
 #   PASS <name> (12.3 s)
 #   PASS <name> (95.0 s; real rows: 0 run, 12 skipped; skipped: <why>)
 #   FAIL <name> (4.1 s)       then the last 15 lines of its output, indented
+# A failed step's whole output is kept in a file that outlives the gate's scratch directory: in
+# $DDF_GATE_KEEP, by default the directory the scratch directory is in (beside the receipt), as
+# `<scratch's name>.failed-<step name, made safe>.log`; its path is printed on a line of its own
+# (`    whole output: <path>`). Before the last 15 lines come the lines that carry the test
+# runner's verdicts, at most 200 (a line says how many more were cut): each `test <name> ...
+# FAILED`, each `---- <name> stdout ----` block up to its end or 40 lines, each line with
+# `panicked at`, and cargo's `error: test failed, to rerun pass ...` (KI-152: the test step's
+# last 15 lines are its last binaries' empty summaries, and a failure once went unnamed).
 # What a step skipped is said in one form: a line `skipped: <why>` of its output (the first one
 # is carried). The test runner's own summaries count too: `N ignored` in the `test result:` lines
 # becomes `skipped: N tests ignored`. The contract matrix's line `real rows: N run, M skipped` is
@@ -25,6 +33,36 @@ gate_now() {
   if [ -n "$t" ]; then echo "${t/[.,]/}"; else echo "$(($(date +%s) * 1000000))"; fi
 }
 
+# gate_keep <name> <output>: writes a failed step's whole output to its kept file and prints
+# the path (or why it could not be written).
+gate_keep() {
+  local dir="${DDF_GATE_KEEP:-}" id file
+  if [ -z "$dir" ]; then
+    if [ -n "${scratch:-}" ]; then dir="${scratch%/*}"; else dir="${TMPDIR:-/var/tmp}"; fi
+  fi
+  if [ -n "${scratch:-}" ]; then id="${scratch##*/}"; else id="ci-local.$$"; fi
+  file="$dir/$id.failed-$(printf '%s' "$1" | tr -cs 'A-Za-z0-9._-' '-').log"
+  if mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$2" >"$file" 2>/dev/null; then
+    echo "    whole output: $file"
+  else
+    echo "    whole output: not kept (could not write $file)"
+  fi
+}
+
+# gate_verdicts: of a failed step's output on stdin, the lines that carry the test runner's
+# verdicts (see the head of this file), indented, at most 200.
+gate_verdicts() {
+  awk -v max=200 '
+    function emit(line) { n++; if (n <= max) print "    " line }
+    {
+      if ($0 ~ /^---- .* stdout ----$/) { block = 1; held = 0 }
+      else if (block && ($0 ~ /^failures:$/ || $0 ~ /^test result:/)) block = 0
+      if (block) { held++; if (held <= 40) emit($0); next }
+      if ($0 ~ /^test .* \.\.\. FAILED$/ || $0 ~ /panicked at/ || $0 ~ /^error: test failed, to rerun pass/) emit($0)
+    }
+    END { if (n > max) print "    (" n - max " more lines of verdicts cut; the whole output is in the kept file)" }'
+}
+
 step() {
   local name="$1" start out status us seconds skip rows ignored
   shift
@@ -40,6 +78,8 @@ step() {
   echo "$status $name ($seconds s${rows:+; $rows}${skip:+; $skip})"
   if [ "$status" = FAIL ]; then
     failed=$((failed + 1))
+    gate_keep "$name" "$out"
+    printf '%s\n' "$out" | gate_verdicts
     printf '%s\n' "$out" | tail -15 | sed 's/^/    /'
   fi
   printf '%s\t%s\t%s\t%s\n' "$name" "$status" "$seconds" "${skip#skipped: }" >>"$gate_steps"

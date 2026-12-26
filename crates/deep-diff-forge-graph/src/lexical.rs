@@ -2166,9 +2166,10 @@ mod rust {
     }
 
     /// The characters past ASCII a name may hold, and the emoji: three properties of Unicode
-    /// 18.0.0, the version of the lexer this scanner is held to (`ra-ap-rustc_lexer` 0.184.0
+    /// 18.0.0, the version of the lexer this scanner is held to (`ra-ap-rustc_lexer` 0.186.0
     /// with `unicode-ident` 1.0.27 and `unicode-properties` 0.1.5). The tables were printed
-    /// from those crates' own answers for every character, and the fuzz target `rust_code_view`
+    /// from those crates' own answers for every character (with the lexer 0.184.0, whose
+    /// answers 0.186.0 gives too), and the fuzz target `rust_code_view`
     /// compares the view with the lexer for every character again (its `every_character`
     /// seed), so a table that falls behind the lexer fails there. A compiler with an older
     /// Unicode refuses a newer character outside comments and literals, so on text it compiles

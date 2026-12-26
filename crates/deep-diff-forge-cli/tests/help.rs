@@ -30,10 +30,13 @@ fn listed_commands() -> Vec<String> {
         .lines()
         .take_while(|line| line.starts_with("  deep-diff-forge "))
         .map(|line| {
-            let word = line["  deep-diff-forge ".len()..]
-                .split_whitespace()
-                .next()
-                .unwrap();
+            // (an optional group before the command word, `[...]`, is passed over: the direct
+            // comparison's start-up option, lane CFGHOOK of 0.11.2)
+            let mut rest = &line["  deep-diff-forge ".len()..];
+            while let Some(group) = rest.strip_prefix('[') {
+                rest = group[group.find(']').unwrap() + 1..].trim_start();
+            }
+            let word = rest.split_whitespace().next().unwrap();
             word.trim_start_matches('{').to_owned()
         })
         .collect()
@@ -82,7 +85,11 @@ fn council_help_anywhere_does_not_read_a_run_path() {
     ] {
         let (code, stdout, stderr) = run(args);
         assert_eq!(code, 0, "{args:?}: {stderr}");
-        assert!(stdout.contains("council example"), "{args:?}: {stdout}");
+        // (the synopsis names the start-up option first: lane CFGHOOK, ruling 6, B6)
+        assert!(
+            stdout.contains("council [--allow-unaudited-git-minor MAJOR.MINOR] example | prepare"),
+            "{args:?}: {stdout}"
+        );
     }
 }
 
@@ -118,11 +125,21 @@ fn a_non_utf8_argument_is_an_io_error_not_a_panic() {
 
 /// Bug hunt 2026-11-01: a `-h` given as an option's value is the value. Before, `review
 /// --findings -h` printed the review help with exit 0 instead of reading the file named `-h`.
+/// Lane TUI round 2, row 8: run with `--probe`, since the live `review` with its standard output
+/// not a terminal (as here) now refuses with exit 2 before it opens any file; without `--probe`
+/// this command exited 3 (`cannot read findings -h`) through 0.11.1 and the first round, and
+/// exits 2 now (held by `review.rs` `the_redirected_refusal_comes_before_any_file_is_opened`).
 #[test]
 fn a_dash_h_value_is_not_a_help_request() {
-    let (code, stdout, stderr) = run(&["review", "--findings", "-h"]);
+    let (code, stdout, stderr) = run(&["review", "--probe", "--findings", "-h"]);
     assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
     assert!(stderr.contains("cannot read findings -h"), "{stderr}");
+    let (code, _, stderr) = run(&["review", "--findings", "-h"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("standard output is not a terminal"),
+        "{stderr}"
+    );
 }
 
 /// Bug hunt 2026-11-01: `review` takes the word `help` only as its first argument. Before, a

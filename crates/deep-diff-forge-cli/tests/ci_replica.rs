@@ -20,6 +20,7 @@ const LOCAL_ONLY: &[&str] = &[
     "comparison corpus manifest",
     "diagnostics contract",
     "contract matrix",
+    "council sandbox planted breaches (real Podman)",
 ];
 
 /// One step of a CI job: its name (if any) and whether it has a `run:` (else it `uses:` an action).
@@ -357,6 +358,78 @@ fn the_test_step_is_one_script_and_never_stops_at_the_first_failing_binary() {
             .count(),
         2,
         "scripts/test_step.sh runs the workspace's tests in two passes"
+    );
+}
+
+/// Lane PDOOR (ruling 5, A3.1 and A3.2): every step that starts the workspace's test binaries
+/// starts them through the one clean start, `scripts/clean_child_boundary.sh` (the gate's and the
+/// macOS job's through `scripts/test_step.sh`, the arm64 job's directly, the diff mutation
+/// shards' through `scripts/diff_mutation.sh`, the fuzz smoke's through `scripts/fuzz_target.sh`);
+/// and the replica hands its test step an inheritable descriptor (7, on `/dev/null`), as a hosted
+/// runner hands its steps some, so a test step without the clean start is red in the gate too.
+/// The clean start's own behaviour: `repo_scripts.rs`.
+#[test]
+fn every_test_run_starts_clean_and_the_replica_hands_the_test_step_a_descriptor() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let read = |path: &str| std::fs::read_to_string(format!("{root}/{path}")).unwrap();
+    let workflow = read(".github/workflows/ci.yml");
+    assert!(
+        ci_run(&workflow, "linux-arm64", "test on Linux arm64")
+            .is_some_and(|run| run.starts_with("scripts/clean_child_boundary.sh ")
+                && run.ends_with(" cargo test --workspace --locked --no-fail-fast")),
+        "the arm64 job starts its tests through the clean start"
+    );
+    let sourced = ". \"$(dirname \"$0\")/clean_child_boundary.sh\"";
+    for (script, start, call) in [
+        (
+            "scripts/test_step.sh",
+            sourced,
+            "clean_child_boundary test_step.sh ",
+        ),
+        (
+            "scripts/fuzz_target.sh",
+            ". scripts/clean_child_boundary.sh",
+            "clean_child_boundary fuzz_target.sh ",
+        ),
+        (
+            "scripts/diff_mutation.sh",
+            ". \"$scripts_dir/clean_child_boundary.sh\"",
+            "clean_child_boundary diff_mutation.sh ",
+        ),
+    ] {
+        let text = read(script);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let at = |wanted: &str| lines.iter().position(|line| line.starts_with(wanted));
+        let cargo = lines
+            .iter()
+            .position(|line| {
+                !line.starts_with('#')
+                    && !line.starts_with("clean_child_boundary ")
+                    && line.contains("cargo ")
+            })
+            .unwrap_or_else(|| panic!("{script} runs cargo"));
+        let (sourced_at, called_at) = (at(start), at(call));
+        assert!(
+            sourced_at.is_some_and(|s| called_at.is_some_and(|c| s < c && c < cargo))
+                && lines[called_at.unwrap()].ends_with("|| exit 2"),
+            "{script} starts clean before its first cargo run: {sourced_at:?} {called_at:?} {cargo}"
+        );
+    }
+    let replica = read("scripts/ci_local.sh");
+    let lines: Vec<&str> = replica.lines().map(str::trim).collect();
+    let at = |wanted: &str| lines.iter().position(|line| *line == wanted);
+    let (handed, test, closed) = (
+        at("exec 7</dev/null").expect("the replica hands descriptor 7"),
+        at("step \"test\" scripts/test_step.sh").expect("the test step"),
+        at("exec 7<&-").expect("and closes it"),
+    );
+    assert!(
+        handed < test
+            && test < closed
+            && !lines[handed + 1..closed]
+                .iter()
+                .any(|line| line.starts_with("step ") && *line != lines[test]),
+        "descriptor 7 is held across the test step and no other step: {handed} {test} {closed}"
     );
 }
 
