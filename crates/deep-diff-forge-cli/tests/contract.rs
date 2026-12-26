@@ -4134,7 +4134,7 @@ const SCRDIR_TEXTS: [(&str, &str); 16] = [
     // D3
     (
         "SECURITY.md",
-        r"DDF opens the stale entry as a directory without following a final symbolic link. Before recursive removal, it checks that the base path still names the open base and that the entry at the stale path, again without following a final link, has the same device and inode numbers as the directory it opened. If either check fails, DDF skips that removal. It keeps any lock through removal, but the lock cannot prevent a name change. Removal uses the path in a separate step. Anyone able to replace the entry, the base or an ancestor after the check can redirect it.",
+        r"When cleaning up under `deep-diff-forge/scratch` in the user's state directory, DDF opens each candidate as a directory without following a final symbolic link. Before recursive removal, DDF checks that the scratch path still names the open scratch directory and that the candidate's path, checked without following a final link, has the same device and inode numbers as the open candidate. If either check fails, DDF skips that removal. It keeps any lock through removal, but the lock cannot prevent a name change. Removal uses the path in a separate step. Anyone able to replace the entry, the base or an ancestor after the check can redirect it.",
     ),
     // D3
     (
@@ -4230,6 +4230,8 @@ fn scrdir_texts_are_placed() {
             "A hook that loses its directory then reports UNJUDGED",
             "still matches the opened directory's device, inode and type",
             "The scratch checks above use an open directory",
+            "DDF opens the stale entry as a directory",
+            "it checks that the base path still names the open base",
         ] {
             assert!(!words.contains(former), "{document} still says: {former}");
         }
