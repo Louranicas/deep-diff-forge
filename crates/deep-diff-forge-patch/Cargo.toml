@@ -25,3 +25,6 @@ workspace = true
 
 [dev-dependencies]
 deep-diff-forge-testkit.workspace = true
+# `fs`: an inheritable pipe for the descriptor boundary's members (lane PDOOR); the version core
+# pins, no new crate in `Cargo.lock`.
+nix = { version = "=0.32.0", default-features = false, features = ["fs"] }

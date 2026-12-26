@@ -179,7 +179,8 @@ fn a_file_git_cannot_open_after_the_checks_is_exit_3_not_an_empty_review() {
     let stub = bin.join("git");
     std::fs::write(
         &stub,
-        "#!/bin/sh\necho \"error: Could not access 'gone'\" >&2\nexit 1\n",
+        // (`git version` answers an admitted line first: lane CFGHOOK of 0.11.2)
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = version ] && { echo 'git version 2.56.1'; exit 0; }; done\necho \"error: Could not access 'gone'\" >&2\nexit 1\n",
     )
     .unwrap();
     std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -370,7 +371,7 @@ fn help_after_the_paths_prints_the_direct_comparison_usage() {
     assert_eq!(code, 0);
     assert!(
         stdout.contains(
-            "USAGE:\n  deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]"
+            "USAGE:\n  deep-diff-forge [--allow-unaudited-git-minor MAJOR.MINOR] [--] <old> <new> [<--stdin-patch output flags but --allow-empty>]"
         ),
         "{stdout}"
     );

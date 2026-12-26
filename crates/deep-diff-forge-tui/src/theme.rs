@@ -195,6 +195,21 @@ impl Palette {
     }
 }
 
+/// The colour of a grounding level's word, wherever the cockpit shows it (a note box's title, a
+/// heading of the `notes` panel): only [`deep_diff_forge_agent::GroundingLevel::Grounded`] is
+/// green.
+#[must_use]
+pub(crate) fn grounding_colour(
+    level: deep_diff_forge_agent::GroundingLevel,
+    palette: &Palette,
+) -> Color {
+    if level == deep_diff_forge_agent::GroundingLevel::Grounded {
+        palette.grounded
+    } else {
+        palette.ungrounded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
