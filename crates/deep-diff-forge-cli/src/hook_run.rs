@@ -11386,9 +11386,11 @@ fn turn_wait(left: Duration) -> Duration {
     WRITE_TURN_WAIT.min(left).max(WRITE_TURN_FLOOR)
 }
 
-/// The least [`write_wait`] gives: a stop past its time still waits this long for its write
-/// turn. With it an advice hook ends within [`ADVICE_LIMIT`], the session lock's
-/// [`ADVICE_LOCK_WAIT`] and this, under the five seconds its client waits (a test holds it).
+/// The least [`write_wait`] gives: even after the ordinary deadline, a hook may wait this long for
+/// its write turn. The arithmetic test checks only [`ADVICE_LIMIT`] plus [`ADVICE_LOCK_WAIT`] plus
+/// this floor. It excludes the listing extension, entry checks and other
+/// filesystem/process/scheduling time, so it does not prove return within the client's five-second
+/// timeout.
 const WRITE_TURN_FLOOR: Duration = Duration::from_millis(100);
 
 /// What a stop says in a repository that has no commit: it has no base, so nothing in it is
@@ -19926,7 +19928,7 @@ mod tests {
         );
         assert!(
             ADVICE_LIMIT + ADVICE_LOCK_WAIT + WRITE_TURN_FLOOR < Duration::from_secs(5),
-            "an advice hook can outlast the five seconds its client waits"
+            "ADVICE_LIMIT, ADVICE_LOCK_WAIT and WRITE_TURN_FLOOR add up to five seconds or more"
         );
     }
 
