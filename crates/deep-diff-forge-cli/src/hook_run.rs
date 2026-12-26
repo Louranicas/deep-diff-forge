@@ -24644,7 +24644,12 @@ echo '# a later policy' >>warden.toml
 
         /// What `event` of the resumed `session` says with `held` from its start `after` on; at 0
         /// from before its first start, of which none is made.
+        ///
+        /// It prints what it saw, which a re-run shows where it fails (register KI-501): the hold's
+        /// assertion comes after a second hook, and reads an answer that is not JSON as none.
         fn refused(&self, event: Event, session: &str, (after, held): (usize, Held)) -> String {
+            const CLOCK: Duration = Duration::from_secs(600);
+            let clock = Deadline::after(CLOCK);
             self.stand_in(after);
             let hook = || self.event_of(event, (session, "resume"), false);
             let said = if after == 0 {
@@ -24656,6 +24661,23 @@ echo '# a later policy' >>warden.toml
             } else {
                 self.while_held(held, hook)
             };
+            let took = CLOCK.saturating_sub(clock.left());
+            let starts = self.starts();
+            let json = said.as_ref().ok().and_then(Option::as_ref);
+            let json = json.map(|said| serde_json::from_str::<Value>(said).is_ok());
+            eprintln!(
+                "{session}: {event:?} with {held:?} from start {after} on, {took:?}\n  answered (JSON: {json:?}): {said:?}\n  {} Git starts; the one waited at reached: {}, let go: {}; the last: {:?}; the refused, if it began: {:?}\n  descriptor refusal: {:?}\n  configuration refusal: {:?}\n  base kept: {:?}; note: {:?}; start records: {:?}",
+                starts.len(),
+                self.base.join("reached").exists(),
+                self.base.join("held").exists(),
+                starts.last(),
+                starts.get(after),
+                deep_diff_forge_patch::descriptor_refusal_met(),
+                deep_diff_forge_patch::configuration_refusal_met(),
+                self.kept_base(session),
+                self.note(session),
+                self.start_bases(session),
+            );
             said.expect("the hook did not run").unwrap_or_default()
         }
 
