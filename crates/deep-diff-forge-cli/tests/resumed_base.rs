@@ -290,6 +290,86 @@ fn finding(name: &str) -> Project {
     project(name, None, LOOSE, "fn b() {}\n")
 }
 
+/// A project that no session was ever recorded in, with [`finding`]'s two commits in a repository of
+/// its own: nothing was taken away from it.
+fn never_recorded(name: &str) -> Project {
+    let mut project = finding(name);
+    project.root = project.scratch.join("never");
+    std::fs::create_dir(&project.root).unwrap();
+    git(&project.root, &["init", "--quiet"]);
+    for (file, text) in [("a.rs", "fn a() {}\n"), ("warden.toml", LOOSE)] {
+        std::fs::write(project.root.join(file), text).unwrap();
+        git(&project.root, &["add", "--all"]);
+        git(&project.root, &["commit", "--quiet", "-m", file]);
+    }
+    let head = git(&project.root, &["rev-parse", "HEAD"]);
+    head.trim().clone_into(&mut project.head);
+    let own = project.root.join(".git/deep-diff-forge");
+    assert!(!own.exists(), "(control) a record is there");
+    project
+}
+
+/// The project's policy record, which names the ledger's first record as the ledger has it now: the
+/// history that a case takes away after this.
+fn witness(p: &Project) -> (PathBuf, Vec<u8>) {
+    let file = p.ledger_file().with_file_name("policy.jsonl");
+    let bytes = std::fs::read(&file).unwrap();
+    let named: Vec<Value> = (String::from_utf8_lossy(&bytes).lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ledger = p.ledger();
+    let first = ledger.iter().find(|r| r["kind"] == "baseline").unwrap();
+    assert!(
+        named.iter().any(|r| r["kind"] == "binding"
+            && r["baseline_head"] == first["head"]
+            && r["baseline_tips_sha256"] == first["tips_sha256"]),
+        "(control) the policy record names another history: {named:?}, {first}"
+    );
+    (file, bytes)
+}
+
+/// `next` of the resumed session, and a stop after a block, are held beside the policy record's
+/// `witness`, whose ledger is as `left`: absent, or there and empty. Nothing is recorded, no base is
+/// kept, and the resumption stays pending with what its note fixes, which says that a hook was held.
+fn held_beside(p: &Project, next: Next, witness: &(PathBuf, Vec<u8>), left: Option<&[u8]>) {
+    let what = format!("{next:?}, the ledger left as {left:?}");
+    let pending = |when: &str| {
+        let found = std::fs::read(p.ledger_file());
+        match left {
+            Some(bytes) => assert_eq!(found.unwrap(), bytes, "{what}, {when}: THE LEDGER"),
+            None => assert_eq!(
+                found.map_err(|error| error.kind()),
+                Err(std::io::ErrorKind::NotFound),
+                "{what}, {when}: A LEDGER was made"
+            ),
+        }
+        assert_eq!(
+            std::fs::read(&witness.0).unwrap(),
+            witness.1,
+            "{what}, {when}: THE POLICY RECORD was changed"
+        );
+        p.is_noted(
+            "held",
+            Some(&p.root.join(".git")),
+            &format!("{what}, {when}"),
+        );
+    };
+    // (the first of its hooks to find the history missing; each later one has the note's word for it)
+    let first = p.note().as_deref() != Some("held");
+    let said = p.next(next, RESUMED);
+    if first {
+        p.is_held(next, &said, "", &what);
+    } else {
+        p.is_unsettled(next, &said, NO_START, "", &what);
+    }
+    pending("first");
+    for active in [false, true] {
+        let said = p.stop(RESUMED, active).to_string();
+        p.is_unsettled(Next::Stop, &said, NO_START, "", &what);
+        pending("again");
+    }
+}
+
 /// A session's key in the ledger.
 fn key(session: &str) -> String {
     deep_diff_forge_core::sha256_hex(session.as_bytes())[..16].to_owned()
@@ -496,6 +576,32 @@ impl Project {
         serde_json::from_str::<Value>(&text).unwrap()["target"].clone()
     }
 
+    /// The note of the resumed session says, whole, how far it came (`phase`) and what its start fixed:
+    /// that the start it goes on with is one that an empty ledger of the repository `git_dir` holds, in
+    /// its main working tree (`None`: that the repository could not be told).
+    fn is_noted(&self, phase: &str, git_dir: Option<&Path>, what: &str) {
+        use std::os::unix::fs::MetadataExt as _;
+        let nothing = deep_diff_forge_core::sha256_hex(b"");
+        let (note, target) = match git_dir {
+            Some(dir) => {
+                let repository = std::fs::metadata(dir).unwrap().ino().to_string();
+                let target = json!({"kind": "ledger_extent", "repository": repository, "worktree": "m",
+                    "ledger_bytes": 0, "ledger_sha256": nothing,
+                    "sound_bytes": 0, "sound_sha256": nothing});
+                (phase.to_owned(), target)
+            }
+            None => (
+                format!("{phase} unanchored"),
+                json!({"kind": "unanchored", "why": "repository_unclear"}),
+            ),
+        };
+        assert_eq!(
+            (self.note(), self.target(RESUMED)),
+            (Some(note), target),
+            "{what}: THE NOTE was changed"
+        );
+    }
+
     /// `said` is the hold for the unverified base with what a retry alone cannot settle, `why`, and
     /// how the owner gives the resumption up: the note's own path. Nothing was recorded.
     fn is_unsettled(&self, next: Next, said: &str, why: &str, before: &str, what: &str) {
@@ -654,30 +760,32 @@ fn a_verified_earlier_base_is_the_resumed_sessions() {
     }
 }
 
-/// How a case makes its ledger of the project's; `None`: it is removed.
-type Ledger<'a> = Option<&'a dyn Fn(&str) -> String>;
+/// How a case makes its ledger.
+type Make<'a> = &'a dyn Fn(&Project);
 
-/// Control 2, legitimately no candidate: no ledger, a ledger with no start of this working tree,
-/// and one whose damage is older than nothing (an empty file). The session begins from `HEAD`.
+/// Control 2, legitimately no candidate: a project that was never recorded, one with an empty file
+/// for its ledger, and a ledger with no start of this working tree. The session begins from `HEAD`.
+/// A ledger that is gone or empty while the policy record names its history is no such project: held,
+/// with nothing recorded (package NOANS, register KI-495; Vesper's answer 42).
 #[test]
 fn a_resumed_session_with_no_earlier_start_begins_from_head() {
-    let other =
-        |text: &str| text.replace("\"worktree\":\"m\"", "\"worktree\":\"0123456789abcdef\"");
-    let empty = |_: &str| String::new();
-    let cases: [(&str, Ledger); 3] = [
-        ("no-ledger", None),
-        ("empty", Some(&empty)),
-        ("another-tree", Some(&other)),
+    let no_ledger = |_: &Project| ();
+    let empty = |p: &Project| {
+        std::fs::create_dir(p.ledger_file().parent().unwrap()).unwrap();
+        std::fs::write(p.ledger_file(), "").unwrap();
+    };
+    let other = |p: &Project| {
+        let text = p.ledger_text();
+        let text = text.replace("\"worktree\":\"m\"", "\"worktree\":\"0123456789abcdef\"");
+        std::fs::write(p.ledger_file(), text).unwrap();
+    };
+    let cases: [(&str, Project, Make); 3] = [
+        ("no-ledger", never_recorded("no-ledger"), &no_ledger),
+        ("empty", never_recorded("empty"), &empty),
+        ("another-tree", finding("another-tree"), &other),
     ];
-    for (name, ledger) in cases {
-        let p = finding(name);
-        match ledger {
-            None => std::fs::remove_file(p.ledger_file()).unwrap(),
-            Some(text) => {
-                let text = text(&p.ledger_text());
-                std::fs::write(p.ledger_file(), text).unwrap();
-            }
-        }
+    for (name, p, make) in cases {
+        make(&p);
         let said = p.start(RESUMED, "resume");
         assert!(!said.contains("HOLD"), "{name}: {said}");
         assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.head), "{name}");
@@ -687,6 +795,24 @@ fn a_resumed_session_with_no_earlier_start_begins_from_head() {
             "{name}"
         );
         assert!(!p.state_file(RESUMED, "resuming").exists(), "{name}");
+    }
+    // the ledger is gone, or empty, and the policy record names what it held
+    for next in EACH_NEXT {
+        for left in [None, Some(&b""[..])] {
+            let p = finding("witnessed");
+            let (named, whole) = (witness(&p), p.ledger_text());
+            match left {
+                None => std::fs::remove_file(p.ledger_file()).unwrap(),
+                Some(bytes) => std::fs::write(p.ledger_file(), bytes).unwrap(),
+            }
+            held_beside(&p, Next::Start, &named, left);
+            held_beside(&p, next, &named, left);
+            // (the matching ledger back: that the note's empty one names no start is no answer)
+            std::fs::write(p.ledger_file(), &whole).unwrap();
+            let said = p.next(next, RESUMED);
+            p.is_unsettled(next, &said, NO_START, &whole, "the ledger is back");
+            p.is_noted("held", Some(&p.root.join(".git")), "the ledger is back");
+        }
     }
 }
 
@@ -1405,14 +1531,29 @@ fn a_held_note_is_not_discharged_by_an_absent_history() {
 /// Point 4, the control: a note that says only that the start began proves no earlier start. Where
 /// the project had no ledger when it was resumed, the next hook finishes the resumption from
 /// `HEAD`, and the note is gone; also where a new session began in between, which is not the start
-/// this one goes on with. A ledger that was there and is removed since is not such a one.
+/// this one goes on with. A ledger that was there and is removed since is not such a one, nor is one
+/// that was gone already while the policy record names what it held (package NOANS, register KI-495;
+/// Vesper's answer 42): the session that began in between records no other history and gets no base.
 #[test]
 fn a_begun_note_with_no_earlier_start_finishes_from_head() {
     for next in EACH_NEXT {
         for fresh in [false, true] {
-            let p = finding("begun-absent");
+            let p = finding("begun-witnessed");
             let text = p.ledger_text();
+            let named = witness(&p);
             std::fs::remove_file(p.ledger_file()).unwrap();
+            p.entry_held(Entry::Definition, "resume", "begun");
+            if fresh {
+                p.start("k2", "startup");
+                assert_eq!(
+                    p.kept_base("k2"),
+                    None,
+                    "{next:?}: A BASE for the new session"
+                );
+            }
+            held_beside(&p, next, &named, None);
+
+            let p = never_recorded("begun-absent");
             p.entry_held(Entry::Definition, "resume", "begun");
             assert_eq!(p.target(RESUMED)["ledger_bytes"], 0);
             if fresh {
@@ -2374,7 +2515,10 @@ fn a_start_goes_on_by_the_note_it_wrote() {
 
 /// Answer 35, points 2 (reading 5) and 3: where the files around the session's directory show
 /// another place than Git names, the start itself does not put the one in the other's place, nor
-/// does a later hook: held, with what the note fixes as it was. Outside any repository, beside
+/// does a later hook: held, with what the note fixes as it was. While the inner `.git`
+/// cannot be used no place is found, and none is compared with the note's (package NOANS, register
+/// KI-489; Vesper's answer 42); with that directory gone the place above is found, which is not the
+/// note's. Outside any repository, beside
 /// files that only look like a broken one (the control), a start has nothing to go on with.
 #[test]
 fn a_start_whose_files_show_another_place_is_held() {
@@ -2402,8 +2546,16 @@ fn a_start_whose_files_show_another_place_is_held() {
                 )
             };
             let said = hook(Next::Start);
-            p.is_unsettled(Next::Start, &said, why, &ledger, &what);
+            p.is_held(Next::Start, &said, &ledger, &what);
+            // (a `.git` with a `HEAD` is taken for a repository there, whose ledger is none)
+            let inner = sub.join(".git");
+            let inner = (made == "HEAD").then_some(inner.as_path());
+            p.is_noted("begun", inner, &what);
             let target = p.target(RESUMED);
+            let said = hook(next);
+            p.is_held(next, &said, &ledger, &what);
+            p.is_noted("begun", inner, &what);
+            std::fs::remove_dir_all(sub.join(".git")).unwrap();
             let said = hook(next);
             p.is_unsettled(next, &said, why, &ledger, &what);
             assert_eq!(p.target(RESUMED), target, "{what}: THE TARGET was changed");
