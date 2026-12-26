@@ -3018,20 +3018,32 @@ const POSTL_TIME_STOP: [&str; 2] = [
     "Git, the helper that hashes the rankers and every run of the judge across all working trees share a 45-second work budget. Each step normally gets only the time left. If a Git command that can run a hook times out or less than one second remains when DDF prepares the required post-command configuration listing, the listing gets up to one second from its own start. Only one listing per top-level acquisition look may finish at or after that look's ordinary deadline. Time spent on the listing counts against the time left for other trees.",
     "The client is configured to wait 60 seconds. `agent doctor --gate` rejects a registered stop timeout below 50 seconds. Startup checks, a restart, process overhead, cleanup and scheduling can add elapsed time, so the client can still time out and drop the response.",
 ];
+// Brief 5: four sentences verbatim from Vesper's report 6 (the same directory).
+/// The last sentence but one of both texts.
+const POSTL_TIME_WRITE_TURN: &str = "A wait for the state-directory write turn has a minimum even after the ordinary work deadline has passed.";
+/// The last sentence of the text in `docs/reference/agent-hooks.md`.
+const POSTL_TIME_HOOKS_POINTER: &str =
+    "See the detailed acquisition-listing rule in `SECURITY.md`, “Residual risks and non-goals.”";
+/// The last sentence of the text in `SECURITY.md`.
+const POSTL_TIME_STOP_POINTER: &str =
+    "See the detailed acquisition-listing rule under “Residual risks and non-goals” below.";
+/// `docs/release-notes/0.11.2.md`, before the exclude file's limits.
+const POSTL_TIME_NOTES: &str = "Ordinary subprocess time limits derive from the hook's remaining work budget; required post-command configuration listings have the shared extension described after R78 and in K16.";
 
-/// Lane POSTL of 0.11.2, brief 4: both texts byte for byte between the lead-in and the sentence
-/// they stand before, and in neither file, however its lines are broken, an absolute sentence they
-/// replaced.
+/// Lane POSTL of 0.11.2, briefs 4 and 5: the texts byte for byte between the words before them and
+/// the sentence they stand before, and in none of the files, however its lines are broken, an
+/// absolute sentence they replaced.
 #[test]
 fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
     let hooks = repo_text("docs/reference/agent-hooks.md");
     let security = repo_text("SECURITY.md");
+    let notes = repo_text("docs/release-notes/0.11.2.md");
     for (file, text, place) in [
         (
             "agent-hooks.md",
             &hooks,
             format!(
-                "\n- **One deadline for each hook.** {}\n  The exclude-file read rejects",
+                "\n- **One deadline for each hook.** {} {POSTL_TIME_WRITE_TURN} {POSTL_TIME_HOOKS_POINTER}\n  The exclude-file read rejects",
                 POSTL_TIME_HOOKS.join("\n  ")
             ),
         ),
@@ -3039,9 +3051,14 @@ fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
             "SECURITY.md",
             &security,
             format!(
-                "\n- **A stop has one deadline.** {}\n  Before, the steps' own limits",
+                "\n- **A stop has one deadline.** {} {POSTL_TIME_WRITE_TURN} {POSTL_TIME_STOP_POINTER}\n  Before, the steps' own limits",
                 POSTL_TIME_STOP.join("\n  ")
             ),
+        ),
+        (
+            "release notes",
+            &notes,
+            format!("patch crate's tests). {POSTL_TIME_NOTES} The exclude-file read rejects"),
         ),
     ] {
         assert_eq!(
@@ -3054,6 +3071,7 @@ fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
             "never a limit of its own on top",
             "advice has 4 of 5 and a start 8 of 10",
             "Each step is given the time that is left.",
+            "The subprocess steps share the hook's deadline.",
         ] {
             assert!(
                 !joined.contains(stale),

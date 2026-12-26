@@ -1304,7 +1304,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   standard output on `/dev/full`) and a panic exits 101; the client reads both as an error that
   does not block.
 - **A stop has one deadline.** Git, the helper that hashes the rankers and every run of the judge across all working trees share a 45-second work budget. Each step normally gets only the time left. If a Git command that can run a hook times out or less than one second remains when DDF prepares the required post-command configuration listing, the listing gets up to one second from its own start. Only one listing per top-level acquisition look may finish at or after that look's ordinary deadline. Time spent on the listing counts against the time left for other trees.
-  The client is configured to wait 60 seconds. `agent doctor --gate` rejects a registered stop timeout below 50 seconds. Startup checks, a restart, process overhead, cleanup and scheduling can add elapsed time, so the client can still time out and drop the response.
+  The client is configured to wait 60 seconds. `agent doctor --gate` rejects a registered stop timeout below 50 seconds. Startup checks, a restart, process overhead, cleanup and scheduling can add elapsed time, so the client can still time out and drop the response. A wait for the state-directory write turn has a minimum even after the ordinary work deadline has passed. See the detailed acquisition-listing rule under “Residual risks and non-goals” below.
   Before, the steps' own limits added up to several minutes, and a client that ended the
   hook dropped its answer, which reads as a pass.
 - **Every child DDF's process runner waits for runs in a process group of its own.** Git in a
