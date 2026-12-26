@@ -1414,6 +1414,27 @@ fn scratch_base_at(
     named: &Path,
     euid: u32,
 ) -> Result<PathBuf, String> {
+    scratch_base_between(place, cwd, named, euid, &mut |_| {})
+}
+
+/// The moments at which the tests put another directory at a name a hook has looked at or is
+/// about to look at (package SCRDIR of 0.11.2, KI-493). Outside the tests nothing is done at any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// The scratch directory is there and is opened next.
+    BeforeOpen,
+    /// It was opened, and nothing was asked of it yet.
+    Opened,
+}
+
+/// [`scratch_base_at`], with `moment` told of each [`Moment`] (for the tests).
+fn scratch_base_between(
+    place: &Place,
+    cwd: Option<&Path>,
+    named: &Path,
+    euid: u32,
+    moment: &mut dyn FnMut(Moment),
+) -> Result<PathBuf, String> {
     let named = named.to_path_buf();
     // (the project's directories are as Git named them, resolved: `repository_dirs`; the linked
     // trees as the repository records them, resolved as far as they exist: `linked_instances`)
@@ -1503,34 +1524,112 @@ fn scratch_base_at(
         StateDir::NotOwn { dir, .. } => return Err(not_own_words(&dir)),
         StateDir::None(why) => return Err(why.kept_words()),
     };
-    // And as it resolves once it is there (a link put on the way in the meantime).
-    if let Some(words) = inside(&resolved(&base)) {
-        return Err(words);
-    }
-    // An existing scratch directory that is not the user's alone is refused before anything is
-    // written into it, its `.gitignore` and the clearing of stale entries included.
-    existing_scratch_alone(&base, euid)?;
+    moment(Moment::BeforeOpen);
+    let at = open_scratch(&base, euid, &inside, moment)?;
     // The sessions' `.gitignore`, made the same way (ruling 1 of the lane, C-M1): where the state
     // directory lies in a working tree that no hook of this session judges (a home directory that
     // is a dotfiles repository, or another tree of the project: [`ignore_everything_at`]), Git
     // leaves the scratch repositories, the patches given to the judge and the policies out of
     // `git status` and `git add --all` of that tree. A directory that holds a `.git` gets none.
-    if let Ok(at) = At::open(&base, false) {
-        ignore_everything_at(&at);
-    }
+    ignore_everything_at(&at);
     Ok(base)
 }
 
-/// Whether the hooks' scratch directory `base`, which exists, is the user's alone: owned by `euid`
-/// (the effective user) and writable by neither its group nor others; `Err` with the words where
-/// it is not. Asked in [`scratch_base`] before anything is written into it (ruling 1 of lane C2.4
-/// for the mode; ruling 2, the Claude reviewer measured in a user namespace that a directory
-/// another account owns was refused only after its `.gitignore` was written and that account's
-/// stale entry cleared, when the owner was asked after the making).
-fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
+/// Open the hooks' scratch directory `base`, which exists, and check the directory that was opened,
+/// before anything is written into it, its `.gitignore` and the clearing of stale entries included
+/// (package SCRDIR of 0.11.2, KI-493: it was checked by its name and then opened by its name, so
+/// another directory could be written into than the one that was checked):
+///
+/// - no link is followed at its name, and it is a directory (the open itself says so);
+/// - it lies outside every directory `inside` gives words for, as its name resolves now (a link put
+///   on the way in the meantime). Where that cannot be told it is refused: a part of the name that
+///   does not resolve is not taken as written, as [`resolved`] takes it;
+/// - its owner is `euid` and neither its group nor others can write it, read from what was opened;
+/// - its name, and what the name resolves to, name what was opened.
+///
+/// One that cannot be opened for reading is refused too: what is not open cannot be checked and then
+/// used. `Err` with the words.
+fn open_scratch(
+    base: &Path,
+    euid: u32,
+    inside: &dyn Fn(&Path) -> Option<String>,
+    moment: &mut dyn FnMut(Moment),
+) -> Result<At, String> {
+    let at = At::open(base, false).map_err(|error| scratch_not_opened(base, euid, &error))?;
+    moment(Moment::Opened);
+    let there = match std::fs::canonicalize(base) {
+        Ok(there) => there,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(scratch_words(base, SCRATCH_MOVED));
+        }
+        Err(error) => return Err(scratch_unverified(base, &error)),
+    };
+    if let Some(words) = inside(&there) {
+        return Err(words);
+    }
+    let found = at
+        .dir
+        .metadata()
+        .map_err(|error| scratch_unverified(base, &error))?;
+    users_alone(&found, base, euid)?;
+    for name in [there.as_path(), base] {
+        still_there(name, at.id, base)?;
+    }
+    Ok(at)
+}
+
+/// Whether what stands at `name`, a link there not followed, is the file or directory of device and
+/// inode `id`; `Err` with the words for the scratch directory `base` where it is not, and with
+/// others where that cannot be told, which is no finding that something took its place.
+fn still_there(name: &Path, id: (u64, u64), base: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt as _;
+    match std::fs::symlink_metadata(name) {
+        Ok(found) if (found.dev(), found.ino()) == id => Ok(()),
+        Ok(_) => Err(scratch_words(base, SCRATCH_MOVED)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(scratch_words(base, SCRATCH_MOVED))
+        }
+        Err(error) => Err(scratch_unverified(base, &error)),
+    }
+}
+
+/// Why the scratch directory `base` could not be opened: the cause its name shows where it shows
+/// one (a link or a file stands there, or it is not the user's alone), else what the system said.
+/// It is refused whatever this finds.
+fn scratch_not_opened(base: &Path, euid: u32, error: &std::io::Error) -> String {
+    use nix::errno::Errno;
+    let errno = error.raw_os_error().map(Errno::from_raw);
+    if matches!(errno, Some(Errno::ENOTDIR | Errno::ELOOP))
+        && std::fs::symlink_metadata(base).is_ok_and(|found| !found.file_type().is_dir())
+    {
+        return not_own_words(base);
+    }
+    if errno != Some(Errno::EACCES) {
+        return scratch_unverified(base, error);
+    }
+    match std::fs::symlink_metadata(base).map(|found| users_alone(&found, base, euid)) {
+        Ok(Err(words)) => words,
+        _ => scratch_words(base, SCRATCH_UNREADABLE),
+    }
+}
+
+/// Whether the hooks' scratch directory `base`, which exists, is the user's alone, as its name shows
+/// it ([`users_alone`]). For [`probe_scratch`], which gives the name on: the hooks ask it of the
+/// directory they opened ([`open_scratch`]).
+fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
     let found = std::fs::symlink_metadata(base)
         .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+    users_alone(&found, base, euid)
+}
+
+/// Whether the directory `found`, the hooks' scratch directory `base`, is the user's alone: owned by
+/// `euid` (the effective user) and writable by neither its group nor others; `Err` with the words
+/// where it is not. Asked before anything is written into it (ruling 1 of lane C2.4 for the mode;
+/// ruling 2, the Claude reviewer measured in a user namespace that a directory another account owns
+/// was refused only after its `.gitignore` was written and that account's stale entry cleared, when
+/// the owner was asked after the making).
+fn users_alone(found: &std::fs::Metadata, base: &Path, euid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
     if found.mode() & 0o022 != 0 {
         return Err(scratch_not_alone(base));
     }
@@ -1538,6 +1637,30 @@ fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
         return Err(scratch_not_alone(base));
     }
     Ok(())
+}
+
+/// What is said where the name of the hooks' scratch directory no longer names the directory that was
+/// opened and checked.
+const SCRATCH_MOVED: &str = "could not be used any further: its name no longer names the directory that was checked. Put a directory of the user's alone that this user can read (chmod 0700) there, or set XDG_STATE_HOME to a writable absolute directory of the user's, then retry";
+
+/// What is said where the hooks' scratch directory may not be opened for reading.
+const SCRATCH_UNREADABLE: &str = "could not be opened for reading (permission denied), so it could not be checked: give this user read access to it (chmod 0700) and search access to the directories above it, or set XDG_STATE_HOME to a writable absolute directory of the user's, then retry";
+
+/// What to do where the hooks' scratch directory could not be checked for another cause.
+const SCRATCH_UNVERIFIED: &str = "Make it a directory of the user's alone that this user can read (chmod 0700), or set XDG_STATE_HOME to a writable absolute directory of the user's, then retry";
+
+/// What is said of the hooks' scratch directory `base`: `said`, one of the texts above.
+fn scratch_words(base: &Path, said: &str) -> String {
+    format!("the hooks' scratch directory {} {said}", shown(base))
+}
+
+/// What is said where opening the hooks' scratch directory `base`, or asking where it is and what
+/// stands at its name, failed with `error`.
+fn scratch_unverified(base: &Path, error: &std::io::Error) -> String {
+    format!(
+        "the hooks' scratch directory {} could not be checked: {error}. {SCRATCH_UNVERIFIED}",
+        shown(base)
+    )
 }
 
 /// What is said where the hooks' scratch directory `base` exists and is not the user's alone.
@@ -22331,6 +22454,333 @@ mod tests {
             named.join(".gitignore").exists(),
             "(control) the owner's scratch directory got no .gitignore"
         );
+    }
+
+    /// A project in `scratch` whose working tree is `scratch/repo`, the name of a scratch directory
+    /// outside it (`scratch/state/deep-diff-forge/scratch`, not made), and this account.
+    fn scratch_case(scratch: &Path) -> (Place, PathBuf, u32) {
+        use std::os::unix::fs::MetadataExt as _;
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let place = Place {
+            top: repo.clone(),
+            own: repo.join(".git/deep-diff-forge"),
+            common: repo.join(".git"),
+            git_dir: repo.join(".git"),
+            id: "1".to_owned(),
+        };
+        let owner = std::fs::metadata(scratch).unwrap().uid();
+        (place, scratch.join("state/deep-diff-forge/scratch"), owner)
+    }
+
+    /// Give the directory `at` the mode `mode`.
+    fn mode_of(at: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A partial `.gitignore` and the two kinds of scratch directory that killed hooks leave.
+    const LEFT_PARTIAL: &str = ".gitignore.0123456789abcdef.partial";
+    const LEFT_SCRATCH: &str = "tmp-r0123456789abcdef";
+    const LEFT_PID: &str = "tmp-4999999";
+
+    /// Make a scratch directory at `at`, of mode `mode`: what killed hooks left in it, each with a
+    /// file whose text names `whose`, and a file that is none of theirs.
+    fn used_scratch(at: &Path, mode: u32, whose: &str) {
+        for left in [LEFT_SCRATCH, LEFT_PID] {
+            std::fs::create_dir_all(at.join(left).join("work")).unwrap();
+            std::fs::write(at.join(left).join("work/file"), whose).unwrap();
+        }
+        std::fs::write(at.join(LEFT_PARTIAL), whose).unwrap();
+        std::fs::write(at.join("sentinel"), whose).unwrap();
+        mode_of(at, mode);
+    }
+
+    /// Everything in the directory `at`, itself included: each name with its mode, inode, time of
+    /// change of content, and content (a link's target, a file's bytes).
+    fn whole(at: &Path) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt as _;
+        fn add(at: &Path, name: &str, out: &mut Vec<String>) {
+            let found = std::fs::symlink_metadata(at).unwrap();
+            let content = if found.file_type().is_symlink() {
+                format!("-> {}", std::fs::read_link(at).unwrap().display())
+            } else if found.is_dir() {
+                String::new()
+            } else {
+                format!("{:?}", std::fs::read(at).unwrap())
+            };
+            out.push(format!(
+                "{name} {:o} {} {}.{} {content}",
+                found.mode(),
+                found.ino(),
+                found.mtime(),
+                found.mtime_nsec()
+            ));
+            if found.is_dir() {
+                for inner in names_of(at) {
+                    add(&at.join(&inner), &format!("{name}/{inner}"), out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        add(at, ".", &mut out);
+        out
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): type, owner and mode are asked of the directory that is
+    /// opened. One that others can write and that takes the name just before the open is refused
+    /// with the words of that cause, and neither it nor the one that had the name is written into
+    /// or cleared.
+    #[test]
+    fn a_scratch_directory_replaced_before_it_is_opened_is_refused_unwritten() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-before-open");
+        let (place, named, owner) = scratch_case(scratch.path());
+        let (had, takes) = (scratch.join("had"), scratch.join("takes"));
+        used_scratch(&named, 0o700, "had");
+        used_scratch(&takes, 0o777, "takes");
+        let before = [whole(&named), whole(&takes)];
+        let base = scratch_base_between(&place, None, &named, owner, &mut |moment| {
+            if moment == Moment::BeforeOpen {
+                std::fs::rename(&named, &had).unwrap();
+                std::fs::rename(&takes, &named).unwrap();
+            }
+        });
+        assert_eq!(
+            [whole(&had), whole(&named)],
+            before,
+            "a directory was written into or cleared"
+        );
+        let refused = base.expect_err("the directory that took the name was used");
+        assert!(refused.contains("is not the user's alone"), "{refused}");
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): the directory that is opened is the one asked about the
+    /// judged trees. Where a directory above it becomes a link into the working tree just before
+    /// the open, nothing is written in the tree and the hook refuses with the words of that cause.
+    #[test]
+    fn a_scratch_directory_led_into_the_tree_before_it_is_opened_is_refused_unwritten() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-into-tree");
+        let (place, named, owner) = scratch_case(scratch.path());
+        let above = named.parent().unwrap();
+        let (had, inner) = (scratch.join("had"), place.top.join("inner"));
+        used_scratch(&named, 0o700, "had");
+        used_scratch(&inner.join("scratch"), 0o700, "the tree's");
+        let before = [whole(&named), whole(&inner.join("scratch"))];
+        let base = scratch_base_between(&place, None, &named, owner, &mut |moment| {
+            if moment == Moment::BeforeOpen {
+                std::fs::rename(above, &had).unwrap();
+                std::os::unix::fs::symlink(&inner, above).unwrap();
+            }
+        });
+        assert_eq!(
+            [whole(&had.join("scratch")), whole(&inner.join("scratch"))],
+            before,
+            "a directory was written into or cleared"
+        );
+        let refused = base.expect_err("a directory in the judged tree was used");
+        assert!(
+            refused.contains("lies inside the project's working tree"),
+            "{refused}"
+        );
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): where the name goes to something else just after the open,
+    /// the hook refuses, and nothing is written into the opened directory or into the other: what
+    /// was asked about the judged trees was asked of the name. A link to the opened directory is
+    /// something else too.
+    #[test]
+    fn a_scratch_directory_replaced_after_it_is_opened_is_refused_unwritten() {
+        for (row, link) in [("another directory", false), ("a link to it", true)] {
+            let scratch =
+                deep_diff_forge_testkit::Scratch::new(&format!("scrdir-after-open-{link}"));
+            let (place, named, owner) = scratch_case(scratch.path());
+            let (opened, takes) = (scratch.join("opened"), scratch.join("takes"));
+            used_scratch(&named, 0o700, "opened");
+            used_scratch(&takes, 0o700, "takes");
+            let before = [whole(&named), whole(&takes)];
+            let base = scratch_base_between(&place, None, &named, owner, &mut |moment| {
+                if moment == Moment::Opened {
+                    std::fs::rename(&named, &opened).unwrap();
+                    if link {
+                        std::os::unix::fs::symlink(&opened, &named).unwrap();
+                    } else {
+                        std::fs::rename(&takes, &named).unwrap();
+                    }
+                }
+            });
+            let other = if link { &takes } else { &named };
+            assert_eq!(
+                [whole(&opened), whole(other)],
+                before,
+                "{row}: a directory was written into or cleared"
+            );
+            let refused = base.err().unwrap_or_else(|| panic!("{row} was used"));
+            assert!(refused.contains(SCRATCH_MOVED), "{row}: {refused}");
+        }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): a link or a file that takes the name just before the open
+    /// is refused with the words of that cause (the open failed and the hook went on by the name).
+    #[test]
+    fn a_link_or_a_file_that_takes_the_scratch_directorys_name_is_refused() {
+        for (row, link) in [("a link", true), ("a file", false)] {
+            let scratch = deep_diff_forge_testkit::Scratch::new(&format!("scrdir-kind-{link}"));
+            let (place, named, owner) = scratch_case(scratch.path());
+            let had = scratch.join("had");
+            used_scratch(&named, 0o700, "had");
+            let before = whole(&named);
+            let base = scratch_base_between(&place, None, &named, owner, &mut |moment| {
+                if moment == Moment::BeforeOpen {
+                    std::fs::rename(&named, &had).unwrap();
+                    if link {
+                        std::os::unix::fs::symlink(&had, &named).unwrap();
+                    } else {
+                        std::fs::write(&named, "a file").unwrap();
+                    }
+                }
+            });
+            assert_eq!(whole(&had), before, "{row}: the directory was written into");
+            let refused = base.err().unwrap_or_else(|| panic!("{row} was used"));
+            assert!(
+                refused.contains("a symbolic link or a file stands there"),
+                "{row}: {refused}"
+            );
+        }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): a scratch directory that this user may not read (mode
+    /// 0300) is refused with the words that say so, and nothing is made or cleared in it: what is
+    /// not open cannot be checked and then used. Not where this account reads it all the same.
+    #[test]
+    fn a_scratch_directory_that_cannot_be_read_is_refused_unwritten() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-unreadable");
+        let (place, named, owner) = scratch_case(scratch.path());
+        used_scratch(&named, 0o700, "unreadable");
+        let before = whole(&named);
+        mode_of(&named, 0o300);
+        let denied = At::open(&named, false).map_err(|error| error.kind());
+        if denied.is_ok() {
+            eprintln!("SKIPPED: a directory of mode 0300 can be read here (as root)");
+            return;
+        }
+        assert_eq!(
+            denied.err(),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "(control) the open was not denied"
+        );
+        let base = scratch_base_at(&place, None, &named, owner);
+        mode_of(&named, 0o700);
+        assert_eq!(whole(&named), before, "it was written into or cleared");
+        let refused = base.expect_err("a directory that was not opened was used");
+        assert!(refused.contains(SCRATCH_UNREADABLE), "{refused}");
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): where, after the open, the system does not say where the
+    /// directory is (here: a directory above it may no longer be searched), the hook refuses,
+    /// writes nothing, and says that it could not be checked, not that another took its place.
+    #[test]
+    fn a_scratch_directory_whose_place_cannot_be_told_is_refused_unwritten() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-untold");
+        let (place, named, owner) = scratch_case(scratch.path());
+        let above = named.parent().unwrap();
+        used_scratch(&named, 0o700, "untold");
+        let before = whole(&named);
+        let mut denied = None;
+        let base = scratch_base_between(&place, None, &named, owner, &mut |moment| {
+            if moment == Moment::Opened {
+                mode_of(above, 0o000);
+                denied = std::fs::symlink_metadata(&named)
+                    .err()
+                    .map(|error| error.kind());
+            }
+        });
+        mode_of(above, 0o700);
+        if denied.is_none() {
+            eprintln!("SKIPPED: a directory of mode 0000 can be searched here (as root)");
+            return;
+        }
+        assert_eq!(denied, Some(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(whole(&named), before, "it was written into or cleared");
+        let refused = base.expect_err("a directory whose place was not told was used");
+        assert!(
+            refused.contains(SCRATCH_UNVERIFIED) && !refused.contains(SCRATCH_MOVED),
+            "{refused}"
+        );
+    }
+
+    /// The counterpart of the members above: a scratch directory that stays in its place is taken,
+    /// of mode 0700 and of mode 0755; it gets its `.gitignore`, and the partial one is cleared.
+    #[test]
+    fn a_scratch_directory_that_stays_in_its_place_is_taken_and_ignored() {
+        for mode in [0o700, 0o755] {
+            let scratch = deep_diff_forge_testkit::Scratch::new(&format!("scrdir-stays-{mode:o}"));
+            let (place, named, owner) = scratch_case(scratch.path());
+            used_scratch(&named, mode, "stays");
+            let mut seen = Vec::new();
+            let base = scratch_base_between(&place, None, &named, owner, &mut |moment| {
+                seen.push(moment);
+            });
+            assert!(base.is_ok(), "mode {mode:o}: {:?}", base.err());
+            assert_eq!(seen, [Moment::BeforeOpen, Moment::Opened], "{mode:o}");
+            assert_eq!(
+                names_of(&named),
+                [".gitignore", "sentinel", LEFT_PID, LEFT_SCRATCH],
+                "mode {mode:o}"
+            );
+        }
+    }
+
+    /// Package SCRDIR of 0.11.2 (KI-493): what is said of a scratch directory that could not be
+    /// opened names the cause its name shows, where it shows one, and else what the system said:
+    /// a failure (no descriptor left, a name that went away, a file above it) is never told as
+    /// another directory that took its place.
+    #[test]
+    fn a_failed_open_of_the_scratch_directory_is_told_by_its_cause() {
+        use nix::errno::Errno;
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-causes");
+        let (_, named, owner) = scratch_case(scratch.path());
+        used_scratch(&named, 0o700, "causes");
+        let file = scratch.join("file");
+        std::fs::write(&file, "a file").unwrap();
+        let (own, other) = (owner, owner.wrapping_add(1));
+        for (row, base, euid, errno, words) in [
+            ("denied", &named, own, Errno::EACCES, SCRATCH_UNREADABLE),
+            (
+                "another's",
+                &named,
+                other,
+                Errno::EACCES,
+                "is not the user's alone",
+            ),
+            ("a file", &file, own, Errno::ENOTDIR, "a file stands there"),
+            (
+                "a file above",
+                &named,
+                own,
+                Errno::ENOTDIR,
+                SCRATCH_UNVERIFIED,
+            ),
+            (
+                "no descriptor",
+                &named,
+                own,
+                Errno::EMFILE,
+                SCRATCH_UNVERIFIED,
+            ),
+            (
+                "no such name",
+                &named,
+                own,
+                Errno::ENOENT,
+                SCRATCH_UNVERIFIED,
+            ),
+        ] {
+            let said = scratch_not_opened(base, euid, &std::io::Error::from(errno));
+            assert!(
+                said.contains(words) && !said.contains(SCRATCH_MOVED),
+                "{row}: {said}"
+            );
+        }
     }
 
     /// Mutation run on the 0.9.0 code (S3.34.b), `trees_from`: a state's member `trees` with
