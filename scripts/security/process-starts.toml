@@ -146,6 +146,14 @@ class = "test-only"
 note = "code under #[cfg(test)] in this file"
 
 [[start]]
+file = "crates/deep-diff-forge-cli/src/ledger.rs"
+symbol = "#[cfg(test)]"
+primitive = "*"
+count = 1
+class = "test-only"
+note = "code under #[cfg(test)] in this file"
+
+[[start]]
 file = "crates/deep-diff-forge-cli/src/rpc.rs"
 symbol = "#[cfg(test)]"
 primitive = "*"

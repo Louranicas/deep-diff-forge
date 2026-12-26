@@ -239,6 +239,14 @@ fn append(
             Err((_, errno)) => return Err(format!("its lock could not be taken: {errno}")),
         }
     };
+    // (what was opened can have lost the name while its lock was waited for: a record written there
+    // would be in no ledger, and the caller would take it for kept)
+    if !has_the_name(&lock, &path) {
+        return Err(
+            "it was taken away or replaced while its lock was waited for, so nothing was written to it"
+                .to_owned(),
+        );
+    }
     let handle: &mut std::fs::File = &mut lock;
     let mut bytes = Vec::new();
     handle
@@ -268,6 +276,15 @@ fn append(
     handle
         .write_all(out.as_bytes())
         .map_err(|e| format!("it could not be written: {e}"))
+}
+
+/// Whether `file` is what stands at `path` now, and not something that stood there before.
+fn has_the_name(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (file.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(open), Ok(named)) => (open.dev(), open.ino()) == (named.dev(), named.ino()),
+        _ => false,
+    }
 }
 
 /// The records at the end of the ledger's `bytes`, in the last [`TAIL`] of them.
@@ -2145,6 +2162,58 @@ mod tests {
             Ok(None)
         });
         assert!(gone.is_err(), "THE POLICY RECORD was read after the ledger");
+    }
+
+    /// A ledger that loses its name while a writer waits for its lock gets no record: the writer is
+    /// refused, also where a sound copy stands in its place, and neither file gets a byte (KI-489;
+    /// Vesper's answer 39, point 4). The writer is known to wait by its descriptor, the one that
+    /// appends: no clock decides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_ledger_that_lost_its_name_while_its_lock_was_waited_for_gets_no_record() {
+        use nix::fcntl::{Flock, FlockArg};
+        let waits = |path: &Path| {
+            (std::fs::read_dir("/proc/self/fd").unwrap().flatten()).any(|held| {
+                let number = held.file_name();
+                let flags = std::fs::read_to_string(Path::new("/proc/self/fdinfo").join(&number))
+                    .unwrap_or_default();
+                let flags = (flags.lines())
+                    .find_map(|line| line.strip_prefix("flags:"))
+                    .and_then(|octal| i32::from_str_radix(octal.trim(), 8).ok());
+                std::fs::read_link(held.path()).is_ok_and(|there| there == path)
+                    && flags.is_some_and(|flags| flags & nix::libc::O_APPEND != 0)
+            })
+        };
+        for (how, copied) in [("taken away", false), ("a copy in its place", true)] {
+            let (_scratch, own, text) = written(&format!("renamed-{copied}"));
+            let own = own.canonicalize().unwrap();
+            let (path, away) = (own.join(FILE), own.join("away"));
+            let held = std::fs::File::open(&path).unwrap();
+            let held = Flock::lock(held, FlockArg::LockExclusiveNonblock)
+                .map_err(|(_, errno)| errno)
+                .unwrap();
+            let said = std::thread::scope(|threads| {
+                let writer =
+                    threads.spawn(|| append_check(&own, "n", 1, 0, None, Duration::from_secs(60)));
+                while !waits(&path) && !writer.is_finished() {
+                    std::thread::yield_now();
+                }
+                std::fs::rename(&path, &away).unwrap();
+                if copied {
+                    std::fs::write(&path, &text).unwrap();
+                }
+                drop(held);
+                writer.join().unwrap()
+            });
+            assert_eq!(std::fs::read_to_string(&away).unwrap(), text, "{how}");
+            assert_eq!(
+                std::fs::read_to_string(&path).ok(),
+                copied.then(|| text.clone()),
+                "{how}"
+            );
+            let why = said.expect_err(how);
+            assert!(why.contains("taken away or replaced"), "{how}: {why}");
+        }
     }
 
     /// Release 0.11.1, ruling 4: every stop record of this build carries the digest of what the
