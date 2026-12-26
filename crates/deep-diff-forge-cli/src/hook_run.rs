@@ -24805,8 +24805,9 @@ echo '# a later policy' >>warden.toml
         /// A start whose own time ran out before that barrier did not exercise the position. Only
         /// where all of [`Case::readiness_limited`] holds is it tried again, from the same records,
         /// in [`ATTEMPTS`] attempts at most (Vesper's answers 45, point 4, and 46, point 1; register
-        /// KI-501). What a start says once the barrier was reached or a launch was refused is its
-        /// answer, whatever it is.
+        /// KI-501). Only a launch that the held descriptor refused is the position's answer: a hold for
+        /// another cause can have the same words. Without it, a barrier that was reached and a
+        /// listing that was refused are red at once.
         fn exercised(&self, after: usize, clean: &Clean) -> (String, String, String) {
             self.shell(KEEP, &[]);
             let before = self.records();
@@ -24824,9 +24825,17 @@ echo '# a later policy' >>warden.toml
                     after + 1,
                     clean.starts[after]
                 );
-                if reached || refused || unlisted {
+                if refused && (reached || after == 0) {
                     return (session, ledger, said);
                 }
+                assert!(
+                    !reached,
+                    "{shown}: REACHED, and no launch was refused: {said}"
+                );
+                assert!(
+                    !refused && !unlisted,
+                    "{shown}: NOT REACHED, and not to be tried again: another refusal: {said}"
+                );
                 match self.readiness_limited(&session, &before, &said, (after, clean)) {
                     Ok(cut) => eprintln!("{shown}: NOT REACHED in the start's own time: {cut}"),
                     Err(why) => {
