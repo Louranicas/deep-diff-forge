@@ -24183,6 +24183,7 @@ echo '# a later policy' >>warden.toml
             }
             return;
         }
+        rerun::started_clean();
         let part = var(PART).and_then(|part| part.to_str()?.parse::<usize>().ok());
         let part = part.expect("no part");
         let (case, base, clean, verify) = resumed_place();
