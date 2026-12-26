@@ -84,6 +84,7 @@ if [ "$1" = check ] && [ "$2" = --help ]; then
   else echo 'usage: forge-warden check --policy P --patch F --ranker R --json'; fi
   exit 0
 fi
+if [ -e "$d/while" ]; then mv "$d/while" "$d/while.run"; sh "$d/while.run" < /dev/null; fi
 policy=; patch=; ranker=; repo=; base=; head=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -396,7 +397,7 @@ impl Project {
         let judge = self.dir.join("judge");
         let input = if event == "stop" {
             json!({"hook_event_name": "Stop", "session_id": session, "cwd": at.cwd,
-                "stop_hook_active": false})
+                "stop_hook_active": source == "active"})
         } else {
             json!({"hook_event_name": "SessionStart", "session_id": session, "cwd": at.cwd,
                 "source": source})
@@ -469,6 +470,11 @@ impl Project {
 
     fn stop(&self, session: &str) -> Said {
         self.hook("stop", session, "", self.here())
+    }
+
+    /// A stop that follows a block.
+    fn stop_active(&self, session: &str) -> Said {
+        self.hook("stop", session, "active", self.here())
     }
 
     /// `agent check --session S --require-pass --json`: its exit, whether it says its answer is
@@ -3359,4 +3365,415 @@ fn a_stop_beside_a_damaged_history_still_blocks() {
         );
     }
     row.done();
+}
+
+/// The product's words `name` of `src/hook_run.rs`, read from there: the wording is not a test's.
+fn words_of(name: &str) -> &'static str {
+    let (_, text) = include_str!("../src/hook_run.rs")
+        .split_once(&format!("const {name}: &str ="))
+        .unwrap();
+    // (a string that fits on a line of its own stands there)
+    let text = text.trim_start().strip_prefix('"').unwrap();
+    text.split_once("\";").unwrap().0
+}
+
+/// Those of a stop held because the ledger does not hold the history the policy record names.
+fn history_gone() -> &'static str {
+    words_of("HISTORY_GONE")
+}
+
+/// LEFT, a failing commit of nobody's, and OWN, a harmless one of the established session k1, in a
+/// project whose policy record names its first history: the project, LEFT, OWN and the ledger's bytes.
+fn established(label: &str) -> (Project, String, String, Vec<u8>) {
+    let p = project(label, STRICT);
+    let first = p.head();
+    p.start("k0");
+    let left = p.commit("LEFT", &[("l.rs", KEY)]);
+    p.start("k1");
+    let own = p.commit("OWN", &[("o.rs", "fn o() {}\n")]);
+    let record = std::fs::read_to_string(p.own().join("policy.jsonl")).unwrap();
+    let binding: Value = serde_json::from_str(record.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        binding["baseline_head"],
+        first.as_str(),
+        "(fixture) {record}"
+    );
+    let whole = std::fs::read(p.own().join("ledger.jsonl")).unwrap();
+    (p, left, own, whole)
+}
+
+/// What only a new session's start says of a missing ledger.
+const START_ONLY: &str =
+    "recorded neither a replacement project baseline nor a base for this session";
+
+/// Take the history that the policy record names out of the ledger, whose bytes are `whole`.
+fn lose_history(p: &Project, how: &str, whole: &[u8], left: &str) {
+    let path = p.own().join("ledger.jsonl");
+    match how {
+        "removed" => std::fs::remove_file(&path).unwrap(),
+        "empty" => std::fs::write(&path, "").unwrap(),
+        "cut at its end" => {
+            std::fs::write(&path, [whole, b"{\"v\":1,\"kind\":\"sta"].concat()).unwrap();
+        }
+        "cut inside" => p.damage_line("\"kind\":\"start\"", "cut"),
+        "not text" => std::fs::write(&path, [whole, b"\xff\n"].concat()).unwrap(),
+        "unreadable" => mode(&path, 0o200),
+        // (the seal is over the tips: the record is whole, and is another first record)
+        "another first record" | "its head with other tips" => {
+            let text = String::from_utf8(whole.to_vec()).unwrap();
+            let mut lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+            let mut first: Value = serde_json::from_str(&lines[0]).unwrap();
+            assert_eq!(first["kind"], "baseline", "(fixture)");
+            if how == "another first record" {
+                first["head"] = json!(left);
+            } else {
+                let mut tips: Vec<String> = serde_json::from_value(first["tips"].clone()).unwrap();
+                tips.push(left.to_owned());
+                tips.sort();
+                first["tips_count"] = json!(tips.len());
+                first["tips_sha256"] = json!(deep_diff_forge_core::sha256_hex(
+                    format!("{}\n", tips.join("\n")).as_bytes()
+                ));
+                first["tips"] = json!(tips);
+            }
+            lines[0] = first.to_string();
+            std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        }
+        _ => unreachable!("{how}"),
+    }
+}
+
+/// Vesper's answers 38 and 38a. The history the policy record names is no longer in the ledger while
+/// a session with a base goes on: LEFT, which only that history has the session look at, is on no
+/// list of its stop. Every stop is held for that, repeated and active ones too; no failure of LEFT is
+/// made up; nothing is written to the project's records; the session keeps its base, and a new one
+/// gets none. The history put back, LEFT is judged and blocks. Controls: the history as it was, and a
+/// project with no record that names one, which is recorded anew.
+#[test]
+fn an_established_session_is_held_while_the_history_is_missing() {
+    let mut row = Row::new("A38");
+    history_that_is_there(&mut row);
+    for how in [
+        "removed",
+        "empty",
+        "cut at its end",
+        "cut inside",
+        "not text",
+        "unreadable",
+        "another first record",
+        "its head with other tips",
+    ] {
+        held_while_missing(&mut row, how);
+    }
+    row.done();
+}
+
+/// Its controls.
+fn history_that_is_there(row: &mut Row) {
+    let (p, left, own, _) = established("a38c");
+    let said = p.stop("k1");
+    row.control(
+        said.blocks
+            && !said.text.contains(history_gone())
+            && p.only_failed(&left)
+            && !p.outcomes(&own).is_empty(),
+        "with its history LEFT is failed",
+        &(&said, p.outcomes(&left), p.outcomes(&own)),
+    );
+    // (a last record that is whole and has no newline is no damage)
+    let (p, left, _, whole) = established("a38l");
+    std::fs::write(p.own().join("ledger.jsonl"), &whole[..whole.len() - 1]).unwrap();
+    let said = p.stop("k1");
+    row.control(
+        said.blocks && !said.text.contains(history_gone()) && p.only_failed(&left),
+        "a ledger without its last newline is whole",
+        &(&said, p.outcomes(&left)),
+    );
+    let (p, _, _, _) = established("a38n");
+    std::fs::remove_dir_all(p.own()).unwrap();
+    let said = p.stop("k1");
+    row.control(
+        !said.blocks
+            && said
+                .text
+                .contains("No record of this project was found in its ledger")
+            && of_kind(&p.ledger(), "baseline").len() == 1,
+        "a project with no record is recorded anew",
+        &(&said, p.ledger().len()),
+    );
+}
+
+/// Its case `how`: the history taken away, the stops of k1 and of a new session, and the history back.
+fn held_while_missing(row: &mut Row, how: &str) {
+    let (p, left, _, whole) = established("a38");
+    let (path, policy) = (p.own().join("ledger.jsonl"), p.own().join("policy.jsonl"));
+    let (bound, base) = (
+        std::fs::read(&policy).unwrap(),
+        p.recorded("k1")["base"].clone(),
+    );
+    row.control(!base.is_null(), "k1 has a base", &base);
+    lose_history(&p, how, &whole, &left);
+    let before = history_bytes(&path, how).ok();
+    let stops = [p.stop("k1"), p.stop("k1"), p.stop_active("k1")];
+    // (only the first record with another head and the old tips has a stop look at LEFT: it is judged
+    // there, and what the judge said is kept beside the hold)
+    let looked_at = how == "another first record";
+    for (nth, said) in stops.iter().enumerate() {
+        row.must(
+            said.blocks && said.text.contains(history_gone()),
+            &format!("{how}: stop {nth} is held for the missing history"),
+            said,
+        );
+        row.must(
+            said.text.contains(&format!("Commit {}", &left[..12])) == looked_at,
+            &format!("{how}: stop {nth} makes up no failure of LEFT, and leaves none out"),
+            said,
+        );
+    }
+    let (code, _, doc, _) = p.check("k1");
+    row.must(
+        code != Some(0),
+        &format!("{how}: the check does not pass"),
+        &(code, doc),
+    );
+    row.must(
+        p.recorded("k1")["base"] == base,
+        &format!("{how}: k1 keeps its base"),
+        &p.recorded("k1"),
+    );
+    p.start("k2");
+    row.must(
+        p.recorded("k2")["base"].is_null(),
+        &format!("{how}: a new session gets no base"),
+        &p.recorded("k2"),
+    );
+    let held = "This Stop is held.";
+    let refused = words_of("HISTORY_GONE_NO_BASE").replacen(
+        held,
+        &format!("{held} {}", words_of("HISTORY_GONE_REFUSED")),
+        1,
+    );
+    for said in [p.stop("k2"), p.stop_active("k2")] {
+        row.must(
+            said.blocks && said.text.contains(&refused) && !said.text.contains(START_ONLY),
+            &format!("{how}: a new session's stop is held too"),
+            &said,
+        );
+    }
+    // (a session's record that cannot be saved does not let the stop through either)
+    let states = p.state_file("k1").parent().unwrap().to_owned();
+    mode(&states, 0o500);
+    let said = p.stop_active("k1");
+    mode(&states, 0o700);
+    row.must(
+        said.blocks && said.text.contains(history_gone()),
+        &format!("{how}: an active stop whose save fails is held"),
+        &said,
+    );
+    row.must(
+        history_bytes(&path, how).ok() == before && std::fs::read(&policy).unwrap() == bound,
+        &format!("{how}: nothing is written to the project's records"),
+        &before.as_ref().map(Vec::len),
+    );
+    if how == "unreadable" {
+        mode(&path, 0o600);
+    }
+    std::fs::write(&path, &whole).unwrap();
+    let said = p.stop("k1");
+    row.must(
+        // (one that has blocked already is said to stand)
+        said.blocks != looked_at
+            && !said.text.contains(history_gone())
+            && if looked_at {
+                said.text.contains("FAIL STANDS") && p.outcomes(&left) == ["fail_stands"]
+            } else {
+                p.only_failed(&left)
+            }
+            && p.verify(&format!("{left}~1..{left}")) == Some(7),
+        &format!("{how}: with the history back LEFT is failed"),
+        &(&said, p.outcomes(&left)),
+    );
+}
+
+/// Where the policy record itself cannot be read (real: mode 000) no history is known to be named, and
+/// a stop claims none: it says what it could not read. That is not that no history is named: nothing
+/// is begun anew, a new session gets no base, and nothing is passed. (That such a stop does not block
+/// yet is PART B's.)
+#[test]
+fn a_policy_record_that_cannot_be_read_is_no_missing_history() {
+    let mut row = Row::new("A38 binding unread");
+    for removed in [false, true] {
+        let (p, left, _, whole) = established("a38b");
+        let (path, policy) = (p.own().join("ledger.jsonl"), p.own().join("policy.jsonl"));
+        if removed {
+            std::fs::remove_file(&path).unwrap();
+        }
+        mode(&policy, 0);
+        assert!(std::fs::File::open(&policy).is_err());
+        let said = p.stop("k1");
+        p.start("k2");
+        let new = p.stop("k2");
+        for said in [&said, &new] {
+            row.must(
+                !said.text.contains(history_gone())
+                    && !said.text.contains(words_of("HISTORY_GONE_NO_BASE"))
+                    && (said.blocks || said.unjudged()),
+                &format!("removed {removed}: the stop claims no missing history and is not silent"),
+                said,
+            );
+        }
+        row.must(
+            p.recorded("k2")["base"].is_null(),
+            &format!("removed {removed}: a new session gets no base"),
+            &p.recorded("k2"),
+        );
+        let now = std::fs::read(&path).ok();
+        row.must(
+            if removed {
+                now.is_none()
+            } else {
+                now.is_some_and(|now| now.starts_with(&whole))
+                    && of_kind(&p.ledger(), "baseline").len() == 1
+            },
+            &format!("removed {removed}: no history is begun anew"),
+            &p.ledger().len(),
+        );
+        row.must(
+            !p.outcomes(&left).iter().any(|o| o == "pass"),
+            &format!("removed {removed}: LEFT is not passed"),
+            &p.outcomes(&left),
+        );
+        mode(&policy, 0o600);
+    }
+    row.done();
+}
+
+/// Vesper's answer 41. The history goes while the judge of a stop runs: the judge itself takes it away
+/// (or damages it after its first record), so there is no clock in it. The stop is held all the same,
+/// records no verdict, touches neither what is left of the ledger nor the policy record, and its
+/// session remembers no pass: with the history back its commit is judged again. A stop that wrote its
+/// session's start, the project's first record or the policy's binding before does not say that it
+/// wrote nothing. Control: a judge that changes nothing.
+#[test]
+fn a_history_that_goes_while_the_judge_runs_holds_the_stop() {
+    let mut row = Row::new("A41");
+    for shape in ["established", "first hook", "first hook of a new project"] {
+        for how in ["nothing", "removed", "cut at its end"] {
+            history_goes(&mut row, shape, how);
+        }
+    }
+    row.done();
+}
+
+fn history_goes(row: &mut Row, shape: &str, how: &str) {
+    let what = format!("{shape}, {how}");
+    let p = project("a41", STRICT);
+    let own = p.own();
+    if shape != "first hook of a new project" {
+        p.start("k0");
+    }
+    if shape == "established" {
+        p.start("k1");
+        p.commit("OWN", &[("o.rs", "fn o() {}\n")]);
+    }
+    // (a first hook begins from the commit it finds: what it has to judge is not committed)
+    std::fs::write(p.root.join("a.rs"), "fn a1() {}\n").unwrap();
+    let records = |name: &str| p.dir.join("out").join(name);
+    let away = match how {
+        "nothing" => "",
+        "removed" => "rm \"$l\"",
+        _ => "printf '{\"v\":1,\"kind\":\"sta' >> \"$l\"",
+    };
+    let script = format!(
+        "l='{}'\ncp \"$l\" '{}'\n{away}\ncp '{}' '{}'\n[ -e \"$l\" ] && cp \"$l\" '{}'\n:\n",
+        own.join("ledger.jsonl").display(),
+        records("whole").display(),
+        own.join("policy.jsonl").display(),
+        records("policy").display(),
+        records("left").display()
+    );
+    std::fs::write(p.dir.join("while"), script).unwrap();
+    p.forget_runs();
+    let said = p.stop("k1");
+    assert!(
+        !p.dir.join("while").exists(),
+        "(fixture) {what}: no judge ran: {said:?}"
+    );
+    let whole = std::fs::read(records("whole")).unwrap();
+    let policy = std::fs::read(records("policy")).unwrap();
+    let wrote = shape != "established";
+    if how == "nothing" {
+        row.control(
+            !said.blocks && !of_kind(&p.ledger(), "stop").is_empty(),
+            &format!("{what}: the stop passes and is recorded"),
+            &(&said, p.ledger().len()),
+        );
+        return;
+    }
+    row.control(
+        String::from_utf8_lossy(&whole).contains("\"kind\":\"baseline\"") && !policy.is_empty(),
+        &format!("{what}: the history and its binding were there when the judge ran"),
+        &whole.len(),
+    );
+    let (full, late) = (words_of("HISTORY_GONE"), words_of("HISTORY_GONE_LATE"));
+    row.must(
+        said.blocks && said.text.contains(if wrote { late } else { full }),
+        &format!("{what}: the stop is held in the words that are true of it"),
+        &said,
+    );
+    row.must(
+        !said.text.contains(words_of("HISTORY_GONE_REFUSED")),
+        &format!("{what}: no refusal is claimed"),
+        &said,
+    );
+    let unchanged = || {
+        std::fs::read(own.join("ledger.jsonl")).ok() == std::fs::read(records("left")).ok()
+            && std::fs::read(own.join("policy.jsonl")).unwrap() == policy
+    };
+    row.must(
+        unchanged(),
+        &format!("{what}: nothing is written after the history went"),
+        &p.ledger(),
+    );
+    let judged = std::fs::read_to_string(p.state_file("k1").with_extension("judged"));
+    row.must(
+        !judged
+            .unwrap_or_default()
+            .lines()
+            .any(|entry| entry.ends_with(":p")),
+        &format!("{what}: the session remembers no pass"),
+        &p.recorded("k1"),
+    );
+    for said in [p.stop("k1"), p.stop_active("k1")] {
+        row.must(
+            said.blocks && said.text.contains(full) && unchanged(),
+            &format!("{what}: a stop that finds it gone is held, and wrote nothing"),
+            &said,
+        );
+    }
+    std::fs::write(own.join("ledger.jsonl"), &whole).unwrap();
+    p.forget_runs();
+    let said = p.stop("k1");
+    let stops = of_kind(&p.ledger(), "stop");
+    row.must(
+        !said.blocks
+            && stops.iter().any(|stop| stop["outcome"] == "pass")
+            && (wrote || p.judged().iter().any(|run| run.ends_with(" pass"))),
+        &format!("{what}: with the history back the work is judged again and passes"),
+        &(&said, stops, p.judged()),
+    );
+}
+
+/// The words of a late gap are the others without the one sentence.
+#[test]
+fn the_late_words_are_the_others_without_the_claim_of_no_write() {
+    let claim = " DDF left the policy record unchanged, created no replacement project baseline and wrote no project-ledger records.";
+    for name in ["HISTORY_GONE", "HISTORY_GONE_NO_BASE"] {
+        let full = words_of(name);
+        assert_eq!(full.matches(claim).count(), 1, "{name}");
+        assert_eq!(
+            full.replacen(claim, "", 1),
+            words_of(&format!("{name}_LATE"))
+        );
+    }
 }

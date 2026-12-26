@@ -2184,6 +2184,11 @@ fn the_state_is_kept_in_a_directory_of_its_own_and_read_with_a_bound() {
         .map(|entry| entry.unwrap().path())
         .collect();
     left.sort();
+    // (and the project's records: the hooks before this one were refused theirs, and were none)
+    for name in ["ledger.jsonl", "policy.jsonl", "project.lock"] {
+        let at = left.iter().position(|path| path.ends_with(name));
+        left.remove(at.unwrap_or_else(|| panic!("no {name}: {left:?}")));
+    }
     assert_eq!(left.len(), 2, "{left:?}");
     assert!(left[0].ends_with("key"), "{left:?}");
     assert_eq!(std::fs::metadata(&left[0]).unwrap().len(), 32);
@@ -5937,10 +5942,20 @@ fn a_commit_made_before_a_crash_is_judged_by_the_next_session() {
     );
 }
 
+/// The product's words for a stop held because the ledger does not hold the history the policy record
+/// names (`HISTORY_GONE` of `src/hook_run.rs`), read from there: the wording is not this test's.
+fn history_gone() -> &'static str {
+    let (_, text) = include_str!("../src/hook_run.rs")
+        .split_once("const HISTORY_GONE: &str = \"")
+        .unwrap();
+    text.split_once("\";").unwrap().0
+}
+
 /// F13.b, ruling 2 (N93): the ledger is the agent's to write. A session that removes it is
 /// judged at least as a session was before the frontier: its own commits are judged, the stop
-/// says that no record of the project was found, and the commits that were there when the
-/// session began become the project's baseline again.
+/// says that the history its policy record names is missing, and is held for that. Until 0.11.2 the
+/// commits that were there when the session began became the project's baseline again (package NOANS,
+/// register KI-489; Vesper's answers 38 and 38a). They still do where no policy record names a history.
 #[test]
 fn a_session_that_removes_the_ledger_is_judged_as_before() {
     let scratch = Scratch::new("hook-frontier-no-ledger");
@@ -5955,12 +5970,33 @@ fn a_session_that_removes_the_ledger_is_judged_as_before() {
             .unwrap()
             .contains("\"kind\":\"baseline\"")
     );
+    let record = root.join(".git/deep-diff-forge/policy.jsonl");
+    let bound = std::fs::read_to_string(&record).unwrap();
+    let first = git(&root, &["rev-parse", "HEAD~1"]);
+    assert!(
+        bound.contains("\"kind\":\"binding\"")
+            && bound.contains(&format!("\"baseline_head\":\"{}\"", first.trim())),
+        "(fixture) the policy record names the first history: {bound}"
+    );
     std::fs::remove_file(&ledger).unwrap();
     let reason = blocked(&stop_from(&root, "s", &script)).to_owned();
     assert!(
         reason.contains(&format!("Commit {}: FAIL\n", &work[..12])),
         "{reason}"
     );
+    assert!(reason.contains(history_gone()), "{reason}");
+    assert!(!ledger.exists(), "a ledger was made anew");
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), bound);
+    // the failure has blocked once; the missing history still holds
+    let reason = blocked(&stop_from(&root, "s", &script)).to_owned();
+    assert!(
+        reason.contains(history_gone()) && reason.contains("FAIL, which stands"),
+        "{reason}"
+    );
+    assert!(!ledger.exists(), "a ledger was made anew");
+    // no record names a history: as before
+    std::fs::remove_file(&record).unwrap();
+    let reason = allowed(&stop_from(&root, "s", &script)).to_owned();
     assert!(
         reason.contains("No record of this project was found in its ledger"),
         "{reason}"
@@ -16123,7 +16159,8 @@ fn a_damaged_state_after_a_failing_commit_still_judges_the_commit() {
 
 /// Closing round, ruling 4: a session's start that writes the project's baseline says so: the
 /// project is recorded from this commit, and commits before it are not judged by the hooks.
-/// Removing the ledger between sessions is then visible at the next start.
+/// Where the policy record still names that history, a ledger removed since is no new project: the next
+/// start says that it is missing and records nothing (KI-495). With neither record the project is new.
 #[test]
 fn a_start_that_records_the_project_says_so() {
     const FIRST: &str = "- This start is the first record of this project in its ledger: the project is recorded from commit ";
@@ -16140,7 +16177,15 @@ fn a_start_that_records_the_project_says_so() {
     assert!(!start(&root, "b").contains(FIRST));
     silence_a_lint(&root);
     commit_all(&root, "work of a session that ended");
-    std::fs::remove_file(root.join(".git/deep-diff-forge/ledger.jsonl")).unwrap();
+    let own = root.join(".git/deep-diff-forge");
+    std::fs::remove_file(own.join("ledger.jsonl")).unwrap();
+    let said = start(&root, "gone");
+    assert!(
+        !said.contains(FIRST) && said.contains("the ledger for that history is missing"),
+        "{said}"
+    );
+    assert!(!own.join("ledger.jsonl").exists());
+    std::fs::remove_file(own.join("policy.jsonl")).unwrap();
     let head = short(&root, "HEAD");
     let said = start(&root, "c");
     assert!(said.contains(&format!("{FIRST}{}", &head[..7])), "{said}");
@@ -16590,24 +16635,34 @@ fn every_stop_outcome_is_in_the_ledger() {
     assert_eq!(mode, 0o600, "{mode:o}");
 }
 
-/// The stop's output with no ledger in the way, and with `spoil` done to the ledger in `own`,
-/// at fresh sessions on the same failing change: the decision of each, and the reason or the
-/// message of each.
-fn stop_beside(root: &Path, judge: &Path, case: &str, spoil: impl FnOnce(&Path)) -> (Value, Value) {
-    // (what an earlier case left at the ledger's name goes first: the control has a ledger)
-    let _ = std::fs::remove_file(root.join(".git/deep-diff-forge/ledger.jsonl"));
+/// What two sessions' stops say of the same failing change: one with the project's ledger as it is, and
+/// one with `spoil` done to the ledger in `own` after both began; then `mend`.
+fn stop_beside(
+    root: &Path,
+    judge: &Path,
+    case: &str,
+    spoil: impl FnOnce(&Path),
+    mend: impl FnOnce(&Path),
+) -> (String, String) {
+    let own = root.join(".git/deep-diff-forge");
+    for session in ["control", "spoiled"] {
+        start(root, &format!("{case}-{session}"));
+    }
     let control = stop_from(root, &format!("{case}-control"), judge);
-    spoil(&root.join(".git/deep-diff-forge"));
+    let whole = std::fs::read(own.join("ledger.jsonl")).unwrap();
+    spoil(&own);
     let spoiled = stop_from(root, &format!("{case}-spoiled"), judge);
-    (control, spoiled)
+    mend(&own);
+    let _ = std::fs::remove_file(own.join("ledger.jsonl"));
+    std::fs::write(own.join("ledger.jsonl"), whole).unwrap();
+    (blocked(&control).to_owned(), blocked(&spoiled).to_owned())
 }
 
-/// F11, the coordinator's condition 2: a ledger that cannot be written changes no decision and
-/// is never followed or written over. A ledger that is a link out of the repository, a FIFO, a
-/// file of a newer build, a file another process holds the lock of, and a ledger directory that
-/// cannot be written: each stop blocks as the stop beside it with a ledger does, says that the
-/// ledger was not written (except where the stop could not judge at all, as before), and leaves
-/// what stands at the ledger's name as it was. A held lock costs at most a fraction of a second.
+/// F11, the coordinator's condition 2: a ledger that cannot be written changes no decision. One that
+/// another process holds the lock of, and one that cannot be opened for writing: each stop blocks as
+/// the stop beside it does, and says that the ledger was not written. A held lock costs at most a
+/// fraction of a second. A project with no record whose ledger directory cannot be written gets none
+/// there, and its stop blocks for the judge's failure too.
 #[test]
 fn a_ledger_that_cannot_be_written_changes_no_decision() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -16615,22 +16670,8 @@ fn a_ledger_that_cannot_be_written_changes_no_decision() {
     let root = repository(&scratch);
     let (judge, _, _) = failing_judge(&scratch);
     silence_a_lint(&root);
-    let file = |own: &Path| own.join("ledger.jsonl");
-    let same_block = |(control, spoiled): (Value, Value), why: &str| {
-        let (control, spoiled) = (blocked(&control), blocked(&spoiled));
-        // (release 0.11.1, L1c: a ledger replaced while the project's policy record stands
-        // makes the accepted policy unreadable, which the failing unit's words then say; the
-        // decision, the block, is the same)
-        let spoiled = spoiled
-            .lines()
-            .filter(|line| {
-                !line.starts_with("This unit was judged under one of its two policies: this project's policy record and its ledger disagree")
-                    && !line.starts_with("This unit was judged under one of its two policies: this project's ledger cannot be read whole")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let spoiled = spoiled.as_str();
-        assert!(spoiled.starts_with(control), "{control}\n---\n{spoiled}");
+    let same_block = |(control, spoiled): (String, String), why: &str| {
+        assert!(spoiled.starts_with(&control), "{control}\n---\n{spoiled}");
         let rest = &spoiled[control.len()..];
         assert!(
             rest.contains("could not write the project's ledger") && rest.contains(why),
@@ -16638,77 +16679,126 @@ fn a_ledger_that_cannot_be_written_changes_no_decision() {
         );
     };
 
+    let holder = std::cell::RefCell::new(None);
+    let go = scratch.join("go-ledger");
+    let locked = stop_beside(
+        &root,
+        &judge,
+        "locked",
+        |own| {
+            let mut child = hold_lock(&own.join("ledger.jsonl"), &go);
+            assert!(child.try_wait().unwrap().is_none(), "the lock holder ended");
+            *holder.borrow_mut() = Some((child, std::time::Instant::now()));
+        },
+        |_| {
+            let (mut child, started) = holder.borrow_mut().take().unwrap();
+            let took = started.elapsed();
+            std::fs::remove_file(&go).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        },
+    );
+    same_block(locked, "held its lock");
+
+    let mode = |own: &Path, mode: u32| {
+        let file = own.join("ledger.jsonl");
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let read_only = stop_beside(
+        &root,
+        &judge,
+        "read-only",
+        |own| mode(own, 0o400),
+        |own| mode(own, 0o600),
+    );
+    same_block(read_only, "Permission denied");
+
+    let shut = |own: &Path, mode: u32| {
+        std::fs::set_permissions(own, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (control, spoiled) = stop_beside(
+        &root,
+        &judge,
+        "read-only-directory",
+        |own| {
+            for name in ["ledger.jsonl", "policy.jsonl"] {
+                std::fs::remove_file(own.join(name)).unwrap();
+            }
+            shut(own, 0o500);
+        },
+        |own| {
+            shut(own, 0o700);
+            assert!(!own.join("ledger.jsonl").exists(), "a ledger was made");
+        },
+    );
+    for said in [&control, &spoiled] {
+        assert!(said.contains("- rule no-silent-suppression: "), "{said}");
+    }
+    assert!(spoiled.contains("Permission denied"), "{spoiled}");
+}
+
+/// A ledger that is a link out of the repository, a FIFO, or a file of a newer build does not hold the
+/// history the project's policy record names (KI-495): the stop is held for that, says the judge's
+/// failure as the stop beside it does, and neither follows nor writes over what stands at the
+/// ledger's name.
+#[test]
+fn a_ledger_that_is_no_longer_the_history_holds_the_stop_and_stays_as_it_is() {
+    const HELD: &str = "HOLD (this stop is blocked): DDF cannot verify the project history required by the policy record";
+    let scratch = Scratch::new("agent-hook-ledger-replaced");
+    let root = repository(&scratch);
+    let (judge, _, _) = failing_judge(&scratch);
+    silence_a_lint(&root);
+    let file = |own: &Path| own.join("ledger.jsonl");
+    let held = |(control, spoiled): (String, String)| {
+        const RULE: &str = "- rule no-silent-suppression: ";
+        assert!(
+            !control.contains(HELD) && control.contains(RULE),
+            "{control}"
+        );
+        assert!(
+            spoiled.starts_with(HELD) && spoiled.contains(RULE),
+            "{spoiled}"
+        );
+    };
+
     let outside = scratch.join("outside.txt");
     std::fs::write(&outside, "not the repository's\n").unwrap();
-    same_block(
-        stop_beside(&root, &judge, "link", |own| {
+    held(stop_beside(
+        &root,
+        &judge,
+        "link",
+        |own| {
             std::fs::remove_file(file(own)).unwrap();
             std::os::unix::fs::symlink(&outside, file(own)).unwrap();
-        }),
-        "could not be opened",
-    );
+        },
+        |own| assert_eq!(std::fs::read_link(file(own)).unwrap(), outside),
+    ));
     assert_eq!(
         std::fs::read_to_string(&outside).unwrap(),
         "not the repository's\n"
     );
 
-    same_block(
-        stop_beside(&root, &judge, "fifo", |own| {
+    held(stop_beside(
+        &root,
+        &judge,
+        "fifo",
+        |own| {
+            use std::os::unix::fs::FileTypeExt as _;
             std::fs::remove_file(file(own)).unwrap();
-            let made = Command::new("mkfifo").arg(file(own)).status().unwrap();
-            assert!(made.success());
-        }),
-        "not a regular file",
-    );
+            nix::unistd::mkfifo(&file(own), nix::sys::stat::Mode::S_IRWXU).unwrap();
+            assert!(std::fs::metadata(file(own)).unwrap().file_type().is_fifo());
+        },
+        |_| (),
+    ));
 
     let newer = "{\"v\":2,\"kind\":\"stop\",\"unit\":\"later\"}\n";
-    same_block(
-        stop_beside(&root, &judge, "newer", |own| {
-            std::fs::remove_file(file(own)).unwrap();
-            std::fs::write(file(own), newer).unwrap();
-        }),
-        "newer build",
-    );
-    assert_eq!(
-        std::fs::read_to_string(file(&root.join(".git/deep-diff-forge"))).unwrap(),
-        newer
-    );
-
-    let mut holder = None;
-    let started = std::cell::Cell::new(None);
-    let go = scratch.join("go-ledger");
-    same_block(
-        stop_beside(&root, &judge, "locked", |own| {
-            std::fs::remove_file(file(own)).unwrap();
-            // (made by the holder, as `flock(1)` made it: a regular file, held)
-            let mut child = hold_lock(&file(own), &go);
-            assert!(child.try_wait().unwrap().is_none(), "the lock holder ended");
-            holder = Some(child);
-            started.set(Some(std::time::Instant::now()));
-        }),
-        "held its lock",
-    );
-    let took = started.get().unwrap().elapsed();
-    if let Some(mut child) = holder {
-        std::fs::remove_file(&go).unwrap();
-        assert!(child.wait().unwrap().success());
-    }
-    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
-
-    // a ledger directory that cannot be written: nothing is made there. (Until lane C2.4 of
-    // 0.11.2 the stop's scratch was made there too, so it could not judge and was UNJUDGED; its
-    // scratch is in the state directory now, and it blocks as the stop beside it does.)
-    let own = root.join(".git/deep-diff-forge");
-    let beside = stop_beside(&root, &judge, "read-only", |own| {
-        std::fs::remove_file(file(own)).unwrap();
-        std::fs::set_permissions(own, std::fs::Permissions::from_mode(0o500)).unwrap();
-    });
-    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
-    same_block(beside, "Permission denied");
-    assert!(
-        !file(&own).exists(),
-        "a ledger was made in a directory that cannot be written"
-    );
+    held(stop_beside(
+        &root,
+        &judge,
+        "newer",
+        |own| std::fs::write(file(own), newer).unwrap(),
+        |own| assert_eq!(std::fs::read_to_string(file(own)).unwrap(), newer),
+    ));
 }
 
 /// `agent verify-branch RANGE --json` in `root`: its exit code, its document and its stderr.

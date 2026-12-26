@@ -194,41 +194,31 @@ pub(crate) fn shown(own: &Path) -> String {
     crate::hook::shown_path(&own.join(FILE).to_string_lossy())
 }
 
-/// The policy record in `own`, read whole; `Ok(None)` when there is none. `Err` when it cannot
-/// be read whole: anything but a regular file at its name (a link is not followed), larger than
-/// [`WHOLE`], unreadable, not UTF-8, or a line that is JSON and not a whole record of this
-/// build. The words name the file.
-pub(crate) fn read(own: &Path) -> Result<Option<Record>, String> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let shown = shown(own);
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(own.join(FILE))
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "the policy record {shown} could not be opened: {e}"
-            ));
-        }
+/// The binding of the policy record in `own`: which history of the project it was made beside.
+/// `Err` where it cannot be told. A line after the binding that is no record of this build does not
+/// matter here: it leaves the accepted policy unknown ([`read`]), not the history.
+pub(crate) fn bound(own: &Path) -> Result<Option<Binding>, String> {
+    let Some(text) = text(own)? else {
+        return Ok(None);
     };
-    match file.metadata() {
-        Ok(found) if found.is_file() && found.len() <= WHOLE => {}
-        Ok(found) if found.is_file() => {
-            return Err(format!(
-                "the policy record {shown} is larger than {WHOLE} bytes"
-            ));
+    for (at, line) in (text.split('\n').enumerate()).filter(|(_, line)| !line.is_empty()) {
+        let line = line_of(line, at + 1);
+        match line.map_err(|why| format!("the policy record {}: {why}", shown(own)))? {
+            Some(Line::Binding(binding)) => return Ok(Some(binding)),
+            Some(Line::Acceptance(_)) | None => {}
         }
-        _ => return Err(format!("the policy record {shown} is not a regular file")),
     }
-    let mut bytes = Vec::new();
-    file.take(WHOLE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("the policy record {shown} could not be read: {e}"))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("the policy record {shown} is not UTF-8 text"))?;
+    Ok(None)
+}
+
+/// The policy record in `own`, read whole; `Ok(None)` when there is none. `Err` when it cannot
+/// be read whole ([`text`]), or a line is JSON and not a whole record of this build. The words name
+/// the file.
+pub(crate) fn read(own: &Path) -> Result<Option<Record>, String> {
+    let Some(text) = text(own)? else {
+        return Ok(None);
+    };
+    let shown = shown(own);
     let mut record = Record {
         sha256: deep_diff_forge_core::sha256_hex(text.as_bytes()),
         ..Record::default()
@@ -264,6 +254,42 @@ pub(crate) fn read(own: &Path) -> Result<Option<Record>, String> {
         }
     }
     Ok(Some(record))
+}
+
+/// The text of the policy record in `own`; `Ok(None)` when there is none. `Err`: anything but a
+/// regular file at its name (a link is not followed), larger than [`WHOLE`], unreadable or not UTF-8.
+fn text(own: &Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let shown = shown(own);
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(own.join(FILE))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "the policy record {shown} could not be opened: {e}"
+            ));
+        }
+    };
+    match file.metadata() {
+        Ok(found) if found.is_file() && found.len() <= WHOLE => {}
+        Ok(found) if found.is_file() => {
+            return Err(format!(
+                "the policy record {shown} is larger than {WHOLE} bytes"
+            ));
+        }
+        _ => return Err(format!("the policy record {shown} is not a regular file")),
+    }
+    let mut bytes = Vec::new();
+    file.take(WHOLE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("the policy record {shown} could not be read: {e}"))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("the policy record {shown} is not UTF-8 text"))?;
+    Ok(Some(text))
 }
 
 /// The project lock ([`lock`]): held while the value lives.
@@ -340,6 +366,7 @@ pub(crate) fn acceptance_value(acceptance: &Acceptance) -> Value {
 pub(crate) fn append(own: &Path, _held: &ProjectLock, record: &Value) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = own.join(FILE);
+    crate::ledger::writing();
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)

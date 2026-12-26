@@ -4435,6 +4435,31 @@ impl Session {
         }
     }
 
+    /// Whether the state on disk, as this hook read or wrote it last, has the project with the commit
+    /// of `base` as the session's base.
+    fn keeps_base(&self, base: &Base) -> bool {
+        matches!(base, Base::Commit(_))
+            && self
+                .kept
+                .as_ref()
+                .is_some_and(|kept| kept.project.is_some() && kept.project == self.state.project)
+    }
+
+    /// Take back what this stop alone remembered as passed: `before` is what was judged before it. A
+    /// pass beside a history that is gone is none, and is judged again when the history is back.
+    fn forget_passes(&mut self, before: &[String]) {
+        let before: BTreeSet<&str> = before.iter().map(String::as_str).collect();
+        let Some(judged) = &self.judged else { return };
+        let kept: Vec<String> = judged
+            .iter()
+            .filter(|entry| before.contains(entry.as_str()) || !entry.ends_with(":p"))
+            .cloned()
+            .collect();
+        if kept.len() != judged.len() {
+            self.set_judged(kept);
+        }
+    }
+
     /// Take `judged` as the session's judged commits, to be written with the state.
     fn set_judged(&mut self, judged: Vec<String>) {
         self.state.judged_sha256 = if judged.is_empty() {
@@ -4596,8 +4621,10 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
 const CONTINUING: [&str; 3] = ["resume", "compact", "clear"];
 
 /// What the project's ledger records of a session whose hook found the project now (F13.b):
-/// the project's baseline when the ledger has none (what the repository named then, and the
-/// commit `HEAD` named), and a `start` record with the commit the session begins from. A
+/// the project's baseline when the ledger has none and the policy record names none (what the
+/// repository named then, and the commit `HEAD` named), and a `start` record with the commit the
+/// session begins from. A ledger that is missing or damaged beside a policy record that names its
+/// history gets neither: that is no new project (package NOANS of 0.11.2, register KI-495). A
 /// session that goes on with a conversation ([`CONTINUING`]), or whose resumed start recorded no
 /// base ([`resuming_file`]), takes that commit from the last `start` record its working tree had
 /// when the resumption began ([`earlier_base`]), and from `HEAD` only where there was none: a
@@ -4681,10 +4708,13 @@ fn begin_in_ledger(
             ),
         )
     });
-    if let Some(why) = unknown.or_else(|| history_lost(own)) {
+    let refused = |session: &mut Session, why: Why| {
         session.not_pending()?;
         (session.state.project, session.tips) = (None, None);
-        return Ok(Err(why));
+        Ok(Err(why))
+    };
+    if let Some(why) = history_lost(own).or(unknown) {
+        return refused(session, why);
     }
     if own_directory(own).is_err() {
         return Ok(Ok(false));
@@ -4700,15 +4730,33 @@ fn begin_in_ledger(
         .filter(|_| whole)
         .map(|tips| crate::ledger::Baseline { tips, head });
     let wait = LEDGER_WAIT.min(deadline.left());
+    let lock = beginners_lock(own, ADVICE_LOCK_WAIT.min(deadline.left()));
     let first = crate::ledger::append_start(
         own,
         &input.session,
         &worktree,
         base,
         baseline.as_ref(),
+        lock.as_ref(),
         wait,
     );
-    Ok(Ok(first.unwrap_or(false)))
+    drop(lock);
+    // (the ledger can have gone since it was looked at: a start refused for that leaves no base)
+    match first {
+        Ok(first) => Ok(Ok(first)),
+        Err(_) => match history_lost(own) {
+            Some(why) => refused(session, why),
+            None => Ok(Ok(false)),
+        },
+    }
+}
+
+/// The project lock for a writer that would begin the ledger in `own` ([`crate::ledger::absent`]);
+/// `None` where there is a ledger, or the lock was not had: then none is begun.
+fn beginners_lock(own: &Path, wait: Duration) -> Option<crate::policy_record::ProjectLock> {
+    crate::ledger::absent(own)
+        .then(|| own_directory(own).and_then(|()| crate::policy_record::lock(own, wait)))?
+        .ok()
 }
 
 /// Why a session cannot begin beside the project's records in `own`, where it cannot
@@ -4717,14 +4765,21 @@ fn begin_in_ledger(
 /// base taken from `HEAD` then would be the start of another history.
 fn history_lost(own: &Path) -> Option<Why> {
     use crate::ledger::History;
-    let lost = |text: String| Some(Why::new(ReasonClass::ChainPolicyMissing, text));
+    // (what says a cause ends the sentence)
+    let lost = |text: String| {
+        let text = text.trim_end_matches('.');
+        Some(Why::new(ReasonClass::ChainPolicyMissing, text))
+    };
     match crate::ledger::history(own) {
         History::Usable => None,
         History::Missing => lost("This project's policy record refers to earlier project history, but the ledger for that history is missing. DDF left the policy record unchanged and recorded neither a replacement project baseline nor a base for this session.".to_owned()),
         History::NoFirstRecord(binding) => {
             Some(disagreement(&binding, &now_words(&binding, None)))
         }
-        History::Damaged(cause) => lost(format!(
+        History::OtherFirstRecord(binding, now) => {
+            Some(disagreement(&binding, &now_words(&binding, Some(&now))))
+        }
+        History::Damaged(cause, _) => lost(format!(
             "DDF could not use this project's ledger ({}). It added nothing to the ledger and recorded no new base for this session. DDF does not repair the ledger. Starting a new session will not repair it either.",
             deep_diff_forge_core::display_safe(&cause)
         )),
@@ -5646,12 +5701,14 @@ fn bind_on_first_use(place: &Place, name: &str, deadline: Deadline) {
     {
         return;
     }
-    let Ok(Some(baseline)) = crate::ledger::first_baseline(&place.own) else {
+    if !matches!(crate::ledger::first_baseline(&place.own), Ok(Some(_))) {
         return;
-    };
+    }
+    // (the first record as it stands under the lock: one removed since is not bound to)
     if let Ok(held) = own_directory(&place.own).and_then(|()| {
         crate::policy_record::lock(&place.own, ADVICE_LOCK_WAIT.min(deadline.left()))
-    }) {
+    }) && let Ok(Some(baseline)) = crate::ledger::first_baseline(&place.own)
+    {
         let _ = bind(place, &baseline, name, deadline, &held);
     }
 }
@@ -8805,7 +8862,7 @@ fn unlisted_unit(cause: &Why, judged: Option<usize>) -> TreeJudged {
 /// policy at the session's base alone, as 0.11.0 did, and its start says so (text T3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoAccepted {
-    /// The ledger has no whole baseline record: it is new, or was removed.
+    /// The ledger has no whole baseline record, and no policy record names an earlier one.
     NoRecord,
     /// The baseline record names no commit: the project was first recorded before its first.
     NullHead,
@@ -9066,8 +9123,7 @@ fn accepted_policy(
         };
     };
     if let Some(b) = binding
-        && (b.baseline_head != baseline.head
-            || b.baseline_tips_sha256 != crate::ledger::tips_sha256(&baseline.tips))
+        && !crate::ledger::named_by(b, baseline)
     {
         return (
             Accepted::Unreadable(disagreement(b, &now_words(b, Some(baseline)))),
@@ -9662,6 +9718,9 @@ fn unpassed_words(change: &str) -> String {
 /// recorded as the project's baseline.
 const NO_RECORD: &str = "No record of this project was found in its ledger (the ledger is new to this build, or it was removed): this stop judged the commits made since this session began, as before, under the policy at the commit it began from alone, since no accepted policy exists yet, and the commits that were there when it began are now the project's baseline. The ledger is a file the agent can write; the pull request's judge is the boundary.";
 
+/// What a stop says where it found no first record and wrote none ([`NO_RECORD`] says it wrote one).
+const NO_RECORD_MADE: &str = "No record of this project was found in its ledger, and this stop did not write a first one. It judged the commits made since this session began, under the policy at the commit it began from alone.";
+
 /// What a stop says where the ledger has starts and no baseline: one was withheld at a session's
 /// start, because the commits that were there could not all be listed.
 const NO_FIRST_RECORD: &str = "This project's ledger has no first record of the project: a session began while not every commit that was there could be listed (a registered working tree was not at its place, or there were more commits than a record names). This stop judged the commits made since this session began, under the policy at the commit it began from alone, and recorded no baseline. A session that begins when every registered working tree can be read records one.";
@@ -9675,6 +9734,7 @@ fn project_frontier(
     work: &Work,
     tips: &Tips,
     base: &str,
+    held: Option<&crate::policy_record::ProjectLock>,
     deadline: Deadline,
 ) -> (crate::ledger::Frontier, Option<Note>, bool) {
     let own = &work.place.own;
@@ -9691,16 +9751,27 @@ fn project_frontier(
         // it had is not the project's, and no stop makes it that)
         Ok(frontier) if frontier.started => (frontier, note(NO_FIRST_RECORD.to_owned()), true),
         Ok(frontier) => {
-            if let Tips::Listed(tips) = tips {
-                let baseline = crate::ledger::Baseline {
-                    tips: tips.clone(),
-                    head: Some(base.to_owned()),
-                };
-                let wait = LEDGER_WAIT.min(deadline.left());
-                let _ = own_directory(own)
-                    .and_then(|()| crate::ledger::append_baseline(own, &baseline, wait));
-            }
-            (frontier, note(NO_RECORD.to_owned()), true)
+            let written = match tips {
+                Tips::Listed(tips) => {
+                    let baseline = crate::ledger::Baseline {
+                        tips: tips.clone(),
+                        head: Some(base.to_owned()),
+                    };
+                    let wait = LEDGER_WAIT.min(deadline.left());
+                    own_directory(own)
+                        .and_then(|()| crate::ledger::append_baseline(own, &baseline, held, wait))
+                }
+                _ => Ok(false),
+            };
+            let said = match written {
+                Ok(true) => NO_RECORD.to_owned(),
+                Ok(false) => NO_RECORD_MADE.to_owned(),
+                Err(why) => format!(
+                    "{NO_RECORD_MADE} The ledger could not be written: {}.",
+                    deep_diff_forge_core::display_safe(&why)
+                ),
+            };
+            (frontier, note(said), true)
         }
         Err(why) => (
             crate::ledger::Frontier {
@@ -13242,7 +13313,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
         return Ok(Some(hook::unjudged_output(&why.text)));
     }
     if let Err(why) = begin_in_ledger(input, &mut session, &mut work, deadline, true)? {
-        return Ok(Some(hook::unjudged_output(&why.text)));
+        return Ok(refused_stop(&work.place.own, &why));
     }
     // The project and the base are recorded before anything else can fail.
     let mut unsaved = session.keep_in(&turn, write_wait(deadline)).err();
@@ -13257,6 +13328,9 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     // snapshot the stop judged by no longer held (release 0.11.1, ruling 4)
     let mut project_lock: Option<crate::policy_record::ProjectLock> = None;
     let mut stale: Option<String> = None;
+    let own = work.place.own.clone();
+    let gone = history_gone(&own);
+    let mut judged_before: Vec<String> = Vec::new();
     let nothing_judged = |class: ReasonClass| crate::ledger::Unit {
         name: crate::ledger::Name::Stop,
         outcome: "unjudged",
@@ -13292,6 +13366,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                     return Ok(stateless_stop(input, args, &why, deadline)?);
                 }
                 Ok((tips, mut known)) => {
+                    judged_before.clone_from(&known);
                     // The ledger and the policy record are read under the project lock, the
                     // name bound there on first use, and the snapshot taken (release 0.11.1,
                     // ruling 4); the lock is let go for the judging and taken again before the
@@ -13304,7 +13379,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                         )
                     });
                     let (mut frontier, mut said, read) =
-                        project_frontier(&work, &tips, &base, deadline);
+                        project_frontier(&work, &tips, &base, held.as_ref().ok(), deadline);
                     // The project's accepted policy, before anything is judged (release 0.11.1:
                     // the time a run leaves for the asks depends on it, critic note N6).
                     let projected = match &held {
@@ -13318,12 +13393,9 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                         Err(why) => Projected::locked_out(why, read.then_some(&frontier)),
                     };
                     drop(held);
+                    // (said by the hold: [`HISTORY_GONE`])
                     if frontier.baseline.is_none() && projected.derived.bound.is_some() {
-                        said = Some(Note {
-                            name: "the project's ledger".to_owned(),
-                            text: RECORD_STANDS.to_owned(),
-                            standing: 0,
-                        });
+                        said = None;
                     }
                     let accepted = &projected.accepted;
                     snapshot.clone_from(&projected.snapshot);
@@ -13399,6 +13471,18 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     };
     // (what the arms above remembered is in memory only: the state is written after this)
     no_start_refused()?;
+    // (looked at again: the ledger can have been removed while the judge ran)
+    let gone = gone || history_gone(&own);
+    if gone {
+        decision = held_for_history(
+            decision,
+            history_cause(session.keeps_base(&work.project.base)),
+        );
+        // (nothing is recorded, so nothing is said of how a pass was)
+        records.clear();
+        stale = None;
+        session.forget_passes(&judged_before);
+    }
     // what the memory cost is said whole, at this stop: the other notes get the room it leaves
     let mut notes = notes_of(
         &mut session.state,
@@ -13420,12 +13504,15 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     // A state that cannot be saved must not hide the decision, and is said with it: the same
     // failure then blocks at every stop, which used to happen with no word of why
     // (independent review of the hooks, HR-L-4).
+    // what this stop would have said, where it lets it through
+    let mut let_go = None;
     if let Some(why) = unsaved {
         // And it must not block for good. A failing commit cannot be repaired, and with no
         // state it would be judged, and block, at every stop. The client says when it is
         // continuing because a stop hook has just blocked: then this stop is not blocked
         // again (fourth independent review of the hooks, HR4-M-3).
         if input.stop_hook_active
+            && !gone
             && let StopDecision::Block { reason } = &decision
         {
             let failed = let_through(&mut records);
@@ -13440,6 +13527,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                     "What it would have said",
                 )
             };
+            let_go = Some(reason.clone());
             decision = StopDecision::Allow {
                 message: Some(format!(
                     "deep-diff-forge: {head}, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. {answer}:\n{reason}"
@@ -13462,9 +13550,28 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
         let wait = LEDGER_WAIT.min(deadline.left());
         let own = &work.place.own;
         let written = own_directory(own).and_then(|()| {
-            crate::ledger::append_stop(own, &input.session, &records, &snapshot, wait)
+            let begun = beginners_lock(own, PROJECT_LOCK_WAIT.min(deadline.left()));
+            let held = project_lock.as_ref().or(begun.as_ref());
+            crate::ledger::append_stop(own, &input.session, &records, &snapshot, held, wait)
         });
         if let Err(why) = written {
+            // (the history can have gone after the look above: the append is refused then, and an
+            // error that is only said would let this stop finish without its hold, and its session
+            // remember a pass)
+            if history_gone(own) {
+                if let Some(reason) = let_go {
+                    decision = StopDecision::Block { reason };
+                }
+                let cause = history_cause(session.keeps_base(&work.project.base));
+                decision = held_for_history(decision, cause);
+                session.forget_passes(&judged_before);
+                if let Err(why) = session.keep_in(&turn, write_wait(deadline)) {
+                    notes.push(format!(
+                        "The hook could not keep its state ({}).",
+                        deep_diff_forge_core::display_safe(&why)
+                    ));
+                }
+            }
             notes.push(format!(
                 "The hook could not write the project's ledger {} ({}): what this stop decided stands, and is not recorded there.",
                 shown(&own.join(crate::ledger::FILE)),
@@ -13524,10 +13631,84 @@ fn led_by(decision: StopDecision, lead: &str) -> StopDecision {
     }
 }
 
-/// What a stop says when the project's ledger has no baseline while its policy record stands
-/// (ruling 3, N5): the record was made beside an earlier first record of the ledger, so the
-/// accepted policy cannot be read until the two files agree.
-const RECORD_STANDS: &str = "No record of this project was found in its ledger (it was removed, or is new to this build), while its policy record stands, which was made beside an earlier first record of the ledger: the commits that were there when this session began are now the ledger's baseline, and the accepted policy cannot be read while the two files disagree, so a change that the policy at the commit this session began from does not fail or hold is UNJUDGED. The ledger and the policy record are files the agent can write; the pull request's judge is the boundary.";
+/// Why a stop of a session with a recorded base is held while the project's policy record names a
+/// history that its ledger does not hold ([`history_gone`]; register KI-495, the readers' words).
+const HISTORY_GONE: &str = "DDF cannot verify the project history required by the policy record (deep-diff-forge/policy.jsonl) against the project ledger (deep-diff-forge/ledger.jsonl). DDF kept this session's recorded base, but that base cannot establish which earlier commits still need judgement. This Stop is held. DDF left the policy record unchanged, created no replacement project baseline and wrote no project-ledger records. Independent verdicts do not release this hold. DDF blocks each Stop that reaches this check while the gap remains, even after a previous block or a failed state save. Restore the required matching history and retry. The client may limit retries or override repeated blocks.";
+
+/// The same for a stop that knows of no recorded base.
+const HISTORY_GONE_NO_BASE: &str = "DDF cannot verify the project history required by the policy record (deep-diff-forge/policy.jsonl) against the project ledger (deep-diff-forge/ledger.jsonl). It cannot tell which earlier commits still need judgement. This Stop is held. DDF left the policy record unchanged, created no replacement project baseline and wrote no project-ledger records. Independent verdicts do not release this hold. DDF blocks each Stop that reaches this check while the gap remains, even after a previous block or a failed state save. Restore the required matching history and retry. The client may limit retries or override repeated blocks.";
+
+/// [`HISTORY_GONE`] of a stop that may itself have written to the project's records before the history
+/// went: without the sentence that says it wrote nothing. What it wrote was valid then, and stays.
+const HISTORY_GONE_LATE: &str = "DDF cannot verify the project history required by the policy record (deep-diff-forge/policy.jsonl) against the project ledger (deep-diff-forge/ledger.jsonl). DDF kept this session's recorded base, but that base cannot establish which earlier commits still need judgement. This Stop is held. Independent verdicts do not release this hold. DDF blocks each Stop that reaches this check while the gap remains, even after a previous block or a failed state save. Restore the required matching history and retry. The client may limit retries or override repeated blocks.";
+
+/// The same of [`HISTORY_GONE_NO_BASE`].
+const HISTORY_GONE_NO_BASE_LATE: &str = "DDF cannot verify the project history required by the policy record (deep-diff-forge/policy.jsonl) against the project ledger (deep-diff-forge/ledger.jsonl). It cannot tell which earlier commits still need judgement. This Stop is held. Independent verdicts do not release this hold. DDF blocks each Stop that reaches this check while the gap remains, even after a previous block or a failed state save. Restore the required matching history and retry. The client may limit retries or override repeated blocks.";
+
+/// What [`HISTORY_GONE_NO_BASE`] says after "This Stop is held." where this stop itself was refused its
+/// session's first record for that history, and only there.
+const HISTORY_GONE_REFUSED: &str =
+    "DDF refused to initialize this session and recorded no base for it.";
+
+/// Whether the project's policy record names a history that the ledger in `own` does not hold: the
+/// ledger is missing, is not whole, has no first record or has another one. It is read from the two files at every
+/// stop, so what a session remembers cannot release the hold, and the matching ledger put back does.
+fn history_gone(own: &Path) -> bool {
+    use crate::ledger::History;
+    matches!(
+        crate::ledger::history(own),
+        History::Missing
+            | History::NoFirstRecord(_)
+            | History::OtherFirstRecord(..)
+            | History::Damaged(_, true)
+    )
+}
+
+/// What a stop held for a missing history says: by whether the session is known to have kept the base
+/// this stop judges from, and by whether this hook can have written to the project's records.
+fn history_cause(base_kept: bool) -> &'static str {
+    match (base_kept, crate::ledger::may_have_written()) {
+        (true, false) => HISTORY_GONE,
+        (true, true) => HISTORY_GONE_LATE,
+        (false, false) => HISTORY_GONE_NO_BASE,
+        (false, true) => HISTORY_GONE_NO_BASE_LATE,
+    }
+}
+
+/// `decision` as a hold for `cause` ([`HISTORY_GONE`]), with what the stop said of its units after it.
+/// Blocked at every stop, one that follows a block among them: what the missing history leaves
+/// unjudged is on no list of this stop's, so nothing else would hold it.
+fn held_for_history(decision: StopDecision, cause: &str) -> StopDecision {
+    let said = match decision {
+        StopDecision::Block { reason } => reason,
+        StopDecision::Allow { message } => message.unwrap_or_default(),
+    };
+    // (stopping again does not end this hold)
+    let said = (said.replace(hook::AGAIN_FAILED, "")).replace(hook::AGAIN_HELD, "");
+    StopDecision::Block {
+        reason: format!("{HOLD_STOP_PREFIX}{cause}\n{said}"),
+    }
+}
+
+/// What a stop says whose session was refused its first record beside the project's records in `own`,
+/// for `why` ([`begin_in_ledger`]). A new session is no way out of the hold for a missing history
+/// (Vesper's answer 39, point 1).
+fn refused_stop(own: &Path, why: &Why) -> Option<String> {
+    use crate::ledger::History;
+    if !history_gone(own) {
+        return Some(hook::unjudged_output(&why.text));
+    }
+    let held = "This Stop is held.";
+    let cause = if crate::ledger::may_have_written() {
+        HISTORY_GONE_NO_BASE_LATE.to_owned()
+    } else {
+        HISTORY_GONE_NO_BASE.replacen(held, &format!("{held} {HISTORY_GONE_REFUSED}"), 1)
+    };
+    // (a missing ledger has no more to be said of it here: its words are a start's)
+    let message = (!matches!(crate::ledger::history(own), History::Missing))
+        .then(|| hook::unjudged_message(&why.text));
+    hook::stop_output(&held_for_history(StopDecision::Allow { message }, &cause))
+}
 
 /// The most of a working tree's `HEAD` reflog read to name where a commit came from.
 const REFLOG_READ: u64 = 1 << 20;
@@ -13765,6 +13946,7 @@ fn stateless_stop(
     };
     let deadline = deadline.with_project(&work.place);
     let name = policy_name(args);
+    let own = &work.place.own;
     // the ledger and the policy record under the project lock (release 0.11.1, ruling 4)
     let mut unread = None;
     let (read, projected) = locked_project_policy(
@@ -13907,9 +14089,10 @@ fn stateless_stop(
         notes.push(unpassed_words(&change));
     }
     let wait = LEDGER_WAIT.min(deadline.left());
-    let own = &work.place.own;
-    let written = own_directory(own)
-        .and_then(|()| crate::ledger::append_stop(own, &input.session, &records, &snapshot, wait));
+    let written = own_directory(own).and_then(|()| {
+        let guard = project_lock.as_ref();
+        crate::ledger::append_stop(own, &input.session, &records, &snapshot, guard, wait)
+    });
     drop(project_lock);
     if let Err(failed) = written {
         notes.push(format!(
@@ -15167,7 +15350,9 @@ pub(crate) fn record_check(checked: &Checked, by: Option<&str>) -> Option<Result
     let units = &checked.units;
     let failed = units.iter().filter(|unit| unit.2 != Judged::Pass).count();
     Some(own_directory(&checked.own).and_then(|()| {
-        crate::ledger::append_check(&checked.own, by, units.len(), failed, LEDGER_WAIT)
+        let held = beginners_lock(&checked.own, PROJECT_LOCK_WAIT);
+        let held = held.as_ref();
+        crate::ledger::append_check(&checked.own, by, units.len(), failed, held, LEDGER_WAIT)
     }))
 }
 

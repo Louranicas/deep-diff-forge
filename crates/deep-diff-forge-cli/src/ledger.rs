@@ -83,6 +83,7 @@ pub(crate) fn append_stop(
     session: &str,
     units: &[Unit],
     snapshot: &str,
+    held: Option<&crate::policy_record::ProjectLock>,
     wait: Duration,
 ) -> Result<(), String> {
     let key = session_key(session);
@@ -94,7 +95,7 @@ pub(crate) fn append_stop(
     } else {
         None
     };
-    append(own, wait, |bytes| {
+    append(own, held, wait, |bytes| {
         let checks = checks_since(&tail_of(bytes), &key);
         units
             .iter()
@@ -140,10 +141,10 @@ pub(crate) fn append_check(
     session: &str,
     units: usize,
     failed: usize,
+    held: Option<&crate::policy_record::ProjectLock>,
     wait: Duration,
 ) -> Result<(), String> {
-    not_begun_anew(own)?;
-    append(own, wait, |_| {
+    append(own, held, wait, |_| {
         vec![json!({
             "v": VERSION, "kind": "check", "session": session_key(session),
             "units": units, "failed": failed,
@@ -179,22 +180,42 @@ fn salted(salt: &str, digest: &str) -> String {
 /// returns, in one write. A ledger that is not whole ([`check`]: damage, a record of a newer build,
 /// more than [`WHOLE`]) is kept as it is: no byte is added to it, whatever the record says (package
 /// NOANS of 0.11.2, register KI-489; Vesper's answer 30, point 6).
+///
+/// Where there is no ledger one is begun only with the project lock (`held`), under which alone the
+/// policy record is bound: so what [`not_begun_anew`] was told before the file was made still holds
+/// when it is written, and no empty ledger is left by a refusal.
 #[expect(
     clippy::disallowed_methods,
     reason = "the ledger door: a hook waits a bounded time, in short sleeps, for another writer of the ledger"
 )]
 fn append(
     own: &Path,
+    held: Option<&crate::policy_record::ProjectLock>,
     wait: Duration,
     records: impl FnOnce(&[u8]) -> Vec<Value>,
 ) -> Result<(), String> {
     use nix::fcntl::{Flock, FlockArg};
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = own.join(FILE);
+    let bound = crate::policy_record::bound(own);
+    // (made only where the look above it found none and none is missing: one that goes away between
+    // the two is not made anew as an empty one)
+    let none = absent(own);
+    if none {
+        not_begun_anew(&bound, None)?;
+        if held.is_none() {
+            return Err(
+                "there is none, and the project's lock was not had, so none was begun".to_owned(),
+            );
+        }
+    }
+    if none {
+        writing();
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
-        .create(true)
+        .create(none)
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(&path)
@@ -232,6 +253,7 @@ fn append(
         ));
     }
     check(&bytes, &shown(own)).map_err(|why| format!("{why}, so nothing was written to it"))?;
+    not_begun_anew(&bound, Some(&bytes))?;
     let mut out = String::new();
     if bytes.last().is_some_and(|last| *last != b'\n') {
         out.push('\n');
@@ -239,6 +261,9 @@ fn append(
     for record in records(&bytes) {
         out.push_str(&record.to_string());
         out.push('\n');
+    }
+    if !out.is_empty() {
+        writing();
     }
     handle
         .write_all(out.as_bytes())
@@ -628,13 +653,13 @@ pub(crate) fn append_start(
     worktree: &str,
     base: Option<&str>,
     baseline: Option<&Baseline>,
+    held: Option<&crate::policy_record::ProjectLock>,
     wait: Duration,
 ) -> Result<bool, String> {
     let baseline = baseline.filter(|b| b.tips.len() <= BASELINE_TIPS);
-    not_begun_anew(own)?;
     let mut first = false;
     let key = session_key(session);
-    append(own, wait, |bytes| {
+    append(own, held, wait, |bytes| {
         let mut out = Vec::new();
         // (looked for under the lock: of two starts at once only one writes it)
         if let Some(baseline) = baseline.filter(|_| baseline_in(bytes).is_none()) {
@@ -656,17 +681,19 @@ pub(crate) fn append_start(
 }
 
 /// Write the project's baseline when the ledger in `own` has none: at a stop whose session
-/// began before the ledger had one, or after the ledger was removed. `Ok(true)` when written.
+/// began before the ledger had one. Never in the place of a history that the policy record names
+/// ([`History`]). `Ok(true)` when written.
 pub(crate) fn append_baseline(
     own: &Path,
     baseline: &Baseline,
+    held: Option<&crate::policy_record::ProjectLock>,
     wait: Duration,
 ) -> Result<bool, String> {
     if first_baseline(own)?.is_some() || baseline.tips.len() > BASELINE_TIPS {
         return Ok(false);
     }
     let mut written = false;
-    append(own, wait, |bytes| {
+    append(own, held, wait, |bytes| {
         written = baseline_in(bytes).is_none();
         let record = json!({
             "v": VERSION, "kind": "baseline", "head": baseline.head,
@@ -688,8 +715,11 @@ pub(crate) enum History {
     Missing,
     /// The ledger is whole and has no first record, and the policy record names one.
     NoFirstRecord(crate::policy_record::Binding),
-    /// The ledger is there and cannot be used as it stands, for this reason.
-    Damaged(String),
+    /// The ledger is whole and its first record is not the one the policy record names.
+    OtherFirstRecord(crate::policy_record::Binding, Baseline),
+    /// The ledger is there and cannot be used as it stands, for this reason; and whether the policy
+    /// record names a history, which this is then not known to hold.
+    Damaged(String, bool),
     /// The policy record is there and cannot be read whole, for this reason.
     RecordUnread(String),
 }
@@ -700,45 +730,83 @@ pub(crate) enum History {
 pub(crate) fn history(own: &Path) -> History {
     match std::fs::symlink_metadata(own) {
         Ok(found) if found.file_type().is_dir() => {}
-        Ok(_) => return History::Damaged(crate::hook_run::not_own_words(own)),
+        Ok(_) => return History::Damaged(crate::hook_run::not_own_words(own), false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return History::Usable,
-        Err(e) => return History::Damaged(format!("its directory could not be read: {e}")),
+        Err(e) => return History::Damaged(format!("its directory could not be read: {e}"), false),
     }
     // (the policy record first: it is made after the ledger's first record, so one that is there
     // now says that record was written, whatever another session's start writes meanwhile)
-    let record = crate::policy_record::read(own);
+    let bound = crate::policy_record::bound(own);
     let bytes = match sound_bytes(own) {
         Ok(bytes) => bytes,
-        Err(why) => return History::Damaged(why),
+        Err(why) => return History::Damaged(why, matches!(bound, Ok(Some(_)))),
     };
-    let binding = match record {
-        Ok(record) => record.and_then(|record| record.binding),
+    let binding = match bound {
+        Ok(binding) => binding,
         Err(why) => return History::RecordUnread(why),
     };
     match (bytes, binding) {
         (None, Some(_)) => History::Missing,
-        (Some(bytes), Some((binding, _))) if baseline_in(&bytes).is_none() => {
-            History::NoFirstRecord(binding)
-        }
-        _ => History::Usable,
+        (Some(bytes), Some(binding)) => match baseline_in(&bytes) {
+            None => History::NoFirstRecord(binding),
+            Some(now) if !named_by(&binding, &now) => History::OtherFirstRecord(binding, now),
+            Some(_) => History::Usable,
+        },
+        (_, None) => History::Usable,
     }
 }
 
-/// `Err` where an append would begin a ledger in the place of one that is missing
-/// ([`History::Missing`]), or where the policy record cannot say whether it would.
-fn not_begun_anew(own: &Path) -> Result<(), String> {
-    // (in this order as in [`history`])
-    let record = crate::policy_record::read(own);
-    if !matches!(opened(own), Ok(None)) {
-        return Ok(());
-    }
-    match record {
-        Ok(record) if record.as_ref().is_none_or(|r| r.binding.is_none()) => Ok(()),
-        Ok(_) => Err(
-            "it is missing, and this project's policy record names the history it held, so no other was begun"
+/// Whether `baseline` is the first record the policy record's `binding` was made beside.
+pub(crate) fn named_by(binding: &crate::policy_record::Binding, baseline: &Baseline) -> bool {
+    binding.baseline_head == baseline.head
+        && binding.baseline_tips_sha256 == tips_sha256(&baseline.tips)
+}
+
+/// Set before the first write of this process to a project's ledger or policy record, whatever becomes
+/// of that write.
+static WRITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A write to one of the project's records begins.
+pub(crate) fn writing() {
+    WRITING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether this process, which is one hook, can have written to a project's records. Only `false` is
+/// proof: what stands on disk now does not say what this hook wrote (Vesper's answer 41, point 1).
+pub(crate) fn may_have_written() -> bool {
+    WRITING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether there is no ledger in `own`: a writer then takes the project lock first ([`append`]).
+pub(crate) fn absent(own: &Path) -> bool {
+    matches!(opened(own), Ok(None))
+}
+
+/// `Err` where a record appended after `bytes` (`None`: there is no ledger) would stand in the place
+/// of the history the policy record names, or where that record cannot say whether it would: no first
+/// record, no start and no verdict makes another history of the project (Vesper's answers 33, point 8,
+/// and 38, point 1). `bound` was read before the ledger, as in [`history`].
+fn not_begun_anew(
+    bound: &Result<Option<crate::policy_record::Binding>, String>,
+    bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    let baseline = bytes.and_then(baseline_in);
+    let binding = match bound {
+        Ok(binding) => binding.as_ref(),
+        Err(_) if baseline.is_some() => return Ok(()),
+        Err(why) => {
+            return Err(format!(
+                "it has no first record, and {why}, so none was begun"
+            ));
+        }
+    };
+    match (binding, baseline) {
+        (None, _) => Ok(()),
+        (Some(binding), Some(now)) if named_by(binding, &now) => Ok(()),
+        (Some(_), _) => Err(
+            "it does not hold the history this project's policy record names, so nothing was written to it"
                 .to_owned(),
         ),
-        Err(why) => Err(format!("it is missing, and {why}, so no other was begun")),
     }
 }
 
@@ -1379,6 +1447,7 @@ mod tests {
     fn written(label: &str) -> (Scratch, std::path::PathBuf, String) {
         let scratch = Scratch::new(&format!("ledger-unit-{label}"));
         let own = scratch.path().to_path_buf();
+        let held = crate::policy_record::lock(&own, Duration::from_secs(5)).unwrap();
         let names = [
             Name::Commit(ID.to_owned()),
             Name::Tree {
@@ -1415,13 +1484,32 @@ mod tests {
             seals: None,
             blocked: true,
         });
-        append_stop(&own, "session-a", &units, &"5".repeat(64), WAIT).unwrap();
-        append_check(&own, "session-a", 3, 1, WAIT).unwrap();
+        append_stop(
+            &own,
+            "session-a",
+            &units,
+            &"5".repeat(64),
+            Some(&held),
+            WAIT,
+        )
+        .unwrap();
+        append_check(&own, "session-a", 3, 1, Some(&held), WAIT).unwrap();
         let baseline = Baseline {
             tips: vec![ID.to_owned(), OTHER.to_owned()],
             head: Some(ID.to_owned()),
         };
-        assert!(append_start(&own, "session-b", "m", Some(ID), Some(&baseline), WAIT).unwrap());
+        assert!(
+            append_start(
+                &own,
+                "session-b",
+                "m",
+                Some(ID),
+                Some(&baseline),
+                Some(&held),
+                WAIT
+            )
+            .unwrap()
+        );
         let mut text = std::fs::read_to_string(own.join(FILE)).unwrap();
         let _ = writeln!(
             text,
@@ -1827,6 +1915,7 @@ mod tests {
     #[test]
     fn nothing_is_appended_to_a_ledger_that_is_not_whole() {
         let (_scratch, own, text) = written("append");
+        let held = crate::policy_record::lock(&own, Duration::from_secs(5)).unwrap();
         assert!(frontier(&own).is_ok());
         let baseline = Baseline {
             tips: vec![ID.to_owned()],
@@ -1846,16 +1935,99 @@ mod tests {
         for (how, bytes) in cases {
             std::fs::write(own.join(FILE), &bytes).unwrap();
             assert!(
-                append_start(&own, "n", "t", Some(ID), Some(&baseline), wait).is_err(),
+                append_start(&own, "n", "t", Some(ID), Some(&baseline), Some(&held), wait).is_err(),
                 "{how}"
             );
-            assert!(append_baseline(&own, &baseline, wait).is_err(), "{how}");
-            assert!(append_check(&own, "n", 1, 0, wait).is_err(), "{how}");
+            assert!(
+                append_baseline(&own, &baseline, Some(&held), wait).is_err(),
+                "{how}"
+            );
+            assert!(
+                append_check(&own, "n", 1, 0, Some(&held), wait).is_err(),
+                "{how}"
+            );
             assert_eq!(std::fs::read(own.join(FILE)).unwrap(), bytes, "{how}");
         }
         std::fs::write(own.join(FILE), &text).unwrap();
-        append_check(&own, "n", 1, 0, wait).unwrap();
+        append_check(&own, "n", 1, 0, Some(&held), wait).unwrap();
         assert!(std::fs::read_to_string(own.join(FILE)).unwrap().len() > text.len());
+    }
+
+    /// No writer puts a record in the place of the history that the policy record names, also where that
+    /// history went after its caller looked (KI-495): no ledger is made, not an empty one either, and
+    /// one that is there and is not that history keeps its bytes. With the history back each writes.
+    #[test]
+    fn nothing_is_written_in_the_place_of_the_history_the_policy_record_names() {
+        let (_scratch, own, text) = written("not-anew");
+        let held = crate::policy_record::lock(&own, Duration::from_secs(5)).unwrap();
+        let wait = Duration::from_millis(200);
+        let first = first_baseline(&own).unwrap().unwrap();
+        let binding = crate::policy_record::Binding {
+            policy: "warden.toml".to_owned(),
+            baseline_head: first.head.clone(),
+            baseline_tips_sha256: tips_sha256(&first.tips),
+            policy_sha256: None,
+        };
+        let record = crate::policy_record::binding_value(&binding);
+        crate::policy_record::append(&own, &held, &record).unwrap();
+        let named = std::fs::read(own.join("policy.jsonl")).unwrap();
+        // (the same `HEAD`, and one commit more that was there: another history all the same)
+        let mut other = first.clone();
+        other.tips.push("e".repeat(40));
+        let refused = |how: &str| {
+            for baseline in [&first, &other] {
+                let start =
+                    append_start(&own, "n", "t", Some(ID), Some(baseline), Some(&held), wait);
+                assert!(start.is_err(), "{how}");
+                // (a ledger with a first record is not given another: nothing to refuse)
+                let first = append_baseline(&own, baseline, Some(&held), wait);
+                assert!(!matches!(first, Ok(true)), "{how}");
+            }
+            assert!(
+                append_check(&own, "n", 1, 0, Some(&held), wait).is_err(),
+                "{how}"
+            );
+            assert_eq!(
+                std::fs::read(own.join("policy.jsonl")).unwrap(),
+                named,
+                "{how}"
+            );
+        };
+
+        // the file is gone when it would be made
+        std::fs::remove_file(own.join(FILE)).unwrap();
+        assert_eq!(history(&own), History::Missing);
+        refused("no ledger");
+        assert!(absent(&own), "a ledger was made");
+
+        // a file is there when it would be written, and it is not the history
+        let line = |baseline: &Baseline| {
+            let record = json!({
+                "v": VERSION, "kind": "baseline", "head": baseline.head,
+                "tips_count": baseline.tips.len(), "tips_sha256": tips_sha256(&baseline.tips),
+                "tips": baseline.tips,
+            });
+            format!("{record}\n")
+        };
+        for (how, bytes) in [
+            ("empty", String::new()),
+            ("another first record", line(&other)),
+        ] {
+            std::fs::write(own.join(FILE), &bytes).unwrap();
+            refused(how);
+            assert_eq!(
+                std::fs::read_to_string(own.join(FILE)).unwrap(),
+                bytes,
+                "{how}"
+            );
+        }
+
+        // the counterpart: the history itself
+        std::fs::write(own.join(FILE), &text).unwrap();
+        assert_eq!(history(&own), History::Usable);
+        assert!(!append_start(&own, "n", "t", Some(ID), Some(&other), Some(&held), wait).unwrap());
+        append_check(&own, "n", 1, 0, Some(&held), wait).unwrap();
+        assert_eq!(first_baseline(&own).unwrap(), Some(first));
     }
 
     /// Release 0.11.1, ruling 4: every stop record of this build carries the digest of what the
@@ -1907,6 +2079,7 @@ mod tests {
     fn a_pass_sealed_to_a_policy_that_was_never_accepted_is_judged_again() {
         let scratch = Scratch::new("ledger-unit-sealed-passes");
         let own = scratch.path().to_path_buf();
+        let held = crate::policy_record::lock(&own, Duration::from_secs(5)).unwrap();
         let ids: Vec<String> = (1..=5).map(|n| format!("{n:040x}")).collect();
         let sealed = |policy: Option<&str>| {
             policy.map(|policy| Seals {
@@ -1933,7 +2106,15 @@ mod tests {
             unit(&ids[4], "pass", ReasonClass::Pass, Some(&other)),
             unit(&ids[4], "pass", ReasonClass::Pass, Some(&accepted)),
         ];
-        append_stop(&own, "session-a", &units, &"5".repeat(64), WAIT).unwrap();
+        append_stop(
+            &own,
+            "session-a",
+            &units,
+            &"5".repeat(64),
+            Some(&held),
+            WAIT,
+        )
+        .unwrap();
         let mut found = frontier(&own).unwrap();
         assert_eq!(found.judged.len(), 5, "{found:?}");
         found.passes_sealed_to(&std::collections::BTreeSet::from([accepted]));

@@ -675,19 +675,22 @@ fn no_accepted_policy_judges_under_the_session_base_alone_and_says_so() {
     // (never "no accepted policy"): the policy at the session's base still fails what it fails
     let p = project("unreadable", Some(STRICT));
     p.start("k0", "startup");
+    p.start("k1", "startup");
     let file = p.root.join(".git/deep-diff-forge/ledger.jsonl");
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
-    let said = p.start("k1", "startup");
+    // (a session that begins beside it gets no base, KI-489)
+    let said = p.start("k2", "startup");
     assert!(
-        said.split_whitespace().collect::<Vec<_>>().join(" ").contains(
-            "- This project's accepted policy cannot be read (this project's ledger cannot be read whole"
-        ),
+        said.contains("DDF could not use this project's ledger ("),
         "{said}"
     );
     std::fs::write(p.root.join("k.md"), KEY).unwrap();
     let decision = p.stop("k1");
-    assert!(blocks(&decision), "{decision}");
+    assert!(
+        blocks(&decision) && words(&decision).contains("the judge fails this change"),
+        "{decision}"
+    );
     assert!(
         words(&decision).contains("the project's accepted policy cannot be had while the ledger cannot be read, so a change that policy does not fail or hold is UNJUDGED"),
         "{decision}"
