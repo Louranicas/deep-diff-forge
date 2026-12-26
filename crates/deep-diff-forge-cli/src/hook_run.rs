@@ -2934,17 +2934,40 @@ fn note_session(state_file: &Path) -> Option<&str> {
 /// and has no target ([`Untargeted::Form`]). `Err`: the name could not be looked at (a directory
 /// above it that this user may not search), so whether there is a note is not known.
 fn resuming_at(state_file: &Path) -> std::io::Result<Option<Resuming>> {
-    use std::io::ErrorKind;
     let note = resuming_file(state_file);
-    match std::fs::symlink_metadata(&note) {
-        Ok(_) => {}
+    let there = std::fs::symlink_metadata(&note).map(drop);
+    resuming_read(state_file, there, || read_unfollowed(&note))
+}
+
+/// [`resuming_at`] of the note in the open directory `at`, whatever the directory's name names by
+/// now: what a hook that changes the note, or takes it away, decides by.
+fn resuming_in(at: &At, state_file: &Path) -> std::io::Result<Option<Resuming>> {
+    let note = note_name(state_file);
+    let there = at.identity_of(&note).map(drop);
+    resuming_read(state_file, there, || at.file(&note, At::READ))
+}
+
+/// The name, in its directory, of the note beside the state file `state_file`.
+fn note_name(state_file: &Path) -> PathBuf {
+    resuming_file(Path::new(state_file.file_name().unwrap_or_default()))
+}
+
+/// [`resuming_at`] of a note whose name was looked at with the answer `there`, and that `open` opens.
+fn resuming_read(
+    state_file: &Path,
+    there: std::io::Result<()>,
+    open: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<Option<Resuming>> {
+    use std::io::ErrorKind;
+    match there {
+        Ok(()) => {}
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
         Err(error) => return Err(error),
     }
     let mut text = String::new();
-    let read = read_unfollowed(&note)
+    let read = open()
         .and_then(|file| file.take(NOTE_CAP).read_to_string(&mut text))
         .ok()
         .and_then(|_| Resuming::from_text(&text, state_file));
@@ -2960,7 +2983,12 @@ const UNREAD_NOTE: Resuming = Resuming {
 /// Whether another hook of the session of `state_file` was held, by its note now; also where that
 /// cannot be told.
 fn held_by_now(state_file: &Path) -> bool {
-    match resuming_at(state_file) {
+    says_held(resuming_at(state_file))
+}
+
+/// [`held_by_now`] of the note as it was read.
+fn says_held(note: std::io::Result<Option<Resuming>>) -> bool {
+    match note {
         Ok(None) => false,
         Ok(Some(note)) => note.phase == ResumePhase::Held,
         Err(_) => true,
@@ -3419,16 +3447,22 @@ impl Session {
         if !at.still_named() {
             return refused("the state directory was moved");
         }
-        let Some(mut note) = resuming_at(&self.file)? else {
+        self.note_held_in(&at)
+    }
+
+    /// [`Session::note_held`] in the open directory `at`, whose write turn the hook has: the note is
+    /// read there and written there, also where another directory is at its name by now.
+    fn note_held_in(&self, at: &At) -> std::io::Result<()> {
+        let Some(mut note) = resuming_in(at, &self.file)? else {
             return Ok(());
         };
         if note.phase == ResumePhase::Held {
             return Ok(());
         }
         note.phase = ResumePhase::Held;
-        ignore_everything_at(&at);
-        let name = resuming_file(Path::new(self.file.file_name().unwrap_or_default()));
-        write_private_unless_at(&at, &name, &note.text(&self.file), || Ok(()))
+        ignore_everything_at(at);
+        let text = note.text(&self.file);
+        write_private_unless_at(at, &note_name(&self.file), &text, || Ok(()))
     }
 
     /// What fixes the earlier start this pending resumption goes on with, for a hook that found the
@@ -3463,10 +3497,16 @@ impl Session {
         };
         if let Ok(at) = At::open(dir, false)
             && let Ok(Some(_turn)) = at.write_turn(ADVICE_LOCK_WAIT)
-            && !held_by_now(&self.file)
         {
-            let note = resuming_file(Path::new(self.file.file_name().unwrap_or_default()));
-            let _ = at.remove(&note);
+            self.forget_note_in(&at);
+        }
+    }
+
+    /// [`Session::forget_note`] in the open directory `at`, whose write turn the hook has: the note
+    /// that is looked at there is the one that is taken away.
+    fn forget_note_in(&self, at: &At) {
+        if !says_held(resuming_in(at, &self.file)) {
+            let _ = at.remove(&note_name(&self.file));
         }
     }
 
@@ -21212,6 +21252,93 @@ mod tests {
             session.forget_note();
             let left = resuming_at(&file).unwrap();
             assert_eq!(left, held.then_some(now), "THE NOTE");
+        }
+    }
+
+    /// Package RBASE, Vesper's report 3, R1: a hook that has the write turn of the state directory
+    /// reads the note, changes it and takes it away in that directory, also where another process
+    /// moved it away since the hook looked at its name and put another there. The other directory's
+    /// target comes into no note, a held note is not taken away for what stands or lacks in the other,
+    /// what this build cannot read stays as it is, and the other directory is not touched. With the
+    /// directory at its name (the controls) the same hooks do the same.
+    #[test]
+    fn a_note_is_read_in_the_directory_whose_write_turn_is_held() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-note-directory");
+        let (hooks, away) = (scratch.join("hooks"), scratch.join("away"));
+        let file = state_file(&hooks, "s");
+        let name = note_name(&file);
+        let note = |phase, why| {
+            let target = Err(why);
+            Resuming { phase, target }.text(&file)
+        };
+        let (begun, held) = (
+            note(ResumePhase::Begun, Untargeted::StateUnread),
+            note(ResumePhase::Held, Untargeted::StateUnread),
+        );
+        let (other_begun, other_held) = (
+            note(ResumePhase::Begun, Untargeted::NoRepository),
+            note(ResumePhase::Held, Untargeted::NoRepository),
+        );
+        let malformed = begun.replace("unanchored", "known_empty");
+        // (what stood there, what a held hook leaves of it, what a start that found nothing does)
+        for (there, after_held, after_forgotten) in [
+            (Some(&begun), Some(&held), None),
+            (Some(&held), Some(&held), Some(&held)),
+            (Some(&malformed), Some(&malformed), Some(&malformed)),
+            (None, None, None),
+        ] {
+            for other in [
+                None,
+                Some(None),
+                Some(Some(&other_begun)),
+                Some(Some(&other_held)),
+                Some(Some(&malformed)),
+            ] {
+                for forget in [false, true] {
+                    for dir in [&hooks, &away] {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    std::fs::create_dir(&hooks).unwrap();
+                    if let Some(there) = there {
+                        std::fs::write(hooks.join(&name), there).unwrap();
+                    }
+                    let session = Session {
+                        dir: hooks.clone(),
+                        file: file.clone(),
+                        ..Session::in_memory()
+                    };
+                    let at = At::open(&hooks, false).unwrap();
+                    let turn = at.write_turn(WRITE_TURN_WAIT);
+                    assert!(matches!(turn, Ok(Some(_))) && at.still_named(), "(control)");
+                    if let Some(other) = other {
+                        std::fs::rename(&hooks, &away).unwrap();
+                        std::fs::create_dir(&hooks).unwrap();
+                        if let Some(other) = other {
+                            std::fs::write(hooks.join(&name), other).unwrap();
+                        }
+                    }
+                    if forget {
+                        session.forget_note_in(&at);
+                    } else {
+                        session.note_held_in(&at).unwrap();
+                    }
+                    let own = if other.is_some() { &away } else { &hooks };
+                    let left = std::fs::read_to_string(own.join(&name)).ok();
+                    let after = if forget { after_forgotten } else { after_held };
+                    let said = format!("{there:?} beside {other:?}");
+                    let what = if forget { "TAKEN AWAY" } else { "WRITTEN" };
+                    assert_eq!(left.as_ref(), after, "{what} by another directory: {said}");
+                    if let Some(other) = other {
+                        let stands = std::fs::read_to_string(hooks.join(&name)).ok();
+                        assert_eq!(stands.as_ref(), other, "THE OTHER: {said}");
+                        assert_eq!(
+                            std::fs::read_dir(&hooks).unwrap().count(),
+                            usize::from(other.is_some()),
+                            "THE OTHER: {said}"
+                        );
+                    }
+                }
+            }
         }
     }
 
