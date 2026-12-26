@@ -13313,7 +13313,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     let deadline = deadline.with_project(&work.place);
     if let Some(why) = session.inside(&work.place.top) {
         session.not_pending()?;
-        return Ok(Some(hook::unjudged_output(&why.text)));
+        return not_judged(&work.place.own, false, why)
+            .or_else(|why| Ok(Some(hook::unjudged_output(&why.text))));
     }
     if let Err(why) = begin_in_ledger(input, &mut session, &mut work, deadline, true)? {
         return Ok(refused_stop(&work.place.own, &why));
@@ -13406,8 +13407,14 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                         frontier.passes_sealed_to(&sealed_to);
                     }
                     let second = accepted.second_half(&work.place, &base, &name, deadline);
-                    let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd)))
-                        .map_err(scratch_failed)?;
+                    let base_kept = session.keeps_base(&work.project.base);
+                    let made = Scratch::new(&work.place, Some(Path::new(&input.cwd)));
+                    let scratch = match made {
+                        Ok(scratch) => scratch,
+                        Err(text) => {
+                            return Ok(not_judged(&own, base_kept, scratch_failed(text))?);
+                        }
+                    };
                     let number = session.state.stops.saturating_add(1);
                     let (judging, look, more) = stop_deadlines(&work.place, deadline);
                     let stopping = Stopping {
@@ -13427,8 +13434,13 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                         active: input.stop_hook_active,
                         frontier: &frontier,
                     };
-                    let mut judging = judge_units(&stopping, &tips, &known, &session.state.blocked)
-                        .map_err(scratch_failed)?;
+                    let judged = judge_units(&stopping, &tips, &known, &session.state.blocked);
+                    let mut judging = match judged {
+                        Ok(judging) => judging,
+                        Err(text) => {
+                            return Ok(not_judged(&own, base_kept, scratch_failed(text))?);
+                        }
+                    };
                     attribute(&work.place, &mut judging.units);
                     // Decided by what had blocked before this stop; then this stop is
                     // remembered.
@@ -13691,6 +13703,18 @@ fn held_for_history(decision: StopDecision, cause: &str) -> StopDecision {
     StopDecision::Block {
         reason: format!("{HOLD_STOP_PREFIX}{cause}\n{said}"),
     }
+}
+
+/// What a stop says that could judge nothing, for `why`, beside the project's records in `own`: where
+/// they hold no longer the history that the policy record names it is held for that, and `why` follows
+/// (Vesper's answer 39, point 1); else `Err` with `why`, for the caller to say as it does.
+fn not_judged(own: &Path, base_kept: bool, why: Why) -> Result<Option<String>, Why> {
+    if !history_gone(own) {
+        return Err(why);
+    }
+    let message = Some(hook::unjudged_message(&why.text));
+    let decision = held_for_history(StopDecision::Allow { message }, history_cause(base_kept));
+    Ok(hook::stop_output(&decision))
 }
 
 /// What a stop says whose session was refused its first record beside the project's records in `own`,

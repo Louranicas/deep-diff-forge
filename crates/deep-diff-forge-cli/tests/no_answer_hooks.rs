@@ -3657,6 +3657,92 @@ fn held_while_missing(row: &mut Row, how: &str) {
     );
 }
 
+/// A session of a project whose history is named, and a stop of it that can judge nothing: from a
+/// linked tree that a ceiling hides and whose record cannot be read (real: mode 0444), where the hook
+/// has no place for its scratch files.
+fn no_scratch_place(label: &str) -> (Project, PathBuf) {
+    let p = project(label, STRICT);
+    let tree = p.dir.join("wt");
+    p.linked(&tree);
+    let sub = tree.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    p.start("k0");
+    *p.ceiling.borrow_mut() = Some(tree);
+    mode(&p.root.join(".git/worktrees"), 0o444);
+    (p, sub)
+}
+
+/// A session of a project whose history is named, and whose state lies inside the working tree now:
+/// no scratch file of the hook has a place there.
+fn state_in_the_tree(label: &str) -> Project {
+    let p = project(label, STRICT);
+    p.start("k0");
+    let (state, inside) = (p.dir.join("s"), p.root.join("s"));
+    std::fs::rename(&state, &inside).unwrap();
+    std::os::unix::fs::symlink(&inside, &state).unwrap();
+    p
+}
+
+/// What the stops of k0 from `cwd` say.
+fn stops_from(p: &Project, cwd: &Path) -> [Said; 2] {
+    ["", "active"].map(|source| {
+        let at = At { cwd, client: None };
+        p.hook("stop", "k0", source, at)
+    })
+}
+
+/// Vesper's answer 39, point 1: every stop that reaches the check is held, also one that has nothing
+/// it could judge. Two of them: the hook has no place for its scratch files, and the session's state
+/// lies inside the project's working tree. The cause of that is said after the hold. Controls: with
+/// the history there each is UNJUDGED as before.
+#[test]
+fn a_stop_that_can_judge_nothing_is_held_while_the_history_is_missing() {
+    let mut row = Row::new("A39");
+    for shape in ["no scratch place", "the state in the tree"] {
+        for removed in [false, true] {
+            let (p, cwd, cause, held) = if shape == "no scratch place" {
+                let (p, sub) = no_scratch_place("a39e");
+                (p, sub, "could not all be read", history_gone())
+            } else {
+                let p = state_in_the_tree("a39i");
+                let root = p.root.clone();
+                let cause = "lies inside the project's working tree";
+                (p, root, cause, words_of("HISTORY_GONE_NO_BASE"))
+            };
+            let path = p.own().join("ledger.jsonl");
+            let policy = std::fs::read(p.own().join("policy.jsonl")).unwrap();
+            if removed {
+                std::fs::remove_file(&path).unwrap();
+            }
+            for said in stops_from(&p, &cwd) {
+                if removed {
+                    row.must(
+                        said.blocks && said.text.contains(held) && said.text.contains(cause),
+                        &format!("{shape}: the stop is held, and says why nothing was judged"),
+                        &said,
+                    );
+                } else {
+                    row.control(
+                        !said.blocks && said.unjudged() && said.text.contains(cause),
+                        &format!("{shape}: with its history the stop is UNJUDGED"),
+                        &said,
+                    );
+                }
+            }
+            row.must(
+                path.exists() != removed
+                    && std::fs::read(p.own().join("policy.jsonl")).unwrap() == policy,
+                &format!("{shape}: nothing is written to the project's records"),
+                &removed,
+            );
+            if shape == "no scratch place" {
+                mode(&p.root.join(".git/worktrees"), 0o755);
+            }
+        }
+    }
+    row.done();
+}
+
 /// Where the policy record itself cannot be read (real: mode 000) no history is known to be named, and
 /// a stop claims none: it says what it could not read. That is not that no history is named: nothing
 /// is begun anew, a new session gets no base, and nothing is passed. (That such a stop does not block
