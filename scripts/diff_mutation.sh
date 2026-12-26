@@ -12,7 +12,14 @@ mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 # Pathspecs resolve against the current directory: from a subdirectory `crates/` matches nothing
 # and the gate would pass with no mutants tested. Run at the root, where cargo mutants runs too.
+scripts_dir=$(cd "$(dirname "$0")" && pwd -P)
 cd "$(git rev-parse --show-toplevel)"
+# Lane PDOOR (ruling 5, A3.1): a runner's inheritable descriptors above 2 would reach every test
+# binary of the baseline and of each mutant, and the product's libraries refuse a child start
+# while they are held: scripts/clean_child_boundary.sh closes them first.
+# shellcheck source=scripts/clean_child_boundary.sh
+. "$scripts_dir/clean_child_boundary.sh"
+clean_child_boundary diff_mutation.sh "cargo mutants" || exit 2
 base="$(git merge-base "$base_ref" HEAD)"
 # Pin the diff format: a local diff.noprefix, diff.mnemonicPrefix, external diff or colour would
 # change the `+++ b/` lines cargo mutants reads. core.quotePath=false writes a non-ASCII path as
@@ -36,6 +43,12 @@ fi
 # tests take about 35 minutes on CI's ubuntu-26.04 runner (the gate job's first pass took 2,043 s
 # and 2,106 s in runs 45701563166 and 45670721783), so `--timeout 300` failed every shard on its
 # baseline. The floor of 2400 s is above both and binds only on a baseline measured shorter.
-cargo mutants --no-config --in-diff "$out/pr.diff" --test-workspace true \
+# `--jobserver false` (lane PDOOR, ruling 6): cargo mutants 27.1.0's own jobserver is a pipe it
+# hands to each cargo it starts as two inheritable descriptors (CARGO_MAKEFLAGS names them), and
+# cargo passes the pipe on to every test binary, which the libraries then refuse to let start a
+# child: every shard's unmutated baseline failed in run 49355013795. Measured locally with the same
+# version: with its jobserver a test binary held four inheritable descriptors on that pipe; without
+# it, none. The clean start above cannot close them: cargo mutants makes them after it.
+cargo mutants --no-config --in-diff "$out/pr.diff" --test-workspace true --jobserver false \
   --timeout-multiplier 2 --minimum-test-timeout 2400 \
   --shard "$shard" --output "$out"

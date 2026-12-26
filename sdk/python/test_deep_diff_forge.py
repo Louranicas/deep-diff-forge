@@ -2,6 +2,7 @@
 
 Run: DDF_BIN=target/debug/deep-diff-forge python3 -I sdk/python/test_deep_diff_forge.py
 """
+import errno
 import hashlib
 import json
 import os
@@ -54,6 +55,7 @@ def cli_diagnostics(patch):
 # JSON file of real pages and argv[2] how to tamper with them; ``engine.initialize`` is protocol 3.
 STUB = r"""
 import json, sys
+QUOTING = 'malformed hunk header at line 3: "@@ -1,zq7MARKER\u202e +1 @@"'
 source, mode = sys.argv[1], sys.argv[2]
 if mode == "transcript":
     records = []
@@ -66,7 +68,7 @@ if mode == "transcript":
         params = asked.get("params") if isinstance(asked, dict) else None
         if isinstance(asked, dict) and isinstance(params, (dict, type(None))):
             records.append((asked.get("method"), (params or {}).get("protocol"), json.loads(record["response"])))
-elif mode not in ("speaks2", "claims3"):
+elif mode not in ("speaks2", "claims3", "quotes"):
     pages = json.load(open(source, encoding="utf-8"))
 for line in sys.stdin:
     request = json.loads(line)
@@ -80,6 +82,8 @@ for line in sys.stdin:
         answer = {"jsonrpc": "2.0", "result": {"protocol": 2 if mode == "speaks2" else 3}}
     elif mode == "claims3":
         answer = {"jsonrpc": "2.0", "error": {"code": -32601, "message": "method not found: diff.diagnostics"}}
+    elif mode == "quotes":
+        answer = {"jsonrpc": "2.0", "error": {"code": 4, "message": QUOTING}}
     else:
         cursor = params.get("cursor")
         index = 0 if cursor is None else next((i + 1 for i, p in enumerate(pages)
@@ -108,6 +112,17 @@ for line in sys.stdin:
                 page["page"]["count"] += 1
             if mode == "empty" and index == 2:
                 page["page"]["count"], page["diagnostics"] = 0, []
+            # Register KI-284: the five refusals no test held.
+            if mode == "over":
+                page["page"]["total"] = 10 ** 9
+            if mode == "count" and index == 1:
+                page["page"]["count"] += 1
+            if mode == "cursor" and index == 1:
+                page["page"]["next_cursor"] = 5
+            if mode == "nopage" and index == 1:
+                del page["page"]
+            if mode == "cutword" and index == 1:
+                page["cut"] = 5
             answer = {"jsonrpc": "2.0", "result": page}
     answer["id"] = request["id"]
     print(json.dumps(answer), flush=True)
@@ -237,6 +252,15 @@ class Diagnostics(unittest.TestCase):
                         client.rank_patch(broken)
                     self.assertIn("zq7MARKER", released.exception.message)
 
+    def test_a_daemons_message_is_raised_as_it_came(self):
+        # Register KI-285: the SDK cuts nothing from a daemon's message, even one that quotes the
+        # patch (this release's diff.diagnostics does not; a daemon that did would be shown whole).
+        with ddf.StdioClient((sys.executable, "-I", "-c", STUB, str(TRANSCRIPT), "quotes"), timeout=10) as stub:
+            with self.assertRaises(ddf.RpcError) as caught:
+                stub.diagnostics_patch(PATCH)
+        self.assertEqual((caught.exception.code, caught.exception.message),
+                         (4, 'malformed hunk header at line 3: "@@ -1,zq7MARKER\u202e +1 @@"'))
+
     def test_an_old_daemon_raises_protocol_too_old(self):
         stub = ddf.StdioClient((sys.executable, "-I", "-c", STUB, str(TRANSCRIPT), "transcript"), timeout=10)
         with stub:
@@ -274,7 +298,13 @@ class Diagnostics(unittest.TestCase):
                  ("repeat", 3, "a cursor came back"),
                  ("endless", last + 1, "the cursors did not end with the document"),
                  ("empty", 3, "a page holds no diagnostic"),
-                 ("past", len(pages), "a page goes past total")]
+                 ("past", len(pages), "a page goes past total"),
+                 # Register KI-284: the five refusals no test held (five plants stayed green).
+                 ("over", 1, "total is more diagnostics than the patch has bytes"),
+                 ("count", 2, "a page's count is not the diagnostics it holds"),
+                 ("cursor", 2, "next_cursor is neither a string nor null"),
+                 ("nopage", 2, "a page has no page member of the contract"),
+                 ("cutword", len(pages), "a page is not a deep-diff-forge.diagnostics.v0 page")]
         with tempfile.TemporaryDirectory() as directory:
             source = pathlib.Path(directory) / "pages.json"
             source.write_text(json.dumps(pages), encoding="utf-8")
@@ -327,6 +357,46 @@ class Diagnostics(unittest.TestCase):
             self.assertNotIn("\u202e", str(error))
             self.assertIsInstance(error, ddf.PagingError)
 
+    def test_a_document_of_another_schema_is_refused_though_it_hashes(self):
+        # Review round 1, SDK-A-M1: a genuine one-page answer with only its schema identifier
+        # changed and the checksum of those bytes was returned as Diagnostics; the Rust client
+        # refuses it (Error::Document). The checksum holds the bytes, not the schema.
+        with ddf.StdioClient((BIN, "rpc")) as client:
+            page = client.call("diff.diagnostics", patch=PATCH)
+        self.assertIsNone(page["page"]["next_cursor"])
+        other = cli_diagnostics(PATCH).replace(b'"deep-diff-forge.diagnostics.v0"', b'"example.diagnostics.v1"', 1)
+        self.assertIn(b'"example.diagnostics.v1"', other)
+        page["schema"] = "example.diagnostics.v1"
+        page["page"]["document_sha256"] = hashlib.sha256(other).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            source = pathlib.Path(directory) / "pages.json"
+            source.write_text(json.dumps([page]), encoding="utf-8")
+            with ddf.StdioClient((sys.executable, "-I", "-c", STUB, str(source), "ok"), timeout=10) as stub:
+                with self.assertRaises(ddf.PagingError) as caught:
+                    stub.diagnostics_patch(PATCH)
+        self.assertEqual((caught.exception.pages, caught.exception.problem),
+                         (1, "its schema is not deep-diff-forge.diagnostics.v0"))
+
+    def test_unknown_members_are_named_at_most_eight_each_cut_to_64_characters(self):
+        # Register KI-284: the bounds of UnknownMembers.members. Nine unknown members of 70
+        # characters at the top of the first page: eight are named, each its first 64 characters
+        # and "...", in name order.
+        patch = PATCH
+        with ddf.StdioClient((BIN, "rpc")) as client:
+            page = client.call("diff.diagnostics", patch=patch)
+        self.assertIsNone(page["page"]["next_cursor"])
+        names = [f"m{i}" + "a" * 68 for i in range(9)]
+        for name in names:
+            page[name] = True
+        with tempfile.TemporaryDirectory() as directory:
+            source = pathlib.Path(directory) / "pages.json"
+            source.write_text(json.dumps([page]), encoding="utf-8")
+            with ddf.StdioClient((sys.executable, "-I", "-c", STUB, str(source), "ok"), timeout=10) as stub:
+                with self.assertRaises(ddf.UnknownMembers) as caught:
+                    stub.diagnostics_patch(patch)
+        self.assertEqual(caught.exception.members, [name[:64] + "..." for name in names[:8]])
+        self.assertTrue(all(len(name) == 67 for name in caught.exception.members))
+
     def test_a_daemon_that_claims_protocol_3_without_the_method_is_named(self):
         error = ddf.ProtocolTooOld(3, 3, "diff.diagnostics")
         self.assertEqual(str(error), "protocol too old: the daemon reported engine protocol 3 and does not know "
@@ -364,6 +434,10 @@ class Responses(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "error": {"code": "4", "message": "m"}},
             {"jsonrpc": "2.0", "id": 1, "error": {"code": 4}},
             [],
+            # Register KI-275: an id of another type is another request's, though Python finds
+            # 1.0 == 1 (the Rust client reads the id as an integer and refuses these too).
+            {"jsonrpc": "2.0", "id": 1.0, "result": {}},
+            {"jsonrpc": "2.0", "id": 1.0, "error": {"code": 4, "message": "m"}},
         ]:
             with self.subTest(bad=bad), self.assertRaises(ddf.TransportError):
                 ddf._result(bad, 1)
@@ -441,6 +515,22 @@ class Bounds(unittest.TestCase):
         finally:
             ddf.MAX_REQUEST_BYTES = original
 
+
+    def test_the_install_lines_name_this_version(self):
+        # Register KI-117: the install lines named old tags (@v0.11.0, @v0.8.3). Every Git install
+        # line, in the README, the package metadata and the reference, names this client's own
+        # version, which cli/tests/python_sdk.rs holds equal to the workspace's; so do the README's
+        # other mentions of the version.
+        import re
+        for relative in ("sdk/python/README.md", "sdk/python/pyproject.toml", "docs/reference/mcp-sdk-daemon.md"):
+            text = (REPO / relative).read_text(encoding="utf-8")
+            tags = re.findall(r"deep-diff-forge@v([0-9][0-9A-Za-z.\-]*)#subdirectory=sdk/python", text)
+            with self.subTest(file=relative):
+                self.assertTrue(tags, "no Git install line")
+                self.assertEqual(set(tags), {ddf.__version__})
+        readme = " ".join((REPO / "sdk" / "python" / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn(f"version `{ddf.__version__}`)", readme)
+        self.assertIn(f"# e.g. {ddf.__version__} 3", readme)
 
     def test_the_cap_is_the_one_line_cap_of_the_daemon_reference(self):
         reference = " ".join((REPO / "docs" / "reference" / "mcp-sdk-daemon.md").read_text(encoding="utf-8").split())
@@ -532,6 +622,148 @@ class Bounds(unittest.TestCase):
                         self.assertEqual(client.call("daemon.health"), {})
                 finally:
                     _reap(client)
+
+
+# A stand-in for `deep-diff-forge rpc` that answers each request by its method and its `protocol`
+# param: argv[1] is a JSON object from "<method>/<protocol>" (the protocol None when absent) to the
+# answer's `result` or `error` member; any other request gets an empty result.
+SHAPED = ("import json, sys\nanswers = json.loads(sys.argv[1])\nfor line in sys.stdin:\n"
+          "    request = json.loads(line)\n"
+          "    key = request['method'] + '/' + str((request.get('params') or {}).get('protocol'))\n"
+          "    answer = dict(answers.get(key, {'result': {}}), jsonrpc='2.0', id=request['id'])\n"
+          "    print(json.dumps(answer), flush=True)")
+
+
+class Shapes(unittest.TestCase):
+    """Register KI-274: an answer whose result has another shape than its method's, a program that
+    cannot be started and a failed write are each a TransportError, never a bare AttributeError,
+    KeyError, TypeError or OSError, and a child that sent such an answer is killed and reaped."""
+
+    def test_a_result_of_another_shape_is_a_transport_error_and_kills_the_child(self):
+        refused = {"error": {"code": 2, "message": "protocol 3 is not supported"}}
+        for answers, run, reason in [
+            ({"engine.initialize/3": {"result": []}}, lambda c: c.diagnostics_patch(PATCH),
+             "^the result of engine.initialize is not an object$"),
+            ({"engine.initialize/3": {"result": None}}, lambda c: c.diagnostics_patch(PATCH),
+             "^the result of engine.initialize is not an object$"),
+            ({"engine.initialize/3": refused, "engine.initialize/None": {"result": "two"}},
+             lambda c: c.diagnostics_patch(PATCH), "^the result of engine.initialize is not an object$"),
+            ({"engine.methods/None": {"result": {}}}, lambda c: c.methods(),
+             "^the result of engine.methods has no list of methods$"),
+            ({"engine.methods/None": {"result": {"methods": 5}}}, lambda c: c.methods(),
+             "^the result of engine.methods has no list of methods$"),
+            ({"engine.methods/None": {"result": None}}, lambda c: c.methods(),
+             "^the result of engine.methods is not an object$"),
+        ]:
+            with self.subTest(answers=answers):
+                client = ddf.StdioClient((sys.executable, "-c", SHAPED, json.dumps(answers)), timeout=10)
+                try:
+                    with self.assertRaisesRegex(ddf.TransportError, reason):
+                        run(client)
+                    self.assertIsNotNone(client._process.poll(), "the child is killed")
+                    self.assertTrue(_pipes_closed(client), "the kill path closes both pipes")
+                    with self.assertRaisesRegex(ddf.TransportError, "has ended: it was killed after a failed call"):
+                        client.call("daemon.health")
+                finally:
+                    _reap(client)
+
+    def test_the_shapes_a_method_has_are_still_taken(self):
+        # The control: the same stand-in answering in the methods' shapes is believed.
+        answers = {"engine.methods/None": {"result": {"methods": [{"name": "x"}]}},
+                   "engine.initialize/3": {"result": {"protocol": 2}}}
+        client = ddf.StdioClient((sys.executable, "-c", SHAPED, json.dumps(answers)), timeout=10)
+        try:
+            self.assertEqual(client.methods(), [{"name": "x"}])
+            with self.assertRaises(ddf.ProtocolTooOld):
+                client.diagnostics_patch(PATCH)
+            self.assertIsNone(client._process.poll(), "a well-formed answer leaves the child running")
+        finally:
+            client.close()
+            _reap(client)
+
+    def test_a_program_that_cannot_be_started_is_a_transport_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for program, cause in [(os.path.join(directory, "no-such-binary"), FileNotFoundError),
+                                   (directory, PermissionError)]:
+                with self.subTest(cause=cause.__name__):
+                    with self.assertRaisesRegex(ddf.TransportError, "^deep-diff-forge rpc could not be started: ") as caught:
+                        ddf.StdioClient((program, "rpc"))
+                    self.assertIsInstance(caught.exception.__cause__, cause)
+
+    def test_a_failed_write_of_the_request_is_a_transport_error_and_kills_the_child(self):
+        client = ddf.StdioClient((sys.executable, "-c", ECHO), timeout=10)
+        real = ddf.os.write
+
+        def failing(fd, data, _client=client):
+            if fd == _client._process.stdin.fileno():
+                raise OSError(errno.EIO, "Input/output error")
+            return real(fd, data)
+
+        ddf.os.write = failing
+        try:
+            with self.assertRaisesRegex(ddf.TransportError, "^writing the request to deep-diff-forge rpc failed: .*Input/output"):
+                client.call("daemon.health")
+            self.assertIsNotNone(client._process.poll(), "the child is killed")
+            self.assertTrue(_pipes_closed(client), "the kill path closes both pipes")
+        finally:
+            ddf.os.write = real
+            _reap(client)
+
+
+class OutOfStep(unittest.TestCase):
+    """Register KI-275: a line the child wrote that no request asked for (a second line for one
+    request, or a line between two calls) is never taken as the next call's answer: the call
+    raises TransportError and the out-of-step child is killed. Before, the stale line, an error
+    with id null, was raised as the next call's RpcError."""
+
+    STALE = '{"jsonrpc":"2.0","id":null,"error":{"code":4,"message":"stale line"}}'
+
+    def _child(self, after_first):
+        # Answers each request with an empty result; after the first answer it does `after_first`.
+        code = ("import json, sys, time\nfirst = True\nfor line in sys.stdin:\n"
+                "    request = json.loads(line)\n"
+                "    answer = json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {}})\n"
+                f"    if first:\n{after_first}\n"
+                "    else:\n        sys.stdout.write(answer + '\\n'); sys.stdout.flush()\n"
+                "    first = False\n")
+        return ddf.StdioClient((sys.executable, "-c", code), timeout=10)
+
+    def test_a_second_line_for_one_request_is_a_transport_error_and_kills_the_child(self):
+        # Both lines in one write of fewer than PIPE_BUF bytes, so they arrive in one read.
+        client = self._child(f"        sys.stdout.write(answer + '\\n' + {self.STALE!r} + '\\n'); sys.stdout.flush()")
+        try:
+            with self.assertRaisesRegex(ddf.TransportError, "^deep-diff-forge rpc wrote more than one line for one request$"):
+                client.call("daemon.health")
+            self.assertIsNotNone(client._process.poll(), "the child is killed")
+            self.assertTrue(_pipes_closed(client), "the kill path closes both pipes")
+            with self.assertRaisesRegex(ddf.TransportError, "has ended"):
+                client.call("daemon.health")
+        finally:
+            _reap(client)
+
+    def test_a_line_between_two_calls_is_a_transport_error_and_kills_the_child(self):
+        client = self._child("        sys.stdout.write(answer + '\\n'); sys.stdout.flush(); time.sleep(0.2)\n"
+                             f"        sys.stdout.write({self.STALE!r} + '\\n'); sys.stdout.flush()")
+        try:
+            self.assertEqual(client.call("daemon.health"), {})
+            time.sleep(1)
+            with self.assertRaisesRegex(ddf.TransportError, "^deep-diff-forge rpc wrote a line no request asked for$"):
+                client.call("daemon.health")
+            self.assertIsNotNone(client._process.poll(), "the child is killed")
+            self.assertTrue(_pipes_closed(client), "the kill path closes both pipes")
+        finally:
+            _reap(client)
+
+    def test_a_child_in_step_answers_every_call(self):
+        # The control: the same child without the stray line answers call after call.
+        client = self._child("        sys.stdout.write(answer + '\\n'); sys.stdout.flush()")
+        try:
+            for _ in range(3):
+                self.assertEqual(client.call("daemon.health"), {})
+            self.assertIsNone(client._process.poll())
+        finally:
+            client.close()
+            _reap(client)
 
 
 class Socket(unittest.TestCase):
@@ -694,11 +926,119 @@ class Socket(unittest.TestCase):
                         self.assertEqual(client.call("daemon.health"), {})
 
 
+class _Closed:
+    """The client's view of a daemon that answered and closed early, without a socket, for
+    ``SocketClient._converse``: every send raises ``broke`` (or takes everything when it is None),
+    the receives hand out ``answer`` and then end as ``then`` (end of file when None)."""
+
+    def __init__(self, broke, answer, then):
+        self.broke, self.answer, self.then, self.received = broke, answer, then, False
+
+    def settimeout(self, _):
+        pass
+
+    def connect(self, _):
+        pass
+
+    def getsockopt(self, level, option, size):
+        uid = os.geteuid()
+        if hasattr(socket, "SO_PEERCRED") and option == socket.SO_PEERCRED:
+            return struct.pack("iII", 1, uid, 0)[:size]
+        return struct.pack("=II", 0, uid).ljust(size, b"\0")
+
+    def send(self, data):
+        if self.broke is not None:
+            raise self.broke
+        return len(data)
+
+    def recv(self, size):
+        self.received = True
+        chunk, self.answer = self.answer[:size], self.answer[size:]
+        if not chunk and self.then is not None:
+            raise self.then
+        return chunk
+
+
+def _converse_closed(broke, answer, then):
+    """``SocketClient._converse`` over a ``_Closed`` connection: its answer or the exception it
+    raised, and whether it received at all."""
+    closed = _Closed(broke, answer, then)
+    try:
+        got = ddf.SocketClient("/nonexistent/d.sock")._converse(closed, b"{}\n", time.monotonic() + 10)
+    except Exception as error:  # noqa: BLE001 - the row compares the very exception
+        got = error
+    return got, closed.received
+
+
+def _broken(kind):
+    """A send or receive error of ``kind``, each a new object so a row can tell which was raised."""
+    return {
+        "EPIPE": lambda: BrokenPipeError(errno.EPIPE, "the send broke"),
+        "ECONNRESET": lambda: ConnectionResetError(errno.ECONNRESET, "the send broke"),
+        "ENOTCONN": lambda: OSError(errno.ENOTCONN, "the send broke"),
+    }[kind]()
+
+
+class BrokenSend(unittest.TestCase):
+    """Lane S1: a send the daemon broke (a broken pipe, a reset, or "not connected" as macOS
+    raises it) reads the answer waiting. With none: the receive ends at end of file, or fails as
+    "not connected" with nothing read -> the send's own error is raised; it fails as a reset with
+    nothing read -> that reset is raised, as in 0.11.1."""
+
+    ANSWER = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"busy"}}\n'
+
+    def test_a_send_the_daemon_broke_reads_the_answer_waiting_or_raises_the_send(self):
+        for kind in ("EPIPE", "ECONNRESET", "ENOTCONN"):
+            with self.subTest(send=kind, answer="waiting"):
+                got, _ = _converse_closed(_broken(kind), self.ANSWER, None)
+                self.assertEqual(got, self.ANSWER, f"a send broken as {kind} lost the answer waiting")
+            for then in (None, OSError(errno.ENOTCONN, "the receive failed")):
+                with self.subTest(send=kind, answer="none", then=repr(then)):
+                    broke = _broken(kind)
+                    got, received = _converse_closed(broke, b"", then)
+                    self.assertTrue(received, f"a send broken as {kind} did not look for an answer")
+                    self.assertIs(got, broke, f"a send broken as {kind}, then a receive that ended as {then!r} "
+                                              f"with nothing read, did not raise the send's own error: {got!r}")
+            with self.subTest(send=kind, answer="none", then="ECONNRESET"):
+                then = ConnectionResetError(errno.ECONNRESET, "the receive failed")
+                got, _ = _converse_closed(_broken(kind), b"", then)
+                self.assertIs(got, then, f"a send broken as {kind}, then a receive that failed as a reset "
+                                         f"with nothing read, did not raise the reset itself: {got!r}")
+
+    def test_other_failures_of_the_exchange_raise_their_own_error(self):
+        for error in (PermissionError(errno.EACCES, "the send failed"), OSError(errno.EIO, "the send failed")):
+            got, received = _converse_closed(error, self.ANSWER, None)
+            self.assertEqual((got, received), (error, False), f"a send that failed as {error!r} was not raised at once")
+        for errno_value in (errno.ECONNRESET, errno.ENOTCONN):
+            then = OSError(errno_value, "the receive failed")
+            got, _ = _converse_closed(None, b"", then)
+            self.assertIs(got, then, f"after a whole send, a receive that failed as {then!r} was not raised as itself")
+            then = OSError(errno_value, "the receive failed")
+            got, _ = _converse_closed(_broken("EPIPE"), b'{"jsonrpc"', then)
+            self.assertIs(got, then, f"a receive that failed as {then!r} after part of an answer was not raised as itself")
+        then = socket.timeout("timed out")
+        got, _ = _converse_closed(_broken("EPIPE"), b"", then)
+        self.assertIs(got, then, "a receive that timed out after a broken send was not raised as the timeout")
+        got, _ = _converse_closed(None, b"", None)
+        self.assertIsInstance(got, ddf.TransportError, "a daemon that closed without an answer was not a TransportError")
+
+
 def _reap(client):
-    """Kill a test's child by its pid if it still runs, so no test leaves a process behind."""
+    """Kill a test's child by its pid if it still runs, so no test leaves a process behind, and
+    close its pipes: a test whose call succeeded never closed its client, and CI's Python printed
+    ResourceWarning for the pipes left open (test_a_large_answer_is_read_in_linear_time,
+    test_an_answer_line_at_the_cap_is_read_and_one_byte_over_is_refused, and the read-error
+    test's successful case; the client's own kill path closes both, `_pipes_closed`)."""
     if client._process.poll() is None:
         os.kill(client._process.pid, 9)
         client._process.wait()
+    for pipe in (client._process.stdin, client._process.stdout):
+        pipe.close()
+
+
+def _pipes_closed(client):
+    """Whether the client closed both of its child's pipes."""
+    return client._process.stdin.closed and client._process.stdout.closed
 
 
 class _lowered_cap:

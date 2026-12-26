@@ -7,7 +7,7 @@
 )]
 
 use deep_diff_forge_testkit::Scratch;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -94,13 +94,10 @@ impl Drop for Daemon {
     }
 }
 
-/// A socket path `<scratch>/<name>/d.sock` whose directory is not yet made, and the scratch
-/// directory that holds it (removed when dropped). The label stays short: the path must fit
-/// macOS's 104-byte socket limit.
+/// A socket path `<scratch>/s/d.sock` whose directory is not yet made, and the scratch directory
+/// that holds it (removed when dropped). The path fits this system's socket limit.
 fn temp_socket(name: &str) -> (Scratch, PathBuf) {
-    let scratch = Scratch::new("clid");
-    let sock = scratch.join(name).join("d.sock");
-    (scratch, sock)
+    Scratch::for_socket(&format!("clid-{name}"), "s/d.sock")
 }
 
 /// The longest socket path this system's `sun_path` holds with its NUL: 107 bytes on Linux, 103
@@ -297,6 +294,171 @@ fn a_daemon_this_user_may_not_use_is_not_reported_absent() {
     drop(listener);
 }
 
+/// When a pair of silent connections is looked at: 4 s after it was made. A control slot holds a
+/// silent connection for 5 s from its admission; one given no slot is closed unanswered by the
+/// overflow within 250 ms.
+const PAIR_LOOK: Duration = Duration::from_secs(4);
+/// The holders' and the silent pairs' retries end this long after the first holder was answered:
+/// the daemon closes an idle data connection after 30 s, and every holder must still hold its slot
+/// when the last answer is judged.
+const SETTLE: Duration = Duration::from_secs(20);
+
+/// Whether the daemon has closed neither of the silent `connections` (made at `made`): each is
+/// read without blocking once [`PAIR_LOOK`] has passed since they were made (after a wait when
+/// that is still ahead, at once when it has passed). The end of a stream stays readable, so a
+/// connection the daemon closed before then is seen as closed.
+fn pair_open(connections: &[std::os::unix::net::UnixStream], made: std::time::Instant) -> bool {
+    use std::io::Read as _;
+    std::thread::sleep((made + PAIR_LOOK).saturating_duration_since(std::time::Instant::now()));
+    connections.iter().all(|connection| {
+        connection.set_nonblocking(true).unwrap();
+        let mut byte = [0u8; 1];
+        match (&*connection).read(&mut byte) {
+            Ok(0) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
+            Ok(_) => panic!("the daemon wrote to a connection that sent nothing"),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+            Err(error) => panic!("reading a silent connection: {error}"),
+        }
+    })
+}
+
+/// Whether a slot holder's answer to `daemon.nonesuch` (id 1) shows a data slot: its error
+/// -32601 (method not found) with that id does; a control slot's refusal (code 8 with a null id,
+/// as `serve.rs`'s `refusal` writes it) or a connection closed unanswered past
+/// every slot (an empty line) does not. Anything else fails the test, by the holder's number.
+fn holder_on_a_data_slot(line: &str, holder: usize) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    let answer: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
+    match (answer["error"]["code"].as_i64(), &answer["id"]) {
+        (Some(-32_601), id) if *id == 1 => return true,
+        (Some(8), id) if id.is_null() || *id == 1 => return false,
+        _ => {}
+    }
+    panic!(
+        "holder {holder}: daemon.nonesuch was answered with neither its error nor busy: {line:?}"
+    );
+}
+
+/// The two helpers of [`a_daemon_at_its_connection_limit_is_not_reported_absent`] (lane GATE of
+/// 0.11.2, ruling 1, rows 1 and 3): a pair is judged by what the daemon did to it whenever the
+/// answer came, before or after [`PAIR_LOOK`]; a holder's answer by its id and error code.
+#[test]
+fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
+    let now = std::time::Instant::now;
+    let pair = || {
+        let (one, one_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (two, two_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        ([one, two], [one_peer, two_peer])
+    };
+    // an early answer: looked at 4 s after the pair was made, both still open
+    let (silent, _peers) = pair();
+    let made = now().checked_sub(Duration::from_millis(3_900)).unwrap();
+    assert!(pair_open(&silent, made));
+    assert!(made.elapsed() >= PAIR_LOOK);
+    // a late answer: past the 4 s, looked at at once, both still open: still open
+    let (silent, _peers) = pair();
+    let made = now().checked_sub(Duration::from_millis(4_100)).unwrap();
+    let before = now();
+    assert!(pair_open(&silent, made));
+    assert!(before.elapsed() < Duration::from_secs(1));
+    // a silent connection the daemon closed: the attempt does not hold both control slots
+    let (silent, [first, _second]) = pair();
+    drop(first);
+    assert!(!pair_open(&silent, now().checked_sub(PAIR_LOOK).unwrap()));
+    // a holder's answer
+    let nonesuch = r#"{"id":1,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found: daemon.nonesuch"}}"#;
+    let busy = r#"{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}"#;
+    assert!(holder_on_a_data_slot(&format!("{nonesuch}\n"), 1));
+    assert!(!holder_on_a_data_slot(busy, 1));
+    assert!(!holder_on_a_data_slot(
+        &busy.replace(r#""id":null,"#, ""),
+        1
+    ));
+    assert!(!holder_on_a_data_slot("", 1));
+    for wrong in [
+        r#"{"id":1,"jsonrpc":"2.0","result":"method not found"}"#.to_owned(),
+        nonesuch.replace(r#""id":1"#, r#""id":2"#),
+        "not json".to_owned(),
+    ] {
+        let said = std::panic::catch_unwind(|| holder_on_a_data_slot(&wrong, 3))
+            .expect_err(&wrong)
+            .downcast::<String>()
+            .unwrap();
+        assert!(
+            said.starts_with("holder 3: daemon.nonesuch was answered with neither"),
+            "{said}"
+        );
+    }
+}
+
+/// Eight connections to the daemon at `sock`, each answered on a data slot, so every data slot is
+/// held; and when the first of them was answered.
+fn hold_every_data_slot(
+    sock: &std::path::Path,
+) -> (Vec<std::os::unix::net::UnixStream>, std::time::Instant) {
+    use std::io::{BufRead as _, Write as _};
+    // Eight connections, each answered on a data slot, so every data slot is held. A control
+    // slot answers health too, and closes after its one answer: so each proves its data slot
+    // with a method there is none of, which a data slot answers with its error (and stays open)
+    // and a control slot refuses as busy (and closes); then health on the same connection shows
+    // it still serves. A connection the daemon is still letting go of (the readiness checks'
+    // own: its worker ends after it reads the end of the stream) can hold a data slot when a
+    // holder comes; that holder is refused busy, or closed unanswered past every slot, and comes
+    // again, until [`SETTLE`] after the first holder was answered. (Before, a holder answered on
+    // a control slot was taken for one on a data slot, a data slot came free, and the health
+    // below was answered: lane GATE of 0.11.2, KI-331.)
+    let began = std::time::Instant::now();
+    let mut first_answered: Option<std::time::Instant> = None;
+    let mut holders = Vec::new();
+    while holders.len() < 8 {
+        let holder = holders.len() + 1;
+        let mut held = std::os::unix::net::UnixStream::connect(sock).unwrap();
+        held.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut ask = |line: &str, what: &str| {
+            let mut answer = String::new();
+            match writeln!(held, "{line}").and_then(|()| {
+                std::io::BufReader::new(held.try_clone().unwrap()).read_line(&mut answer)
+            }) {
+                Ok(_) => answer,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    String::new()
+                }
+                Err(error) => panic!("holder {holder}: {what} had no answer: {error}"),
+            }
+        };
+        let line = ask(r#"{"id":1,"method":"daemon.nonesuch"}"#, "daemon.nonesuch");
+        if !holder_on_a_data_slot(&line, holder) {
+            assert!(
+                first_answered.unwrap_or(began).elapsed() < SETTLE,
+                "a data slot was not given back in 20 s: holder {holder} read {line:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let again = ask(
+            r#"{"id":2,"method":"daemon.health"}"#,
+            "health on its data slot",
+        );
+        let served: serde_json::Value = serde_json::from_str(again.trim()).unwrap_or_default();
+        assert!(
+            served["id"] == 2 && served["result"]["status"] == "ok",
+            "holder {holder}: its data slot did not serve health after: {again:?}"
+        );
+        first_answered.get_or_insert_with(std::time::Instant::now);
+        holders.push(held);
+    }
+    (holders, first_answered.unwrap())
+}
+
 /// Bug hunt 2026-11-01: a daemon with every slot held closes a further connection unanswered,
 /// and the CLI says so (exit 6) instead of saying there is no daemon. Before, `daemon health` and
 /// `daemon stop` said "no daemon at" while it ran. Since DDF-HUNT-DAEMON-7 a daemon whose eight
@@ -304,7 +466,6 @@ fn a_daemon_this_user_may_not_use_is_not_reported_absent() {
 /// every slot here means the data slots and both control slots.
 #[test]
 fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
-    use std::io::{BufRead as _, Write as _};
     let (_scratch, sock) = temp_socket("at-limit");
     let path = sock.to_str().unwrap();
     let mut daemon = Daemon::spawn(path);
@@ -317,32 +478,50 @@ fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(ready, "the daemon never answered");
-    // Eight connections, each served once, so every data slot is held.
-    let mut holders = Vec::new();
-    for _ in 0..8 {
-        let mut held = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-        held.set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        writeln!(held, r#"{{"method":"daemon.health"}}"#).unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(held.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert!(line.contains("\"status\":\"ok\""), "{line}");
-        holders.push(held);
-    }
+    let (holders, first_answered) = hold_every_data_slot(&sock);
     // With only the data slots held, the control path answers health.
     let (code, stdout, stderr) = run(&["daemon", "health", "--socket", path]);
     assert_eq!(code, 0, "health at the data limit: {stderr}");
     assert!(stdout.contains("\"status\":\"ok\""), "{stdout}");
-    // Two silent connections take both control slots (each for up to 5 s).
-    let control: Vec<_> = (0..2)
-        .map(|_| std::os::unix::net::UnixStream::connect(&sock).unwrap())
-        .collect();
-    // Since S3.8.a only `daemon stop` is answered beyond every slot (serve.rs
-    // ten_idle_connections_do_not_delay_a_stop_past_one_second); health is closed unanswered.
-    let (code, stdout, stderr) = run(&["daemon", "health", "--socket", path]);
-    assert_eq!((code, stdout.as_str()), (6, ""), "health: {stderr}");
+    // Two silent connections take both control slots; the next is closed unanswered. One that
+    // comes while the health above still holds its control slot (its worker gives it back after
+    // its answer) is given no slot and is closed at once; the next is then answered on the control
+    // slot left free. An answer is judged by the silent pair whenever it came ([`pair_open`]):
+    // both open, it is against the daemon; one closed by the daemon, the attempt is inconclusive
+    // and made again (earlier inconclusive attempts are printed when the pair check fails or
+    // exhausts its retries), until [`SETTLE`] after the first holder was answered.
+    let mut inconclusive: Vec<String> = Vec::new();
+    let (control, code, stdout, stderr, seen) = loop {
+        assert!(
+            first_answered.elapsed() < SETTLE && inconclusive.len() < 10,
+            "inconclusive: no pair of silent connections held both control slots until health was judged, in {} attempts: {inconclusive:?}",
+            inconclusive.len()
+        );
+        let made = std::time::Instant::now();
+        let control: Vec<_> = (0..2)
+            .map(|_| std::os::unix::net::UnixStream::connect(&sock).unwrap())
+            .collect();
+        // Since S3.8.a only `daemon stop` is answered beyond every slot (serve.rs
+        // ten_idle_connections_do_not_delay_a_stop_past_one_second); health is closed
+        // unanswered.
+        let (code, stdout, stderr) = run(&["daemon", "health", "--socket", path]);
+        let seen = made.elapsed();
+        if code == 0 && !pair_open(&control, made) {
+            inconclusive.push(format!(
+                "attempt {}: health answered {:.2} s after the pair was made, and the daemon had closed a silent connection: {stdout}",
+                inconclusive.len() + 1,
+                seen.as_secs_f64()
+            ));
+            continue;
+        }
+        break (control, code, stdout, stderr, seen);
+    };
+    assert_eq!(
+        (code, stdout.as_str()),
+        (6, ""),
+        "health, {:.2} s after the silent pair was made (pair checked on successful health replies; inconclusive attempts before: {inconclusive:?}): {stderr}",
+        seen.as_secs_f64()
+    );
     assert!(
         stderr.contains("no answer from the daemon at")
             && stderr.contains("(it may be at its connection limit; retry)"),
@@ -856,7 +1035,7 @@ fn prometheus_metrics_refuse_an_answer_that_is_not_a_metrics_document() {
     }
 }
 
-/// A daemon started at `<scratch>/<label>/d.sock` that has answered `health`.
+/// A daemon started at the socket of [`temp_socket`] that has answered `health`.
 fn ready_daemon(label: &str) -> (Scratch, PathBuf, Daemon) {
     let (scratch, sock) = temp_socket(label);
     let dir = sock.parent().unwrap().to_path_buf();
@@ -873,14 +1052,6 @@ fn ready_daemon(label: &str) -> (Scratch, PathBuf, Daemon) {
     });
     assert!(ready, "{label}: the daemon never answered");
     (scratch, sock, daemon)
-}
-
-fn send_signal(daemon: &Daemon, signal: &str) {
-    let sent = Command::new("kill")
-        .args([&format!("-{signal}"), &daemon.0.id().to_string()])
-        .status()
-        .expect("run kill");
-    assert!(sent.success(), "SIG{signal}: kill failed");
 }
 
 /// CPU seconds used by `pid`. On Linux from `/proc/<pid>/stat` (user and system clock ticks,
@@ -922,89 +1093,80 @@ fn an_idle_daemon_uses_no_cpu() {
     assert!(used < 0.5, "an idle daemon used {used} s of CPU in 2 s");
 }
 
-/// Low-severity finding of the 2026-11-04 assessment: a signal woke the accept loop by
-/// connecting to the socket path. Once that path was gone (removed by hand, or by a cleaner of
-/// the runtime directory), the connection failed and the daemon waited for a client that could
-/// no longer arrive. It now wakes through a private socket pair.
-#[test]
-fn a_signal_stops_the_daemon_after_its_socket_path_is_gone() {
-    for signal in ["TERM", "INT"] {
-        let (_scratch, sock, mut daemon) = ready_daemon(&format!("gone-{signal}"));
-        std::fs::remove_file(&sock).unwrap();
-        send_signal(&daemon, signal);
-        assert!(
-            daemon.exited(),
-            "SIG{signal}: the daemon did not exit once its socket path was gone"
-        );
-        let status = daemon.0.try_wait().unwrap().unwrap();
-        assert_eq!(status.code(), Some(0), "SIG{signal}: {status:?}");
-    }
+/// How a signal member starts its daemon (lane PDOOR ruling 5; Vesper's answers 8 and 8a on the
+/// lane, section 2 and (a) to (c)): `Clean`, no descriptor above 2 passed, so the started process
+/// serves (the descriptor-free control); `Handed` (Linux), descriptor 7 open across `exec`, so the
+/// product's entry door restarts once: the started process (the first controller) waits under
+/// the default signal dispositions, and its child, the restarted daemon, serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Clean,
+    #[cfg(target_os = "linux")]
+    Handed,
 }
 
-/// Low-severity finding of the 2026-11-04 assessment: a second signal during the drain was
-/// ignored, so a second Ctrl-C waited out the drain (up to 30 s). It now exits at once, with
-/// 128 plus the signal's number.
-#[test]
-fn a_second_signal_during_the_drain_exits_at_once() {
-    use std::io::{BufRead as _, Write as _};
-    for (signal, code) in [("TERM", 143), ("INT", 130)] {
-        let (_scratch, sock, mut daemon) = ready_daemon(&format!("twice-{signal}"));
-        // A connection whose thread is reading: one request answered, then the first byte of
-        // another, which counts as a request in progress, so the drain waits for it.
-        let stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        writeln!(&stream, r#"{{"id":1,"method":"daemon.health"}}"#).unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(&stream)
-            .read_line(&mut line)
-            .unwrap();
-        assert!(line.contains(r#""id":1"#), "{line}");
-        write!(&stream, "{{").unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        send_signal(&daemon, signal);
-        // The first signal stops it: the socket goes, and the drain holds the process.
-        let removed = (0..WAIT_STEPS).any(|_| {
-            let gone = !sock.exists();
-            if !gone {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            gone
-        });
-        assert!(
-            removed,
-            "SIG{signal}: the first signal did not stop the daemon"
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            daemon.0.try_wait().unwrap().is_none(),
-            "SIG{signal}: the daemon exited without waiting for the request in progress"
-        );
-        send_signal(&daemon, signal);
-        assert!(
-            daemon.exited(),
-            "SIG{signal}: a second signal did not end the drain"
-        );
-        let status = daemon.0.try_wait().unwrap().unwrap();
-        assert_eq!(status.code(), Some(code), "SIG{signal}: {status:?}");
-        drop(stream);
-    }
+/// The modes a signal member runs: both on Linux, where the entry door is built.
+const MODES: &[Mode] = &[
+    Mode::Clean,
+    #[cfg(target_os = "linux")]
+    Mode::Handed,
+];
+
+/// How a process ended: its exit code, or the signal that ended it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Code(i32),
+    Signal(i32),
 }
 
-/// DDF-HUNT-DAEMON-7: SIGTERM (what `launchctl bootout` and a plain `kill` send) and SIGINT
-/// (Ctrl-C on a foreground daemon) stop the daemon as `daemon stop` does: it exits 0 and removes
-/// its socket. Before, the signal killed it and the socket file was left behind.
-#[test]
-fn sigterm_and_sigint_stop_the_daemon_and_remove_its_socket() {
-    for signal in ["TERM", "INT"] {
-        let (_scratch, sock) = temp_socket(&format!("signal-{signal}"));
+/// A daemon a signal member started: the process the member started (`first`), the process
+/// that serves (`serving`: the same in `Clean`; the restarted daemon in `Handed`), and the file
+/// its standard error goes to. Dropped: both are killed and reaped.
+struct Served {
+    mode: Mode,
+    first: Daemon,
+    serving: u32,
+    err: PathBuf,
+    sock: PathBuf,
+    path: String,
+    _scratch: Scratch,
+}
+
+impl Served {
+    fn start(label: &str, mode: Mode) -> Self {
+        let (scratch, sock) = temp_socket(label);
         let dir = sock.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
         let path = sock.to_str().unwrap().to_owned();
-        let mut daemon = Daemon::spawn(&path);
+        let err = dir.join("err");
+        let mut command = match mode {
+            Mode::Clean => Command::new(bin()),
+            #[cfg(target_os = "linux")]
+            Mode::Handed => {
+                // The restarted daemon becomes this process's child when its first controller
+                // ends, so its own exit status can be read.
+                nix::sys::prctl::set_child_subreaper(true).unwrap();
+                let held = dir.join("held");
+                std::fs::write(&held, b"").unwrap();
+                let mut command = Command::new("/bin/sh");
+                command
+                    .args(["-c", "exec 7<\"$1\"; shift; exec \"$@\"", "sh"])
+                    .arg(&held)
+                    .arg(bin());
+                command
+            }
+        };
+        let first = Daemon(
+            command
+                .args(["daemon", "start", "--foreground", "--socket", &path])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&err).unwrap())
+                .spawn()
+                .expect("spawn daemon"),
+        );
         let ready = (0..WAIT_STEPS).any(|_| {
             let up = run(&["daemon", "health", "--socket", &path]).0 == 0;
             if !up {
@@ -1012,16 +1174,390 @@ fn sigterm_and_sigint_stop_the_daemon_and_remove_its_socket() {
             }
             up
         });
-        assert!(ready, "SIG{signal}: the daemon never answered");
+        assert!(ready, "{label} ({mode:?}): the daemon never answered");
+        let serving = match mode {
+            Mode::Clean => first.0.id(),
+            #[cfg(target_os = "linux")]
+            Mode::Handed => {
+                let id = first.0.id();
+                let children =
+                    std::fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
+                let children: Vec<u32> = children
+                    .split_whitespace()
+                    .map(|child| child.parse().unwrap())
+                    .collect();
+                assert_eq!(
+                    children.len(),
+                    1,
+                    "{label}: the first controller did not restart once"
+                );
+                children[0]
+            }
+        };
+        Self {
+            mode,
+            first,
+            serving,
+            err,
+            sock,
+            path,
+            _scratch: scratch,
+        }
+    }
+
+    /// Send `signal` (`TERM`, `INT`) to `pid`.
+    fn signal(pid: u32, signal: &str) {
         let sent = Command::new("kill")
-            .args([&format!("-{signal}"), &daemon.0.id().to_string()])
+            .args([&format!("-{signal}"), &pid.to_string()])
             .status()
             .expect("run kill");
         assert!(sent.success(), "SIG{signal}: kill failed");
-        assert!(daemon.exited(), "SIG{signal}: the daemon did not exit");
-        let status = daemon.0.try_wait().unwrap().unwrap();
-        assert_eq!(status.code(), Some(0), "SIG{signal}: {status:?}");
-        assert!(!sock.exists(), "SIG{signal}: the socket was left behind");
-        drop(daemon);
+    }
+
+    /// How the first controller ended, waiting up to 10 s.
+    fn first_ended(&mut self) -> Option<Ended> {
+        use std::os::unix::process::ExitStatusExt as _;
+        if !self.first.exited() {
+            return None;
+        }
+        let status = self.first.0.try_wait().ok().flatten()?;
+        status
+            .code()
+            .map(Ended::Code)
+            .or(status.signal().map(Ended::Signal))
+    }
+
+    /// How the serving process ended, waiting up to 10 s (in `Handed`, after its first
+    /// controller has ended, so that it is this process's child).
+    fn serving_ended(&mut self) -> Option<Ended> {
+        match self.mode {
+            Mode::Clean => self.first_ended(),
+            #[cfg(target_os = "linux")]
+            Mode::Handed => {
+                use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+                let pid = nix::unistd::Pid::from_raw(i32::try_from(self.serving).unwrap());
+                for _ in 0..WAIT_STEPS {
+                    match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+                        Ok(WaitStatus::Exited(_, code)) => return Some(Ended::Code(code)),
+                        Ok(WaitStatus::Signaled(_, signal, _)) => {
+                            return Some(Ended::Signal(signal as i32));
+                        }
+                        _ => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// The serving process has not ended (without reaping it).
+    fn serving_alive(&mut self) -> bool {
+        match self.mode {
+            Mode::Clean => self.first.0.try_wait().unwrap().is_none(),
+            #[cfg(target_os = "linux")]
+            Mode::Handed => {
+                let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.serving))
+                    .unwrap_or_default();
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+            }
+        }
+    }
+
+    /// No process `serving` remains (after it was reaped).
+    fn serving_gone(&self) -> bool {
+        !Path::new(&format!("/proc/{}", self.serving)).exists() || cfg!(not(target_os = "linux"))
+    }
+
+    /// The daemon's standard error so far.
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.err).unwrap_or_default()
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.mode == Mode::Handed {
+            let pid = nix::unistd::Pid::from_raw(i32::try_from(self.serving).unwrap());
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+            let _ = nix::sys::wait::waitpid(pid, None);
+        }
+    }
+}
+
+/// The signal's number, as the daemon names it in its log.
+fn number(signal: &str) -> i32 {
+    match signal {
+        "TERM" => 15,
+        "INT" => 2,
+        other => panic!("{other}"),
+    }
+}
+
+/// What the first stop signal is in the serving process: the signal itself in `Clean`; in
+/// `Handed` the restarted daemon's parent-death signal, TERM, whatever ended its first
+/// controller (Vesper's answer 8, section 2).
+fn serving_first_signal(mode: Mode, signal: &str) -> i32 {
+    match mode {
+        Mode::Clean => number(signal),
+        #[cfg(target_os = "linux")]
+        Mode::Handed => 15,
+    }
+}
+
+/// The substantive request of [`stop_returns_after_the_daemon_has_exited`] (`diff.compute`, id
+/// 9, of a 200,000-line patch, the size lane PDOOR's probe measured), sent whole on `client`; returns once the daemon has admitted its
+/// bytes (`daemon metrics`: `admission.peak_in_flight_bytes` above 1 MiB), or panics.
+fn send_working_request(client: &std::os::unix::net::UnixStream, path: &str) {
+    use std::io::Write as _;
+    let body = (0..200_000).fold(String::new(), |mut body, i| {
+        use std::fmt::Write as _;
+        let _ = writeln!(body, "+line {i}");
+        body
+    });
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 9, "method": "diff.compute",
+        "params": {"patch": format!("--- a/x\n+++ b/x\n@@ -0,0 +1,200000 @@\n{body}")},
+    })
+    .to_string();
+    let mut client = client;
+    client.write_all(request.as_bytes()).unwrap();
+    client.write_all(b"\n").unwrap();
+    let admitted = (0..WAIT_STEPS).any(|_| {
+        let (_, metrics, _) = run(&["daemon", "metrics", "--socket", path]);
+        let metrics: serde_json::Value = serde_json::from_str(&metrics).unwrap_or_default();
+        let big = metrics["result"]["admission"]["peak_in_flight_bytes"].as_u64() > Some(1 << 20);
+        if !big {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        big
+    });
+    assert!(admitted, "the working request was never admitted");
+}
+
+/// Wait until `sock` is gone (the stop has begun), up to 10 s.
+fn socket_removed(sock: &Path) -> bool {
+    (0..WAIT_STEPS).any(|_| {
+        let gone = !sock.exists();
+        if !gone {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        gone
+    })
+}
+
+/// Low-severity finding of the 2026-11-04 assessment: a signal woke the accept loop by
+/// connecting to the socket path. Once that path was gone (removed by hand, or by a cleaner of
+/// the runtime directory), the connection failed and the daemon waited for a client that could
+/// no longer arrive. It now wakes through a private socket pair. Restart-aware (lane PDOOR ruling
+/// 5, Vesper's answer 8, section 2, member 2): with the path removed and the signal sent to the
+/// process the member started, the serving process (the restarted daemon in `Handed`) exits 0,
+/// the path is absent at its exit, and no serving process remains; in `Handed` the first
+/// controller ends by the signal.
+#[test]
+fn a_signal_stops_the_daemon_after_its_socket_path_is_gone() {
+    for signal in ["TERM", "INT"] {
+        for &mode in MODES {
+            let mut d = Served::start(&format!("gone-{signal}"), mode);
+            std::fs::remove_file(&d.sock).unwrap();
+            Served::signal(d.first.0.id(), signal);
+            if mode != Mode::Clean {
+                assert_eq!(
+                    d.first_ended(),
+                    Some(Ended::Signal(number(signal))),
+                    "SIG{signal} ({mode:?}): the first controller"
+                );
+            }
+            assert_eq!(
+                d.serving_ended(),
+                Some(Ended::Code(0)),
+                "SIG{signal} ({mode:?}): the daemon did not exit once its socket path was gone: {}",
+                d.log()
+            );
+            assert!(
+                !d.sock.exists(),
+                "SIG{signal} ({mode:?}): the path came back"
+            );
+            assert!(
+                d.serving_gone(),
+                "SIG{signal} ({mode:?}): a restarted daemon remains"
+            );
+        }
+    }
+}
+
+/// The request in progress when a member's first stop signal comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InProgress {
+    /// The substantive `diff.compute` of [`send_working_request`], admitted: the binding case
+    /// (Vesper's answer 8a, section (b)).
+    Working,
+    /// One request answered, then the first byte of another: a connection in the shutdown state
+    /// that holds no accepted request (the earlier member's case, kept as a regression control).
+    PartialLine,
+}
+
+/// Low-severity finding of the 2026-11-04 assessment: a second signal during the drain was
+/// ignored, so a second Ctrl-C waited out the drain (up to 30 s). It now exits at once, with
+/// 128 plus the signal's number. Restart-aware (lane PDOOR ruling 5; Vesper's answer 8, section
+/// 2, member 3, and her answer 8a, section (b)): the binding case is [`InProgress::Working`]:
+/// after the first signal to the process the member started has begun a real drain (the socket
+/// is gone, no byte of the answer is readable yet), the second signal goes to the identified
+/// serving process (the restarted daemon in `Handed`), which exits at once with 128 plus the
+/// signal's number and the daemon's fixed "exiting without waiting for the answers in progress"
+/// line; the client gets end of file without a completed result; the socket is gone and no
+/// serving process remains. [`InProgress::PartialLine`] is run beside it as a control and is not
+/// the member that proves the sentence.
+#[test]
+fn a_second_signal_during_the_drain_exits_at_once() {
+    for shape in [InProgress::Working, InProgress::PartialLine] {
+        second_signal_during_the_drain(shape);
+    }
+}
+
+fn second_signal_during_the_drain(shape: InProgress) {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    for (signal, code) in [("TERM", 143), ("INT", 130)] {
+        for &mode in MODES {
+            let case = format!("SIG{signal} ({mode:?}, {shape:?})");
+            let mut d = Served::start(&format!("twice-{signal}"), mode);
+            let stream = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            match shape {
+                InProgress::Working => send_working_request(&stream, &d.path),
+                InProgress::PartialLine => {
+                    writeln!(&stream, r#"{{"id":1,"method":"daemon.health"}}"#).unwrap();
+                    let mut line = String::new();
+                    std::io::BufReader::new(&stream)
+                        .read_line(&mut line)
+                        .unwrap();
+                    assert!(line.contains(r#""id":1"#), "{case}: {line}");
+                    write!(&stream, "{{").unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            Served::signal(d.first.0.id(), signal);
+            if mode != Mode::Clean {
+                assert_eq!(
+                    d.first_ended(),
+                    Some(Ended::Signal(number(signal))),
+                    "{case}: the first controller"
+                );
+            }
+            assert!(
+                socket_removed(&d.sock),
+                "{case}: the first signal did not stop the daemon"
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            stream.set_nonblocking(true).unwrap();
+            let mut early = [0_u8; 1];
+            let answered_early = matches!((&stream).read(&mut early), Ok(n) if n > 0);
+            stream.set_nonblocking(false).unwrap();
+            assert!(
+                !answered_early,
+                "{case}: the request was answered before the second signal"
+            );
+            assert!(
+                d.serving_alive(),
+                "{case}: the daemon exited without waiting for the request in progress"
+            );
+            Served::signal(d.serving, signal);
+            let sent = std::time::Instant::now();
+            assert_eq!(
+                d.serving_ended(),
+                Some(Ended::Code(code)),
+                "{case}: {}",
+                d.log()
+            );
+            assert!(
+                sent.elapsed() < Duration::from_secs(5),
+                "{case}: the second signal took {:?}",
+                sent.elapsed()
+            );
+            let log = d.log();
+            assert!(
+                log.contains(&format!(
+                    "signal {} received while stopping; exiting without waiting for the answers in progress",
+                    number(signal)
+                )),
+                "{case}: {log}"
+            );
+            let mut rest = Vec::new();
+            let _ = (&stream).read_to_end(&mut rest);
+            assert!(
+                !String::from_utf8_lossy(&rest).contains("\"result\""),
+                "{case}: the client got a completed result"
+            );
+            assert!(!d.sock.exists(), "{case}: the socket was left behind");
+            assert!(d.serving_gone(), "{case}: a serving process remains");
+            drop(stream);
+        }
+    }
+}
+
+/// DDF-HUNT-DAEMON-7: SIGTERM (what `launchctl bootout` and a plain `kill` send) and SIGINT
+/// (Ctrl-C on a foreground daemon) stop the daemon as `daemon stop` does: it exits 0 and removes
+/// its socket. Before, the signal killed it and the socket file was left behind. Restart-aware
+/// (lane PDOOR ruling 5; Vesper's answer 8, section 2, member 1, with the busy case her
+/// pre-acceptance condition measured): a working request is in progress on a retained client
+/// when the signal comes to the process the member started. In `Clean` that process exits 0. In
+/// `Handed` the first controller ends by that signal's wait status while the restarted daemon
+/// still serves; the restarted daemon then receives its parent-death TERM, answers the request
+/// in progress on the retained client, logs "1 request(s) in progress were answered before
+/// exit", removes its socket, exits 0 and is gone.
+#[test]
+fn sigterm_and_sigint_stop_the_daemon_and_remove_its_socket() {
+    use std::io::{BufRead as _, BufReader};
+    for signal in ["TERM", "INT"] {
+        for &mode in MODES {
+            let case = format!("SIG{signal} ({mode:?})");
+            let mut d = Served::start(&format!("signal-{signal}"), mode);
+            let client = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            send_working_request(&client, &d.path);
+            Served::signal(d.first.0.id(), signal);
+            if mode != Mode::Clean {
+                assert_eq!(
+                    d.first_ended(),
+                    Some(Ended::Signal(number(signal))),
+                    "{case}: the first controller"
+                );
+                assert!(
+                    d.serving_alive(),
+                    "{case}: the restarted daemon ended with its first controller"
+                );
+            }
+            let mut answer = String::new();
+            BufReader::new(&client).read_line(&mut answer).unwrap();
+            let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(answer["id"], 9, "{case}");
+            assert!(
+                answer.get("result").is_some(),
+                "{case}: the request in progress was not answered: {answer}"
+            );
+            assert_eq!(
+                d.serving_ended(),
+                Some(Ended::Code(0)),
+                "{case}: {}",
+                d.log()
+            );
+            let log = d.log();
+            for line in [
+                format!(
+                    "signal {} received; stopping",
+                    serving_first_signal(mode, signal)
+                ),
+                "1 request(s) in progress were answered before exit".to_owned(),
+            ] {
+                assert!(log.contains(&line), "{case}: no {line:?} in {log}");
+            }
+            assert!(!d.sock.exists(), "{case}: the socket was left behind");
+            assert!(d.serving_gone(), "{case}: a serving process remains");
+        }
     }
 }

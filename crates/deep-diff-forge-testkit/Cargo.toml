@@ -11,5 +11,11 @@ description = "Test-only helpers for the Deep-Diff-Forge workspace: scratch dire
 # dev-dependency, which `cargo publish` strips (docs/crate-edges.txt holds only `dev` edges to it).
 publish = false
 
+[dependencies]
+# `process` and `signal`: the clean re-run of a test (rerun.rs, lane PDOOR): `posix_spawn` with
+# close actions, its wait and its deadline. The version the core and review crates pin: no new
+# crate in `Cargo.lock`.
+nix = { version = "=0.32.0", default-features = false, features = ["process", "signal"] }
+
 [lints]
 workspace = true

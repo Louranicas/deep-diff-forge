@@ -9,6 +9,9 @@
 // The property: no panic, and the patch is one the parser reads, as the hooks read it
 // (`SealedReview::new` with no guards), or refuses with an error; when it reads it, the paths
 // it reads are exactly the paths the edits changed, each once.
+#[path = "clean_boundary.rs"]
+mod clean_boundary;
+
 use deep_diff_forge_core::process::{Limits, run_bounded};
 use deep_diff_forge_patch::{GitAcquireOptions, InputGuards, SealedReview, judge_patch};
 use libfuzzer_sys::fuzz_target;
@@ -210,7 +213,7 @@ fn edit(tree: &mut Tree, data: &[u8]) {
     }
 }
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: clean_boundary::require_clean(), |data: &[u8]| {
     if data.len() > 4096 {
         return;
     }
@@ -246,6 +249,7 @@ fuzz_target!(|data: &[u8]| {
         // Refused by the parser, with its error.
         return;
     };
+    clean_boundary::reached("judge_patch");
     let read: Vec<&str> = review.files().iter().map(|file| file.path.as_str()).collect();
     let once: BTreeSet<&str> = read.iter().copied().collect();
     assert_eq!(once.len(), read.len(), "a path is read twice: {read:?}");

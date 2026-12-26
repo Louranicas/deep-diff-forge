@@ -191,6 +191,14 @@ impl Admission {
     pub fn running(&self) -> usize {
         self.lock().running
     }
+
+    /// How many requests wait for their turn now, for tests that need one waiting.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        let queue = self.lock();
+        usize::try_from(queue.next.wrapping_sub(queue.serving)).unwrap_or(usize::MAX)
+            - queue.abandoned.len()
+    }
 }
 
 /// Proof that a request was admitted; dropping it returns its weight to the budget, also when
@@ -397,40 +405,47 @@ mod tests {
     /// is dropped, also by an unwind.
     #[test]
     fn answering_counts_until_each_answer_is_dropped() {
-        let answering = Answering::default();
-        assert!(answering.wait_idle(Duration::ZERO), "nothing to wait for");
-        let first = answering.start();
-        let second = answering.start();
-        assert_eq!(answering.count(), 2);
-        assert!(
-            !answering.wait_idle(Duration::from_millis(20)),
-            "two still answering"
+        within(
+            BOUND * 3,
+            "the end of the waiter woken by the last answer",
+            || {
+                let answering = Answering::default();
+                assert!(answering.wait_idle(Duration::ZERO), "nothing to wait for");
+                let first = answering.start();
+                let second = answering.start();
+                assert_eq!(answering.count(), 2);
+                assert!(
+                    !answering.wait_idle(Duration::from_millis(20)),
+                    "two still answering"
+                );
+                drop(first);
+                assert_eq!(answering.count(), 1);
+                std::thread::scope(|scope| {
+                    // The waiter would wait 10 s; it must answer within 2 s of the last answer's drop, so
+                    // only a wakeup from that drop passes.
+                    let (woken, rx) = std::sync::mpsc::channel();
+                    let answering = &answering;
+                    scope.spawn(move || woken.send(answering.wait_idle(Duration::from_secs(10))));
+                    std::thread::park_timeout(Duration::from_millis(50));
+                    drop(second);
+                    assert_eq!(
+                        rx.recv_timeout(Duration::from_secs(2)),
+                        Ok(true),
+                        "the waiter is woken by the last answer"
+                    );
+                });
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _answer = answering.start();
+                    panic!("a request that panics while answering");
+                }));
+                assert!(unwound.is_err());
+                assert_eq!(answering.count(), 0);
+            },
         );
-        drop(first);
-        assert_eq!(answering.count(), 1);
-        std::thread::scope(|scope| {
-            // The waiter would wait 10 s; it must answer within 2 s of the last answer's drop, so
-            // only a wakeup from that drop passes.
-            let (woken, rx) = std::sync::mpsc::channel();
-            let answering = &answering;
-            scope.spawn(move || woken.send(answering.wait_idle(Duration::from_secs(10))));
-            std::thread::park_timeout(Duration::from_millis(50));
-            drop(second);
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(2)),
-                Ok(true),
-                "the waiter is woken by the last answer"
-            );
-        });
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _answer = answering.start();
-            panic!("a request that panics while answering");
-        }));
-        assert!(unwound.is_err());
-        assert_eq!(answering.count(), 0);
     }
 
     use super::*;
+    use crate::test_wait::{BOUND, within};
     use std::sync::mpsc;
     use std::thread;
 
@@ -497,71 +512,83 @@ mod tests {
 
     #[test]
     fn a_request_that_does_not_fit_waits_until_room_is_freed() {
-        let gate = gate(100);
-        let held = gate.admit(70).unwrap();
-        let (started, rx) = mpsc::channel();
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                let permit = gate.admit(40);
-                started.send(permit.map(|p| p.admitted()).ok()).unwrap();
-            });
-            assert!(
-                rx.recv_timeout(SETTLE).is_err(),
-                "70 + 40 started over a 100 budget"
-            );
-            drop(held);
-            let admitted = rx
-                .recv_timeout(WAIT * 2)
-                .unwrap()
-                .expect("it never started");
-            // It records a real wait: the request it waited for was held for SETTLE, minus the
-            // moments before the waiter took its ticket.
-            assert!(admitted.waited >= SETTLE / 2, "{admitted:?}");
-            assert_eq!((admitted.in_flight, admitted.running), (40, 1));
-        });
-        assert_eq!((gate.running(), gate.in_flight()), (0, 0));
+        within(
+            BOUND * 3,
+            "the end of the request waiting at the gate",
+            || {
+                let gate = gate(100);
+                let held = gate.admit(70).unwrap();
+                let (started, rx) = mpsc::channel();
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let permit = gate.admit(40);
+                        started.send(permit.map(|p| p.admitted()).ok()).unwrap();
+                    });
+                    assert!(
+                        rx.recv_timeout(SETTLE).is_err(),
+                        "70 + 40 started over a 100 budget"
+                    );
+                    drop(held);
+                    let admitted = rx
+                        .recv_timeout(WAIT * 2)
+                        .unwrap()
+                        .expect("it never started");
+                    // It records a real wait: the request it waited for was held for SETTLE, minus the
+                    // moments before the waiter took its ticket.
+                    assert!(admitted.waited >= SETTLE / 2, "{admitted:?}");
+                    assert_eq!((admitted.in_flight, admitted.running), (40, 1));
+                });
+                assert_eq!((gate.running(), gate.in_flight()), (0, 0));
+            },
+        );
     }
 
     #[test]
     fn a_waiting_heavy_request_is_not_overtaken() {
-        let gate = gate(100);
-        let held = gate.admit(60).unwrap();
-        let (order, rx) = mpsc::channel();
-        thread::scope(|scope| {
-            let heavy = order.clone();
-            let gate = &gate;
-            scope.spawn(move || {
-                let permit = gate.admit(60);
-                heavy.send(("heavy", permit.is_ok())).unwrap();
-            });
-            // The heavy request holds the first ticket before the light one asks.
-            for _ in 0..1000 {
-                if gate.lock().next >= 2 {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(1));
-            }
-            assert_eq!(gate.lock().next, 2, "the heavy request never asked");
-            let light = order.clone();
-            scope.spawn(move || {
-                let permit = gate.admit(10);
-                light.send(("light", permit.is_ok())).unwrap();
-            });
-            // 60 + 10 would fit, but the light request's turn comes after the heavy one's.
-            assert!(
-                rx.recv_timeout(SETTLE).is_err(),
-                "a later request overtook a waiting one"
-            );
-            // Once room is freed both run (60 + 10 fits), so their messages may arrive in either
-            // order; the order of admission was proven above.
-            drop(held);
-            let mut started = [
-                rx.recv_timeout(WAIT * 2).unwrap(),
-                rx.recv_timeout(WAIT * 2).unwrap(),
-            ];
-            started.sort_unstable();
-            assert_eq!(started, [("heavy", true), ("light", true)]);
-        });
+        within(
+            BOUND * 6,
+            "the end of the heavy and the light request waiting at the gate",
+            || {
+                let gate = gate(100);
+                let held = gate.admit(60).unwrap();
+                let (order, rx) = mpsc::channel();
+                thread::scope(|scope| {
+                    let heavy = order.clone();
+                    let gate = &gate;
+                    scope.spawn(move || {
+                        let permit = gate.admit(60);
+                        heavy.send(("heavy", permit.is_ok())).unwrap();
+                    });
+                    // The heavy request holds the first ticket before the light one asks.
+                    for _ in 0..1000 {
+                        if gate.lock().next >= 2 {
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(1));
+                    }
+                    assert_eq!(gate.lock().next, 2, "the heavy request never asked");
+                    let light = order.clone();
+                    scope.spawn(move || {
+                        let permit = gate.admit(10);
+                        light.send(("light", permit.is_ok())).unwrap();
+                    });
+                    // 60 + 10 would fit, but the light request's turn comes after the heavy one's.
+                    assert!(
+                        rx.recv_timeout(SETTLE).is_err(),
+                        "a later request overtook a waiting one"
+                    );
+                    // Once room is freed both run (60 + 10 fits), so their messages may arrive in either
+                    // order; the order of admission was proven above.
+                    drop(held);
+                    let mut started = [
+                        rx.recv_timeout(WAIT * 2).unwrap(),
+                        rx.recv_timeout(WAIT * 2).unwrap(),
+                    ];
+                    started.sort_unstable();
+                    assert_eq!(started, [("heavy", true), ("light", true)]);
+                });
+            },
+        );
     }
 
     #[test]
@@ -582,33 +609,39 @@ mod tests {
 
     #[test]
     fn a_request_that_leaves_before_its_turn_does_not_stall_the_queue() {
-        let gate = gate(100);
-        let held = gate.admit(90).unwrap();
-        thread::scope(|scope| {
-            // The heavy request waits at the head of the queue (ticket 1).
-            let heavy = scope.spawn(|| gate.admit(60).map(drop).is_ok());
-            for _ in 0..1000 {
-                if gate.lock().next >= 2 {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(1));
-            }
-            assert_eq!(gate.lock().next, 2, "the heavy request never asked");
-            // Ticket 2 gives up behind it: marked abandoned, not served.
-            assert!(gate.admit_for(5, Duration::from_millis(100)).is_err());
-            assert!(gate.lock().abandoned.contains(&2));
-            drop(held);
-            assert!(heavy.join().unwrap(), "the heavy request never started");
-        });
-        // The turn skipped the abandoned ticket, so a new request starts at once.
-        let after = gate.admit_for(10, Duration::from_millis(100));
-        assert!(
-            after.is_ok(),
-            "the queue stalled behind a request that left"
+        within(
+            BOUND * 3,
+            "the end of the heavy request waiting at the gate",
+            || {
+                let gate = gate(100);
+                let held = gate.admit(90).unwrap();
+                thread::scope(|scope| {
+                    // The heavy request waits at the head of the queue (ticket 1).
+                    let heavy = scope.spawn(|| gate.admit(60).map(drop).is_ok());
+                    for _ in 0..1000 {
+                        if gate.lock().next >= 2 {
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(1));
+                    }
+                    assert_eq!(gate.lock().next, 2, "the heavy request never asked");
+                    // Ticket 2 gives up behind it: marked abandoned, not served.
+                    assert!(gate.admit_for(5, Duration::from_millis(100)).is_err());
+                    assert!(gate.lock().abandoned.contains(&2));
+                    drop(held);
+                    assert!(heavy.join().unwrap(), "the heavy request never started");
+                });
+                // The turn skipped the abandoned ticket, so a new request starts at once.
+                let after = gate.admit_for(10, Duration::from_millis(100));
+                assert!(
+                    after.is_ok(),
+                    "the queue stalled behind a request that left"
+                );
+                drop(after);
+                assert!(gate.lock().abandoned.is_empty());
+                assert_eq!(gate.lock().serving, 4);
+            },
         );
-        drop(after);
-        assert!(gate.lock().abandoned.is_empty());
-        assert_eq!(gate.lock().serving, 4);
     }
 
     #[test]
