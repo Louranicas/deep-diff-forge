@@ -176,10 +176,10 @@ class Whole(unittest.TestCase):
         self.assertIn(words, said)
 
     def test_a_run_with_no_retry(self):
-        self.passes(text(*sample()), "0 of the sweep's tried again, 85 of 85 positions exercised")
+        self.passes(text(*sample()), "0 of the sweep's tried again, 87 of 87 positions exercised")
 
     def test_a_run_with_real_retries(self):
-        self.passes(text(*sample({63: 2, 40: 3})), "3 of the sweep's tried again, 85 of 85")
+        self.passes(text(*sample({63: 2, 40: 3})), "3 of the sweep's tried again, 87 of 87")
 
     def test_the_same_line_twice_is_one_record(self):
         records, results = sample()
@@ -211,7 +211,7 @@ class Whole(unittest.TestCase):
                 if record["kind"] == "end" and record["outcome"] == "exercised" and record["position"] > 0:
                     record.update(starts=record["position"] + more, marks=record["position"] + more, unlisted=unlisted)
             with self.subTest(more=more, unlisted=unlisted):
-                self.passes(text(records, results), "85 of 85 positions exercised")
+                self.passes(text(records, results), "87 of 87 positions exercised")
 
     def test_a_log_that_cannot_be_read(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -489,14 +489,14 @@ class Damaged(unittest.TestCase):
 
     def test_a_shorter_sweep(self):
         def change(records):
-            left = [r for r in records if r[3].get("position") != 84]
+            left = [r for r in records if r[3].get("position") != 86]
             for _, _, _, record in left:
                 if record["kind"] == "calibrated":
-                    record["positions"] = 84
-                if record["kind"] == "summary" and 84 in record["positions"]:
-                    record["positions"].remove(84)
+                    record["positions"] = 86
+                if record["kind"] == "summary" and 86 in record["positions"]:
+                    record["positions"].remove(86)
             return self.recount(left)
-        self.changed(change, "calibrated 84 positions")
+        self.changed(change, "calibrated 86 positions")
 
     def test_no_clean_start(self):
         def change(records):
@@ -521,7 +521,7 @@ class Damaged(unittest.TestCase):
             self.assertEqual(records[at - 1][3]["kind"], "position")
             records[at - 1], records[at] = records[at], records[at - 1]
         self.changed(change, "part 0: its last record is not one summary of [0, 45]: [[0, 45]]")
-        self.changed(change, "85 of 85 positions exercised; 1 wrong")
+        self.changed(change, "87 of 87 positions exercised; 1 wrong")
 
     def test_no_hold_recorded(self):
         self.without("position", "its hold and recovery are not recorded once", position=45)
@@ -544,7 +544,7 @@ class Damaged(unittest.TestCase):
                 self.ended(session, f"position {session[6:-2]}: NOT EXERCISED: exercised", unlisted=unlisted)
 
     def test_a_position_that_its_starts_do_not_reach(self):
-        for position, counts in ((0, (1, 9)), (50, (0, 3, 49)), (84, (83,))):
+        for position, counts in ((0, (1, 9)), (50, (0, 3, 49)), (86, (85,))):
             for count in counts:
                 self.ended(f"sweep-{position}-1", f"position {position}: exercised, and {count} starts do not reach it",
                            starts=count, marks=count)
@@ -567,7 +567,7 @@ class Damaged(unittest.TestCase):
             other = [dict(TIMED[0], link=link)]
             self.ended("sweep-63-1", f"position 63, attempt 1: tried again without the reason that permits it: {other[0]}",
                        {63: 2}, witness=other)
-            self.ended("sweep-63-1", "85 of 85 positions exercised; 1 wrong", {63: 2}, witness=other)
+            self.ended("sweep-63-1", "87 of 87 positions exercised; 1 wrong", {63: 2}, witness=other)
 
     def test_more_attempts_than_permitted(self):
         self.changed(lambda records: None, "attempts numbered [1, 2, 3, 4]", {63: 4})
@@ -728,7 +728,7 @@ class Damaged(unittest.TestCase):
             records.insert(at + 1, (record["child"], test, part, orphan))
             return self.recount(records)
         self.changed(change, "the positions exercised are not the plan's number")
-        self.changed(change, "86 of 85 positions exercised; 1 wrong")
+        self.changed(change, "88 of 87 positions exercised; 1 wrong")
 
     # --- the facts beside an outcome (answer 58, sections 2 and 3)
 
@@ -799,7 +799,7 @@ class Damaged(unittest.TestCase):
         self.ended("sweep-50-1", f"position 50: NOT EXERCISED: red: {why}", outcome="red", why=why, marks=8)
 
     def test_a_calibration_that_does_not_say_what_verifies_the_base(self):
-        for verify in (None, 40, [], [39, 40], [38, 39, 40, 41], [38, 40, 39], [39, 39, 40], [-1, 39, 40], [83, 84, 85],
+        for verify in (None, 40, [], [39, 40], [38, 39, 40, 41], [38, 40, 39], [39, 39, 40], [-1, 39, 40], [85, 86, 87],
                        [38, 39, "40"], [False, True, 40], [38.0, 39, 40]):
             with self.subTest(verify):
                 self.changed(lambda records, v=verify: records[self.at(records, "calibrated")][3].update(verify=v),
@@ -810,7 +810,7 @@ class Damaged(unittest.TestCase):
         self.changed(without, "a record of an unknown form")
 
     def test_a_held_start_s_own_record_of_the_base(self):
-        for position, right in ((0, False), (39, False), (40, False), (41, True), (84, True)):
+        for position, right in ((0, False), (39, False), (40, False), (41, True), (86, True)):
             for wrong in (not right, int(right), None, str(right)):
                 with self.subTest(position=position, recorded=wrong):
                     self.changed(lambda records, p=position, w=wrong:

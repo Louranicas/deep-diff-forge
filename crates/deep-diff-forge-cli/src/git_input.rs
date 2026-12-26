@@ -51,6 +51,7 @@ pub(crate) fn exit_code(err: &GitAcquireError) -> i32 {
         // a reading that ended with no answer (package NOANS of 0.11.2): as a Git failure, never
         // as an input that is not valid
         | GitAcquireError::NoAnswer { .. }
+        | GitAcquireError::ResponseTooLarge { .. }
         | GitAcquireError::NonUtf8Path { .. }
         | GitAcquireError::FileUnreadable { .. }
         // a hook the configuration defines, or a listing that cannot be read for one (lane
@@ -303,6 +304,11 @@ mod no_answer_mapper_tests {
             detail: "y",
         };
         assert_eq!(exit_code(&unanswered), exit::IO);
+        let over = GitAcquireError::ResponseTooLarge {
+            reading: "git x",
+            limit_bytes: 1,
+        };
+        assert_eq!(exit_code(&over), exit::IO);
         let detail = String::new();
         assert_eq!(
             exit_code(&GitAcquireError::InvalidSelection { detail }),

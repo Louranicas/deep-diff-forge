@@ -539,8 +539,19 @@ pub(crate) fn deadline_after(limit: std::time::Duration) -> std::time::Instant {
     clippy::disallowed_methods,
     reason = "the git-acquisition clock door: the admission's `git version` is bounded by the time left"
 )]
-fn time_left(deadline: std::time::Instant) -> std::time::Duration {
+pub(crate) fn time_left(deadline: std::time::Instant) -> std::time::Duration {
     deadline.saturating_duration_since(std::time::Instant::now())
+}
+
+/// `error` of the reading `reading`: its answer over its limit is named as that reading's.
+pub(crate) fn too_large(reading: &'static str, error: GitAcquireError) -> GitAcquireError {
+    match error {
+        GitAcquireError::BudgetExceeded { limit_bytes } => GitAcquireError::ResponseTooLarge {
+            reading,
+            limit_bytes,
+        },
+        other => other,
+    }
 }
 
 /// What an accepted Git run left behind.
@@ -597,6 +608,20 @@ impl Runner<'_> {
             .map(|done| done.code)
     }
 
+    /// [`Self::run`] for a reading a patch needs and that is not the patch: an answer over
+    /// `budget` is [`GitAcquireError::ResponseTooLarge`] (package NOANS of 0.11.2, register KI-489:
+    /// it was taken for a patch over its size, which is final).
+    pub(crate) fn read(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        ok_codes: &[i32],
+        budget: usize,
+    ) -> Result<Vec<u8>, GitAcquireError> {
+        self.run(command, args, ok_codes, budget)
+            .map_err(|error| too_large(command, error))
+    }
+
     /// The answer of a listing that has to be whole (package NOANS of 0.11.2, register KI-489):
     /// Git ended with 0 and wrote nothing but advice on its standard error. Git lists what it can
     /// read, says there what it left out (`warning: ignoring broken ref …`), and ends with 0. Any
@@ -622,7 +647,9 @@ impl Runner<'_> {
         let quiet = [("LC_ALL", "C"), ("GIT_ADVICE", "0")];
         let quiet = quiet.map(|(name, value)| (OsString::from(name), OsString::from(value)));
         plain.config_env.extend(quiet);
-        let done = plain.output(command, args, &[0], budget)?;
+        let done = plain
+            .output(command, args, &[0], budget)
+            .map_err(|error| too_large(command, error))?;
         let advice = |line: &[u8]| line.is_empty() || line.starts_with(b"hint:");
         if done.stderr.split(|byte| *byte == b'\n').all(advice) {
             Ok(done.stdout)
@@ -5476,6 +5503,16 @@ mod runner_tests {
         assert!(matches!(
             runner.run("stub", &[], &[0], 99),
             Err(GitAcquireError::BudgetExceeded { limit_bytes: 99 })
+        ));
+        // Package NOANS of 0.11.2 (KI-489): a reading that is not the patch says which it is, and
+        // is not a patch over its size, which would be final.
+        assert_eq!(runner.read("stub", &[], &[0], 100).unwrap().len(), 100);
+        assert!(matches!(
+            runner.read("stub", &[], &[0], 99),
+            Err(GitAcquireError::ResponseTooLarge {
+                reading: "stub",
+                limit_bytes: 99
+            })
         ));
     }
 

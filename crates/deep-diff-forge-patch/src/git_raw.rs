@@ -228,6 +228,15 @@ pub enum GitAcquireError {
         /// What is missing, in DDF's own words.
         detail: &'static str,
     },
+    /// The answer of a reading that a patch needs, and that is not the patch, is over that
+    /// reading's own limit (package NOANS of 0.11.2, register KI-489). It says nothing of the size
+    /// of the patch, whose limit is [`Self::BudgetExceeded`].
+    ResponseTooLarge {
+        /// The Git subcommand whose answer it is.
+        reading: &'static str,
+        /// The limit of that answer, in bytes.
+        limit_bytes: usize,
+    },
     /// Git's output exceeded the byte budget and was not retained.
     BudgetExceeded {
         /// Configured limit in bytes.
@@ -351,6 +360,13 @@ impl std::fmt::Display for GitAcquireError {
             Self::NoAnswer { command, detail } => {
                 write!(f, "`{command}` gave no answer DDF can use: {detail}")
             }
+            Self::ResponseTooLarge {
+                reading,
+                limit_bytes,
+            } => write!(
+                f,
+                "a required Git response ({reading}) exceeded the limit of {limit_bytes} bytes"
+            ),
             Self::BudgetExceeded { limit_bytes } => {
                 write!(f, "Git output exceeds the {limit_bytes}-byte budget")
             }
@@ -431,11 +447,12 @@ impl GitAcquireError {
             )
     }
 
-    /// Whether a required reading ended with no answer ([`Self::NoAnswer`]). A caller that goes on
+    /// Whether a required reading ended with no answer ([`Self::NoAnswer`],
+    /// [`Self::ResponseTooLarge`]). A caller that goes on
     /// without some readings that failed does not go on without this one (package NOANS).
     #[must_use]
     pub fn has_no_answer(&self) -> bool {
-        matches!(self, Self::NoAnswer { .. })
+        matches!(self, Self::NoAnswer { .. } | Self::ResponseTooLarge { .. })
     }
 
     /// The fixed message of a refused Git start whose reason is the descriptor reading: one of the
@@ -1112,6 +1129,13 @@ mod tests {
                     detail: "why",
                 },
                 "`git x` gave no answer DDF can use: why",
+            ),
+            (
+                GitAcquireError::ResponseTooLarge {
+                    reading: "git x",
+                    limit_bytes: 8,
+                },
+                "a required Git response (git x) exceeded the limit of 8 bytes",
             ),
             (
                 GitAcquireError::UnsupportedStatus {

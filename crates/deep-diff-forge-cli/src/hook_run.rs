@@ -25512,7 +25512,7 @@ mod descriptor_hold_tests {
     /// returns. In a re-run, the part it is to do.
     ///
     /// What a re-run may take is bounded (the testkit's 120 s), and nearly all of its time is the
-    /// Git starts of the hooks it runs, 85 for a resumed start. With 17 to 28 refused starts in one
+    /// Git starts of the hooks it runs, 87 for a resumed start. With 17 to 28 refused starts in one
     /// re-run, members passed that bound on a hosted runner of four cores (run 51933858723); a part
     /// refuses at most two.
     fn in_part(test: &str, parts: std::ops::Range<usize>) -> Option<usize> {
@@ -27732,17 +27732,21 @@ echo '# a later policy' >>warden.toml
             let done = self.plain_end("clean", |_| self.stand_in(0));
             let (_, ends) = done.unwrap_or_else(|why| panic!("(control) {why}"));
             eprintln!("(control) before it: {ends:?}");
-            let starts = self.starts();
-            let able_at = starts.iter().position(|start| able(start)).unwrap();
-            assert!(
-                starts[able_at + 1].contains(" config --list "),
-                "{starts:#?}"
-            );
-            let plain = (able_at + 2..starts.len())
-                .find(|n| !able(&starts[*n]) && !able(&starts[n - 1]))
-                .unwrap_or_else(|| panic!("no other start: {starts:#?}"));
-            (plain + 1, able_at + 2)
+            stalls_in(&self.starts())
         }
+    }
+
+    /// [`Case::stalls`] in the starts of one end.
+    fn stalls_in(starts: &[String]) -> (usize, usize) {
+        let able_at = starts.iter().position(|start| able(start)).unwrap();
+        assert!(
+            starts[able_at + 1].contains(" config --list "),
+            "{starts:#?}"
+        );
+        let plain = (able_at + 2..starts.len())
+            .find(|n| !able(&starts[*n]) && !able(&starts[n - 1]))
+            .unwrap_or_else(|| panic!("no other start: {starts:#?}"));
+        (plain + 1, able_at + 2)
     }
 
     /// `$1` starts of the stand-in, each with words as long as a hook's, and one run of the judge.
@@ -27893,11 +27897,25 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
                 && never.matches("OutOfTime").count() == PLAIN_ATTEMPTS,
             "{never}"
         );
-        // (a later end of a session starts fewer commands than its first: the reason it says here can
-        // be a new one, and is the same at the end after it)
+        // (a later end of a session starts fewer commands than its first, so the same place has a
+        // number of its own there, taken from a session with the same end before it)
+        case.plain_session("later");
+        case.stand_in(plain);
+        let first = case.tool_end("later").1;
+        assert!(
+            matches!(first, Ok(End::OutOfTime(_))),
+            "(control) {first:?}"
+        );
+        case.stand_in(0);
+        let whole = case.tool_end("later").1;
+        let later = stalls_in(&case.starts()).0;
+        eprintln!("(control) later: {whole:?}, {later} for {plain}");
+        // (the reason it says here can be a new one, and is the same at the end after it)
         let again = [(); 2].map(|()| {
-            case.stand_in(plain);
-            case.tool_end("never-3").1
+            case.stand_in(later);
+            let end = case.tool_end("never-3").1;
+            assert!(case.base.join("reached").exists(), "(control) no stall");
+            end
         });
         eprintln!("never-3, again: {again:?}");
         assert_eq!(
@@ -28312,7 +28330,7 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
         );
     }
 
-    /// In how many parts every start of a resumed start is refused: at most two of its 85 in each.
+    /// In how many parts every start of a resumed start is refused: at most two of its 87 in each.
     const SWEEP_PARTS: usize = 45;
 
     #[test]

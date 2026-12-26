@@ -984,7 +984,10 @@ fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) ->
             format!("could not run `{command}` (the system's words are not repeated to a client)"),
         ),
         // A reading that ended with no answer (package NOANS of 0.11.2): the command, not the rest.
-        deep_diff_forge_patch::GitAcquireError::NoAnswer { command, .. } => RpcError::new(
+        deep_diff_forge_patch::GitAcquireError::NoAnswer { command, .. }
+        | deep_diff_forge_patch::GitAcquireError::ResponseTooLarge {
+            reading: command, ..
+        } => RpcError::new(
             crate::protocol::GIT_FAILED,
             format!("`{command}` gave no answer DDF can use"),
         ),
@@ -3666,13 +3669,20 @@ mod no_answer_mapper_tests {
     #[test]
     fn a_reading_with_no_answer_is_answered_as_a_git_failure() {
         for wording in [Wording::Released, Wording::WithoutInput] {
-            let error = GitAcquireError::NoAnswer {
-                command: "git x",
-                detail: "the detail",
-            };
-            let answered = acquire_error(error, wording);
-            assert_eq!(answered.code, crate::protocol::GIT_FAILED);
-            assert_eq!(answered.message, "`git x` gave no answer DDF can use");
+            for error in [
+                GitAcquireError::NoAnswer {
+                    command: "git x",
+                    detail: "the detail",
+                },
+                GitAcquireError::ResponseTooLarge {
+                    reading: "git x",
+                    limit_bytes: 1,
+                },
+            ] {
+                let answered = acquire_error(error, wording);
+                assert_eq!(answered.code, crate::protocol::GIT_FAILED);
+                assert_eq!(answered.message, "`git x` gave no answer DDF can use");
+            }
         }
     }
 }

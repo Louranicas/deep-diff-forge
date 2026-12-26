@@ -31,6 +31,7 @@ mod guards;
 mod judge_patch;
 mod parser;
 mod paths;
+mod ref_store;
 mod render;
 mod sealed;
 
@@ -55,9 +56,10 @@ pub use git_raw::{
 pub use guards::{InputGuards, has_reviewable_hunks};
 pub use judge_patch::{
     CommitAndParent, HeadState, JudgePatch, JudgePatchError, NAMED_COMMITS_CAP, Named, Opens,
-    RefTips, Worktree, commit_patch, commits_beyond, dirty_submodules, file_at_commit,
-    has_commits_beyond, has_gitlinks, has_uncommitted_changes, head_contains, head_state,
-    judge_patch, judge_patch_probed, merge_base, named_commits, ref_tips, staged_patch, worktrees,
+    RefTips, Worktree, commit_patch, commits_beyond, commits_beyond_whole, dirty_submodules,
+    file_at_commit, has_commits_beyond, has_gitlinks, has_uncommitted_changes, head_contains,
+    head_state, judge_patch, judge_patch_probed, merge_base, named_commits, named_commits_whole,
+    ref_tips, staged_patch, worktrees,
 };
 pub use parser::{ParseOptions, parse, parse_decoded, parse_with};
 pub use render::{old_path, render_unified};

@@ -1796,6 +1796,115 @@ fn the_commits_that_something_names_are_listed_by_their_ids() {
     }
 }
 
+/// Package NOANS of 0.11.2 (register KI-489): the listing a project's first record is made of is
+/// whole or an error. Git leaves out what it cannot read and succeeds, with a warning (a damaged
+/// branch) or without one (a directory of refs, a reflog).
+#[test]
+fn a_listing_with_a_part_that_cannot_be_read_is_not_a_shorter_one() {
+    use deep_diff_forge_patch::{Named, named_commits};
+    let scratch = Scratch::new("judge-patch-whole");
+    let made = named_commits_repository(&scratch);
+    git(&made.root, &["branch", "feature/a", &made.work]);
+    let common = made.root.join(".git");
+    // a symbolic ref that leads nowhere, as a clone keeps one, is nothing left out
+    git(
+        &made.root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/gone",
+        ],
+    );
+    let list = || named_commits(&made.root, Named::Everything, &options());
+    let healthy = list().unwrap();
+    assert_eq!(healthy.len(), 8);
+    for part in [
+        "refs/heads/feature",
+        "refs/heads/feature/a",
+        "refs/tags",
+        "refs/remotes",
+        "logs",
+        "logs/HEAD",
+        "logs/refs/stash",
+        "worktrees/linked/logs",
+    ] {
+        let found = with_mode(&common.join(part), 0, list);
+        assert!(found.is_err(), "{part} cannot be read: {found:?}");
+        assert_eq!(list().unwrap(), healthy, "{part} can be read again");
+    }
+    let branch = common.join("refs/heads/feature/a");
+    std::fs::write(&branch, "garbage\n").unwrap();
+    assert!(list().is_err(), "a damaged branch was left out");
+    std::fs::write(&branch, format!("{}\n", made.work)).unwrap();
+
+    // the commit that the detached HEAD of a linked tree names is gone
+    let head = common.join("worktrees/linked/HEAD");
+    let before = std::fs::read(&head).unwrap();
+    std::fs::write(&head, format!("{}1\n", "0".repeat(39))).unwrap();
+    let found = list();
+    assert!(found.is_err(), "a HEAD whose commit is gone: {found:?}");
+    std::fs::write(&head, before).unwrap();
+    // a linked tree on a branch that is not there yet has no reflog to walk
+    git(
+        &scratch.join("linked"),
+        &["checkout", "--quiet", "--orphan", "not-yet"],
+    );
+    assert!(list().is_ok());
+}
+
+/// Package NOANS of 0.11.2 (register KI-489): the same listing of the session's own kinds, and the
+/// commits beyond a list, in the forms that are whole or an error.
+#[test]
+fn the_whole_forms_say_what_could_not_be_read() {
+    use deep_diff_forge_patch::{
+        Named, commits_beyond, commits_beyond_whole, named_commits, named_commits_whole,
+    };
+    let scratch = Scratch::new("judge-patch-whole-own");
+    let made = named_commits_repository(&scratch);
+    let whole = || named_commits_whole(&made.root, Named::Own, &options());
+    let healthy = named_commits(&made.root, Named::Own, &options()).unwrap();
+    assert_eq!(whole().unwrap(), healthy);
+    for part in ["refs/heads", "refs/tags", "logs/HEAD"] {
+        let found = with_mode(&made.root.join(".git").join(part), 0, whole);
+        assert!(
+            matches!(found, Err(GitAcquireError::NoAnswer { .. })),
+            "{part}: {found:?}"
+        );
+    }
+
+    let list = scratch.join("list");
+    let gone = "0".repeat(39) + "1";
+    let known = [made.base.clone(), gone.clone()];
+    let beyond =
+        |sources: &[String]| commits_beyond_whole(&made.root, sources, &known, &list, &options());
+    // a known commit that is gone is passed over, and so is a source that is known
+    let sources = [made.reverted.clone(), made.base.clone()];
+    let ids: Vec<String> = beyond(&sources).unwrap().into_iter().map(|c| c.0).collect();
+    assert_eq!(ids, [made.work.clone(), made.reverted.clone()]);
+    assert_eq!(beyond(&[]).unwrap(), []);
+    // a source behind the known commits is read and has nothing beyond them
+    let behind = [made.reverted.clone(), gone.clone()];
+    let found = commits_beyond_whole(
+        &made.root,
+        std::slice::from_ref(&made.work),
+        &behind,
+        &list,
+        &options(),
+    );
+    assert_eq!(found.unwrap(), []);
+    // a source that is gone is no answer, alone and beside one that is read
+    let other = "0".repeat(39) + "2";
+    for sources in [vec![other.clone()], vec![made.reverted.clone(), other]] {
+        let short = commits_beyond(&made.root, &sources, &known, &list, &options());
+        assert!(short.is_ok(), "Git says nothing of it: {short:?}");
+        let found = beyond(&sources);
+        assert!(
+            matches!(found, Err(GitAcquireError::NoAnswer { .. })),
+            "{found:?}"
+        );
+    }
+}
+
 /// U1 row S270 (lane T3d of 0.11.1): SECURITY.md says a session's list of the commits named
 /// when it began holds up to a million ids, and that a repository naming more cannot be
 /// recorded. A million refs is no test to run; the number is held here, beside the listing
