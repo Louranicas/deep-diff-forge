@@ -18521,7 +18521,10 @@ fn stop_with_its_state_directory_replaced(name: &str, link: bool) {
 /// every Git call was 0.2 seconds slower gave both hooks the same reason: the second had
 /// nothing new to write, wrote nothing, said nothing, and the test failed on its words (lane
 /// `QA2b` of 0.11.2, KI-262; `QA2d`). The words "is not a directory of its own" are the positive
-/// control that the write was attempted and refused, at any speed.
+/// control that the write was attempted and refused. They hold unless Git is slow enough that the
+/// hook's four seconds end around the configuration listing that follows a command able to run a
+/// hook: there the product answers HOLD in their place (ruling 8 of lane CFGHOOK), and this test
+/// fails on its words (`tests/LOAD_SENSITIVE`; KI-483).
 #[test]
 fn an_advice_hook_writes_no_state_through_a_link_put_at_the_state_directory() {
     use std::os::unix::fs::PermissionsExt as _;

@@ -103,3 +103,22 @@ lexical::tests::a_long_javascript_word_scans_in_linear_time
 # one isolated green rerun closes a load-induced failure; a repeated isolated
 # `ConfigurationUnchecked` is a real failure.
 an_allowance_listing_that_is_not_clear_gives_no_answer
+
+# Cause measured (lane SPAWNF of 0.11.2, register KI-483, 2026-12-26; logs turn18.log, turn19.log,
+# turn20.log and red/ in /var/mnt/storage/ddf-lanes/w112SPAWNF/logs/): the advice hook's 4-second
+# limit runs out when a Git start is slow. Where it ends around the configuration listing that
+# follows a command able to run a hook, the product answers HOLD (ruling 8 of lane CFGHOOK), and
+# this test expects the words about the state directory. Red in the gate spawnf-gate-3 on 46ca667a
+# (scripts/ci_local.sh; spawnf-gate-3.log and spawnf-gate-3.failed-test.log in the same directory).
+# With that listing's start stalled for 5 s it failed with the gate's words 6 of 6 on 46ca667a and
+# 6 of 6 on its base 18191d05; alone it passed 100 of 100 on each. That the disk, 99.94 % busy in
+# the gate's first ten minutes (sar), stalled it in the gate is inferred. The limit of this entry:
+# it runs the test alone on one thread, which lowers the chance of the failure and does not remove
+# the hook's limit.
+# Two unit members of the CLI's hook_run::descriptor_hold_tests share that limit and are not listed.
+# a_tool_s_end_whose_command_is_refused_is_held was red in the same gate and has the same cause,
+# measured in the same runs; a macro writes it, so the existence test does not find it, and it is
+# compiled on Linux only, while the macOS job's second pass must run every name here once.
+# a_tool_s_end_whose_listing_is_refused_keeps_the_late_hold shares it by reading and has no
+# recorded failure.
+an_advice_hook_writes_no_state_through_a_link_put_at_the_state_directory
