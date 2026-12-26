@@ -1103,7 +1103,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   under the Git common directory before, where whatever could write the Git directory could add
   a filter to the scratch repository's configuration between its `git init` and the staging,
   and a filter the tree's `.gitattributes` names then ran: measured in 13 to 20 of 20 tries per
-  command on 0.11.1, and in 12 to 19 on the base of 0.11.2), removed when the hook ends. It must lie outside every working tree the hook
+  command on 0.11.1, and in 12 to 19 on the base of 0.11.2). At normal exit the hook attempts to remove its own `tmp-r…` directory. The scratch base must lie outside every working tree the hook
   judges (the project's, and for a stop the tree of the repository its directory is in), the Git
   directory and the common directory, as it resolves, as it reads with `..` taken out and as the
   system takes `..` out (a part before a `..` that does not exist yet is refused) (another
@@ -1144,7 +1144,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
 
   Cleanup of older scratch directories under the Git common directory still uses paths without the new scratch/candidate identity comparisons. Apple's Git capability probe also remains outside this binding: it checks ownership, mode and location by path, including the allowed-root and current-directory checks, then creates and uses `git-probe-…`, checks its size and removes it by path (KI-496).
 
-  If DDF refuses the allocation because the newly opened candidate fails validation or cannot be checked, DDF leaves that candidate in place. A refusal can leave a published `.gitignore` or an unused directory. DDF does not undo removals already completed.
+  If DDF refuses the allocation because the newly opened candidate fails validation or cannot be checked, DDF leaves that candidate in place. A later allocation can remove the `tmp-r…` directory and its contents as stale scratch if DDF locks it without waiting and verifies both paths, but cleanup skips it if locking is unavailable. A refusal can leave a published `.gitignore` or an unused directory. DDF does not undo removals already completed.
 - **Four files per session, and two shared by the account, in the user's state directory.**
   `deep-diff-forge/hooks` under an absolute `$XDG_STATE_HOME`, else under `~/.local/state`: a
   session's state, the list of commits named when it began, the list of judged commits and its

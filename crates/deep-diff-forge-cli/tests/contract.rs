@@ -4100,7 +4100,7 @@ fn rbase_texts_are_placed() {
 
 /// Ruling 2 of package SCRDIR (KI-493, KI-494): Astra's texts on the hooks' scratch directory, each
 /// with its document, a paragraph a row.
-const SCRDIR_TEXTS: [(&str, &str); 28] = [
+const SCRDIR_TEXTS: [(&str, &str); 30] = [
     // D1
     (
         "docs/release-notes/0.11.2.md",
@@ -4194,7 +4194,7 @@ const SCRDIR_TEXTS: [(&str, &str); 28] = [
     // ruling 13
     (
         "SECURITY.md",
-        r"If DDF refuses the allocation because the newly opened candidate fails validation or cannot be checked, DDF leaves that candidate in place. A refusal can leave a published `.gitignore` or an unused directory. DDF does not undo removals already completed.",
+        r"If DDF refuses the allocation because the newly opened candidate fails validation or cannot be checked, DDF leaves that candidate in place. A later allocation can remove the `tmp-r…` directory and its contents as stale scratch if DDF locks it without waiting and verifies both paths, but cleanup skips it if locking is unavailable. A refusal can leave a published `.gitignore` or an unused directory. DDF does not undo removals already completed.",
     ),
     // ruling 13
     (
@@ -4204,7 +4204,7 @@ const SCRDIR_TEXTS: [(&str, &str); 28] = [
     // ruling 13
     (
         "docs/release-notes/0.11.2.md",
-        r"If DDF refuses the allocation because the candidate fails validation or cannot be checked, it leaves the candidate in place. A refusal can also leave a published `.gitignore` or an unused directory.",
+        r"If DDF refuses the allocation because the candidate fails validation or cannot be checked, it leaves the candidate in place. A later allocation can remove the `tmp-r…` directory and its contents as stale scratch if DDF locks it without waiting and verifies both paths, but cleanup skips it if locking is unavailable. A refusal can also leave a published `.gitignore` or an unused directory.",
     ),
     // ruling 13
     (
@@ -4235,6 +4235,16 @@ const SCRDIR_TEXTS: [(&str, &str); 28] = [
     (
         "docs/advisories/DDF-2026-013.md",
         r"(`deep-diff-forge/scratch`, mode 0700 requested on creation);",
+    ),
+    // ruling 14
+    (
+        "SECURITY.md",
+        r"and in 12 to 19 on the base of 0.11.2). At normal exit the hook attempts to remove its own `tmp-r…` directory. The scratch base must lie outside every working tree the hook",
+    ),
+    // ruling 14
+    (
+        "docs/release-notes/0.11.2.md",
+        r"**New scratch directories (KI-493).** A readable scratch base you own can pass the permission check with mode 0755. DDF requests mode 0700 for each new `tmp-r…` directory and refuses it if the file system reports any permissions for the group or others. If the file system reports such permissions on every new directory, every scratch allocation there fails. Set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own outside the judged working trees and Git directories on a file system that allows new directories with no group or other permissions. The 0.11.1 source had no such check on the new directory, so this refusal can be new in 0.11.2. This comparison is based on source code. No such file system was tested.",
     ),
     // the state files' paragraph
     (
@@ -4276,9 +4286,29 @@ fn scrdir_texts_are_placed() {
         r"the hook's scratch entry {entry} failed validation. It must be an empty directory owned by the effective user with no permissions for its group or others. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory",
         r"the hook's scratch entry {entry} could not be used because the system reported that the path was missing or did not match the directory DDF opened. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory",
         r"the hook's scratch entry {entry} could not be checked. The system reported {error}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory",
+        r"the hook's scratch entry {entry} could not be opened. The system reported {error}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory",
+        r"the hook's scratch entry {entry} could not be locked. The system reported {error}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory",
     ] {
         assert_eq!(source.matches(text).count(), 1, "not once: {text}");
     }
+    // (ruling 14: no test can make a lock fail for another cause, so the branch is held here)
+    let unlocked = "Err((_, errno)) => return Err(own_unlocked(base, &name, &errno.into())),";
+    assert_eq!(
+        source.matches(unlocked).count(),
+        1,
+        "the failed lock's words"
+    );
+    // (R37 goes on with that paragraph, and R38 follows)
+    let notes = repo_text("docs/release-notes/0.11.2.md");
+    let (_, rest) = notes
+        .split_once("\n  working-tree list, restore that listing.\n\n  ")
+        .expect("R37's last sentence, and a paragraph after it");
+    let (paragraph, _) = rest.split_once("\n\n- **R38.**").expect("R38 after it");
+    assert!(
+        paragraph.starts_with("**New scratch directories (KI-493).**")
+            && SCRDIR_TEXTS.contains(&("docs/release-notes/0.11.2.md", paragraph)),
+        "R37's continuation: {paragraph}"
+    );
     let comment = "/// KI-493 retained limit — scratch child creation/open substitution.";
     assert_eq!(source.matches(comment).count(), 1, "the allocation's limit");
     for document in [
@@ -4320,6 +4350,12 @@ fn scrdir_texts_are_placed() {
             "`deep-diff-forge/scratch`, mode 0700,",
             "state directory now (mode 0700,",
             "`deep-diff-forge/scratch`, mode 0700)",
+            "It uses the open directory to publish `.gitignore`",
+            "A directory left by a build before 0.11.0 (`tmp-<pid>`) is removed where",
+            "removed when the hook ends. It must lie outside every working tree the hook",
+            "DDF leaves that candidate in place. A refusal can leave a published",
+            "it leaves the candidate in place. A refusal can also leave a published",
+            "working-tree list, restore that listing. - **R38.**",
         ] {
             assert!(!words.contains(former), "{document} still says: {former}");
         }

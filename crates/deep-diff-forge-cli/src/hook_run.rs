@@ -1498,14 +1498,14 @@ impl Scratch {
                 Ok(opened) => opened,
                 // a hook clearing what was left had its lock first, and removed it
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(made(&e)),
+                Err(e) => return Err(own_unopened(base, &name, &e)),
             };
             let held = match lock_opened(opened) {
                 Ok(lock) => HeldDirectory::Locked(lock),
                 Err((_, Errno::EWOULDBLOCK)) => continue,
                 // a file system with no locks: as before 0.11.0, with no owner to tell
                 Err((opened, errno)) if no_locks_here(errno) => HeldDirectory::Opened(opened),
-                Err((_, errno)) => return Err(made(&errno)),
+                Err((_, errno)) => return Err(own_unlocked(base, &name, &errno.into())),
             };
             moment(Moment::Held);
             // (`false`: removed by a hook clearing what was left, as above, before it was locked here;
@@ -1589,6 +1589,23 @@ fn own_unchecked(base: &At, name: &Path, error: &std::io::Error) -> String {
     let (entry, base) = (shown(&base.path(name)), shown(&base.name));
     format!(
         "the hook's scratch entry {entry} could not be checked. The system reported {error}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory"
+    )
+}
+
+/// What is said where the entry `name`, just made in the scratch directory `base`, could not be opened.
+fn own_unopened(base: &At, name: &Path, error: &std::io::Error) -> String {
+    let (entry, base) = (shown(&base.path(name)), shown(&base.name));
+    format!(
+        "the hook's scratch entry {entry} could not be opened. The system reported {error}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory"
+    )
+}
+
+/// What is said where that entry was opened and could not be locked, for a cause that is neither another
+/// holder of its lock nor a file system without locks.
+fn own_unlocked(base: &At, name: &Path, error: &std::io::Error) -> String {
+    let (entry, base) = (shown(&base.path(name)), shown(&base.name));
+    format!(
+        "the hook's scratch entry {entry} could not be locked. The system reported {error}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory"
     )
 }
 
@@ -23808,6 +23825,81 @@ mod tests {
                 "{removed} removed"
             );
         }
+    }
+
+    fn unopened_words(named: &Path, own: &str, told: &std::io::Error) -> String {
+        let (child, above) = (shown(&named.join(own)), shown(named));
+        format!(
+            "the hook's scratch entry {child} could not be opened. The system reported {told}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {above}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory"
+        )
+    }
+
+    fn unlocked_words(named: &Path, own: &str, told: &std::io::Error) -> String {
+        let (child, above) = (shown(&named.join(own)), shown(named));
+        format!(
+            "the hook's scratch entry {child} could not be locked. The system reported {told}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {above}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory"
+        )
+    }
+
+    /// Ruling 14, row 1 (KI-493): where another opening holds the lock of the new directory, as a hook
+    /// that clears stale entries does for a moment, the hook leaves that directory as it is and makes one
+    /// under another name.
+    #[test]
+    fn a_new_scratch_directory_whose_lock_is_busy_is_left_and_another_is_made() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-busy");
+        let (place, named, owner) = scratch_case(scratch.path());
+        let base = scratch_base_at(&place, None, &named, owner).unwrap();
+        let (mut made, mut busy) = (0, None);
+        let taken = Scratch::new_between(&base, &mut |moment| {
+            if moment == Moment::Made {
+                made += 1;
+                if busy.is_none() {
+                    let first = named.join(own_scratch_name(&named));
+                    let lock = lock_directory(&first).expect("(control) the lock was not taken");
+                    busy = Some((whole(&first), first, lock));
+                }
+            }
+        });
+        let (before, first, lock) = busy.expect("(control) nothing was made");
+        let held = |at: &Path| lock_directory(at).err() == Some(nix::errno::Errno::EWOULDBLOCK);
+        assert!(held(&first), "(control) the first one's lock is not held");
+        let taken = taken.unwrap_or_else(|why| panic!("A BUSY LOCK is a refusal: {why}"));
+        assert_ne!(taken.0, first, "the one whose lock is busy was taken");
+        assert!(held(&taken.0), "the other one's lock is not held");
+        assert_eq!(made, 2, "how many were made");
+        assert_eq!(whole(&first), before, "the first one was changed");
+        drop(taken);
+        assert_eq!(whole(&first), before, "the first one was removed");
+        drop(lock);
+    }
+
+    /// Ruling 14, row 2 (KI-493): a new directory that cannot be opened, or cannot be locked, is told so,
+    /// with the system's error, the entry and the remedy, and not as one that could not be made. What has
+    /// its name is left. (A file has the name for the first. No test can make the system fail a lock for
+    /// another cause than those that are no refusal: those words are asked of what writes them.)
+    #[test]
+    fn a_new_scratch_directory_that_cannot_be_opened_or_locked_is_told_so() {
+        use nix::errno::Errno;
+        let scratch = deep_diff_forge_testkit::Scratch::new("scrdir-own-unopened");
+        let (place, named, owner) = scratch_case(scratch.path());
+        let base = scratch_base_at(&place, None, &named, owner).unwrap();
+        let (aside, mut own) = (scratch.join("aside"), String::new());
+        let made = Scratch::new_between(&base, &mut |moment| {
+            if moment == Moment::Made {
+                assert_eq!(own, "", "another was made");
+                own = own_scratch_name(&named);
+                std::fs::rename(named.join(&own), &aside).unwrap();
+                std::fs::write(named.join(&own), "a file").unwrap();
+            }
+        });
+        let error = std::io::Error::from(Errno::ENOTDIR);
+        assert_eq!(made.err(), Some(unopened_words(&named, &own, &error)));
+        assert_eq!(std::fs::read(named.join(&own)).unwrap(), b"a file");
+        assert!(aside.is_dir(), "the directory that was made was removed");
+
+        let error = std::io::Error::from(Errno::EIO);
+        let said = own_unlocked(&base, Path::new(&own), &error);
+        assert_eq!(said, unlocked_words(&named, &own, &error));
     }
 
     /// Package SCRDIR of 0.11.2 (KI-493), the open directory's own operations: a directory is made
