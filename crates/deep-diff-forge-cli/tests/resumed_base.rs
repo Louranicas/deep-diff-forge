@@ -2258,53 +2258,41 @@ fn a_start_whose_files_show_another_place_is_held() {
     assert_eq!(p.note(), None, "outside any repository");
 }
 
-/// Answer 35, point 5: a session no hook has seen, whose state directory or state file cannot be
-/// looked into, is held after a tool and at its stop for that, and is not said to be a resumed one.
+/// Answer 35, point 5: a session no hook has seen, whose state directory cannot be looked into, is
+/// held after a tool and at its stop for that, and is not said to be a resumed one.
 /// A hold met at the first look keeps its own cause. With the directory back it is a session as any
 /// other, and one whose base is recorded is never asked for its note (the controls).
 #[test]
 fn a_session_that_cannot_be_looked_for_is_held_for_that() {
-    for what in ["the directory", "the state file"] {
-        for next in [Next::Tool, Next::Stop] {
-            let p = finding("unknown");
-            let ledger = p.ledger_text();
-            let state = p.state_file("k2", "json");
-            let mode = |shut: bool| {
-                if what == "the directory" {
-                    allow(&p.sessions(), if shut { 0o000 } else { 0o700 });
-                } else if shut {
-                    std::fs::write(&state, "{").unwrap();
-                    allow(&state, 0o000);
-                } else {
-                    std::fs::remove_file(&state).unwrap();
-                }
-            };
-            mode(true);
-            let said = p.next(next, "k2");
-            p.entry(Entry::Definition, true);
-            let first = p.next(next, "k2");
-            p.entry(Entry::Definition, false);
-            mode(false);
-            p.is_unknown(next, &said, &ledger, what);
-            assert!(first.contains(DEFINITION), "{what}, {next:?}: {first}");
-            assert!(!first.contains(UNKNOWN), "{what}, {next:?}: {first}");
-            let said = p.next(next, "k2");
-            assert!(!said.contains("HOLD"), "(control) {what}, {next:?}: {said}");
-            assert_eq!(
-                p.kept_base("k2").as_ref(),
-                Some(&p.head),
-                "(control) {what}"
-            );
-            std::fs::create_dir(p.state_file("k2", "resuming")).unwrap();
-            let said = p.next(next, "k2");
-            assert!(!said.contains("HOLD"), "(control) a recorded base: {said}");
-            let other = locked(&p.state_file("k2", "lock"));
-            let said = p.next(Next::Stop, "k2");
-            drop(other);
-            assert!(
-                !said.contains("HOLD") && said.contains("another hook of this session is running"),
-                "(control) a recorded base, the lock taken: {said}"
-            );
-        }
+    let what = "the directory";
+    for next in [Next::Tool, Next::Stop] {
+        let p = finding("unknown");
+        let ledger = p.ledger_text();
+        allow(&p.sessions(), 0o000);
+        let said = p.next(next, "k2");
+        p.entry(Entry::Definition, true);
+        let first = p.next(next, "k2");
+        p.entry(Entry::Definition, false);
+        allow(&p.sessions(), 0o700);
+        p.is_unknown(next, &said, &ledger, what);
+        assert!(first.contains(DEFINITION), "{what}, {next:?}: {first}");
+        assert!(!first.contains(UNKNOWN), "{what}, {next:?}: {first}");
+        let said = p.next(next, "k2");
+        assert!(!said.contains("HOLD"), "(control) {what}, {next:?}: {said}");
+        assert_eq!(
+            p.kept_base("k2").as_ref(),
+            Some(&p.head),
+            "(control) {what}"
+        );
+        std::fs::create_dir(p.state_file("k2", "resuming")).unwrap();
+        let said = p.next(next, "k2");
+        assert!(!said.contains("HOLD"), "(control) a recorded base: {said}");
+        let other = locked(&p.state_file("k2", "lock"));
+        let said = p.next(Next::Stop, "k2");
+        drop(other);
+        assert!(
+            !said.contains("HOLD") && said.contains("another hook of this session is running"),
+            "(control) a recorded base, the lock taken: {said}"
+        );
     }
 }

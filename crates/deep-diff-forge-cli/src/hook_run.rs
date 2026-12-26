@@ -3057,10 +3057,11 @@ fn dirs_without_git(dir: &Path) -> Result<Option<RepositoryDirs>, Untargeted> {
 
 /// The hold of a hook that has no use of the session's state (another hook holds it, or it cannot be
 /// read), where a resumed start of its session is unresolved ([`resuming_file`]) or that cannot be
-/// told. A directory that cannot be looked into is not one with no note, and a state file that
-/// cannot be opened is not a damaged one: a later hook is held there for that
-/// ([`Hold::unknown_initialization`]), as it cannot tell whether its session was resumed; a start
-/// that goes on with a conversation knows that it was; a new session's start is not held.
+/// told. A directory that cannot be looked into is not one with no note: a later hook is held there
+/// for that ([`Hold::unknown_initialization`]), as it cannot tell whether its session was resumed; a
+/// start that goes on with a conversation knows that it was; a new session's start is not held. A
+/// state file that cannot be read beside no note is a damaged state, whose stop judges the tree
+/// (F12.d).
 fn unresolved(event: Event, input: &Input) -> Option<Hold> {
     let (StateDir::Own(dir) | StateDir::NotOwn { dir, .. }) = state_dir(false) else {
         return None;
@@ -3069,27 +3070,12 @@ fn unresolved(event: Event, input: &Input) -> Option<Hold> {
     if matches!(load_read(&file), Ok(Some((state, _))) if state.project.is_some()) {
         return None;
     }
-    // (nothing there, or a link or another kind of file, which is a state that is not the hooks')
-    let seen = [
-        nix::libc::ENOENT,
-        nix::libc::ENOTDIR,
-        nix::libc::ELOOP,
-        nix::libc::ENXIO,
-    ];
-    let unopened = || {
-        read_unfollowed(&file).is_err_and(|error| {
-            error
-                .raw_os_error()
-                .is_none_or(|code| !seen.contains(&code))
-        })
-    };
     let later = event != Event::SessionStart;
     match resuming_at(&file) {
         Ok(Some(note)) => Some(match note.target {
             Ok(_) => Hold::unverified_base(),
             Err(why) => Hold::unsettled(Unsettled::Untargeted(why), &resuming_file(&file)),
         }),
-        Ok(None) if later && unopened() => Some(Hold::unknown_initialization()),
         Ok(None) => None,
         Err(_) if later => Some(Hold::unknown_initialization()),
         Err(_) => CONTINUING
