@@ -51,10 +51,10 @@ use deep_diff_forge_core::PatchLineKind;
 use deep_diff_forge_core::process::{Limits, run_bounded};
 use deep_diff_forge_patch::{
     CommitAndParent, GitAcquireError, GitAcquireOptions, HeadState, InputGuards, JudgePatchError,
-    Named, Presence, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond_whole,
-    directory_at, dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains,
-    head_state, judge_patch_probed, named_commits, named_commits_whole, registered_trees,
-    repository_dirs, staged_patch, worktrees,
+    Named, PassedOver, Presence, RepositoryDirs, SealedReview, Worktree, commit_patch,
+    commits_beyond_whole, directory_at, dirty_submodules, file_at_commit, has_uncommitted_changes,
+    head_contains, head_state, judge_patch_probed, named_commits, named_commits_whole, passed_over,
+    registered_trees, repository_dirs, staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -214,6 +214,18 @@ impl Deadline {
 )]
 fn callers_ceiling() -> Option<OsString> {
     std::env::var_os("GIT_CEILING_DIRECTORIES")
+}
+
+/// Whether the Git the hook starts goes on over the boundary of a file system ([`BOUNDARY`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Git-ceiling door: whether Git's search for a repository crosses file systems"
+)]
+fn crosses_file_systems() -> bool {
+    std::env::var(BOUNDARY).is_ok_and(|set| {
+        let set = set.to_ascii_lowercase();
+        !matches!(set.as_str(), "" | "0" | "false" | "no" | "off")
+    })
 }
 
 /// The ceiling `ceiling` (a list of directories, `:` between them) without every absolute
@@ -753,7 +765,8 @@ const HOLD_LOOK_LIMIT: Duration = Duration::from_secs(20);
 /// own reading says it.
 pub(crate) fn held_at(dirs: &[PathBuf]) -> Option<Hold> {
     let options = Deadline::after(HOLD_LOOK_LIMIT).git();
-    for dir in dirs.iter().filter(|dir| dir.is_dir()) {
+    let there = |dir: &&PathBuf| !matches!(directory_at(dir), Presence::NotFound);
+    for dir in dirs.iter().filter(there) {
         match repository_dirs(dir, &options) {
             Ok(found) => {
                 if let Err(error) = deep_diff_forge_patch::configuration_listed(&found, &options)
@@ -954,7 +967,12 @@ enum Found {
     /// Git could not say: it is missing, it refuses the repository (another owner), the
     /// directory is inside a Git directory, or it ran out of time. `reason` says it with the
     /// directory; `words` are what failed alone (Git's own words, when it gave them).
-    Failed { reason: String, words: String },
+    /// `passed`: Git answered, and on its way went over a `.git` it did not take for a repository.
+    Failed {
+        reason: String,
+        words: String,
+        passed: bool,
+    },
     /// Git named a working tree and a Git directory that the repository's own records do not
     /// pair ([`pair_of`]): what it says is not believed, and neither directory is taken for
     /// that tree.
@@ -1083,6 +1101,7 @@ fn placed(dir: &Path, dirs: RepositoryDirs) -> Found {
                 "the Git directory {} could not be read",
                 shown(&dirs.common_dir)
             ),
+            passed: false,
         };
     };
     if let Pair::Not(recorded) = pair_of(&dirs.top, &dirs.git_dir, &dirs.common_dir) {
@@ -1124,41 +1143,117 @@ fn mount_point(stderr: &str) -> Option<PathBuf> {
 /// every other failure used to be read as that, and a stop passed in silence when Git was not
 /// on `PATH` or refused the repository for its owner (independent review of the hooks, HR-M-1).
 fn find(dir: &Path, deadline: Deadline) -> Found {
-    if !dir.is_dir() {
-        return Found::Gone;
+    let failed = |words: String, passed: bool| Found::Failed {
+        reason: format!(
+            "Git could not say which repository {} is in: {words}",
+            shown(dir)
+        ),
+        words,
+        passed,
+    };
+    match directory_at(dir) {
+        Presence::There => {}
+        Presence::NotFound => return Found::Gone,
+        Presence::Unavailable(error) => {
+            return failed(format!("it could not be looked at ({error})"), false);
+        }
     }
     let mut options = deadline.git();
     // Git's words are read below, so they must be the ones it was written with.
     options
         .env
         .push((OsString::from("LC_ALL"), OsString::from("C")));
+    let passed = |took: Option<&RepositoryDirs>| {
+        went_over(dir, took, deadline).map(|words| failed(words, true))
+    };
     match repository_dirs(dir, &options) {
-        Ok(dirs) => placed(dir, dirs),
+        Ok(dirs) => match passed(Some(&dirs)) {
+            Some(damaged) => damaged,
+            None => placed(dir, dirs),
+        },
         Err(ref error @ GitAcquireError::CommandFailed { ref stderr, .. })
             if stderr.contains(NO_REPOSITORY) && stderr.contains(BOUNDARY) =>
         {
-            Found::AtBoundary {
+            passed(None).unwrap_or_else(|| Found::AtBoundary {
                 mount: mount_point(stderr),
                 words: format!(
                     "{}; Git stopped at a file-system boundary ({BOUNDARY} is not set)",
                     git_words(error)
                 ),
-            }
+            })
         }
         Err(GitAcquireError::CommandFailed { stderr, .. }) if stderr.contains(NO_REPOSITORY) => {
-            Found::NotARepository
+            passed(None).unwrap_or(Found::NotARepository)
         }
-        Err(error) => {
-            let words = git_words(&error);
-            Found::Failed {
-                reason: format!(
-                    "Git could not say which repository {} is in: {words}",
-                    shown(dir)
-                ),
-                words,
-            }
+        Err(error) => failed(git_words(&error), false),
+    }
+}
+
+/// What Git went over between `dir` and the top level `top` it named, or on its way to no
+/// repository, in words: Git answers for a damaged repository as for none, and goes on to the one
+/// around it, which is not the session's project (package NOANS of 0.11.2, register KI-489). A plain
+/// empty `.git` is no repository, as a sandbox makes one for a moment: what had a project recorded
+/// there has its own check ([`locate`]). `None` too where `top` is not around `dir`, which has its
+/// own words. A `.git` that names the Git directory Git answered with is the one it took, wherever
+/// that repository's configuration has its top level: the look ends there.
+fn went_over(dir: &Path, took: Option<&RepositoryDirs>, deadline: Deadline) -> Option<String> {
+    let top = took.map(|dirs| dirs.top.as_path());
+    let is_taken = |git: &Path| {
+        let named = if git.is_file() {
+            git.parent()
+                .and_then(|at| pointed_path(git, b"gitdir: ", at))
+        } else {
+            Some(git.to_path_buf())
+        };
+        let on_disk = |path: &Path| std::fs::canonicalize(path).ok();
+        took.zip(named).is_some_and(|(dirs, named)| {
+            on_disk(&named).is_some_and(|named| Some(named) == on_disk(&dirs.git_dir))
+        })
+    };
+    let resolved = std::fs::canonicalize(dir);
+    if let (Ok(dir), Some(top)) = (&resolved, top)
+        && !dir.starts_with(std::fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf()))
+    {
+        return None;
+    }
+    let ceiling = deadline.ceiling.map(OsStr::to_os_string);
+    let ceilings = ceilings_of(&ceiling.or_else(callers_ceiling).unwrap_or_default());
+    match passed_over(dir, top, &ceilings, crosses_file_systems()) {
+        Err(error) => Some(format!(
+            "a directory from it up to the repository could not be looked at ({error})"
+        )),
+        Ok(over) => (over.into_iter())
+            .take_while(|over| !matches!(over, PassedOver::Damaged(git) if is_taken(git)))
+            .find_map(|over| match over {
+                PassedOver::Placeholder(_) => None,
+                PassedOver::Damaged(git) => Some(format!(
+                    "{} is there, and Git did not take it for a repository",
+                    shown(&git)
+                )),
+                PassedOver::Unavailable(git, error) => {
+                    Some(format!("{} could not be looked at ({error})", shown(&git)))
+                }
+            }),
+    }
+}
+
+/// The directories of a `GIT_CEILING_DIRECTORIES` as Git takes them: the absolute ones, each as it
+/// is on disk (one that cannot be resolved hides nothing), after an empty entry as written.
+fn ceilings_of(list: &OsStr) -> Vec<PathBuf> {
+    let mut written = false;
+    let mut found = Vec::new();
+    for entry in std::env::split_paths(list) {
+        written |= entry.as_os_str().is_empty();
+        if entry.is_absolute() {
+            let on_disk = || std::fs::canonicalize(&entry).ok();
+            found.extend(if written {
+                Some(entry.clone())
+            } else {
+                on_disk()
+            });
         }
     }
+    found
 }
 
 fn shown(path: &Path) -> String {
@@ -6819,6 +6914,13 @@ enum Elsewhere {
     Failed(String, Unfound),
 }
 
+/// The tree the repository no longer lists whose directory `cwd` is in, where there is one.
+fn unlisted_at<'a>(around: &Around<'a>, cwd: &Path) -> Option<&'a Unlisted> {
+    (around.unlisted.iter())
+        .filter(|tree| !matches!(tree.is, UnlistedIs::Again(_)))
+        .find(|tree| cwd.starts_with(&tree.top))
+}
+
 /// What a stop knows of the project's working trees before it asks Git where the session's
 /// directory is.
 struct Around<'a> {
@@ -6973,18 +7075,17 @@ fn elsewhere(cwd: &str, place: &Place, around: &Around<'_>, deadline: Deadline) 
                 return Elsewhere::Failed(reason, Unfound::Under(cwd));
             }
             Found::NotARepository | Found::AtBoundary { .. } | Found::Gone => Elsewhere::Nothing,
+            // (a directory of this project that is no tree of it any more has its own words, below)
+            Found::Failed { passed: true, .. } if unlisted_at(around, &cwd).is_some() => {
+                Elsewhere::Nothing
+            }
             Found::Failed { words, .. } => {
                 let reason = unplaced(&cwd, &place.common, &words);
                 return Elsewhere::Failed(reason, Unfound::Under(cwd));
             }
         }
     };
-    let unlisted = around
-        .unlisted
-        .iter()
-        .filter(|tree| !matches!(tree.is, UnlistedIs::Again(_)))
-        .find(|tree| cwd.starts_with(&tree.top));
-    if let Some(tree) = unlisted {
+    if let Some(tree) = unlisted_at(around, &cwd) {
         let reason = format!(
             "the session's directory is in a directory that is no longer a working tree of this repository: what is there was not judged, and what blocked there stands until the directory is gone or it is a tree again (the directory {}; the session's directory {})",
             shown(&tree.top),

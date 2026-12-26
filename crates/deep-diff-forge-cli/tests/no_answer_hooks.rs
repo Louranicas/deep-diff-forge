@@ -2297,6 +2297,61 @@ fn a_damaged_inner_repository_does_not_select_the_outer_one() {
     row.done();
 }
 
+/// E5, the other side: the session's directory is in a repository that Git does use, whose
+/// configuration has its working tree at the directory above. Git's top level is then above that
+/// `.git`, as where Git goes over a damaged one: nothing says that Git did not take it. In both forms
+/// of a `.git`, the directory and the file that points to one.
+#[test]
+fn a_repository_whose_working_tree_is_above_it_is_not_said_to_be_gone_over() {
+    const OVER: &str = "Git did not take it for a repository";
+    let mut row = Row::new("E5 taken");
+    for form in ["directory", "file"] {
+        let p = project("e5t", LOOSE);
+        let wide = p.dir.join("wide");
+        let inner = wide.join("inner");
+        Project::repository(&inner, STRICT);
+        if form == "file" {
+            let kept = p.dir.join("kept.git");
+            std::fs::rename(inner.join(".git"), &kept).unwrap();
+            std::fs::write(inner.join(".git"), format!("gitdir: {}\n", kept.display())).unwrap();
+        }
+        let at = At {
+            cwd: &inner,
+            client: None,
+        };
+        git(&inner, &["config", "core.worktree", wide.to_str().unwrap()]);
+        let top = git(&inner, &["rev-parse", "--show-toplevel"]);
+        row.control(
+            Path::new(&top) == wide,
+            "Git uses it, with its top level above",
+            &top,
+        );
+        let start = p.hook("session-start", "k0", "startup", at);
+        let stop = p.hook("stop", "k0", "", at);
+        row.must(
+            !start.text.contains(OVER) && !stop.text.contains(OVER),
+            &format!("{form}: no cause that is not so"),
+            &(start, stop),
+        );
+        // (the counterpart: a damaged one above which another repository stands is said so)
+        let (outer, below) = (p.dir.join("outer"), p.dir.join("outer/inner"));
+        Project::repository(&outer, LOOSE);
+        Project::repository(&below, STRICT);
+        std::fs::remove_file(below.join(".git/HEAD")).unwrap();
+        let at = At {
+            cwd: &below,
+            client: None,
+        };
+        let start = p.hook("session-start", "k1", "startup", at);
+        row.control(
+            start.text.contains(OVER),
+            "the words are said where they are so",
+            &start,
+        );
+    }
+    row.done();
+}
+
 /// E6. LEFT stands on the branch `side` alone, and the branch's file cannot be read at the stop
 /// (real: mode 000). Git leaves it out of its listing and succeeds: the stop judges LEFT or says
 /// that something is not known.
