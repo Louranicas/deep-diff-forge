@@ -3666,6 +3666,71 @@ fn held_while_missing(row: &mut Row, how: &str) {
     );
 }
 
+/// The same for a stop that cannot use its session's state: damaging that state is no way out of the
+/// hold. It knows nothing of a base, and says nothing of one.
+#[test]
+fn a_stop_without_its_state_is_held_while_the_history_is_missing() {
+    let mut row = Row::new("A38 no state");
+    let held_words = words_of("HISTORY_GONE_NO_BASE");
+    for remove in [false, true] {
+        let (p, _, _, _) = established("a38s");
+        let path = p.own().join("ledger.jsonl");
+        p.spoil_state();
+        if remove {
+            std::fs::remove_file(&path).unwrap();
+        }
+        for said in [p.stop("k1"), p.stop_active("k1")] {
+            let held = said.text.contains(held_words);
+            if remove {
+                row.must(
+                    said.blocks
+                        && held
+                        && said
+                            .text
+                            .contains("DDF could not use this session's state (state.damaged)")
+                        && !said.text.contains("recorded base")
+                        && !said.text.contains("at every stop"),
+                    "a stop without its state is held",
+                    &said,
+                );
+            } else {
+                row.control(!held, "with its history it is not held for it", &said);
+            }
+        }
+        row.must(path.exists() != remove, "no ledger is made anew", &remove);
+    }
+    // (nor is one that can judge nothing either; its control is the same stop with the history there.
+    // From a place where the project cannot be found without the state, no history is known to be
+    // missing, and none is claimed)
+    let p = state_in_the_tree("a39s");
+    p.spoil_state();
+    let path = p.own().join("ledger.jsonl");
+    for removed in [false, true] {
+        if removed {
+            std::fs::remove_file(&path).unwrap();
+        }
+        for said in stops_from(&p, &p.root) {
+            let caused = said.text.contains("lies inside the project's working tree");
+            let held = said.text.contains(held_words);
+            if removed {
+                row.must(
+                    said.blocks && held && caused && said.text.contains("(state.damaged)"),
+                    "a stop without its state that can judge nothing is held",
+                    &said,
+                );
+            } else {
+                row.control(
+                    !said.blocks && !held && said.unjudged() && caused,
+                    "with its history it is UNJUDGED",
+                    &said,
+                );
+            }
+        }
+        row.must(path.exists() != removed, "no ledger is made anew", &removed);
+    }
+    row.done();
+}
+
 /// A session of a project whose history is named, and a stop of it that can judge nothing: from a
 /// linked tree that a ceiling hides and whose record cannot be read (real: mode 0444), where the hook
 /// has no place for its scratch files.
@@ -3994,8 +4059,8 @@ fn new_sessions_beside_a_cut_binding(row: &mut Row, p: &Project, what: &str) {
     }
 }
 
-/// The same for a stop that cannot use its session's state: whatever it says of what it could judge,
-/// it begins no history and records nothing.
+/// The same for a stop that cannot use its session's state: it is held, begins no history and records
+/// nothing.
 #[test]
 fn a_stop_without_its_state_beside_a_cut_binding_records_nothing() {
     let mut row = Row::new("B53 no state");
@@ -4013,8 +4078,10 @@ fn a_stop_without_its_state_beside_a_cut_binding_records_nothing() {
         p.spoil_state();
         for said in [p.stop("k1"), p.stop_active("k1")] {
             row.must(
-                said.blocks || said.unjudged(),
-                &format!("{how}, {at}: the stop does not let the work go in silence"),
+                said.blocks
+                    && said.text.contains(words_of("HISTORY_GONE_NO_BASE"))
+                    && said.text.contains("(state.damaged)"),
+                &format!("{how}, {at}: the stop is held for the history"),
                 &said,
             );
             row.must(

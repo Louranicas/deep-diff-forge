@@ -14342,6 +14342,32 @@ fn stateless_head(
     )
 }
 
+/// What the stop without its session's state says of that state beside the hold for a missing history
+/// ([`held_without_state`]).
+const STATE_UNUSED: &str = "DDF could not use this session's state ({class}) because {cause}.";
+
+/// `decision` of the stop without its session's state (for `why`) as the hold for a missing history:
+/// that first, then what was judged of the working tree, then the state. No base is spoken of, and
+/// nothing is foretold: `why` alone also says what a later stop would judge, which this gap can keep it
+/// from.
+fn held_without_state(own: &Path, decision: StopDecision, why: &Why) -> StopDecision {
+    let cause = why.text.replace(&format!(" ({REMOVING_COSTS})"), "");
+    let cause = ["; start a new session", ": when that hook is a stop"]
+        .iter()
+        .fold(cause.as_str(), |cause, foretold| {
+            cause.split_once(foretold).map_or(cause, |(fact, _)| fact)
+        });
+    let state = STATE_UNUSED
+        .replacen("{class}", why.class.as_str(), 1)
+        .replacen("{cause}", &deep_diff_forge_core::display_safe(cause), 1);
+    match held_for_history(own, decision, history_cause(false)) {
+        StopDecision::Block { reason } => StopDecision::Block {
+            reason: format!("{}\n{state}\n", reason.trim_end()),
+        },
+        decision @ StopDecision::Allow { .. } => decision,
+    }
+}
+
 /// The stateless stop (F12.d, owner decision OD-J): a stop whose session state cannot be used
 /// (`why`: a state that is damaged, newer or older, a key file that is no key, a directory
 /// that is not one, the session's lock held, lists that are not what the state names) judges
@@ -14383,6 +14409,7 @@ fn stateless_stop(
     let deadline = deadline.with_project(&work.place);
     let name = policy_name(args);
     let own = &work.place.own;
+    let gone = history_gone(own);
     // the ledger and the policy record under the project lock (release 0.11.1, ruling 4)
     let mut unread = None;
     let (read, projected) = locked_project_policy(
@@ -14407,6 +14434,13 @@ fn stateless_stop(
     let base = match (recorded, &work.project.base) {
         (Some(head), _) => head,
         (None, Base::Commit(id)) => id.clone(),
+        (None, Base::NoCommit | Base::Orphan) if gone => {
+            return Ok(hook::stop_output(&held_without_state(
+                own,
+                StopDecision::Allow { message: None },
+                why,
+            )));
+        }
         (None, Base::NoCommit | Base::Orphan) => {
             return Ok(Some(hook::unjudged_output(&why.text)));
         }
@@ -14446,7 +14480,19 @@ fn stateless_stop(
     // is a stop): judging them here too would judge each twice at once, and block twice.
     let answers = why.class != ReasonClass::StateLockBusy;
     let commits = frontier.baseline.is_some() && answers;
-    let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd))).map_err(scratch_failed)?;
+    // (as [`not_judged`], with the state said after it)
+    let nothing = |text: String| {
+        if !history_gone(own) {
+            return Err(scratch_failed(text));
+        }
+        let message = Some(hook::unjudged_message(&text));
+        let decision = held_without_state(own, StopDecision::Allow { message }, why);
+        Ok(hook::stop_output(&decision))
+    };
+    let scratch = match Scratch::new(&work.place, Some(Path::new(&input.cwd))) {
+        Ok(scratch) => scratch,
+        Err(text) => return nothing(text),
+    };
     let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
     let no_commits = crate::ledger::Frontier::default();
@@ -14471,7 +14517,10 @@ fn stateless_stop(
         active: input.stop_hook_active,
         frontier: if answers { &frontier } else { &no_commits },
     };
-    let judging = judge_units(&stopping, &Tips::Stateless, &[], &[]).map_err(scratch_failed)?;
+    let judging = match judge_units(&stopping, &Tips::Stateless, &[], &[]) {
+        Ok(judging) => judging,
+        Err(text) => return nothing(text),
+    };
     let head = stateless_head(
         why,
         (accepted, second.as_ref(), &name),
@@ -14498,7 +14547,11 @@ fn stateless_stop(
         seals: None,
         blocked: false,
     });
+    let mut gone = gone || history_gone(own);
+    // what the judge said, where this stop lets it through
+    let mut let_go = None;
     if input.stop_hook_active
+        && !gone
         && let StopDecision::Block { reason } = &decision
     {
         // (as a stop whose last save failed: [`let_through`]; review of C1, Astra M2)
@@ -14511,6 +14564,7 @@ fn stateless_stop(
                 "deep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person. What it would have said:\n{reason}"
             )
         };
+        let_go = Some(reason.clone());
         decision = StopDecision::Allow {
             message: Some(message),
         };
@@ -14525,12 +14579,21 @@ fn stateless_stop(
         notes.push(unpassed_words(&change));
     }
     let wait = LEDGER_WAIT.min(deadline.left());
-    let written = own_directory(own).and_then(|()| {
-        let guard = project_lock.as_ref();
-        crate::ledger::append_stop(own, &input.session, &records, &snapshot, guard, wait)
-    });
+    let written = if gone {
+        Ok(())
+    } else {
+        own_directory(own).and_then(|()| {
+            let guard = project_lock.as_ref();
+            crate::ledger::append_stop(own, &input.session, &records, &snapshot, guard, wait)
+        })
+    };
     drop(project_lock);
     if let Err(failed) = written {
+        // (as in [`stop`]: the history can have gone after the look above)
+        gone = history_gone(own);
+        if gone && let Some(reason) = let_go {
+            decision = StopDecision::Block { reason };
+        }
         notes.push(format!(
             "The hook could not write the project's ledger {} ({}): what this stop decided stands, and is not recorded there.",
             shown(&own.join(crate::ledger::FILE)),
@@ -14538,6 +14601,9 @@ fn stateless_stop(
         ));
     }
     decision = match decision {
+        decision @ (StopDecision::Block { .. } | StopDecision::Allow { .. }) if gone => {
+            held_without_state(own, decision, why)
+        }
         StopDecision::Block { reason } => StopDecision::Block {
             reason: format!("{head}\n{reason}"),
         },
