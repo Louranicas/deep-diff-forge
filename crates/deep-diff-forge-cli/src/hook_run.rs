@@ -60,6 +60,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 pub(crate) const USAGE: &str = "deep-diff-forge agent hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]";
@@ -709,8 +710,10 @@ fn held_output(
             let recorded = match (pending, hold.phase()) {
                 (Pending::NotKept(why), _) => format!(" {}", note_not_kept_words(why)),
                 (Pending::Kept { .. }, HoldPhase::Initial) => format!(" {HOLD_NOTE_KEPT}"),
-                (Pending::Nothing, HoldPhase::Initial) => format!(" {HOLD_RECORDED_NOTHING}"),
-                (Pending::Kept { .. } | Pending::Nothing, HoldPhase::Late) => String::new(),
+                (Pending::Nothing | Pending::Recorded(_), HoldPhase::Initial) => {
+                    format!(" {HOLD_RECORDED_NOTHING}")
+                }
+                (_, HoldPhase::Late) => String::new(),
             };
             json!({"systemMessage": format!(
                 "deep-diff-forge: HOLD. {cause}{recorded} {HOLD_NO_PASS}"
@@ -3112,14 +3115,14 @@ fn unresolved(event: Event, input: &Input) -> Option<Hold> {
 }
 
 /// What became of the note of a start that goes on with a conversation ([`pending_resumption`]).
-#[derive(Debug, PartialEq, Eq)]
 enum Pending {
-    /// None was to be kept: another event or another source, or a state that records the session's
-    /// project.
+    /// None was to be kept: another event or another source.
     Nothing,
-    /// `note` stands in the directory `dir`: written by this start (`new`), or before it.
+    /// None was to be kept: the state in this open directory records the session's project.
+    Recorded(Rc<At>),
+    /// `note` stands in the open directory `at`: written by this start (`new`), or before it.
     Kept {
-        dir: PathBuf,
+        at: Rc<At>,
         note: Resuming,
         new: bool,
     },
@@ -3128,16 +3131,68 @@ enum Pending {
 }
 
 impl Pending {
+    /// The note could not be written in the state directory `dir`, for `error`.
+    fn not_kept(dir: &Path, error: &std::io::Error) -> Self {
+        Self::NotKept(format!(
+            "it could not be written in the state directory {}: {error}",
+            shown(dir)
+        ))
+    }
+
     /// Keep a note that is left standing out of every Git working tree it may lie in
     /// ([`ignore_everything_at`]). Not done as the note is written: it is not known then whether
     /// the directory lies inside the project, where the start takes it away again.
     fn hide(&self) {
-        if let Self::Kept { dir, .. } = self
-            && let Ok(at) = At::open(dir, false)
-        {
-            ignore_everything_at(&at);
+        if let Self::Kept { at, .. } = self {
+            ignore_everything_at(at);
         }
     }
+
+    /// Have `session`, as the start read it by the directory's name, go on with what the start fixed
+    /// before its first Git: the directory it bound, and the note it read or wrote there. `Err` with
+    /// the hold where the session is not of that directory or not of that resumption: another
+    /// directory stands at the name, or another target in the note. Neither takes the place of what
+    /// was fixed (Vesper's report 6 on package RBASE, row A), and nothing is written in either. A
+    /// project that another hook recorded meanwhile in that same directory ends the resumption; a
+    /// note that is gone there does not, and one that says held is not read as begun.
+    fn go_on_in(&self, session: &mut Session) -> Result<(), Hold> {
+        let (at, note) = match self {
+            Self::Nothing | Self::NotKept(_) => return Ok(()),
+            Self::Recorded(at) => (at, None),
+            Self::Kept { at, note, .. } => (at, Some(note)),
+        };
+        let same = match (&session.state.project, note) {
+            (Some(project), _) => recorded_in(at, &session.file)
+                .is_some_and(|there| (&there.id, &there.base) == (&project.id, &project.base)),
+            (None, Some(note)) => {
+                (session.resuming.as_ref()).is_none_or(|there| there.target == note.target)
+            }
+            (None, None) => false,
+        };
+        if !same || !at.still_named() {
+            return Err(Hold::unverified_base());
+        }
+        if let Some(note) = note
+            && session.state.project.is_none()
+            && session.not_held().is_ok()
+        {
+            session.resuming = Some(note.clone());
+        }
+        session.bound = Some(Rc::clone(at));
+        Ok(())
+    }
+
+    /// Whether the resumption of `session` is pending, and no state in its own directory has ended it.
+    fn stands(&self, session: &str) -> bool {
+        matches!(self, Self::Kept { at, .. }
+            if recorded_in(at, &state_file(&at.name, session)).is_none())
+    }
+}
+
+/// The project that the state of the state file `state_file` records in the open directory `at`.
+fn recorded_in(at: &At, state_file: &Path) -> Option<Project> {
+    let name = Path::new(state_file.file_name().unwrap_or_default());
+    load_read_at(at, name).ok().flatten()?.0.project
 }
 
 /// Keep the note that the start `input` of a session that goes on with a conversation is pending
@@ -3157,43 +3212,57 @@ fn pending_resumption(event: Event, input: &Input) -> Pending {
         StateDir::NotOwn { dir, .. } => return Pending::NotKept(not_own_words(&dir)),
         StateDir::None(why) => return Pending::NotKept(why.kept_words()),
     };
-    let file = state_file(&dir, &input.session);
-    let kept = At::open(&dir, false).and_then(|at| {
-        let name = PathBuf::from(file.file_name().unwrap_or_default());
-        let target = match load_read_at(&at, &name) {
+    match At::open(&dir, false) {
+        Ok(at) => pending_in(at, &state_file(&dir, &input.session), || {
+            target_without_git(input)
+        }),
+        // (what the directory's name leads to after that is no answer about this one)
+        Err(error) => Pending::not_kept(&dir, &error),
+    }
+}
+
+/// [`pending_resumption`] in the open directory `at`, for the session of `state_file`; `target` is what
+/// a new note holds. All of it is read and written in that directory, whatever its name names by
+/// then, also after an error: the state or the note of another one says nothing of this resumption.
+/// A note that was in the way of a new one and is gone when it is read leaves nothing to go on with,
+/// and none is written with a later target.
+fn pending_in(
+    at: At,
+    state_file: &Path,
+    target: impl FnOnce() -> Result<Target, Untargeted>,
+) -> Pending {
+    let at = Rc::new(at);
+    let name = Path::new(state_file.file_name().unwrap_or_default());
+    let keep = || {
+        let target = match load_read_at(&at, name) {
             Ok(Some((state, _))) if state.project.is_some() => return Ok(None),
-            Ok(_) => target_without_git(input),
+            Ok(_) => target(),
             Err(_) => Err(Untargeted::StateUnread),
         };
         let note = Resuming {
             phase: ResumePhase::Begun,
             target,
         };
-        if begin_note(&at, &resuming_file(&name), &note.text(&file))? {
+        if begin_note(&at, &resuming_file(name), &note.text(state_file))? {
             return Ok(Some((note, true)));
         }
-        let there = resuming_at(&file)?;
+        let there = resuming_in(&at, state_file)?;
         let gone = || std::io::Error::other("another hook took it away");
         Ok(Some((there.ok_or_else(gone)?, false)))
-    });
-    match kept {
-        Ok(Some((note, new))) => Pending::Kept { dir, note, new },
-        Ok(None) => Pending::Nothing,
+    };
+    match keep() {
+        Ok(Some((note, new))) => Pending::Kept { at, note, new },
+        Ok(None) => Pending::Recorded(at),
         // (where none can be written now, a base that is recorded needs none, and one that was
         // kept before still stands)
-        Err(_) if matches!(load_read(&file), Ok(Some((state, _))) if state.project.is_some()) => {
-            Pending::Nothing
-        }
-        Err(error) => match resuming_at(&file) {
+        Err(_) if recorded_in(&at, state_file).is_some() => Pending::Recorded(at),
+        Err(error) => match resuming_in(&at, state_file) {
             Ok(Some(note)) => Pending::Kept {
-                dir,
+                at,
                 note,
                 new: false,
             },
-            Ok(None) | Err(_) => Pending::NotKept(format!(
-                "it could not be written in the state directory {}: {error}",
-                shown(&dir)
-            )),
+            Ok(None) | Err(_) => Pending::not_kept(&at.name, &error),
         },
     }
 }
@@ -3341,6 +3410,10 @@ struct Session {
     /// This hook looked for the earlier base of a pending start and the history names none: it
     /// records the commit `HEAD` names only while no other hook of the session was held.
     no_candidate: bool,
+    /// The directory that a start which goes on with a conversation bound before its first Git
+    /// ([`Pending::go_on_in`]): its note is read and changed there. Every other hook has none, and
+    /// opens the directory by its name.
+    bound: Option<Rc<At>>,
 }
 
 impl Session {
@@ -3358,6 +3431,7 @@ impl Session {
             new_key: None,
             resuming: None,
             no_candidate: false,
+            bound: None,
         }
     }
 
@@ -3395,6 +3469,7 @@ impl Session {
             new_key: new.then_some(key),
             resuming: None,
             no_candidate: false,
+            bound: None,
         };
         if session.state.project.is_none() {
             // (not to be told: a state that cannot be used, and [`unresolved`] says whose hook is held)
@@ -3437,10 +3512,7 @@ impl Session {
     /// written. A note that still says begun holds the session's hooks as long as the look-up fails.
     fn note_held(&self) -> std::io::Result<()> {
         let refused = |why: &str| Err(std::io::Error::other(why));
-        let Some(dir) = self.file.parent() else {
-            return refused("no state directory");
-        };
-        let at = At::open(dir, false)?;
+        let at = self.note_directory()?;
         let Ok(Some(_turn)) = at.write_turn(ADVICE_LOCK_WAIT) else {
             return refused("no write turn in the state directory");
         };
@@ -3448,6 +3520,23 @@ impl Session {
             return refused("the state directory was moved");
         }
         self.note_held_in(&at)
+    }
+
+    /// The directory whose note this hook reads and changes: the one its start bound, else the one at
+    /// the session's name now.
+    fn note_directory(&self) -> std::io::Result<Rc<At>> {
+        match (&self.bound, self.file.parent()) {
+            (Some(at), _) => Ok(Rc::clone(at)),
+            (None, Some(dir)) => At::open(dir, false).map(Rc::new),
+            (None, None) => Err(std::io::Error::other("no state directory")),
+        }
+    }
+
+    /// Whether another hook of the session was held, by the note at the session's name now
+    /// ([`held_by_now`]), or by the one in the directory that this start bound.
+    fn held_now(&self) -> bool {
+        let bound = self.bound.as_ref();
+        bound.is_some_and(|at| says_held(resuming_in(at, &self.file))) || held_by_now(&self.file)
     }
 
     /// [`Session::note_held`] in the open directory `at`, whose write turn the hook has: the note is
@@ -3492,10 +3581,7 @@ impl Session {
         if self.resuming.take().is_none() {
             return;
         }
-        let Some(dir) = self.file.parent() else {
-            return;
-        };
-        if let Ok(at) = At::open(dir, false)
+        if let Ok(at) = self.note_directory()
             && let Ok(Some(_turn)) = at.write_turn(ADVICE_LOCK_WAIT)
         {
             self.forget_note_in(&at);
@@ -4018,7 +4104,7 @@ fn begin_in_ledger(
             .and_then(|target| earlier_base(&work.place, &input.session, &target, deadline));
         let unverified = match base {
             // (the note as it is now: another hook may have been held since this one read it)
-            Ok(None) if session.not_held().is_err() || held_by_now(&session.file) => {
+            Ok(None) if session.not_held().is_err() || session.held_now() => {
                 Some(Unverified::Unsettled(Unsettled::NoStart))
             }
             Ok(None) => {
@@ -5075,20 +5161,15 @@ const NOT_CHECKED: &str = "not checked: ";
 
 /// [`locate`] at a session's start. Outside a project there is nothing to go on with, and the note
 /// of a start that began is taken away ([`pending_resumption`]); `Err` where an earlier hook was
-/// held, or where the project of a pending start could not be found.
+/// held, where the project of a pending start could not be found, or where the session is another one
+/// than the start found ([`Pending::go_on_in`]).
 fn locate_at_start(
     input: &Input,
     session: &mut Session,
     pending: &Pending,
     deadline: Deadline,
 ) -> Result<Located, Hold> {
-    // (a start whose note is gone by now goes on by what that note held)
-    if let Pending::Kept { note, .. } = pending
-        && session.state.project.is_none()
-        && session.resuming.is_none()
-    {
-        session.resuming = Some(note.clone());
-    }
+    pending.go_on_in(session)?;
     let located = locate(input, session, deadline);
     session.not_unresolved(&located, matches!(pending, Pending::Kept { new: true, .. }))?;
     if matches!(located, Located::Nowhere) {
@@ -5117,6 +5198,7 @@ fn session_start(
             return match (unresolved(Event::SessionStart, input), pending) {
                 (Some(hold), _) => Err(hold),
                 (None, Pending::NotKept(why)) => Ok(Some(begun_with_no_note(why))),
+                (None, pending) if pending.stands(&input.session) => Err(Hold::unverified_base()),
                 (None, _) => Ok(Some(hook::contract_trouble(&why))),
             };
         }
@@ -15797,6 +15879,7 @@ mod tests {
             new_key: None,
             resuming: None,
             no_candidate: false,
+            bound: None,
         };
         let input = hook::Input {
             session: "s".to_owned(),
@@ -18167,6 +18250,7 @@ mod tests {
             new_key: None,
             resuming: None,
             no_candidate: false,
+            bound: None,
             tips: Some(vec!["0123456789abcdef0123456789abcdef01234567".to_owned()]),
             judged: Some(vec![
                 "0123456789abcdef0123456789abcdef01234567:p".to_owned(),
@@ -20503,6 +20587,7 @@ mod tests {
             new_key: None,
             resuming: None,
             no_candidate: false,
+            bound: None,
             tips: None,
             judged: None,
         };
@@ -20628,6 +20713,7 @@ mod tests {
             new_key: None,
             resuming: None,
             no_candidate: false,
+            bound: None,
             tips: None,
             judged: None,
         }
@@ -21071,6 +21157,7 @@ mod tests {
             new_key: None,
             resuming: None,
             no_candidate: false,
+            bound: None,
             tips: None,
             judged: None,
         };
@@ -21117,6 +21204,7 @@ mod tests {
                 new_key: Some([7; 32]),
                 resuming: None,
                 no_candidate: false,
+                bound: None,
                 tips: None,
                 judged: None,
             };
@@ -21189,6 +21277,7 @@ mod tests {
                 new_key: Some([7; 32]),
                 resuming: None,
                 no_candidate: false,
+                bound: None,
                 tips: None,
                 judged: None,
             };
@@ -21350,6 +21439,205 @@ mod tests {
         }
     }
 
+    /// The state of a session whose project was recorded with the base `base`.
+    fn recorded_state(base: char) -> State {
+        let project = Project {
+            top: "/p".to_owned(),
+            id: "1".to_owned(),
+            base: Base::Commit(base.to_string().repeat(40)),
+            tips_sha256: "0".repeat(64),
+            tips_count: 1,
+            no_baseline: None,
+            by_start: true,
+        };
+        State {
+            project: Some(project),
+            ..State::default()
+        }
+    }
+
+    /// Package RBASE, Vesper's report 6, row A: a start that goes on with a conversation keeps its note,
+    /// or finds the one that stood or the base that is recorded, in the directory it opened, also where
+    /// another process moved that away since and put another at its name. What the other one holds (a
+    /// note with another target, a state that records a project, nothing) changes no answer, after an
+    /// error too (a directory nothing can be written in), and it is not touched. With neither a base nor
+    /// a note there, and none to be written, that is said with the failure.
+    #[test]
+    fn a_pending_note_is_looked_for_in_the_directory_that_was_opened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-pending-directory");
+        let (hooks, away) = (scratch.join("hooks"), scratch.join("away"));
+        let file = state_file(&hooks, "s");
+        let (state, name) = (file.file_name().unwrap(), note_name(&file));
+        let note = |phase, why| Resuming {
+            phase,
+            target: Err(why),
+        };
+        let held = note(ResumePhase::Held, Untargeted::Unclear);
+        let new = note(ResumePhase::Begun, Untargeted::NoRepository);
+        let other_note = note(ResumePhase::Begun, Untargeted::LedgerUnread).text(&file);
+        let project = state_text(&recorded_state('a'));
+        let (text, damaged) = (held.text(&file), "{".to_owned());
+        let put = |state_there: Option<&String>, note_there: Option<&String>| {
+            std::fs::create_dir(&hooks).unwrap();
+            if let Some(text) = state_there {
+                std::fs::write(hooks.join(state), text).unwrap();
+            }
+            if let Some(text) = note_there {
+                std::fs::write(hooks.join(&name), text).unwrap();
+            }
+        };
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (own_state, own_note) in [
+            (None, Some(&text)),
+            (Some(&damaged), Some(&text)),
+            (None, Some(&damaged)),
+            (Some(&project), None),
+            (None, None),
+        ] {
+            for other in [
+                None,
+                Some((None, Some(&other_note))),
+                Some((Some(&project), None)),
+                Some((None, None)),
+            ] {
+                for shut in [false, true] {
+                    for dir in [&hooks, &away] {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    put(own_state, own_note);
+                    let at = At::open(&hooks, false).unwrap();
+                    mode(&hooks, if shut { 0o500 } else { 0o700 });
+                    if let Some((state_there, note_there)) = other {
+                        std::fs::rename(&hooks, &away).unwrap();
+                        put(state_there, note_there);
+                    }
+                    let pending = pending_in(at, &file, || Err(Untargeted::NoRepository));
+                    let own = if other.is_some() { &away } else { &hooks };
+                    mode(own, 0o700);
+                    let what = format!("{own_state:?} {own_note:?} beside {other:?}, shut {shut}");
+                    match (
+                        &pending,
+                        own_state.is_some_and(|text| *text == project),
+                        own_note,
+                    ) {
+                        (Pending::Recorded(_), true, _) => {}
+                        (Pending::Kept { note, new, .. }, false, Some(there)) => {
+                            let found = if *there == text { &held } else { &UNREAD_NOTE };
+                            assert_eq!((note, *new), (found, false), "ANOTHER NOTE: {what}");
+                        }
+                        (
+                            Pending::Kept {
+                                note, new: true, ..
+                            },
+                            false,
+                            None,
+                        ) if !shut => {
+                            assert_eq!(note, &new, "{what}");
+                        }
+                        (Pending::NotKept(why), false, None) if shut => {
+                            assert!(why.contains("Permission denied"), "{what}: {why}");
+                        }
+                        (Pending::Nothing, ..) => panic!("NOTHING PENDING: {what}"),
+                        (Pending::Recorded(_), ..) => panic!("THE OTHER'S STATE: {what}"),
+                        (Pending::Kept { .. }, ..) => panic!("A NOTE: {what}"),
+                        (Pending::NotKept(why), ..) => panic!("NOT KEPT: {what}: {why}"),
+                    }
+                    if let Some((state_there, note_there)) = other {
+                        let there = |name: &Path| std::fs::read_to_string(hooks.join(name)).ok();
+                        assert_eq!(there(Path::new(state)).as_ref(), state_there, "{what}");
+                        assert_eq!(there(&name).as_ref(), note_there, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same, for the session that the start then read: it goes on in the one directory with the
+    /// target that was fixed, held where either reading of the note says so, and with a base recorded
+    /// there meanwhile. Another target there, or a base or a directory that is not the one of the
+    /// start, is held for.
+    #[test]
+    fn a_start_goes_on_only_with_what_it_fixed() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-pending-session");
+        let hooks = scratch.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let file = state_file(&hooks, "s");
+        let at = Rc::new(At::open(&hooks, false).unwrap());
+        let note = |phase, why| Resuming {
+            phase,
+            target: Err(why),
+        };
+        let (begun, held) = (
+            note(ResumePhase::Begun, Untargeted::Unclear),
+            note(ResumePhase::Held, Untargeted::Unclear),
+        );
+        let other = note(ResumePhase::Begun, Untargeted::NoRepository);
+        let session = |resuming: Option<&Resuming>, state: State| Session {
+            dir: hooks.clone(),
+            file: file.clone(),
+            state,
+            resuming: resuming.cloned(),
+            ..Session::in_memory()
+        };
+        let kept = |note: &Resuming| Pending::Kept {
+            at: Rc::clone(&at),
+            note: note.clone(),
+            new: false,
+        };
+        for (fixed, there, after) in [
+            (&begun, None, Some(&begun)),
+            (&begun, Some(&begun), Some(&begun)),
+            (&begun, Some(&held), Some(&held)),
+            (&held, Some(&begun), Some(&held)),
+            (&held, None, Some(&held)),
+            (&begun, Some(&other), None),
+            (&held, Some(&other), None),
+        ] {
+            let mut session = session(there, State::default());
+            let went = kept(fixed).go_on_in(&mut session).is_ok();
+            assert_eq!(went, after.is_some(), "{fixed:?}, {there:?}");
+            if after.is_some() {
+                assert_eq!(session.resuming.as_ref(), after, "{fixed:?}, {there:?}");
+            }
+        }
+        let recorded = Pending::Recorded(Rc::clone(&at));
+        for (there, read, goes) in [
+            (Some('a'), Some('a'), true),
+            (Some('b'), Some('a'), false),
+            (None, Some('a'), false),
+        ] {
+            let _ = std::fs::remove_file(&file);
+            if let Some(base) = there {
+                std::fs::write(&file, state_text(&recorded_state(base))).unwrap();
+            }
+            let state = read.map(recorded_state).unwrap_or_default();
+            for pending in [&kept(&begun), &recorded] {
+                let went = pending.go_on_in(&mut session(None, state.clone()));
+                assert_eq!(went.is_ok(), goes, "{there:?}, {read:?}");
+            }
+        }
+        std::fs::rename(&hooks, scratch.join("away")).unwrap();
+        std::fs::create_dir(&hooks).unwrap();
+        for pending in [&kept(&begun), &recorded] {
+            let went = pending.go_on_in(&mut session(None, State::default()));
+            assert!(went.is_err(), "ANOTHER DIRECTORY");
+        }
+        // (a hook that was held meanwhile says so where the start is bound, or at the name)
+        for bound in [true, false] {
+            let mut session = session(Some(&begun), State::default());
+            session.bound = bound.then(|| Rc::clone(&at));
+            for (dir, says) in [("away", bound), ("hooks", true)] {
+                let there = scratch.join(dir).join(note_name(&file));
+                std::fs::write(&there, held.text(&file)).unwrap();
+                assert_eq!(session.held_now(), says, "HELD NOW: {dir}, bound {bound}");
+                std::fs::remove_file(&there).unwrap();
+            }
+        }
+    }
+
     /// Package RBASE, beside Vesper's report 3, R1: a hook that would keep its state in a directory
     /// asks the note in that directory whether another hook was held, also where another process put
     /// another directory at its name since. The note at the name is asked too, so nothing is kept
@@ -21472,6 +21760,7 @@ mod tests {
             new_key,
             resuming: None,
             no_candidate: false,
+            bound: None,
             tips: None,
             judged: None,
         };

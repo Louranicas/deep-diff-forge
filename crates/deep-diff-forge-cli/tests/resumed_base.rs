@@ -124,6 +124,7 @@ if [ -e "$at/mode" ]; then
         other) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; exit 0;;
         killed) kill -9 $$;;
         hang) exec sleep 60;;
+        runs) sh -e "$at/runs" || exit 128;;
         gone) cat "$at/line" >>"$at/../repo/.git/deep-diff-forge/ledger.jsonl"; rm "$at"/../home/.local/state/deep-diff-forge/hooks/*.resuming;;
       esac
     fi;;
@@ -2397,4 +2398,216 @@ fn a_session_that_cannot_be_looked_for_is_held_for_that() {
             "(control) a recorded base, the lock taken: {said}"
         );
     }
+}
+
+/// What another process puts at the state directory's name while a resumed start runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Other {
+    /// A directory with a note of the same session, `begun` or `held`, whose target is the ledger as
+    /// it was later, with the start of a new session in it.
+    Later(&'static str),
+    /// One whose state records the same session's project, at that new session's base.
+    Recorded,
+    /// One with a state that cannot be read, and no note.
+    Damaged,
+    /// One with nothing in it.
+    Empty,
+}
+
+/// Beside the state directory: the one that is put in its place, and where it is moved to.
+const OTHER: &str = "hooks.other";
+const BOUND: &str = "hooks.bound";
+/// Put it there, as another process may at any time.
+const REPLACE: &str = "mv hooks hooks.bound\nmv hooks.other hooks\n";
+
+/// The files of the directory `dir`, but for the lock files, with what each holds.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let mut files: Vec<_> = (entries.map(|entry| entry.unwrap().path()))
+        .filter(|path| path.extension().is_none_or(|kind| kind != "lock"))
+        .map(|path| {
+            (
+                path.file_name().unwrap().into(),
+                std::fs::read(&path).unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+impl Project {
+    fn beside(&self, name: &str) -> PathBuf {
+        self.sessions().with_file_name(name)
+    }
+
+    /// The `nth` start of Git with `words` runs `script` first, in the directory above the state
+    /// directory; where that fails, so does the start.
+    fn arm_script(&self, words: &str, nth: usize, script: &str) {
+        self.arm(words, nth, "runs");
+        let above = self.sessions().parent().unwrap().display().to_string();
+        std::fs::write(self.at("runs"), format!("cd '{above}'\n{script}")).unwrap();
+    }
+
+    /// The resumed session `note` stands for, `begun` or `held`, or with its base `recorded`; since then
+    /// another session began at `HEAD`. Beside it `other`, made by the same hooks.
+    fn resumption(name: &str, note: &str, other: Other) -> Self {
+        let p = finding(name);
+        let (dir, aside) = (p.sessions(), p.beside(BOUND));
+        if note == "recorded" {
+            p.recovers(Next::Start, "(control) the recorded base");
+        } else {
+            p.entry_held(Entry::Definition, "resume", "begun");
+        }
+        if note == "held" {
+            let [(words, nth), ..] = p.verifying();
+            p.arm(&words, nth, "fatal");
+            p.start(RESUMED, "resume");
+            assert!(p.disarm(), "(control) the start was not met");
+            assert_eq!(p.note().as_deref(), Some("held"), "(control)");
+        }
+        std::fs::rename(&dir, &aside).unwrap();
+        p.start("k2", "startup");
+        assert_eq!(p.kept_base("k2").as_ref(), Some(&p.head), "(control)");
+        if matches!(other, Other::Empty | Other::Damaged) {
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            allow(&dir, 0o700);
+        } else {
+            p.entry_held(Entry::Definition, "resume", "begun");
+        }
+        match other {
+            Other::Later("held") => {
+                let note = p.state_file(RESUMED, "resuming");
+                let text = std::fs::read_to_string(&note).unwrap();
+                std::fs::write(&note, text.replace("\"begun\"", "\"held\"")).unwrap();
+                assert_eq!(p.note().as_deref(), Some("held"), "(control)");
+            }
+            Other::Recorded => {
+                p.start(RESUMED, "resume");
+                assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.head), "(control)");
+            }
+            Other::Damaged => std::fs::write(p.state_file(RESUMED, "json"), "{").unwrap(),
+            Other::Later(_) | Other::Empty => {}
+        }
+        std::fs::rename(&dir, p.beside(OTHER)).unwrap();
+        std::fs::rename(&aside, &dir).unwrap();
+        p
+    }
+
+    /// The bases of the `start` records of the resumed session.
+    fn resumed_starts(&self) -> Vec<String> {
+        let own = |(session, base): (String, String)| (session == RESUMED).then_some(base);
+        self.starts().into_iter().filter_map(own).collect()
+    }
+}
+
+/// Vesper's report 6 on the package, row A: what a resumed start fixed before its first Git, by the
+/// note that stood in the state directory or by the base recorded there, is not replaced by what
+/// another directory at that name says, put there while the start runs: a note with a later target,
+/// begun or held, a state that records another base or cannot be read, or nothing. The start is held; no base and no
+/// `start` record is written, and what either directory holds stays as it was. The same where the
+/// note was read after an error (a directory nothing can be written in). With the directory back the
+/// next start records the earlier base.
+#[test]
+fn a_replaced_state_directory_does_not_replace_a_pending_resumption() {
+    for (note, other, mode) in [
+        ("begun", Other::Later("begun"), 0o700),
+        ("begun", Other::Later("held"), 0o700),
+        ("held", Other::Later("begun"), 0o700),
+        ("begun", Other::Recorded, 0o700),
+        ("begun", Other::Empty, 0o700),
+        ("begun", Other::Damaged, 0o700),
+        ("begun", Other::Later("begun"), 0o500),
+        ("begun", Other::Recorded, 0o500),
+        ("recorded", Other::Later("begun"), 0o700),
+    ] {
+        let what = format!("{note}, mode {mode:o}, beside {other:?}");
+        let p = Project::resumption("replaced", note, other);
+        let (dir, there, bound) = (p.sessions(), p.beside(OTHER), p.beside(BOUND));
+        let (ledger, own, others) = (p.ledger_text(), files(&dir), files(&there));
+        allow(&dir, mode);
+        p.arm_script("config --list", 1, REPLACE);
+        let said = p.start(RESUMED, "resume");
+        assert!(p.disarm() && bound.exists(), "(control) not replaced");
+        allow(&bound, 0o700);
+        assert_eq!(p.ledger_text(), ledger, "{what}: A RECORD: {said}");
+        assert_eq!(files(&dir), others, "{what}: THE OTHER directory: {said}");
+        assert_eq!(files(&bound), own, "{what}: ITS OWN directory: {said}");
+        assert_eq!(
+            message(&said),
+            format!("deep-diff-forge: HOLD. {CAUSE} {NO_PASS}"),
+            "{what}: NO HOLD, or other words"
+        );
+        std::fs::rename(&dir, &there).unwrap();
+        std::fs::rename(&bound, &dir).unwrap();
+        let said = p.start(RESUMED, "resume");
+        assert!(!said.contains("HOLD"), "{what}, put back: {said}");
+        assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.base), "{what}");
+    }
+}
+
+/// The same, once the start has read its session: it goes on by what it fixed. Where the earlier base
+/// cannot be verified then, the other directory's note is not made one of a held hook; where it is
+/// verified, that base is recorded in the ledger, and no state is kept in the other directory.
+#[test]
+fn a_directory_replaced_later_is_not_written_to() {
+    for fails in [true, false] {
+        let p = Project::resumption("replaced-later", "begun", Other::Later("begun"));
+        let (dir, there, bound) = (p.sessions(), p.beside(OTHER), p.beside(BOUND));
+        let (ledger, others) = (p.ledger_text(), files(&there));
+        let end = if fails { "exit 1\n" } else { "" };
+        let [(words, nth), ..] = p.verifying();
+        p.arm_script(&words, nth, &format!("{REPLACE}{end}"));
+        let said = p.start(RESUMED, "resume");
+        assert!(p.disarm() && bound.exists(), "(control) not replaced");
+        assert_eq!(files(&dir), others, "THE OTHER directory, {fails}: {said}");
+        if fails {
+            p.is_held(Next::Start, &said, &ledger, "not verified");
+            let own = std::fs::read_to_string(
+                bound.join(p.state_file(RESUMED, "resuming").file_name().unwrap()),
+            );
+            assert!(own.unwrap().contains("\"begun\""), "ITS OWN note");
+        } else {
+            assert!(!said.contains("HOLD"), "{said}");
+            assert!(said.contains("could not be saved"), "{said}");
+            assert_eq!(p.resumed_starts(), [p.base.as_str()], "ANOTHER BASE");
+        }
+    }
+}
+
+/// The counterparts of the two above, in the one directory: a note that stood before the start, begun
+/// or held, is gone on with, whatever began since; and so is a resumption that another hook of the
+/// session completed while the start ran, whose base is kept and not recorded twice.
+#[test]
+fn a_pending_resumption_goes_on_in_its_own_directory() {
+    for note in ["begun", "held"] {
+        let p = Project::resumption("same-directory", note, Other::Later("begun"));
+        p.arm_script("config --list", 1, ":\n");
+        let said = p.start(RESUMED, "resume");
+        assert!(p.disarm(), "(control) the start was not met");
+        assert!(!said.contains("HOLD"), "{note}: {said}");
+        assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.base), "{note}");
+        assert_eq!(p.resumed_starts(), [p.base.as_str()], "{note}");
+        assert_eq!(p.note(), None, "{note}: a note is left");
+    }
+    let p = finding("completed");
+    let (dir, there, aside) = (p.sessions(), p.beside(OTHER), p.beside(BOUND));
+    p.entry_held(Entry::Definition, "resume", "begun");
+    let copied = Command::new("cp").arg("-Rp").args([&dir, &aside]).status();
+    assert!(copied.unwrap().success(), "(control)");
+    assert!(!p.start(RESUMED, "resume").contains("HOLD"), "(control)");
+    std::fs::rename(&dir, &there).unwrap();
+    std::fs::rename(&aside, &dir).unwrap();
+    let ledger = p.ledger_text();
+    p.arm_script(
+        "config --list",
+        1,
+        "cp -p hooks.other/* hooks/\nrm hooks/*.resuming\n",
+    );
+    let said = p.start(RESUMED, "resume");
+    assert!(p.disarm(), "(control) the start was not met");
+    assert!(!said.contains("HOLD"), "A COMPLETED ONE IS HELD: {said}");
+    assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.base), "{said}");
+    assert_eq!(p.ledger_text(), ledger, "A SECOND RECORD: {said}");
 }
