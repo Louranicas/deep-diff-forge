@@ -23437,6 +23437,34 @@ mod descriptor_hold_tests {
         false
     }
 
+    /// The variable that gives a re-run its part of a member ([`in_part`]).
+    const PART: &str = "DDF_TEST_PART";
+
+    /// [`in_rerun`] for a member that refuses more starts than one re-run has the time for: each of
+    /// `parts` is re-run, one after another, in a place of its own, and must pass; `None`: the caller
+    /// returns. In a re-run, the part it is to do.
+    ///
+    /// What a re-run may take is bounded (the testkit's 120 s), and nearly all of its time is the
+    /// Git starts of the hooks it runs, 85 for a resumed start. With 17 to 28 refused starts in one
+    /// re-run, members passed that bound on a hosted runner of four cores (run 51933858723); a part
+    /// refuses at most two.
+    fn in_part(test: &str, parts: std::ops::Range<usize>) -> Option<usize> {
+        if var(rerun::MARKER).is_some() {
+            rerun::started_clean();
+            let part = var(PART).and_then(|part| part.to_str()?.parse().ok());
+            return Some(part.unwrap_or_else(|| panic!("no part")));
+        }
+        for part in parts {
+            let (_scratch, base) = place();
+            let (code, stdout, stderr) = rerun_in(test, &base, &[(PART, part.to_string())]);
+            assert!(
+                code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
+                "part {part} of {test} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
+            );
+        }
+        None
+    }
+
     /// A place for re-runs, removed with the first of the two.
     fn place() -> (Scratch, PathBuf) {
         let scratch = Scratch::new("descriptor-hold");
@@ -24704,11 +24732,13 @@ echo '# a later policy' >>warden.toml
     /// the earlier base, and so does a clean later hook that comes before one.
     #[test]
     fn a_resumed_start_refused_as_it_verifies_its_base_is_held_and_recovers() {
+        const PARTS: usize = 14;
         let name = "::a_resumed_start_refused_as_it_verifies_its_base_is_held_and_recovers";
-        if !in_rerun(&format!("{}{name}", module_path!())) {
+        let Some(part) = in_part(&format!("{}{name}", module_path!()), 0..PARTS) else {
             return;
-        }
+        };
         let (case, base, clean, verify) = resumed_place();
+        let (mut row, mut refused) = (0, 0);
         for (held, words) in [
             (Held::Inheritable, FOUND),
             (Held::TooLong, INCOMPLETE),
@@ -24716,6 +24746,11 @@ echo '# a later policy' >>warden.toml
         ] {
             for after in verify {
                 for next in [Event::SessionStart, Event::PostTool, Event::Stop] {
+                    row += 1;
+                    if row % PARTS != part {
+                        continue;
+                    }
+                    refused += 1;
                     let shown = format!("{held:?} at {after}, then {next:?}, {}", clean[after]);
                     let session = format!("{held:?}-{after}-{next:?}");
                     let first = (Event::SessionStart, after, held);
@@ -24723,9 +24758,11 @@ echo '# a later policy' >>warden.toml
                         case.refused_then_clean(&session, first, next, &base, &shown);
                     is_held(Event::SessionStart, Some(&said), words, false);
                     assert!(!recorded, "A BASE of a held start: {shown}");
+                    eprintln!("refused: {shown}");
                 }
             }
         }
+        assert!(refused > 0, "part {part}: nothing was refused");
     }
 
     /// Vesper's report 6 on the package, row B: a resumed start beside a state that could not be read
@@ -24808,32 +24845,19 @@ echo '# a later policy' >>warden.toml
     /// clean one the state and the ledger hold that base and one `start` record or, where the held
     /// start had recorded it, still that one. The base is recorded at each start after the three
     /// that verify it, and at none before. A start held at its entry look says the note it kept.
-    #[test]
-    fn a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base() {
-        // (in parts, each a re-run of its own: one of all the starts came near a re-run's time
-        // limit on a busy machine)
-        const PARTS: usize = 5;
-        const PART: &str = "DDF_TEST_SWEEP_PART";
-        let name = "::a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base";
-        if var(rerun::MARKER).is_none() {
-            let test = format!("{}{name}", module_path!());
-            for part in 0..PARTS {
-                let (_scratch, base) = place();
-                let (code, stdout, stderr) = rerun_in(&test, &base, &[(PART, part.to_string())]);
-                assert!(
-                    code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
-                    "part {part} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
-                );
-            }
+    ///
+    /// In five members, so that they run beside each other: each has a fifth of the parts, and a part
+    /// refuses every [`SWEEP_PARTS`]th start.
+    fn a_resumed_start_refused_anywhere(test: &str, fifth: usize) {
+        const EACH: usize = SWEEP_PARTS / 5;
+        let test = format!("{}::{test}", module_path!());
+        let Some(part) = in_part(&test, fifth * EACH..(fifth + 1) * EACH) else {
             return;
-        }
-        rerun::started_clean();
-        let part = var(PART).and_then(|part| part.to_str()?.parse::<usize>().ok());
-        let part = part.expect("no part");
+        };
         let (case, base, clean, verify) = resumed_place();
         assert!(ENTRY_LOOK <= verify[0], "{clean:#?}");
         let mut refused = 0;
-        for after in (0..clean.len()).filter(|after| after % PARTS == part) {
+        for after in (part..clean.len()).step_by(SWEEP_PARTS) {
             let shown = format!("{after}, {}", clean[after]);
             let (said, recorded) = case.refused_then_clean(
                 &format!("sweep-{after}"),
@@ -24857,6 +24881,49 @@ echo '# a later policy' >>warden.toml
             "{} starts of a resumed start; part {part} refused {refused} of them once each; {ENTRY_LOOK} at the entry's look, {} with no base recorded",
             clean.len(),
             verify[2] + 1
+        );
+    }
+
+    /// In how many parts every start of a resumed start is refused: at most two of its 85 in each.
+    const SWEEP_PARTS: usize = 45;
+
+    #[test]
+    fn a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_first_fifth() {
+        a_resumed_start_refused_anywhere(
+            "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_first_fifth",
+            0,
+        );
+    }
+
+    #[test]
+    fn a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_second_fifth() {
+        a_resumed_start_refused_anywhere(
+            "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_second_fifth",
+            1,
+        );
+    }
+
+    #[test]
+    fn a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_third_fifth() {
+        a_resumed_start_refused_anywhere(
+            "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_third_fifth",
+            2,
+        );
+    }
+
+    #[test]
+    fn a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_fourth_fifth() {
+        a_resumed_start_refused_anywhere(
+            "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_fourth_fifth",
+            3,
+        );
+    }
+
+    #[test]
+    fn a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_fifth_fifth() {
+        a_resumed_start_refused_anywhere(
+            "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_fifth_fifth",
+            4,
         );
     }
 
@@ -24895,10 +24962,12 @@ echo '# a later policy' >>warden.toml
     /// records no other base, and with nothing refused then records the earlier one.
     #[test]
     fn a_later_hook_refused_as_it_recovers_the_earlier_base_is_held_and_recovers() {
+        // (the odd parts are the stop's, the even ones the tool's end's)
+        const PARTS: usize = 14;
         let name = "::a_later_hook_refused_as_it_recovers_the_earlier_base_is_held_and_recovers";
-        if !in_rerun(&format!("{}{name}", module_path!())) {
+        let Some(part) = in_part(&format!("{}{name}", module_path!()), 0..PARTS) else {
             return;
-        }
+        };
         let (case, base, ..) = resumed_place();
         let pending = |session: &str| {
             let said = case.refused(Event::SessionStart, session, (0, Held::Inheritable));
@@ -24906,42 +24975,39 @@ echo '# a later policy' >>warden.toml
             let note = case.note(session).expect("no note");
             assert!(note.contains("\"phase\":\"begun\"") && note.contains("ledger_sha256"));
         };
-        for event in [Event::PostTool, Event::Stop] {
-            let session = format!("later-{event:?}-clean");
+        let event = [Event::PostTool, Event::Stop][part % 2];
+        let session = format!("later-{event:?}-clean");
+        pending(&session);
+        case.stand_in(0);
+        let said = case.event_of(event, (&session, ""), false).unwrap();
+        let clean = case.starts();
+        assert_eq!(
+            case.kept_base(&session),
+            Some(Base::Commit(base.clone())),
+            "(control) {said:?}"
+        );
+        let common = format!(" merge-base {base} {base}");
+        let last = clean.iter().position(|start| start.ends_with(&common));
+        let last = last.expect("(control) no look at the base");
+        let mut refused = 0;
+        for after in (part / 2..=last + 1).step_by(PARTS / 2) {
+            let shown = format!("{event:?} at {after}, {}", clean[after]);
+            let session = format!("later-{event:?}-{after}");
             pending(&session);
-            case.stand_in(0);
-            let said = case.event_of(event, (&session, ""), false).unwrap();
-            let clean = case.starts();
-            assert_eq!(
-                case.kept_base(&session),
-                Some(Base::Commit(base.clone())),
-                "(control) {said:?}"
-            );
-            let common = format!(" merge-base {base} {base}");
-            let last = clean.iter().position(|start| start.ends_with(&common));
-            let last = last.expect("(control) no look at the base");
-            let mut unrecorded = Vec::new();
-            for after in 0..=last + 1 {
-                let shown = format!("{event:?} at {after}, {}", clean[after]);
-                let session = format!("later-{event:?}-{after}");
-                pending(&session);
-                let first = (event, after, Held::Inheritable);
-                let (said, recorded) =
-                    case.refused_then_clean(&session, first, event, &base, &shown);
-                let words = words_at(&clean, after, Held::Inheritable);
-                is_held(event, Some(&said), words, after < ENTRY_LOOK);
-                if !recorded {
-                    unrecorded.push(after);
-                }
-            }
-            eprintln!(
-                "{event:?}: {} starts, refused at each of the first {}: {} with no base recorded",
-                clean.len(),
-                last + 2,
-                unrecorded.len()
-            );
-            assert!(unrecorded.starts_with(&(0..=last).collect::<Vec<_>>()));
+            let first = (event, after, Held::Inheritable);
+            let (said, recorded) = case.refused_then_clean(&session, first, event, &base, &shown);
+            let words = words_at(&clean, after, Held::Inheritable);
+            is_held(event, Some(&said), words, after < ENTRY_LOOK);
+            assert!(!recorded || after > last, "A BASE: {shown}");
+            refused += 1;
+            eprintln!("refused: {shown}");
         }
+        eprintln!(
+            "{event:?}: {} starts; part {part} refused {refused} of the first {} once each",
+            clean.len(),
+            last + 2
+        );
+        assert!(refused > 0, "part {part}: nothing was refused");
     }
 
     /// The four messages, and no other failed start, are a hold, with the words of what the
