@@ -3620,7 +3620,7 @@ impl Session {
             )));
         }
         // (a hook that is held says so in the same turn: [`Session::note_held`])
-        if self.no_candidate && held_by_now(&self.file) {
+        if self.no_candidate && self.held_meanwhile(at) {
             return Err(saved(
                 "another hook of this resumed session was held meanwhile because the earlier session's base could not be verified; nothing was written".to_owned(),
             ));
@@ -3693,6 +3693,14 @@ impl Session {
             let _ = at.remove(&resuming_file(&state));
         }
         Ok(())
+    }
+
+    /// Whether another hook of the session was held, by the note in the open directory `at`, whose
+    /// write turn the hook has and where it would write the state; or by the note at the session's
+    /// name, which is another where another directory is at that name by now. A note that cannot be
+    /// read or looked for, in either, says so.
+    fn held_meanwhile(&self, at: &At) -> bool {
+        says_held(resuming_in(at, &self.file)) || held_by_now(&self.file)
     }
 
     /// Whether [`Session::keep`] has nothing to write.
@@ -21338,6 +21346,61 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Package RBASE, beside Vesper's report 3, R1: a hook that would keep its state in a directory
+    /// asks the note in that directory whether another hook was held, also where another process put
+    /// another directory at its name since. The note at the name is asked too, so nothing is kept
+    /// that was refused before. A note that cannot be recognized says held.
+    #[test]
+    fn a_state_is_not_kept_beside_a_held_note_that_was_moved_away() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-note-kept");
+        let (hooks, away) = (scratch.join("hooks"), scratch.join("away"));
+        let file = state_file(&hooks, "s");
+        let name = note_name(&file);
+        let note = |phase| {
+            let target = Err(Untargeted::StateUnread);
+            Resuming { phase, target }.text(&file)
+        };
+        let begun = note(ResumePhase::Begun);
+        let malformed = begun.replace("unanchored", "known_empty");
+        let notes = [
+            (None, false),
+            (Some(begun), false),
+            (Some(note(ResumePhase::Held)), true),
+            (Some(malformed), true),
+        ];
+        let put = |note: &Option<String>| {
+            std::fs::create_dir(&hooks).unwrap();
+            if let Some(note) = note {
+                std::fs::write(hooks.join(&name), note).unwrap();
+            }
+        };
+        let session = Session {
+            dir: hooks.clone(),
+            file: file.clone(),
+            ..Session::in_memory()
+        };
+        for (own, held) in &notes {
+            for other in std::iter::once(None).chain(notes.iter().map(Some)) {
+                for dir in [&hooks, &away] {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                put(own);
+                let at = At::open(&hooks, false).unwrap();
+                let turn = at.write_turn(WRITE_TURN_WAIT);
+                assert!(matches!(turn, Ok(Some(_))) && at.still_named(), "(control)");
+                if let Some((other, _)) = other {
+                    std::fs::rename(&hooks, &away).unwrap();
+                    put(other);
+                }
+                assert_eq!(
+                    session.held_meanwhile(&at),
+                    *held || other.is_some_and(|(_, held)| *held),
+                    "HELD MEANWHILE: {own:?} beside {other:?}"
+                );
             }
         }
     }
