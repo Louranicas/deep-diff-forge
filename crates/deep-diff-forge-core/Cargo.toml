@@ -12,7 +12,9 @@ description = "Core review-model vocabulary for Deep-Diff-Forge: patch/semantic 
 
 [dependencies]
 # killpg for the bounded-process door (process.rs); the version the review crate already pins.
-nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
+# `dir`, `fs` and `process`: the descriptor reading and restart (descriptors.rs, lane GDOOR), the
+# same crate and version, no new crate in `Cargo.lock`.
+nix = { version = "=0.32.0", default-features = false, features = ["dir", "fs", "process", "signal"] }
 
 [lints]
 workspace = true

@@ -15,6 +15,8 @@
 //! the exact patch block it describes ([`StructuredDiff`]); the patch bytes
 //! stay the authoritative artifact.
 //!
+//! See `SECURITY.md`, “Patch and agent child descriptors,” for the multithreaded descriptor-snapshot limit on direct library child starts.
+//!
 //! # Trust boundary
 //!
 //! Patch input is untrusted. Parsing is panic-free on malformed input, returns
@@ -37,18 +39,25 @@ mod json;
 
 pub use decode::{DecodedPatch, decode};
 pub use git_acquire::{
-    GitAcquireOptions, GitAcquisition, GitSelection, RepositoryDirs, acquire as acquire_git,
-    diff_files, git_version, repository_dirs,
+    ConfigurationListed, GitAcquireOptions, GitAcquisition, GitSelection, INDEX_KEPT_MOST,
+    INDEX_RECORD_MOST, Indirection, LOOK_DEPTH, LOOK_ENTRIES, NESTED_DIRS,
+    POST_TIMEOUT_LISTING_ALLOWANCE, RepositoryDirs, RepositoryDiscovery, SeamAt,
+    acquire as acquire_git, acquire_checked, acquire_within, acquire_within_listed,
+    clear_configuration_refusal_met, clear_descriptor_refusal_met, configuration_listed,
+    configuration_refusal_met, descriptor_refusal_met, diff_files, git_version, look_at_submodules,
+    look_inside, repository_dirs, repository_discovery,
 };
 pub use git_raw::{
-    GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath, StructuredDiff,
+    CONFIGURATION_HOOK_AFTER, CONFIGURATION_HOOK_BEFORE, CONFIGURATION_UNCHECKED,
+    CONFIGURATION_UNREADABLE, DescriptorCause, GitAcquireError, GitChange, GitChangeKind,
+    GitChangeOrigin, GitPath, StructuredDiff,
 };
 pub use guards::{InputGuards, has_reviewable_hunks};
 pub use judge_patch::{
     CommitAndParent, HeadState, JudgePatch, JudgePatchError, NAMED_COMMITS_CAP, Named, Opens,
     RefTips, Worktree, commit_patch, commits_beyond, dirty_submodules, file_at_commit,
-    has_commits_beyond, has_uncommitted_changes, head_contains, head_state, judge_patch,
-    judge_patch_probed, merge_base, named_commits, ref_tips, staged_patch, worktrees,
+    has_commits_beyond, has_gitlinks, has_uncommitted_changes, head_contains, head_state,
+    judge_patch, judge_patch_probed, merge_base, named_commits, ref_tips, staged_patch, worktrees,
 };
 pub use parser::{ParseOptions, parse, parse_decoded, parse_with};
 pub use render::{old_path, render_unified};
@@ -255,10 +264,13 @@ pub enum PatchParseError {
 
 impl PatchParseError {
     /// The engine exit code for this refusal ([`deep_diff_forge_core::exit`]), decided here once
-    /// for every surface that reports one. A header that is not UTF-8 is an encoding failure
-    /// (`io`, 3), as the exit-code registry names non-UTF-8 input and as a Git acquisition
-    /// refuses a non-UTF-8 path; every other refusal is `invalid_input` (4). The match names
-    /// every variant, so a new refusal does not compile until its code is chosen.
+    /// for every surface that reports a parse error; the codes and what each surface answers are
+    /// stated in `docs/reference/output-and-exit-codes.md`. A header that is not UTF-8 is `io`
+    /// (3) here, the registry's class for non-UTF-8 input; a Git selection's header that Git wrote
+    /// with such a file name is refused with `invalid_input` (4) instead, by the CLI's
+    /// `git_input::exit_code`, because the name is the change's own. Every other refusal is
+    /// `invalid_input` (4). The match names every variant, so a new refusal does not compile
+    /// until its code is chosen.
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         use deep_diff_forge_core::exit;
