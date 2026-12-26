@@ -123,9 +123,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   commit made on a detached `HEAD` that was left; a commit in another working tree; a merge
   commit the session makes, against its first parent, so with what the merge brought in.
 - **The project's frontier** (0.11.0, F13.b). What has been judged belongs to the project, not
-  to one conversation. When a session's first hook finds the project, the project's ledger
-  (below) gets a `baseline` record when it has none: every commit the repository names then
-  (refs, each working tree's `HEAD`, the reflogs), and the commit `HEAD` names. A stop then
+  to one conversation. When the initialization checks permit a first project baseline, DDF writes a `baseline` record containing the commit `HEAD` names and the commits named by refs, each working tree's `HEAD` and the reflogs. A missing baseline alone does not establish that a project is new. The following description assumes the required project history is available. A stop then
   judges, besides the session's own commits, every commit the same sources lead to that the
   baseline does not and that no stop record of the ledger gave a verdict (`pass`, `fail`,
   `fail_stands`, `hold`), whichever session made it: a session that ended before its stop (a
@@ -143,13 +141,9 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   the second took 1 second and judged the last 3. A judge that takes longer a commit drains
   over more stops, each within the stop's 45 seconds. A session's start that writes the baseline says so: "This start is the first record
   of this project in its ledger: the project is recorded from commit <id>, and commits that
-  were in the repository before it are not judged by these hooks." (so a ledger removed between
-  sessions is visible at the next start). A commit the session finds in its own
+  were in the repository before it are not judged by these hooks." If the policy record still identifies earlier history and the ledger is missing, lacks a usable baseline or has a different baseline, the next start cannot initialize the project again from the current commit. A commit the session finds in its own
   range is judged by it even when another session has judged it (a commit found by several
-  sessions holds each once, below). A project whose ledger has no baseline (a ledger of an
-  earlier build, or one that was removed) is judged as before, by the session's own range,
-  and the stop says so ("No record of this project was found in its ledger …") and records
-  the commits that were there when the session began as the baseline. A `SessionStart` whose
+  sessions holds each once, below). For a genuinely unrecorded project, an established session's Stop can use the commits present when the session began as the first project baseline if the initialization checks permit it. If DDF cannot verify the history required by a retained policy binding, a new session cannot establish a replacement base and an established session keeps its recorded base. A Stop that does not require the stateless fallback for unusable session state blocks in either session, including a new session with no recorded base. DDF writes nothing to the project ledger while this history gap remains. The session's own range cannot establish which earlier commits still need judgement. The client may limit retries or override repeated blocks. **Recovery.** Restore the required matching project history and retry. Under the required locks, DDF must verify that it is reading the intended ledger and policy record and can validate both in full within the read limits. The complete baseline must match the recorded head and commit tips. DDF checks the tip list, count and digest. A matching first line cannot compensate for later damage, a cut record or conflicting history. DDF must also be able to establish the policy and read the required Git history. Restoring the ledger does not supply a missing commit or make an unreadable policy available. Pending starts and resumptions must still satisfy their original checks. A later start cannot replace the original target or supply a missing history boundary. Removing a session note does not reset the project's history. Missing verdicts may require another judgement. Clearing this hold does not prove that all earlier verdicts were recovered or that Stop will pass. A `SessionStart` whose
   `source` is `resume`, `compact` or `clear`, for a session with no record of its own, begins
   from the commit the last session of its working tree began from (the ledger's `start`
   records), not from `HEAD`: a policy the earlier conversation loosened in a commit does not
@@ -168,10 +162,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   policy edit that is merely committed judges nothing, in the session that makes it or after it: a commit that deletes the rule against secrets and the policy's protection of its own
   file, adds a secret and is left without a stop, which 0.11.0 passed at the next fresh session's
   stop (recorded `pass`; `agent verify-branch` exited 0, measured in the 0.11.0 tree review), fails
-  there under the accepted policy, and so does that session's own work. Where the ledger names no
-  accepted policy (there is no ledger or no whole baseline record, it cannot be read, its baseline
-  names no commit, or that commit has no policy file of the name) the stop judges under the policy
-  at the session's base alone, as 0.11.0 did, and the session's start says so. Where it names one
+  there under the accepted policy, and so does that session's own work. A missing or unreadable ledger does not establish that no accepted policy applies. Even when the project has no accepted policy, its policy record can still identify a required baseline. If DDF cannot verify that history, the policy at a known session base can independently establish a failure or hold, but cannot clear the history hold. Where the ledger names an accepted policy
   that cannot be read (the commit is no longer in the repository, `place.base_gone`; a shallow clone
   does not have the history back to it, `place.shallow_parent`), each unit that the policy at the
   session's base does not fail or hold is UNJUDGED with that reason: never judged under the policy
@@ -272,7 +263,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   release does not, never the other way round.
 - **`agent policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe]`** (0.11.1)
   is the one way a project's accepted policy changes. It needs the ledger's first record and the
-  binding (the first hook of a session writes both). It shows the accepted digest now and the
+  binding (a session's first hook can write both when the project is eligible for initialization). It shows the accepted digest now and the
   digest of `C:<name>` (`--policy NAME` accepts a new name, which the acceptance then binds), the
   whole diff of the policy file between them, the bound name and the change of the policy's
   `[producer]` `sha256` list; the judge (`--judge PATH`, else `forge-warden` on `PATH` outside the
@@ -452,7 +443,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   judge takes bound mode is read once a stop from the judge's own usage: `check --help` that
   names `--repo` (forge-warden from its unreleased 0.3.0 line (builds of forge-warden's `main` from 6387a3d, which report 0.2.1 or 0.2.2; the released 0.2.1 does not: tell them apart by `forge-warden init | grep require_verified` and `forge-warden check --help | grep -- --repo`); the released 0.2.1 is started
   as before; it also refuses a `forge-warden.policy.v1` policy, so under `require_verified` its
-  stops are UNJUDGED as they were). A judge that refuses bound mode for a commit (exit 3: a
+  stops are UNJUDGED as they were). If the judge's `check --help` fails, DDF cannot tell whether the judge supports bound mode. The commits that judge was to assess are UNJUDGED. A judge that refuses bound mode for a commit (exit 3: a
   repository it does not admit; exit 4: a patch that is not its diff, or a ranker it does not
   admit) has the commit judged again without `--repo`, as before, and the message says so
   ("the judge refused bound mode for this commit (exit N: …), so it was judged without --repo, as
@@ -950,8 +941,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   at `HEAD`, which the branch under review can change). The refusal is decided before
   the document is written, so a reader that has gone, or a full disk, still gets exit 7 and the
   reason.
-- **The project's ledger records what each stop decided** (0.11.0). Every stop that has a
-  project appends one record for each unit it had something to judge to
+- **The project's ledger records Stop decisions** (0.11.0). A Stop permitted to write to the project ledger attempts to append one record for each unit it had something to judge to
   `deep-diff-forge/ledger.jsonl` under the repository's Git common directory (`.git/` of the
   main tree; a linked tree's stops write to the same file), unless the descriptor check refuses a Git start during this Stop. In that case DDF discards even completed units from this Stop before saving judging state or appending verdicts. One JSON object a line: `v` (1),
   `kind` (`stop`), `session` (16 hex digits of the SHA-256 of the session's id, which its state
@@ -1001,11 +991,9 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   like the note that the state could not be kept) and the stop decides as it would have. A
   ledger with a record of a newer build (`v` above 1) is kept as it is: nothing is written to
   it. Two more kinds of record (F13.b, still `v` 1: the ledger has not been released): one
-  `{"v":1,"kind":"baseline","head":…,"tips_count":N,"tips_sha256":…,"tips":[…]}` when a
-  session first finds a project whose ledger has none (the commits named then, at most
+  `{"v":1,"kind":"baseline","head":…,"tips_count":N,"tips_sha256":…,"tips":[…]}` when DDF can establish and record the project's first baseline (the commits named then, at most
   100,000: a project that names more has no baseline and is judged as before), and one
-  `{"v":1,"kind":"start","session":…,"worktree":…,"base":…}` for each session when its first
-  hook finds the project (an advice hook or a session's start included). A stop reads the
+  `{"v":1,"kind":"start","session":…,"worktree":…,"base":…}` when DDF can record a session start with a base commit under the required project-history checks. A stop reads the
   whole ledger (at most 64 MiB) for the frontier; a line that is not a record of this build
   is passed over there, which can only judge more. A stop whose state cannot be used records
   the units it judged and one `stop` record `unjudged` with the state's class (the session's
@@ -1155,10 +1143,7 @@ project and not judged at every stop while it is true, as stated above):
   may take half of what is left of them, or an even share when that is more), the trees
   where a failure has blocked first. Sixteen are looked at; the ones beyond, and the ones the six seconds did not
   reach, were not looked at: the stop says how many, and nothing that is remembered of
-  them is forgotten. A working tree that was removed by hand: named, with
-  `git worktree prune`, which forgets a linked tree that is gone; where a failure stands in
-  it the note advises no prune but `git worktree repair` where a tree moved with `mv` is
-  now (prune would forget what blocked there). Git lists a main Git
+  them is forgotten. Use `git worktree remove {T}` to remove the registration only if you know you deleted that working tree yourself. Git can forget a working tree that still exists but is inaccessible. Leave the registration in place if the file system is unavailable. If you moved the working tree by hand, use `git worktree repair` at its new location. DDF never removes the registration automatically. Git lists a main Git
   directory made apart under another name than `.git` as the main tree itself: a session
   that began in a linked tree of such a repository has that entry named so at every stop,
   and prune does not change it. Where nothing is remembered of a tree, `git status` alone decides whether it is
@@ -1312,7 +1297,7 @@ project and not judged at every stop while it is true, as stated above):
   judged.
 - A session that began in a repository with no commit, or on an orphan branch, has no base:
   its stops are UNJUDGED (after the first commit, in the first case; before it, every stop
-  says that the repository's files are not judged).
+  says that the repository's files are not judged). If DDF can read the commit at session start, it does not need `git show-ref --exists`. Otherwise DDF treats the branch as having no commit yet only when Git supports that query and the completed query for the branch's reference returns Git's documented result for a missing reference. If the query is unsupported, fails or gives any other result, DDF cannot establish the session's base. The start is unavailable and the result is UNJUDGED.
 - More commits than one stop has time for: the rest are counted as UNJUDGED and judged at
   the next stops.
 
@@ -1390,8 +1375,7 @@ Stated limits, which the judge on the pull request covers:
   judge as 0.11.0 did: with no commit named, the stateless stop judges under the policy at
   `HEAD` alone, which a commit of the session can have loosened. A deliberate act by a process of the same user can still
   change what the hooks judge by: a rewritten or removed ledger, or a changed settings file
-  together with a removed ledger; with the ledger removed the next stop judges under the
-  policy at its session's base alone, as 0.11.0 did. A rule that a commit pulled in the middle
+  together with a removed ledger. If DDF cannot verify the history required by the policy record, a Stop that does not require the stateless fallback for unusable session state blocks in both new and established sessions, including a new session with no recorded base. An independent failure or hold under the policy at a known session base still stands. No independent verdict clears the history hold. A rule that a commit pulled in the middle
   of a session tightens applies from the next session. The judge on the pull request is the
   boundary.
 - A commit that only a remote-tracking ref names (fetched and never pulled; or made with

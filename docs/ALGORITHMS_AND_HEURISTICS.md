@@ -261,6 +261,8 @@ Built purely from `rank.v0` (never echoing changed-line text; paths are escaped 
 | `Stop` | `STOP_LIMIT = 45 s` (`STOP_TIMEOUT_NEEDED = 50 s`; judge cap `JUDGE_TIME = 30 s`, stdout `4 MiB`, stderr `64 KiB`) | `BLOCKED_CAP = 2,048`, `RANKERS_TRIED = 8` | Judges every unit (uncommitted tree, staged tree, and unjudged single-parent commits in the session/frontier) via `forge-warden`, verifying `verdict.v2`/`v3` seals and blocking only on new failures or first-occurrence `work.*`/`hold.version_gap` causes (capped at 3 stops). |
 | `agent doctor --gate` | `GATE_LIMIT = 120 s` | — | End-to-end gate check including `diagnostics_parity` between hook advice and `diagnostics.v0`. |
 
+The diagram shows successful initialization and ordinary recording. When DDF cannot verify the project history required by a retained policy binding, a new session cannot initialize. A Stop that does not require the stateless fallback for unusable session state blocks in both new and established sessions, including a new session with no recorded base. No Stop appends to the project ledger while this history gap remains.
+
 ```mermaid
 stateDiagram-v2
     [*] --> OpenState: Event arrives (JSON <= 32 MiB)

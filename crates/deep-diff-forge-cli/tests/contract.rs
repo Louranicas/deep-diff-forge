@@ -3093,7 +3093,7 @@ fn lane_postl_fix_round_texts_stand_and_what_they_replaced_is_gone() {
     const KI451: &str = "When a Git command that can run a hook times out during patch acquisition, DDF gives its required post-command configuration listing up to one second from the listing's own start. A clear listing that finishes at or after the ordinary deadline consumes the one extension shared by all helper reads in that top-level acquisition look. The look then starts no further Git command that can run a hook.";
     const AFTER_R78: &str = "**Changed behaviour (POSTL, KI-468).** In an earlier 0.11.2 candidate, a Git command could finish in time but leave too little time for its required post-command configuration listing. During a submodule check this could block the whole Stop. If less than one second remains when DDF prepares the listing, it now gives the listing up to one second from its own start. A clear listing that finishes before the ordinary deadline leaves the extension available and work may continue. A clear listing that finishes at or after the deadline consumes the one extension shared by the entire top-level acquisition look. No further Git command that can run a hook starts in that look. A hook definition, a malformed listing or an incomplete listing still refuses the read without an answer. See K16 for the time cost.";
     const K16: &str = "- **K16.** (POSTL, KI-468) The required post-command configuration listing can extend a top-level acquisition look past its ordinary deadline. The listing has up to one second from its own start; the extension is shared by all helper reads in that look as described after R78. In a Stop, that time counts against the remaining time for other trees. Process termination, launch, waiting and scheduling can add wall time.";
-    const LINE_43: &str = "entry). Counts: 86 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 16 costs (175 entries). The [contract changes](#contract-changes) table covers the registered changes. See also the post-cut CFGHOOK entries R74–R78, A5, P67, P68 and K14, MACX R79, GDOOR R80, PDOOR R81–R84 and K15, SPAWNF R85, RBASE R86, and POSTL K16. The tree review's second pass";
+    const LINE_43: &str = "entry). Counts: 87 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 16 costs (176 entries). The [contract changes](#contract-changes) table covers the registered changes. See also the post-cut CFGHOOK entries R74–R78, A5, P67, P68 and K14, MACX R79, GDOOR R80, PDOOR R81–R84 and K15, SPAWNF R85, RBASE R86, POSTL K16, and NOANS R87. The tree review's second pass";
     const CHANGELOG_KI468: &str = "- **Changed behaviour (KI-468).** A Git command could finish in time but leave too little time for its required post-command configuration listing. That could block an entire Stop during the submodule check. If less than one second remains when DDF prepares the listing, it now gives that listing up to one second from its own start. A listing that still completes before the ordinary deadline consumes no extension and work may continue. One listing per top-level acquisition look may complete at or after that deadline; after it does, the look starts no further Git command that can run a hook. A hook definition, a malformed listing or an incomplete listing still refuses the read without an answer.";
     const REQUIRED: &str = "When an event-capable Git command completes but its required post-command configuration listing fails to launch";
     let security = repo_text("SECURITY.md");
@@ -3795,7 +3795,7 @@ fn pdoor_ruling_5_texts_are_placed() {
         ("docs/release-notes/0.11.2.md", row_60.as_str()),
         (
             "docs/release-notes/0.11.2.md",
-            "86 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 16 costs (175 entries)",
+            "87 refusals or reductions, 5 newly accepted cases, 68 changes in reporting and 16 costs (176 entries)",
         ),
         (
             "docs/release-notes/0.11.2.md",
@@ -4346,7 +4346,7 @@ fn rbase_texts_are_placed() {
 
     let notes = repo_text("docs/release-notes/0.11.2.md");
     let ((_, before), (_, last)) = (RBASE_TEXTS[27], RBASE_TEXTS[34]);
-    let end = format!("\n  {before}\n\n  {last}\n\n### Accepts where 0.11.1 refused\n");
+    let end = format!("\n  {before}\n\n  {last}\n- **R87.** (NOANS, KI-489, KI-495)");
     assert_eq!(notes.matches(&end).count(), 1, "THE END OF R86 is another");
     let narrowed = r"*(Lane snapshot. For `resume`, `compact` or `clear`, DDF can preserve the baseline without reporting it if it cannot open the state directory for reading. See R86 for the release behaviour.)*";
     let row = "| 27 | a first session start under a held session lock records nothing and says so ";
@@ -4683,5 +4683,96 @@ fn pdoor_ruling_5_former_texts_are_gone() {
         for text in &code {
             assert!(!text.contains(words), "the code retains {words:?}");
         }
+    }
+}
+
+// Lane NOANS (KI-489, KI-495), rulings 6 and 7b: the readers' final words, byte for byte, in their places.
+const NOANS_D01: &str = r"**Required project history (KI-495).** If the policy record identifies earlier project history, DDF must be able to verify it against the ledger. The ledger may be missing, lack a usable baseline or contain a different baseline. In any of these cases DDF refuses to initialize a new session and preserves an established session's recorded base. A Stop that does not require the stateless fallback for unusable session state blocks for both new and established sessions, including a new session with no recorded base. It blocks even if no change independently fails, even after a previous block or a failed state save, and even with `stop_hook_active` set. The client may limit retries or override repeated blocks. DDF leaves the policy record unchanged and writes no project baseline, start, check or verdict to the ledger. A missing ledger stays missing. Other sessions cannot use this Stop's results as ledger evidence. Independent failures and holds still stand. If missing evidence prevents a complete judgement and no independent failure or hold decides the unit, DDF reports it as UNJUDGED. The history hold assigns no verdict to work DDF could not inspect.";
+const NOANS_D02: &str = r"**Recovery.** Restore the required matching project history and retry. Under the required locks, DDF must verify that it is reading the intended ledger and policy record and can validate both in full within the read limits. The complete baseline must match the recorded head and commit tips. DDF checks the tip list, count and digest. A matching first line cannot compensate for later damage, a cut record or conflicting history. DDF must also be able to establish the policy and read the required Git history. Restoring the ledger does not supply a missing commit or make an unreadable policy available. Pending starts and resumptions must still satisfy their original checks. A later start cannot replace the original target or supply a missing history boundary. Removing a session note does not reset the project's history. Missing verdicts may require another judgement. Clearing this hold does not prove that all earlier verdicts were recovered or that Stop will pass.";
+const NOANS_D03: &str = r"**Observed before the repair.** The comparison used the published 0.11.1, the 0.11.2 SPAWNF build and NOANS at `7d33a042`. Each case ran once per build on Linux with `startup`. With the original ledger intact, Stop blocked and the ledger recorded a failure for a commit left before the session began. With only the ledger removed, the established session's Stop returned a non-blocking UNJUDGED message and recreated the baseline at that session's base. The earlier commit had no recorded outcome. A new session acquired a base both with and without the intervening Stop. Neither removal case showed a pass.";
+const NOANS_D04: &str = r"If the policy record still identifies earlier history and the ledger is missing, lacks a usable baseline or has a different baseline, the next start cannot initialize the project again from the current commit.";
+const NOANS_D05: &str = r"For a genuinely unrecorded project, an established session's Stop can use the commits present when the session began as the first project baseline if the initialization checks permit it. If DDF cannot verify the history required by a retained policy binding, a new session cannot establish a replacement base and an established session keeps its recorded base. A Stop that does not require the stateless fallback for unusable session state blocks in either session, including a new session with no recorded base. DDF writes nothing to the project ledger while this history gap remains. The session's own range cannot establish which earlier commits still need judgement. The client may limit retries or override repeated blocks.";
+const NOANS_D06: &str = r"When the initialization checks permit a first project baseline, DDF writes a `baseline` record containing the commit `HEAD` names and the commits named by refs, each working tree's `HEAD` and the reflogs. A missing baseline alone does not establish that a project is new. The following description assumes the required project history is available.";
+const NOANS_D07: &str = r"when DDF can establish and record the project's first baseline";
+const NOANS_D08: &str = r"when DDF can record a session start with a base commit under the required project-history checks";
+const NOANS_D09: &str = r"A missing or unreadable ledger does not establish that no accepted policy applies. Even when the project has no accepted policy, its policy record can still identify a required baseline. If DDF cannot verify that history, the policy at a known session base can independently establish a failure or hold, but cannot clear the history hold.";
+const NOANS_D10: &str = r"Where the ledger names an accepted policy";
+const NOANS_D11: &str =
+    r"(a session's first hook can write both when the project is eligible for initialization)";
+const NOANS_D12: &str = r"**The project's ledger records Stop decisions** (0.11.0). A Stop permitted to write to the project ledger attempts to append";
+const NOANS_D13: &str = r"If DDF cannot verify the history required by the policy record, a Stop that does not require the stateless fallback for unusable session state blocks in both new and established sessions, including a new session with no recorded base. An independent failure or hold under the policy at a known session base still stands. No independent verdict clears the history hold.";
+const NOANS_D14: &str = r"Removing or editing the ledger can leave DDF unable to identify earlier work that still needs judgement. If the policy record binds the project to history that DDF cannot verify against the ledger, DDF refuses new initialization and preserves any established base. A Stop that does not require the stateless fallback for unusable session state blocks for new and established sessions, including a new session with no recorded base, even when no individual change fails. DDF writes no replacement history. The judge on the pull request reads the policy at the base.";
+const NOANS_D15: &str = r"The diagram shows successful initialization and ordinary recording. When DDF cannot verify the project history required by a retained policy binding, a new session cannot initialize. A Stop that does not require the stateless fallback for unusable session state blocks in both new and established sessions, including a new session with no recorded base. No Stop appends to the project ledger while this history gap remains.";
+const NOANS_T14: &str = r"If DDF can read the commit at session start, it does not need `git show-ref --exists`. Otherwise DDF treats the branch as having no commit yet only when Git supports that query and the completed query for the branch's reference returns Git's documented result for a missing reference. If the query is unsupported, fails or gives any other result, DDF cannot establish the session's base. The start is unavailable and the result is UNJUDGED.";
+const NOANS_T15: &str = r"If the judge's `check --help` fails, DDF cannot tell whether the judge supports bound mode. The commits that judge was to assess are UNJUDGED.";
+const NOANS_T16: &str = r"Use `git worktree remove {T}` to remove the registration only if you know you deleted that working tree yourself. Git can forget a working tree that still exists but is inaccessible. Leave the registration in place if the file system is unavailable. If you moved the working tree by hand, use `git worktree repair` at its new location. DDF never removes the registration automatically.";
+
+/// Each text once where its reader places it, with the words around it.
+#[test]
+fn noans_texts_are_placed() {
+    const HOOKS: &str = "docs/reference/agent-hooks.md";
+    const NOTES: &str = "docs/release-notes/0.11.2.md";
+    for (document, placed) in [
+        (
+            HOOKS,
+            format!(
+                "(0.11.0, F13.b). What has been judged belongs to the project, not\n  to one conversation. {NOANS_D06} A stop then\n"
+            ),
+        ),
+        (
+            HOOKS,
+            format!("are not judged by these hooks.\" {NOANS_D04} A commit the session finds"),
+        ),
+        (
+            HOOKS,
+            format!("{NOANS_D05} {NOANS_D02} A `SessionStart` whose\n"),
+        ),
+        (
+            HOOKS,
+            format!("{NOANS_D09} {NOANS_D10}\n  that cannot be read"),
+        ),
+        (HOOKS, format!("binding {NOANS_D11}. It shows")),
+        (HOOKS, format!("\n- {NOANS_D12} one record for each unit")),
+        (HOOKS, format!("{NOANS_D07} (the commits named then")),
+        (HOOKS, format!("{NOANS_D08}. A stop reads the\n")),
+        (
+            HOOKS,
+            format!("together with a removed ledger. {NOANS_D13} A rule that a commit pulled"),
+        ),
+        (
+            HOOKS,
+            format!(
+                "stops are UNJUDGED as they were). {NOANS_T15} A judge that refuses bound mode"
+            ),
+        ),
+        (HOOKS, format!("{NOANS_T16} Git lists a main Git\n")),
+        (HOOKS, format!(" {NOANS_T14}\n")),
+        (
+            "SECURITY.md",
+            format!("evidence kept where the agent can write. {NOANS_D14}\n"),
+        ),
+        (
+            "docs/ALGORITHMS_AND_HEURISTICS.md",
+            format!("\n{NOANS_D15}\n\n```mermaid\n"),
+        ),
+        (
+            NOTES,
+            format!("\n\n  {NOANS_D01}\n\n  {NOANS_D02}\n\n  {NOANS_D03}\n"),
+        ),
+    ] {
+        assert_eq!(
+            repo_text(document).matches(&placed).count(),
+            1,
+            "NOT THE RULED TEXT, OR NOT IN ITS PLACE, in {document}: {placed}"
+        );
+    }
+    for gone in [
+        "and records\n  the commits that were there when the session began as the baseline",
+        "`git worktree prune`, which forgets a linked tree that is gone",
+    ] {
+        assert!(
+            !repo_text(HOOKS).contains(gone),
+            "the older words stand beside the ruled ones: {gone}"
+        );
     }
 }

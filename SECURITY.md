@@ -1958,11 +1958,7 @@ says when it closed:
   `agent verify-branch` run where the agent can write is advice; the pull request's judge is
   the boundary.
 - The hooks' frontier of judged commits (0.11.0) is that ledger's `baseline`, `start` and
-  stop records: evidence kept where the agent can write. An agent that removes or edits the
-  ledger is judged at its stops as before 0.11.0 (its own session's commits only), and a
-  stop whose session state cannot be used then judges the tree under the policy at `HEAD`,
-  which a commit of the session can have loosened. Neither is a boundary; the pull request's
-  judge reads the policy at the base.
+  stop records: evidence kept where the agent can write. Removing or editing the ledger can leave DDF unable to identify earlier work that still needs judgement. If the policy record binds the project to history that DDF cannot verify against the ledger, DDF refuses new initialization and preserves any established base. A Stop that does not require the stateless fallback for unusable session state blocks for new and established sessions, including a new session with no recorded base, even when no individual change fails. DDF writes no replacement history. The judge on the pull request reads the policy at the base.
 - From 0.11.1 the hooks judge every unit under the project's accepted policy too: the policy
   file at the commit the ledger first recorded, where it differs from the one at the session's
   base. After this, where the project's ledger first recorded a commit that has the policy file, a
