@@ -804,46 +804,56 @@ fn a_resumed_start_that_finds_the_lock_taken_leaves_no_way_to_head() {
 /// is written, and with the history back the earlier base is recorded.
 #[test]
 fn an_unreadable_or_malformed_history_holds() {
-    let p = finding("history");
-    let (file, text) = (p.ledger_file(), p.ledger_text());
-    let own = p.root.join(".git/deep-diff-forge");
-    let moved = p.root.join(".git/moved");
-    let start = text.lines().last().unwrap();
-    assert!(start.contains("\"kind\":\"start\""), "(control) {start}");
-    let appended = |line: &str| format!("{text}{line}\n").into_bytes();
-    let mut not_text = text.clone().into_bytes();
-    not_text.extend_from_slice(b"\xff\n");
-    let damaged = [
-        ("not text", not_text),
-        ("a cut line", appended(&start[..start.len() / 2])),
-        ("a line that is no object", appended("[]")),
-        ("a key given twice", appended("{\"v\":1,\"v\":1}")),
-        (
-            "a newer build's record",
-            appended(&start.replace("\"v\":1", "\"v\":2")),
-        ),
-        ("a record with no version", appended("{\"kind\":\"start\"}")),
-        ("an unknown kind", appended("{\"v\":1,\"kind\":\"begin\"}")),
-        (
-            "a start with no commit",
-            appended(&start.replace(&p.base, "none")),
-        ),
-        (
-            "a start with no tree",
-            appended(&start.replace("worktree", "tree")),
-        ),
-    ];
-    for (what, bytes) in &damaged {
-        std::fs::write(&file, bytes).unwrap();
+    let mut damaged = None;
+    // (each in a project of its own: a note keeps the ledger as it was at the first of its hooks)
+    for what in [
+        "a cut line",
+        "a line that is no object",
+        "a key given twice",
+        "a newer build's record",
+        "a record with no version",
+        "an unknown kind",
+        "a start with no commit",
+        "a start with no tree",
+        "not text",
+    ] {
+        let p = finding("history");
+        let (file, text) = (p.ledger_file(), p.ledger_text());
+        let start = text.lines().last().unwrap();
+        assert!(start.contains("\"kind\":\"start\""), "(control) {start}");
+        let line = match what {
+            "a cut line" => start[..start.len() / 2].to_owned(),
+            "a line that is no object" => "[]".to_owned(),
+            "a key given twice" => "{\"v\":1,\"v\":1}".to_owned(),
+            "a newer build's record" => start.replace("\"v\":1", "\"v\":2"),
+            "a record with no version" => "{\"kind\":\"start\"}".to_owned(),
+            "an unknown kind" => "{\"v\":1,\"kind\":\"begin\"}".to_owned(),
+            "a start with no commit" => start.replace(&p.base, "none"),
+            "a start with no tree" => start.replace("worktree", "tree"),
+            _ => String::new(),
+        };
+        let mut bytes = format!("{text}{line}").into_bytes();
+        if what == "not text" {
+            bytes.push(0xff);
+        }
+        bytes.push(b'\n');
+        std::fs::write(&file, &bytes).unwrap();
         for next in [Next::Start, Next::Tool, Next::Stop] {
             let said = p.next(next, RESUMED);
             let after = std::fs::read(&file).unwrap();
             std::fs::write(&file, &text).unwrap();
             p.is_held(next, &said, &text, &format!("{what}, {next:?}"));
-            assert!(after == *bytes, "THE LEDGER was written to: {what}");
-            std::fs::write(&file, bytes).unwrap();
+            assert!(after == bytes, "THE LEDGER was written to: {what}");
+            std::fs::write(&file, &bytes).unwrap();
         }
+        damaged = Some((p, text));
     }
+    let (p, text) = damaged.unwrap();
+    let file = p.ledger_file();
+    let (own, moved) = (
+        p.root.join(".git/deep-diff-forge"),
+        p.root.join(".git/moved"),
+    );
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
     let said = p.start(RESUMED, "resume");
@@ -1239,6 +1249,15 @@ fn a_pending_resumption_outside_a_project_is_no_hold() {
     assert_eq!(hook("session-start", "SessionStart"), "");
     assert_eq!(p.note(), None, "the note of a start outside any project");
     // (one that says a hook was held was written in a project: it is no answer that there is none)
+    p.entry(Entry::Version, true);
+    hook("session-start", "SessionStart");
+    p.entry(Entry::Version, false);
+    let said = p.next(Next::Tool, RESUMED);
+    let why = "no repository was found around its directory";
+    p.is_unsettled(Next::Tool, &said, why, &p.ledger_text(), "in the project");
+    assert_eq!(p.note().as_deref(), Some("held unanchored"));
+    let said = hook("stop", "Stop");
+    assert!(said.contains(CAUSE), "a held note: NO HOLD: {said}");
     std::fs::write(p.state_file(RESUMED, "resuming"), "held\n").unwrap();
     for (event, name) in [
         ("post-tool", "PostToolUse"),
