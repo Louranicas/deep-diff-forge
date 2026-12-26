@@ -1150,22 +1150,25 @@ type Flocked = Result<nix::fcntl::Flock<std::fs::File>, (std::fs::File, nix::err
 
 /// The bytes of the ledger in `own`, whatever they are, as they were at one moment; `None` when
 /// there is none ([`opened`]). They are read under a shared lock, had within [`READ_WAIT`]: a writer
-/// takes the exclusive one for its whole append ([`append`]). `Err` where the lock is not had, for
-/// whatever cause, a file system without locks among them, and where what was read is not the whole
-/// of the file at the ledger's name.
+/// takes the exclusive one for its whole append ([`append`]). A lock that comes after that is let go,
+/// and none is asked for after it; how long the reading then takes is not bounded here. `Err` where
+/// the lock is not had, for whatever cause, a file system without locks among them, and where what
+/// was read is not the whole of the file at the ledger's name.
 fn whole_bytes(own: &Path) -> Result<Option<Vec<u8>>, String> {
-    whole_bytes_by(own, |file| {
+    whole_bytes_by(own, READ_WAIT, |file| {
         nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockSharedNonblock)
     })
 }
 
-/// [`whole_bytes`], with `flock` for the call that locks the ledger (a test puts an errno there).
+/// [`whole_bytes`], with `wait` for [`READ_WAIT`] and `flock` for the call that locks the ledger (a
+/// test puts an errno there, or a lock that comes late).
 #[expect(
     clippy::disallowed_methods,
     reason = "the ledger door: a hook waits a bounded time, in short sleeps, for a writer of the ledger"
 )]
 fn whole_bytes_by(
     own: &Path,
+    wait: Duration,
     mut flock: impl FnMut(std::fs::File) -> Flocked,
 ) -> Result<Option<Vec<u8>>, String> {
     use nix::errno::Errno;
@@ -1173,17 +1176,23 @@ fn whole_bytes_by(
     let Some(mut file) = opened(own)? else {
         return Ok(None);
     };
-    let until = std::time::Instant::now() + READ_WAIT;
+    let until = std::time::Instant::now() + wait;
+    let left = || until.saturating_duration_since(std::time::Instant::now());
     let lock = loop {
         match flock(file) {
-            Ok(lock) => break lock,
+            Ok(lock) => {
+                if left().is_zero() {
+                    drop(lock);
+                    return Err("the ledger's lock was not had in time".to_owned());
+                }
+                break lock;
+            }
             Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) => {
-                let left = until.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
+                std::thread::sleep(left().min(Duration::from_millis(10)));
+                if left().is_zero() {
                     return Err("another hook held the ledger's lock".to_owned());
                 }
                 file = back;
-                std::thread::sleep(left.min(Duration::from_millis(10)));
             }
             Err((_, errno)) => {
                 return Err(format!("the ledger's lock could not be taken: {errno}"));
@@ -1843,14 +1852,14 @@ mod tests {
             ),
             (Errno::EIO, "the ledger's lock could not be taken: EIO"),
         ] {
-            let read = whole_bytes_by(own, |file| Err((file, errno)));
+            let read = whole_bytes_by(own, READ_WAIT, |file| Err((file, errno)));
             assert!(
                 read.as_ref().is_err_and(|why| why.starts_with(words)),
                 "{errno}: READ WITHOUT ITS LOCK: {read:?}"
             );
         }
         let mut asked = 0;
-        let read = whole_bytes_by(own, |file| {
+        let read = whole_bytes_by(own, WAIT, |file| {
             asked += 1;
             if asked == 1 {
                 Err((file, Errno::EINTR))
@@ -1872,7 +1881,7 @@ mod tests {
         assert_eq!(extent(own), Ok(Extent::of(line.as_bytes())), "(control)");
         // (what takes no lock: it grows past what is read, another is put at its name, it is gone)
         for what in ["grown", "another", "gone"] {
-            let read = whole_bytes_by(own, |held| {
+            let read = whole_bytes_by(own, WAIT, |held| {
                 match what {
                     "grown" => {
                         let long = std::fs::File::options().append(true).open(&file).unwrap();
@@ -1888,6 +1897,62 @@ mod tests {
             });
             assert!(read.is_err(), "{what}: A PART READ AS THE WHOLE");
             std::fs::write(&file, line).unwrap();
+        }
+    }
+
+    /// Package RBASE (Vesper's report 3, R2): the ledger's lock is had within the wait or not at all.
+    /// One that comes after it, at the first call or at a later one, is let go and what stands there is
+    /// not read; after a wait that is over none is asked for, whether or not it would be had. One had in
+    /// time, at once or at a later call (the controls), is read under. No case races the wait: it is
+    /// over before the call returns, or longer than any of them.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the lock comes after the wait, which a sleep of the wait's length outlasts"
+    )]
+    fn a_ledger_lock_had_too_late_is_let_go() {
+        use nix::errno::Errno;
+        use nix::fcntl::{Flock, FlockArg};
+        let scratch = Scratch::new("ledger-unit-late");
+        let own = scratch.path();
+        let file = own.join(FILE);
+        let line = "{\"v\":1,\"kind\":\"stop\"}\n";
+        std::fs::write(&file, line).unwrap();
+        let shared = |file| Flock::lock(file, FlockArg::LockSharedNonblock);
+        let whole = Ok(Some(line.as_bytes().to_vec()));
+        let late = Err("the ledger's lock was not had in time".to_owned());
+        let busy = Err("another hook held the ledger's lock".to_owned());
+        let short = Duration::from_millis(5);
+        // (the wait, the calls refused first and why, whether the lock comes only after the wait;
+        // the answer, and the calls made)
+        for (wait, refused, errno, slow, answer, calls) in [
+            (WAIT, 0, Errno::EINTR, false, &whole, 1),
+            (WAIT, 1, Errno::EINTR, false, &whole, 2),
+            (WAIT, 3, Errno::EWOULDBLOCK, false, &whole, 4),
+            (READ_WAIT, 0, Errno::EINTR, true, &late, 1),
+            (Duration::ZERO, 0, Errno::EINTR, false, &late, 1),
+            (short, 1, Errno::EWOULDBLOCK, false, &busy, 1),
+            (short, 1, Errno::EINTR, false, &busy, 1),
+        ] {
+            let mut asked = 0;
+            let read = whole_bytes_by(own, wait, |file| {
+                asked += 1;
+                if asked <= refused {
+                    return Err((file, errno));
+                }
+                if slow {
+                    std::thread::sleep(wait);
+                }
+                shared(file)
+            });
+            let row = format!("{wait:?}, {refused} refused, slow {slow}");
+            assert_eq!(asked, calls, "{row}: ASKED AFTER THE WAIT, or not again");
+            assert_eq!(&read, answer, "{row}: THE LOCK CAME LATE, or in time");
+            let writer = std::fs::File::open(&file).unwrap();
+            assert!(
+                Flock::lock(writer, FlockArg::LockExclusiveNonblock).is_ok(),
+                "{row}: THE LOCK IS KEPT"
+            );
         }
     }
 }
