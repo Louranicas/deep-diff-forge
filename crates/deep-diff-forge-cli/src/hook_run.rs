@@ -3163,7 +3163,6 @@ fn pending_resumption(event: Event, input: &Input) -> Pending {
         let gone = || std::io::Error::other("another hook took it away");
         Ok(Some((there.ok_or_else(gone)?, false)))
     });
-    let there = || resuming_at(&file).ok().flatten();
     match kept {
         Ok(Some((note, new))) => Pending::Kept { dir, note, new },
         Ok(None) => Pending::Nothing,
@@ -3172,15 +3171,17 @@ fn pending_resumption(event: Event, input: &Input) -> Pending {
         Err(_) if matches!(load_read(&file), Ok(Some((state, _))) if state.project.is_some()) => {
             Pending::Nothing
         }
-        Err(_) if let Some(note) = there() => Pending::Kept {
-            dir,
-            note,
-            new: false,
+        Err(error) => match resuming_at(&file) {
+            Ok(Some(note)) => Pending::Kept {
+                dir,
+                note,
+                new: false,
+            },
+            Ok(None) | Err(_) => Pending::NotKept(format!(
+                "it could not be written in the state directory {}: {error}",
+                shown(&dir)
+            )),
         },
-        Err(error) => Pending::NotKept(format!(
-            "it could not be written in the state directory {}: {error}",
-            shown(&dir)
-        )),
     }
 }
 
@@ -4867,13 +4868,11 @@ fn post_tool(input: &Input, args: &[String]) -> Result<Option<String>, Hold> {
     // with nothing pending takes it only to write.)
     let turn = if session.resuming.is_some() {
         let turn = session_lock(&input.session, ADVICE_LOCK_WAIT.min(deadline.left()));
-        match Session::open(&input.session) {
-            Ok(again) => session = again,
-            Err(_) => {
-                let hold = unresolved(Event::PostTool, input);
-                return Err(hold.unwrap_or_else(Hold::unverified_base));
-            }
-        }
+        let Ok(again) = Session::open(&input.session) else {
+            let hold = unresolved(Event::PostTool, input);
+            return Err(hold.unwrap_or_else(Hold::unverified_base));
+        };
+        session = again;
         Some(turn)
     } else {
         None
@@ -5133,23 +5132,13 @@ fn session_start(
     let top = work.place.top.to_string_lossy();
     let id = match &work.project.base {
         Base::Commit(id) => id,
-        Base::NoCommit => {
-            return Ok(Some(hook::contract(
-                &top,
-                StartBase::NoCommit,
-                &[],
-                false,
-                unsaved.as_deref(),
-            )));
-        }
-        Base::Orphan => {
-            return Ok(Some(hook::contract(
-                &top,
-                StartBase::Orphan,
-                &[],
-                false,
-                unsaved.as_deref(),
-            )));
+        none @ (Base::NoCommit | Base::Orphan) => {
+            let base = match none {
+                Base::Orphan => StartBase::Orphan,
+                _ => StartBase::NoCommit,
+            };
+            let unsaved = unsaved.as_deref();
+            return Ok(Some(hook::contract(&top, base, &[], false, unsaved)));
         }
     };
     // What the start says of the accepted policy (release 0.11.1), the name bound on first use
