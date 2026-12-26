@@ -22,6 +22,9 @@ deep-diff-forge-patch.workspace = true
 deep-diff-forge-daemon.workspace = true
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 crossterm = "0.29"
+# SIGTERM, SIGHUP and SIGINT restore the terminal as `q` does, through the daemon's own safe signal
+# iterator (the same crate, version and features: no new crate in `Cargo.lock`).
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 
 # `review` reads its patch on stdin, so crossterm reads keys from `/dev/tty`. Its default reader
 # waits on that fd through mio, which is kqueue on macOS, and kqueue does not take `/dev/tty`

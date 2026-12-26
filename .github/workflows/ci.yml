@@ -105,6 +105,13 @@ jobs:
       # both with --no-fail-fast (one run reports every failing test binary, not just the first).
       # In PR #131's two runs one hook test of that list and four timing tests of the graph crate
       # failed here only while the whole suite ran at once (the list gives each its run).
+      # Lane CFGHOOK of 0.11.2 (register KI-429): the hook-security members run on an audited
+      # Git (2.55.x or 2.56.x, no override passed), and every runner-native Git is in the
+      # admission table; a runner upgrade to a Git the table does not hold fails here.
+      - name: Git admission (audited Git for the hook-security members; runner-native sentinel)
+        run: |
+          scripts/git_admission_check.sh audited
+          scripts/git_admission_check.sh sentinel
       - name: test on macOS
         run: scripts/test_step.sh
 
@@ -129,8 +136,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      # Lane CFGHOOK of 0.11.2 (register KI-429): the hook-security members run on an audited
+      # Git (2.55.x or 2.56.x, no override passed), and every runner-native Git is in the
+      # admission table; a runner upgrade to a Git the table does not hold fails here.
+      - name: Git admission (audited Git for the hook-security members; runner-native sentinel)
+        run: |
+          scripts/git_admission_check.sh audited
+          scripts/git_admission_check.sh sentinel
+      # Lane PDOOR (ruling 5, A3.1): the runner hands its steps inheritable descriptors above 2;
+      # scripts/clean_child_boundary.sh closes them before cargo starts the test binaries, as the
+      # gate's test step (scripts/test_step.sh) does.
       - name: test on Linux arm64
-        run: cargo test --workspace --locked --no-fail-fast
+        run: scripts/clean_child_boundary.sh "test on Linux arm64" "the test run" cargo test --workspace --locked --no-fail-fast
       # The release smoke checks the shipped (release) binary; this is the early warning on the
       # debug binary the tests built.
       - name: glibc floor of the arm64 binary
@@ -169,7 +186,12 @@ jobs:
     # minutes by which the two runs differed. What used the old margin is the suite's growth, not
     # runner noise: the test step took 98 s on 2026-11-21 (run 44953015980) and 1,526 s on
     # 2026-11-24 (run 45449170576).
-    timeout-minutes: 60
+    # Raised from 60 on 2026-12-26: the job took 31.7, 53.3 and 56.6 minutes (runs 51893583340,
+    # its second attempt: the first, red, took 45.0; 51882356917; and 51933858723). In the last,
+    # 54.6 of them were the test step, in which three members were stopped at their 120 s bound,
+    # and the ten steps after it did not run; with those a slow runner can pass 60. 90 is the
+    # macOS job's limit.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
         with:
@@ -199,10 +221,23 @@ jobs:
         run: |
           cargo clippy -p deep-diff-forge-patch --no-default-features --all-targets --locked -- -D warnings -W clippy::pedantic
           cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings -W clippy::pedantic
+      # Lane CFGHOOK of 0.11.2 (register KI-429): the hook-security members run on an audited
+      # Git (2.55.x or 2.56.x, no override passed), and every runner-native Git is in the
+      # admission table; a runner upgrade to a Git the table does not hold fails here.
+      - name: Git admission (audited Git for the hook-security members; runner-native sentinel)
+        run: |
+          scripts/git_admission_check.sh audited
+          scripts/git_admission_check.sh sentinel
       - name: test
         # The workspace's tests less those crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE names,
         # then those alone on one thread; both with --no-fail-fast (one run reports every failing
         # test binary, not just the first). scripts/ci_local.sh runs the same script.
+        # Lane PDOOR's closing (Vesper's answer 9, section 4): this runner is the one that runs the
+        # hidden-procfs member for real, so here a missing or unusable sandbox without /proc fails
+        # that member instead of recording "NOT RUN" (the arm64 job and the local gate still record
+        # it and establish nothing).
+        env:
+          DDF_PDOOR_REQUIRE_SANDBOX: "1"
         run: scripts/test_step.sh
       - name: docs
         # Mirror the docs.rs build so a broken intra-doc link fails CI, not the
@@ -278,13 +313,17 @@ jobs:
         # Every target in fuzz/Cargo.toml runs here for 10 s (anchor B-06); before, four only ever
         # compiled. The list comes from the manifest (scripts/fuzz_target.sh --list), so a new
         # target cannot be added without running, and a target with no seeds fails. The weekly
-        # campaign (campaign.yml) runs the same script for an hour per target.
+        # campaign (campaign.yml) runs the same script for an hour per target. Lane PDOOR (ruling 5,
+        # A3.5): the two targets that check their child boundary also run their dirty negative
+        # control (a handed descriptor: a loud refusal at initialisation, no input judged).
         run: |
           targets=$(scripts/fuzz_target.sh --list)
           test -n "$targets"
           for target in $targets; do
             scripts/fuzz_target.sh "$target" 10
           done
+          scripts/fuzz_target.sh --dirty-control judge_patch
+          scripts/fuzz_target.sh --dirty-control journal_recover
       # Council quality gates only run inside the rootless Podman gate sandbox
       # (docs/REVIEW_COUNCIL.md#gate-sandbox). The ubuntu runner images ship podman.
       #
@@ -438,7 +477,7 @@ jobs:
         with:
           toolchain: 1.99.1
       - name: cargo-deny (bans, licenses, sources, advisories)
-        uses: EmbarkStudios/cargo-deny-action@8f84122a46a358a27cb0625d85ad60ab436a1b87 # v2
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check
       - name: install host cargo-deny

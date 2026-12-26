@@ -6,6 +6,25 @@ Every machine document names its schema. `--json` prints one document and `--jso
 event per line. Results go to **stdout**, diagnostics to **stderr**, and on error stdout is
 empty.
 
+**Hidden characters: one rule for every surface (since 0.11.2, register KI-028).** Every JSON the
+product writes (the command line's JSON forms, `--acquisition-json`, `envelope`, `agent setup
+--json`, the daemon's and `rpc`'s answers, MCP's lines and text copies) decodes to the input's
+characters exactly, so a machine reader gets the true path and line; in its bytes each control
+character (C0, DEL, C1), line or paragraph separator, bidi control and invisible character
+(the set of the diagnostics [byte form](diagnostics.md#byte-form)) is JSON-escaped; the five standard short control escapes may occur; other covered characters use lowercase Unicode escapes, a surrogate pair above U+FFFF. So no character of a path can reorder, hide or split text where the
+JSON is shown. Every text a person reads (stderr, the text forms, the cockpit) shows them as
+visible escapes (`\x0d`, `\u{202e}`). Before 0.11.2 the command line's JSON forms,
+`--acquisition-json`, `envelope` and the daemon's and `rpc`'s protocol-2 methods wrote bidi and
+invisible characters raw, and `envelope` also DEL, C1 and the separators; the values were the
+same. Escaped paths and lines decode to their original characters. The canonical rank string and a digest over its bytes can change for the same input and scorer. Retain the original rank bytes or the exact producing binary when verifying a previous digest. Not covered by this rule: hooks' answers to an agent's client (not measured), and the line the stop hook's internal helper (`agent hook seal-rankers`) writes to the hook that started it (no byte of it changes).
+
+In the text forms that list files for a person (the summary of a change, `--rank` without
+`--json`), each control character other than the horizontal tab, and each bidi and invisible
+character, of a name is shown as an escape (`\x0d`, `\u{202e}`) and `\` is shown as it is, so a
+name holding a carriage return and a name holding the four characters `\x0d` look alike there;
+`--json` and `--jsonl` carry each accepted path exactly, and a quoted path (a hook's message, a
+`--fail-on` line, the `--diagnostics` text) escapes `\` too, so there the two are shown apart.
+
 | Command | Schema |
 | --- | --- |
 | `--stdin-patch --json`, `--git-* --json` | `deep-diff-forge.review.v0` |
@@ -88,9 +107,9 @@ the final newline, are the document's canonical form on every surface: the daemo
 `canonical_json`, a string holding exactly those bytes, and MCP's `rank_patch` gives them as its
 text with one difference: each hidden character (a bidi control, an invisible character, a
 control character other than line feed and tab, a line separator) is written there as a `\u`
-escape ([MCP server](mcp-sdk-daemon.md#mcp-server), *Text*), so that text equals the bytes only
-when the document holds none, and always equals them in value; the value is also given as
-`structuredContent`. Seal or compare the bytes, not a re-serialisation of the value; on MCP,
+escape ([MCP server](mcp-sdk-daemon.md#mcp-server), *Text*); since 0.11.2 the bytes hold those
+escapes too (the rule above), so that text equals the bytes; the value is also given as
+`structuredContent`. Escaped paths and lines decode to their original characters. The canonical rank string and a digest over its bytes can change for the same input and scorer. Retain the original rank bytes or the exact producing binary when verifying a previous digest. Seal or compare the bytes, not a re-serialisation of the value; on MCP,
 compare the value, or the bytes after reading the escapes back. Before 0.10.0 the daemon, `rpc` and MCP gave only a compact form with sorted keys,
 equal in value but not in bytes. `diff.plan` and `session.snapshot` still answer with the bare
 `ranked` array, unsealed; `cluster.v0`'s `ranked` list uses the same entries without
@@ -100,9 +119,7 @@ Strings are RFC 8259-escaped, and valid UTF-8 passes through. A hunk line decode
 marked `"lossy": true`; a header line that is not UTF-8 (a path, a mode, a hunk header) is
 refused with exit 3, because the name it gives would be a substitute; from a Git selection such a
 file name is the change's own input, refused with exit 4, and the daemon's `review.change` answers
-it with code 4; a file pair given such a name as an argument exits 3 (an argument that is not UTF-8). A second reading of a binary change that
-the Git acquisition's byte budget or time limit cuts off refuses nothing: the file is labelled
-`"diff_suppressed": "unread"`. File statuses use one snake-case spelling everywhere: `added`, `modified`,
+it with code 4; a file pair given such a name as an argument exits 3 (an argument that is not UTF-8). If the byte budget or time limit cuts short a binary change's second reading and DDF returns a result, `rank.v0` and `git-acquisition.v0` show `"diff_suppressed": "attribute"` if that label was already established and `"diff_suppressed": "unread"` otherwise. The `review.v0` document returned by `--git-* --json` omits this field. Since 0.11.2, if Git cannot start for the second reading, DDF refuses the read. One-shot Git selections exit 3 and RPC and daemon requests return error 3. File statuses use one snake-case spelling everywhere: `added`, `modified`,
 `deleted`, `renamed`, `copied`, `type_changed` (a file, a symlink or a submodule became
 another), `mode_changed` (only the mode changed, such as the executable bit), `binary_changed`,
 `unknown`.
@@ -113,11 +130,28 @@ another), `mode_changed` (only the mode changed, such as the executable bit), `b
 | --- | --- | --- |
 | 0 | Success. | `proceed` |
 | 2 | CLI usage / argument error. | `fix_invocation` |
-| 3 | I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, or writing output. | `check_environment` |
+| 3 | I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, writing output, or a refused Linux descriptor check at engine startup. | `check_environment` |
 | 4 | Invalid input: a patch or analysis input that fails to parse or validate, `--stdin-patch` input in which Git finds no patch (`no_patch_in_input`), input over the byte budget, an invalid receipt, a named path that is not a regular file, or a refused Git acquisition or file pair. | `change_input` |
 | 6 | Daemon / interactive-terminal failure. | `check_environment` |
 | 7 | Input contract refused. A contract the caller asked for, or the check the command exists to make, did not hold; stderr names the reason class in one line `refused: <text> (<tag>)` (see [Refusal reasons (exit 7)](#refusal-reasons-exit-7)). Gates should pass both `--require-files` and `--require-hunks`. | `change_input` |
 | 101 | Internal error (a panic). Report it as a bug. | `report_bug` |
+
+On Linux, a command that may start a child can restart once to close inheritable descriptors above 2. If the entry check refuses an engine command, including `rpc`, `mcp`, `daemon start` or `agent check`, the CLI exits 3 (`check_environment`). C1, C2, C4 and a C3 produced before a replacement process launches leave standard output empty. A C3 produced after DDF loses supervision of a launched replacement may follow output already written by that process. Council commands use their own diagnostics and exit 4. Agent hooks return an event document on standard output and exit 0. These rules apply at startup, before command dispatch consumes protocol or event input.
+
+1. `deep-diff-forge: the restarted process found an inheritable descriptor outside standard input, output and error and refused the command`
+2. `deep-diff-forge: inherited descriptors could not be checked completely; command dispatch refused`
+3. `deep-diff-forge: the command could not complete restart or supervision`
+4. `deep-diff-forge: DDF_RESTARTED_BY does not name this process's waiting controller; unset it; no program was started`
+
+If DDF loses the result while waiting for a restarted process, the diagnostic alone cannot establish whether that process ran the command or wrote output. C3 includes failure to bind the replacement to the running DDF executable; see `SECURITY.md`, “Patch and agent child descriptors,” for the restart boundary and its explicit-loader and wrapper limit.
+
+Exit 6 on the terminal's side is a terminal that fails once a command uses it: the cockpit
+that could not take or run the terminal it was given (`error: review requires an interactive
+terminal: …`), or `agent policy-accept` that could not read the typed digest. A command that
+needs a terminal and is not given one is a usage error (exit 2): `review` with its standard
+output redirected, before it reads the patch (`review --probe` draws one frame without a
+terminal), and `agent policy-accept` with a standard input that is not a terminal, unless given
+`--yes-from-pipe`.
 
 On `--stdin-patch` the refusals come in this order: a parse error (4), then `--require-files` / `--require-hunks` (7), then input in which Git finds no patch (4, stderr `error: no_patch_in_input: …`, unless `--allow-empty`).
 
@@ -137,7 +171,7 @@ The `council` subcommands use their own family ([review council](../REVIEW_COUNC
 | --- | --- | --- |
 | 0 | The requested council operation completed under its contract; `status` exit 0 means ready for human review. | `proceed` |
 | 3 | I/O failure after the decision was recorded: the journal holds it; run the same import again to complete it. | `check_environment` |
-| 4 | Malformed input, stale admission, an existing artifact, or a protocol or I/O failure. | `change_input` |
+| 4 | Malformed input, stale admission, an existing artifact, an unsupported council platform, a refused Linux startup check, or a protocol or I/O failure. | `change_input` |
 | 7 | HOLD: failed, missing or inconclusive evidence, or an import conflict. | `review_evidence` |
 
 **Next** is what a caller, person or agent, should do. `schema exit-codes`, `explain --json`
@@ -178,16 +212,20 @@ reason line may be newer.
 | `chain_not_ready` | `agent doctor` | `agent doctor` | `document` | `check_environment` | 0.9.0 | `refused: N checks failed (agent doctor)` |
 | `fail_on_label` | `--fail-on` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.0 | `refused: N files carry a label of LIST (--fail-on)` |
 | `fail_on_truncated` | `--fail-on evidence_truncated` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.0 | `refused: the evidence of N files was cut at 32 rows (--fail-on evidence_truncated)` |
+| `fail_on_unread` | `--fail-on unread` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.2 | `refused: N files were not read, so LIST cannot say what they hold (--fail-on unread)` |
 | `require_pass_no_unit` | `--require-pass no_unit` | `agent check` | `document` | `review_evidence` | 0.11.0 | `refused: there is no unit to judge (--require-pass no_unit)` |
-| `require_pass_not_pass` | `--require-pass not_pass` | `agent check` | `document` | `review_evidence` | 0.11.0 | `refused: N of M units did not pass (--require-pass not_pass)` |
+| `require_pass_not_pass` | `--require-pass not_pass` | `agent check` | `document` | `review_evidence` | 0.11.0 | `refused: N of M units did not pass (--require-pass not_pass)`; from 0.11.2 also `refused: N of N units passed here, but the check could not establish that a stop of this session judges the same, for K reason(s), listed in stop.differences (--require-pass not_pass)` |
 | `branch_unverified` | `verify-branch` | `agent verify-branch` | `document` | `review_evidence` | 0.11.0 | `refused: N of M commits are not verified by the ledger (verify-branch)` |
 Input refusals (stdout `empty`) end the command before anything is written. Verdict refusals
 (stdout `document`) print the judged document first, then the reason. `--require-hunks` refuses a
 patch with 0 hunks or 0 added and removed lines (header-only, rename-only, context-only).
 `--fail-on` follows each of its reason lines with one line per file it names (at most 32, then
-`  and N more files`): two spaces, the path quoted with every control, bidi and invisible
-character escaped and a long path cut in the middle, `: `, what the reason found in that file
-(the selected labels it carries, or `evidence_truncated`). No such line can match the reason
+`  and N more files`): two spaces, the path quoted as a hook message quotes it (`\`, `"`, every
+control character, the tab included, and every bidi and invisible character escaped;
+`SECURITY.md`, "The change is attacker-controlled") and a long path cut in the middle, `: `, what the reason found in that file
+(the selected labels it carries, `evidence_truncated`, or, for `fail_on_unread`, its unread kind:
+`binary: not read`, `submodule: not read`, `renamed whole: not read`); a `fail_on_unread`
+reason ends with one more line of remedies. No such line can match the reason
 grammar, because it starts with two spaces. `LIST` is the `--fail-on` value as given; every
 token in it is a class or a label, checked before the input is read.
 
