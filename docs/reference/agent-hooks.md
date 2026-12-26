@@ -910,11 +910,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   (the six ways in the limits below), and a judge whose verdict changes between two runs on the
   same inputs can answer otherwise at the stop.
   **What a check writes.** With no judge it stages nothing and writes nothing (the answer is
-  UNJUDGED with the reason). With a judge it writes one scratch directory,
-  `tmp-r<16 hex digits>` in the hooks' scratch directory (`deep-diff-forge/scratch` in the
-  user's state directory, made when it is missing; under the repository's Git common directory
-  before 0.11.2), holding the scratch indexes and objects of what it stages, the lists of
-  commits Git is given, the policy and the patches it gives the judge. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. Where
+  UNJUDGED with the reason). With a judge, a check that reaches scratch allocation asks for a `tmp-r<16 hex digits>` directory under `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before 0.11.2). DDF creates the scratch base if needed. If validation fails, DDF refuses the allocation and leaves the candidate in place. On success the check uses the allocated directory for scratch indexes and objects, lists of commits for Git, the policy and patches for the judge. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. Where
   that directory would lie inside the project (above), the check judges nothing and refuses:
   "error: the check judged nothing: …" on stderr, exit 3, nothing on stdout (0.11.1 judged
   there). A check that reaches scratch allocation exits 3 on allocation refusal, including with
@@ -1122,8 +1118,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
 - **One deadline for each hook.** Everything a stop does (Git, hashing the rankers, every
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. The Linux startup check and any restart precede these internal deadlines. The client can already be counting that time. A step gets the time that is left, never a limit of
-  its own on top. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
-  works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
+  its own on top. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. Where the file system supports locking, a hook holds a lock (`flock`) on the `tmp-r…` directory it uses. Cleanup skips a `tmp-r…` entry unless it can acquire the lock without waiting. The lock does not prevent the directory's name from changing. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
   live stop's scratch.)
 
@@ -1515,10 +1510,7 @@ Stated limits, which the judge on the pull request covers:
   always does.
 - "No repository here" is read from Git's own English message, with `LC_ALL=C` set for that
   call. A Git that words it otherwise is read as a failure, which is said, not as silence.
-- The scratch directory of a hook that was killed is removed only where the file system has
-  locks: on one without locks (some network and FUSE file systems) it is removed by no one and
-  stays, with its copy of the patch, until a person removes it. A directory left by a build
-  before 0.11.0 (`tmp-<pid>`) is removed where `/proc` says its process is gone (Linux). A
+- Cleanup of a killed hook's `tmp-r…` directory requires a nonblocking directory lock. On a file system without locks, the directory and any patch it holds can remain until someone removes them. For a directory left by a build before 0.11.0 (`tmp-<pid>`), cleanup attempts removal only where `/proc` indicates that the process is gone (Linux). A
   0.10.0 binary removes no `tmp-r…` directory a killed 0.11.0 hook left: in a repository whose
   hooks are still 0.10.0 such a directory stays until a 0.11.0 hook or check runs there.
 - **A resumed conversation is a new session of the hooks** when its client gives it a new

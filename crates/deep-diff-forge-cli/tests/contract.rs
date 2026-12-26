@@ -4100,7 +4100,7 @@ fn rbase_texts_are_placed() {
 
 /// Ruling 2 of package SCRDIR (KI-493, KI-494): Astra's texts on the hooks' scratch directory, each
 /// with its document, a paragraph a row.
-const SCRDIR_TEXTS: [(&str, &str); 16] = [
+const SCRDIR_TEXTS: [(&str, &str); 28] = [
     // D1
     (
         "docs/release-notes/0.11.2.md",
@@ -4114,17 +4114,17 @@ const SCRDIR_TEXTS: [(&str, &str); 16] = [
     // D2
     (
         "docs/release-notes/0.11.2.md",
-        r"DDF examines up to 4,096 entries in each applicable directory. Through the open scratch directory, DDF lists and opens candidates for cleanup and creates and opens the hook's own directory. Before handing the path to the hook, DDF checks that both names still refer to the directories it opened. A later refusal can leave a published `.gitignore` or an unused directory, and does not undo earlier cleanup.",
+        r"DDF examines up to 4,096 entries in each applicable directory. It lists and opens stale entries through the open scratch directory in the user's state location. If DDF detects during cleanup that the scratch path is missing, no longer names the open directory or cannot be checked, it stops cleanup and refuses the allocation. It checks that path again after cleanup, before attempting to create a directory for the hook. A failed check at either point means DDF creates no new hook directory in that attempt. Earlier removals stand.",
     ),
     // D2
     (
         "docs/release-notes/0.11.2.md",
-        r"Use a state location whose path others cannot change. DDF checks the scratch directory and the stale entry again before recursive removal, but removes by path. A lock on an open directory leaves its name free to change. Anyone who can change a name or a parent directory after the check can redirect removal. The same risk applies when DDF finds or creates parent directories, when Git, the judge or the hook later uses the path, and when the hook removes its directory at normal exit. Cleanup of older scratch directories under the Git common directory still runs separately, before DDF opens the scratch directory under the user's state directory.",
+        r"Use a state location whose path others cannot change. When clearing stale entries under `deep-diff-forge/scratch` in the user's state directory, DDF rechecks the scratch directory and the stale entry before recursive removal, then removes the entry by path. A lock on an open directory leaves its name free to change. Anyone who can change a name or a parent directory after the check can redirect removal. The same risk applies when DDF finds or creates parent directories, when Git, the judge or the hook later uses the path, and when the hook removes its directory at normal exit. Cleanup of older scratch directories under the Git common directory still runs separately, before DDF opens the scratch directory under the user's state directory.",
     ),
     // D3
     (
         "SECURITY.md",
-        r"Keep the hooks' state in a location whose path untrusted users and processes cannot change. DDF checks containment before creating directories. It opens `deep-diff-forge/scratch` for reading without following a final symbolic link, checks that the effective user owns the open directory and that neither its group nor others can write it, and verifies its location and pathname identity before publishing `.gitignore` or clearing stale entries there. When allocating scratch space for a hook, DDF refuses to proceed if it cannot open the scratch directory for reading or verify its location and identity. It uses the open directory to publish `.gitignore`, list and open stale candidates without following their final links, and create and open a new mode-0700 directory for the hook. Before returning the path, DDF checks the new directory's type, owner and mode and verifies that both paths still identify the open directories, even where locking is unavailable.",
+        r"Keep the hooks' state in a location whose path untrusted users and processes cannot change. DDF checks containment before creating the scratch directory under the user's state location or any of its parents. By then DDF may already have created the separate `deep-diff-forge/` directory under the Git common directory and cleaned up older scratch directories there. It opens `deep-diff-forge/scratch` for reading without following a final symbolic link, checks that the effective user owns the open directory and that neither its group nor others can write it, and verifies its location and pathname identity before publishing `.gitignore` or clearing stale entries there. When allocating scratch space for a hook, DDF refuses to proceed if it cannot open the scratch directory for reading or verify its location and identity. DDF uses the open scratch directory to publish `.gitignore`, list and open stale candidates without following their final links, and request a new `tmp-r…` directory with mode 0700. It opens that entry in a separate step. Before returning its path, DDF verifies that the directory it opened is empty, belongs to the effective user and grants no permissions to its group or others. It also checks that the scratch path and the entry's path still name the two open directories. Where locking works, DDF holds the child's lock through these checks and until it accepts the directory. The same checks apply where locking is unavailable.",
     ),
     // D3
     (
@@ -4134,12 +4134,12 @@ const SCRDIR_TEXTS: [(&str, &str); 16] = [
     // D3
     (
         "SECURITY.md",
-        r"When cleaning up under `deep-diff-forge/scratch` in the user's state directory, DDF opens each candidate as a directory without following a final symbolic link. Before recursive removal, DDF checks that the scratch path still names the open scratch directory and that the candidate's path, checked without following a final link, has the same device and inode numbers as the open candidate. If either check fails, DDF skips that removal. It keeps any lock through removal, but the lock cannot prevent a name change. Removal uses the path in a separate step. Anyone able to replace the entry, the base or an ancestor after the check can redirect it.",
+        r"When cleaning up under `deep-diff-forge/scratch` in the user's state directory, DDF opens each candidate as a directory without following a final symbolic link. Before recursive removal, DDF checks that the scratch path still names the open scratch directory and that the candidate's path, checked without following a final link, has the same device and inode numbers as the open candidate. If only the candidate check fails, DDF skips that entry. If the scratch path is missing, no longer names the open scratch directory or cannot be checked, DDF stops clearing entries and refuses the allocation. It checks the scratch path again after cleanup, before attempting to create the hook's directory. If either check of the scratch path fails, DDF creates no new hook directory in that attempt, even if the name later matches again. For a `tmp-r…` entry, DDF holds the directory lock through removal. The lock cannot prevent a name change. Removal uses the path in a separate step. Anyone able to replace the entry, the base or an ancestor after the check can redirect it.",
     ),
     // D3
     (
         "SECURITY.md",
-        r"DDF also uses paths to find and create parents, without checking each parent's owner and mode. Git, the judge, later reads and writes of commit lists, policies and patches, and cleanup at normal exit still use paths that can be redirected. Mode 0700 on the final directory alone cannot prevent this. DDF separately checks for scratch directories left by pre-0.11.2 builds under `deep-diff-forge/` in the Git common directory before opening the scratch directory in the user's state directory. A refusal after setup can leave a published `.gitignore` or an unused directory, and earlier removals still stand.",
+        r"DDF also uses paths to find and create parents, without checking each parent's owner and mode. Git, the judge, later reads and writes of commit lists, policies and patches, and cleanup at normal exit still use paths that can be redirected. Mode 0700 on the final directory alone cannot prevent this. DDF separately checks for scratch directories left by pre-0.11.2 builds under `deep-diff-forge/` in the Git common directory before opening the scratch directory in the user's state directory.",
     ),
     // D4
     (
@@ -4176,6 +4176,66 @@ const SCRDIR_TEXTS: [(&str, &str); 16] = [
         "docs/advisories/DDF-2026-013.md",
         r"Before KI-494, DDF listed the state or scratch directory by path but removed only matching `.gitignore.<hex>.partial` entries through the directory it already held open. By replacing the directory at that path, a process running under the same account could cause DDF to remove a matching partial file in the open directory and interrupt publication. It could neither redirect removal into the replacement directory nor select a name outside that pattern.",
     ),
+    // ruling 13
+    (
+        "SECURITY.md",
+        r"**KI-493 retained limit — scratch child creation/open substitution.** Creation and opening are separate operations. DDF validates the directory it opened but cannot prove it created that directory. A writer able to change the entry or an ancestor can put an empty directory with the same owner and no group or other permissions in its place before the open. Such a directory can pass the checks. A lock cannot prevent a writer with that authority from changing a name after a check.",
+    ),
+    // ruling 13
+    (
+        "SECURITY.md",
+        r"Only cleanup of legacy `tmp-<pid>` directories relies on `/proc` to establish that the process is gone. For a `tmp-r…` directory, cleanup tries to lock the directory without waiting and skips it if it cannot obtain the lock.",
+    ),
+    // ruling 13
+    (
+        "SECURITY.md",
+        r"Cleanup of older scratch directories under the Git common directory still uses paths without the new scratch/candidate identity comparisons. Apple's Git capability probe also remains outside this binding: it checks ownership, mode and location by path, including the allowed-root and current-directory checks, then creates and uses `git-probe-…`, checks its size and removes it by path (KI-496).",
+    ),
+    // ruling 13
+    (
+        "SECURITY.md",
+        r"If DDF refuses the allocation because the newly opened candidate fails validation or cannot be checked, DDF leaves that candidate in place. A refusal can leave a published `.gitignore` or an unused directory. DDF does not undo removals already completed.",
+    ),
+    // ruling 13
+    (
+        "docs/release-notes/0.11.2.md",
+        r"**KI-493 retained limit — scratch child creation/open substitution.** DDF uses the open scratch directory to create a `tmp-r…` directory and then open the entry in a separate step. It checks that the directory it opened is empty, belongs to the effective user and grants no permissions to its group or others. It checks both paths against the open directories before returning the child's path. These checks cannot prove that DDF opened the directory it created. An empty replacement with the same owner and no group or other permissions can pass.",
+    ),
+    // ruling 13
+    (
+        "docs/release-notes/0.11.2.md",
+        r"If DDF refuses the allocation because the candidate fails validation or cannot be checked, it leaves the candidate in place. A refusal can also leave a published `.gitignore` or an unused directory.",
+    ),
+    // ruling 13
+    (
+        "docs/reference/agent-hooks.md",
+        r"With a judge, a check that reaches scratch allocation asks for a `tmp-r<16 hex digits>` directory under `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before 0.11.2). DDF creates the scratch base if needed. If validation fails, DDF refuses the allocation and leaves the candidate in place. On success the check uses the allocated directory for scratch indexes and objects, lists of commits for Git, the policy and patches for the judge.",
+    ),
+    // ruling 13
+    (
+        "docs/reference/agent-hooks.md",
+        r"Where the file system supports locking, a hook holds a lock (`flock`) on the `tmp-r…` directory it uses. Cleanup skips a `tmp-r…` entry unless it can acquire the lock without waiting. The lock does not prevent the directory's name from changing.",
+    ),
+    // ruling 13
+    (
+        "docs/reference/agent-hooks.md",
+        r"- Cleanup of a killed hook's `tmp-r…` directory requires a nonblocking directory lock. On a file system without locks, the directory and any patch it holds can remain until someone removes them. For a directory left by a build before 0.11.0 (`tmp-<pid>`), cleanup attempts removal only where `/proc` indicates that the process is gone (Linux).",
+    ),
+    // ruling 13
+    (
+        "SECURITY.md",
+        r"(`deep-diff-forge/scratch`, mode 0700 requested on creation, beside",
+    ),
+    // ruling 13
+    (
+        "docs/release-notes/0.11.2.md",
+        r"state directory now (mode 0700 requested on creation, beside",
+    ),
+    // ruling 13
+    (
+        "docs/advisories/DDF-2026-013.md",
+        r"(`deep-diff-forge/scratch`, mode 0700 requested on creation);",
+    ),
     // the state files' paragraph
     (
         "SECURITY.md",
@@ -4211,6 +4271,16 @@ fn scrdir_texts_are_placed() {
     ] {
         assert_eq!(const_value(&source, name), text, "{name}");
     }
+    // (ruling 13: the refusals for the hook's own directory; the members match them as rendered)
+    for text in [
+        r"the hook's scratch entry {entry} failed validation. It must be an empty directory owned by the effective user with no permissions for its group or others. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory",
+        r"the hook's scratch entry {entry} could not be used because the system reported that the path was missing or did not match the directory DDF opened. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory",
+        r"the hook's scratch entry {entry} could not be checked. The system reported {error}. Resolve that error. DDF did not remove the entry. Check that you own the scratch base {base}, can read, write and enter it, and can keep its path under your control. Alternatively, set XDG_STATE_HOME to the absolute path of a private, writable directory you own outside the judged working trees and Git directories. Then retry so DDF can allocate a fresh directory",
+    ] {
+        assert_eq!(source.matches(text).count(), 1, "not once: {text}");
+    }
+    let comment = "/// KI-493 retained limit — scratch child creation/open substitution.";
+    assert_eq!(source.matches(comment).count(), 1, "the allocation's limit");
     for document in [
         "SECURITY.md",
         "docs/release-notes/0.11.2.md",
@@ -4232,6 +4302,24 @@ fn scrdir_texts_are_placed() {
             "The scratch checks above use an open directory",
             "DDF opens the stale entry as a directory",
             "it checks that the base path still names the open base",
+            "DDF checks containment before creating directories",
+            "The cleanup of a killed hook's scratch directory needs `/proc`",
+            "and create and open a new mode-0700 directory for the hook",
+            "Before returning the path, DDF checks the new directory's type",
+            "Through the open scratch directory, DDF lists and opens candidates",
+            "Before handing the path to the hook, DDF checks that both names",
+            "A later refusal can leave a published",
+            "If either check fails, DDF skips that removal",
+            "It keeps any lock through removal",
+            "A refusal after setup can leave a published",
+            "DDF checks the scratch directory and the stale entry again before recursive removal",
+            "With a judge it writes one scratch directory",
+            "A hook holds a lock (`flock`) on its scratch directory",
+            "a directory whose lock can be taken has no owner",
+            "The scratch directory of a hook that was killed is removed only where",
+            "`deep-diff-forge/scratch`, mode 0700,",
+            "state directory now (mode 0700,",
+            "`deep-diff-forge/scratch`, mode 0700)",
         ] {
             assert!(!words.contains(former), "{document} still says: {former}");
         }
