@@ -76,7 +76,7 @@ fi
 exec '@GIT@' "$@"
 "#;
 
-const JUDGE: &str = r##"#!/bin/sh
+const JUDGE: &str = r#"#!/bin/sh
 d='@DIR@'
 if [ "$1" = check ] && [ "$2" = --help ]; then
   if [ -e "$d/judge.no-help" ]; then echo 'the help could not be written' >&2; exit 3; fi
@@ -119,7 +119,7 @@ seals="{\"policy_sha256\":\"$p\",\"rank_sha256\":\"$f\",\"patch_sha256\":\"$f\",
 printf '{"schema":"forge-warden.verdict.%s","tool":{"name":"forge-warden","version":"0.2.0"},"evaluated_on":"2026-11-14","seals":%s,"verdict":"%s","exit":{"code":%s,"name":"%s","action":"%s"},"summary":{"files":1,"rules":%s,"passed":%s,"waived":0,"held":%s,"failed":%s},"rules":[%s],"expired_waivers":[],"unused_waivers":[],"notes":[]}\n' \
   "$v" "$seals" "$verdict" "$code" "$name" "$action" "$((passed+held+failed))" "$passed" "$held" "$failed" "$rules"
 exit "$code"
-"##;
+"#;
 
 /// Write an executable script through a child process: a file this process had open for
 /// writing can still be busy when another test thread forks (ETXTBSY).
@@ -293,13 +293,13 @@ fn project(label: &str, policy: &str) -> Project {
         mount: std::cell::RefCell::default(),
         _scratch: scratch,
     };
-    made.repository(&made.root, policy);
+    Project::repository(&made.root, policy);
     made
 }
 
 impl Project {
     /// A repository at `root` with one commit: `a.rs` and the policy.
-    fn repository(&self, root: &Path, policy: &str) {
+    fn repository(root: &Path, policy: &str) {
         std::fs::create_dir_all(root).unwrap();
         git(root, &["init", "--quiet"]);
         commit_in(
@@ -1045,7 +1045,7 @@ fn a_client_directory_that_cannot_be_read_selects_no_other_project() {
     let make = |label| {
         let p = project(label, LOOSE);
         let named = p.dir.join("shut/named");
-        p.repository(&named, STRICT);
+        Project::repository(&named, STRICT);
         (p, named)
     };
     let top = |p: &Project| p.recorded("k0")["top"].as_str().map(PathBuf::from);
@@ -2231,7 +2231,7 @@ fn a_damaged_inner_repository_does_not_select_the_outer_one() {
         std::fs::create_dir_all(p.root.join(".git/info")).unwrap();
         std::fs::write(p.root.join(".git/info/exclude"), "inner/\n").unwrap();
         let inner = p.root.join("inner");
-        p.repository(&inner, STRICT);
+        Project::repository(&inner, STRICT);
         std::fs::write(inner.join("m.rs"), KEY).unwrap();
         (p, inner)
     };
@@ -2406,7 +2406,7 @@ fn an_empty_placeholder_is_told_from_a_damaged_repository() {
 
     let p = project("e5q", LOOSE);
     let inner = p.root.join("in");
-    p.repository(&inner, STRICT);
+    Project::repository(&inner, STRICT);
     std::fs::write(inner.join("m.rs"), KEY).unwrap();
     let at = At {
         cwd: &inner,
@@ -2512,9 +2512,13 @@ fn a_ref_query_git_does_not_know_is_not_an_unborn_branch() {
                 .filter(|path| path.extension().is_some_and(|e| e == "ref"))
                 .collect();
             row.control(!tables.is_empty(), "there are tables", &tables);
-            tables.iter().for_each(|table| shut(table));
+            for table in &tables {
+                shut(table);
+            }
             let said = start(&shut_in, "k3");
-            tables.iter().for_each(|table| mode(table, 0o644));
+            for table in &tables {
+                mode(table, 0o644);
+            }
             row.must(
                 null_heads(&shut_in) == 0 && p.recorded("k3").is_null(),
                 "a table that cannot be read is not an unborn branch",
@@ -2978,67 +2982,123 @@ fn nothing_is_appended_behind_a_damaged_ledger() {
 /// session is recorded from later is [`a_stop_beside_a_damaged_history_still_blocks`].
 #[test]
 fn a_new_session_beside_a_damaged_history_keeps_no_base() {
-    let mut row = Row::new("A12 new session");
-    for how in [
-        "nothing",
-        "all records removed",
-        "not text",
-        "cut at the end",
-        "cut inside",
-        "unreadable",
-        "a directory",
-        "removed",
-        "a link",
-        "policy unreadable",
-    ] {
-        let p = project("a12n", STRICT);
-        p.start("k0");
-        let (path, own, moved) = (
-            p.own().join("ledger.jsonl"),
-            p.own(),
-            p.root.join(".git/moved"),
-        );
-        let policy = own.join("policy.jsonl");
-        assert!(policy.is_file(), "(fixture) the policy is not bound");
-        let whole = std::fs::read(&path).unwrap();
-        let with = |more: &[u8]| std::fs::write(&path, [&whole[..], more].concat()).unwrap();
-        match how {
-            "not text" => with(b"\xff\n"),
-            "cut at the end" => with(b"{\"v\":1,\"kind\":\"sta"),
-            "cut inside" => p.damage_line("\"kind\":\"start\"", "cut"),
-            "unreadable" => mode(&path, 0o200),
-            "a directory" => {
-                std::fs::remove_file(&path).unwrap();
-                std::fs::create_dir(&path).unwrap();
-            }
-            "removed" => std::fs::remove_file(&path).unwrap(),
-            "all records removed" => std::fs::remove_dir_all(&own).unwrap(),
-            "a link" => {
-                std::fs::rename(&own, &moved).unwrap();
-                std::os::unix::fs::symlink(&moved, &own).unwrap();
-            }
-            "policy unreadable" => mode(&policy, 0),
-            _ => {}
+    new_sessions_beside_a_damaged_history(Row::new("A12 new session"), true);
+}
+
+/// The same where the project has no accepted policy: the first commit it records has no policy
+/// file, its policy record binds the name alone, and the policy that judges is the one at the
+/// session's base. That record is still a witness of the history: with the ledger removed beside
+/// it nothing is begun anew either, and only a project with none of its records left is a new one.
+#[test]
+fn without_an_accepted_policy_a_damaged_history_keeps_no_base_either() {
+    let row = Row::new("A12 new session, no accepted policy");
+    new_sessions_beside_a_damaged_history(row, false);
+}
+
+/// A project whose first session k0 was recorded, with an `accepted` policy or with none.
+fn recorded_project(accepted: bool) -> Project {
+    let p = project("a12n", STRICT);
+    if !accepted {
+        git(&p.root, &["rm", "--quiet", "warden.toml"]);
+        p.commit("BARE", &[("a.rs", "fn a0() {}\n")]);
+    }
+    p.start("k0");
+    if !accepted {
+        p.commit("POLICY", &[("warden.toml", STRICT)]);
+    }
+    let record = std::fs::read_to_string(p.own().join("policy.jsonl")).unwrap();
+    let binding: Value = serde_json::from_str(record.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        binding["policy_sha256"].is_string(),
+        accepted,
+        "(fixture) the policy's record: {binding}"
+    );
+    p
+}
+
+/// The two controls, and each way a history is damaged.
+const DAMAGES: [&str; 10] = [
+    "nothing",
+    "all records removed",
+    "not text",
+    "cut at the end",
+    "cut inside",
+    "unreadable",
+    "a directory",
+    "removed",
+    "a link",
+    "policy unreadable",
+];
+
+/// Damage the history of `p`, whose ledger is `whole`, in the way `how`.
+fn damage_history(p: &Project, how: &str, whole: &[u8]) {
+    let (own, moved) = (p.own(), p.root.join(".git/moved"));
+    let path = own.join("ledger.jsonl");
+    let with = |more: &[u8]| std::fs::write(&path, [whole, more].concat()).unwrap();
+    match how {
+        "not text" => with(b"\xff\n"),
+        "cut at the end" => with(b"{\"v\":1,\"kind\":\"sta"),
+        "cut inside" => p.damage_line("\"kind\":\"start\"", "cut"),
+        "unreadable" => mode(&path, 0o200),
+        "a directory" => {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
         }
-        // what stands at the ledger's name: its bytes, or that there are none to read
-        let bytes = || {
-            if how == "unreadable" {
-                mode(&path, 0o600);
-            }
-            let now = std::fs::read(&path).map_err(|e| e.kind());
-            if how == "unreadable" {
-                mode(&path, 0o200);
-            }
-            now
-        };
-        let before = bytes();
+        "removed" => std::fs::remove_file(&path).unwrap(),
+        "all records removed" => std::fs::remove_dir_all(&own).unwrap(),
+        "a link" => {
+            std::fs::rename(&own, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &own).unwrap();
+        }
+        "policy unreadable" => mode(&own.join("policy.jsonl"), 0),
+        _ => {}
+    }
+}
+
+/// What stands at the ledger's name `path`: its bytes, or that there are none to read.
+fn history_bytes(path: &Path, how: &str) -> Result<Vec<u8>, std::io::ErrorKind> {
+    if how == "unreadable" {
+        mode(path, 0o600);
+    }
+    let now = std::fs::read(path).map_err(|e| e.kind());
+    if how == "unreadable" {
+        mode(path, 0o200);
+    }
+    now
+}
+
+/// Take the damage `how` away again: the ledger of `p` is `whole`.
+fn mend_history(p: &Project, how: &str, whole: &[u8]) {
+    let (own, moved) = (p.own(), p.root.join(".git/moved"));
+    let path = own.join("ledger.jsonl");
+    match how {
+        "a directory" => std::fs::remove_dir(&path).unwrap(),
+        "a link" => {
+            std::fs::remove_file(&own).unwrap();
+            std::fs::rename(&moved, &own).unwrap();
+        }
+        "policy unreadable" => mode(&own.join("policy.jsonl"), 0o600),
+        "unreadable" => mode(&path, 0o600),
+        _ => {}
+    }
+    std::fs::write(&path, whole).unwrap();
+}
+
+/// The steps of the two members above, for a project with an `accepted` policy or with none.
+fn new_sessions_beside_a_damaged_history(mut row: Row, accepted: bool) {
+    for how in DAMAGES {
+        let p = recorded_project(accepted);
+        let (path, policy) = (p.own().join("ledger.jsonl"), p.own().join("policy.jsonl"));
+        let whole = std::fs::read(&path).unwrap();
+        damage_history(&p, how, &whole);
+        let before = history_bytes(&path, how);
         let bound = std::fs::read(&policy).ok();
         p.start("k2");
         let base = p.recorded("k2")["base"].clone();
         let mark = p.commit("MARK", &[("m.rs", KEY)]);
         p.check("k2");
         let said = p.stop("k2");
-        let after = bytes();
+        let after = history_bytes(&path, how);
         let starts = of_kind(&p.ledger(), "start").len();
         if how == "nothing" {
             row.control(
@@ -3090,17 +3150,7 @@ fn a_new_session_beside_a_damaged_history_keeps_no_base() {
             &format!("{how}: the stop fails MARK or says UNJUDGED"),
             &(&said, p.outcomes(&mark)),
         );
-        match how {
-            "a directory" => std::fs::remove_dir(&path).unwrap(),
-            "a link" => {
-                std::fs::remove_file(&own).unwrap();
-                std::fs::rename(&moved, &own).unwrap();
-            }
-            "policy unreadable" => mode(&policy, 0o600),
-            "unreadable" => mode(&path, 0o600),
-            _ => {}
-        }
-        std::fs::write(&path, &whole).unwrap();
+        mend_history(&p, how, &whole);
         p.start("k2");
         let again = p.stop("k2");
         row.must(
