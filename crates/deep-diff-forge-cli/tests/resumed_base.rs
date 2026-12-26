@@ -48,7 +48,7 @@ const UNCLEAR: &str = "DDF could not identify the repository when the resumption
 const LEDGER_UNREAD: &str = "DDF could not read the project's ledger when the resumption began";
 const STATE_UNREAD: &str = "DDF could not read this session's state when the resumption began";
 const FORM: &str = "this build cannot read or recognize the pending-resumption note";
-const ELSEWHERE: &str = "this hook ran in a different repository or working tree. To retry the resumption, use the original repository and working tree";
+const ELSEWHERE: &str = "this hook did not run in the repository and working tree recorded for this resumption. To retry the resumption, use that repository and working tree";
 const CHANGED: &str = "the beginning of the project's ledger no longer matches the note. DDF needs the original history to verify the earlier base";
 const HIDDEN: &str =
     "damage to the ledger when the resumption began may have hidden an earlier start";

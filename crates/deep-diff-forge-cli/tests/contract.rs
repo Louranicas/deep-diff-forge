@@ -3873,9 +3873,9 @@ fn spawnf_texts_are_placed() {
     assert!(SPAWNF_R85.contains(&format!("message. \"{printed}\"")));
 }
 
-/// Package RBASE (register KI-487): the documents' texts of ruling 4, Astra's words with Vesper's
-/// replacements, each with its document.
-const RBASE_TEXTS: [(&str, &str); 25] = [
+/// Package RBASE (register KI-487): the documents' texts of rulings 4, 4a and 5a, Astra's words with
+/// Vesper's replacements, each with its document.
+const RBASE_TEXTS: [(&str, &str); 34] = [
     // W1
     (
         "docs/reference/agent-hooks.md",
@@ -4014,6 +4014,51 @@ If the hold message names a note file, the owner can deliberately abandon that r
     (
         "CHANGELOG.md",
         r"The stateless-stop fallback now excludes an uninspectable state directory when DDF cannot determine whether a pending-resumption note exists; Stop blocks in that case, including for a new session. An unusable state file with verified absence of a note retains the stateless fallback.",
+    ),
+    // ruling 5a, 2a
+    (
+        "docs/reference/agent-hooks.md",
+        r"**Why a retry can still be held.** To establish which earlier starts are eligible for a resumption, DDF must acquire a shared lock before reading an existing ledger. The 200 ms deadline applies only to acquiring that lock. It does not limit the time spent on file I/O or the time until the hook returns. If the file system lacks ledger locks or DDF cannot acquire the lock by the deadline, DDF skips the read. If it saves an `unanchored` pending-resumption note with reason `ledger_unread`, releasing the lock or restoring access later cannot establish which starts were eligible when the resumption began. With no usable recorded session base, that saved unresolved note keeps the resumption held. If the note already preserves the original history boundary, a temporary lock failure on a later lookup can be retried against that same history.",
+    ),
+    // ruling 5a, 2b
+    (
+        "docs/reference/agent-hooks.md",
+        r"If a resumed start cannot read or recognize its saved session state and no earlier usable note preserves the resumption's context, DDF can save an `unanchored` note with reason `state_unread`. It leaves the state file unchanged. Removing that file or replacing it with an empty state does not resolve the note. With no usable recorded session base, later hooks that encounter the unresolved note remain held. The owner can abandon the resumption as described above, giving up the note's protection. DDF does not abandon it automatically.",
+    ),
+    // ruling 5a, 2c
+    (
+        "docs/release-notes/0.11.2.md",
+        r"A resumed start can leave an unanchored pending note if DDF cannot read the saved session state or cannot lock an existing ledger to capture the original history. The lock can be unavailable because the file system lacks ledger locks or the lock remains busy through the 200 ms acquisition deadline. If such a note is saved, restoring access or removing a damaged state file cannot reconstruct the missing history boundary. With no usable recorded session base, that saved unresolved note keeps the resumption held unless its owner abandons it as described above.",
+    ),
+    // ruling 5a, 3a
+    (
+        "docs/reference/agent-hooks.md",
+        r"If neither `XDG_STATE_HOME` nor `HOME` supplies a state location, DDF has nowhere to create the hook's scratch directory. A Stop that reaches this missing-state/scratch refusal reports UNJUDGED, judges nothing and does not block. The lack of a state location does not itself trigger an initialization-state hold. An earlier Git version, configuration or descriptor hold still blocks.",
+    ),
+    // ruling 5a, 3b
+    (
+        "docs/reference/agent-hooks.md",
+        r"If DDF can look up the note by name and establish that it is absent, inability to list the directory does not by itself trigger this hold.",
+    ),
+    // ruling 5a, before a state file that is there
+    (
+        "docs/reference/agent-hooks.md",
+        r"The following stateless behaviour is subject to the pending-resumption check. If the note's presence is unknown or a known resumption cannot be resolved, Stop blocks instead.",
+    ),
+    // ruling 5a, a removed state file
+    (
+        "docs/reference/agent-hooks.md",
+        r"Removing the session state file does not remove the pending-resumption note or resolve a held resumption. Where no pending-resumption hold applies, the missing-start rules (F13.b) govern a removed state file. A Stop can use the stateless fallback while the unusable file remains.",
+    ),
+    // ruling 5a, a newer state file
+    (
+        "docs/reference/agent-hooks.md",
+        r"The newer state file remains unchanged. A Stop can judge without it under the stateless rules above only when the pending-resumption check permits that fallback.",
+    ),
+    // ruling 5a, startup
+    (
+        "docs/reference/agent-hooks.md",
+        r"With `startup`, the session can begin at `HEAD` if the required project-history, policy and initialization checks permit it.",
     ),
 ];
 

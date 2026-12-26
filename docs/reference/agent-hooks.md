@@ -26,6 +26,10 @@ DDF cannot tell a missing commit from one it cannot read. If the earlier commit 
 
 If the hold message names a note file, the owner can deliberately abandon that resumption. Removing just that note gives up protection against starting from a later commit. It recovers no earlier base. Start a new session with `source` `startup`, subject to the project's ledger, policy and initialization checks. Earlier work is outside its own session range, but the project ledger may still require that work to be judged. Repeating `resume` on the held session does not start a fresh session. DDF does not abandon the resumption automatically. These rules describe how a resumed session finds its base. A fresh start has separate checks on the project's ledger and policy record.
 
+**Why a retry can still be held.** To establish which earlier starts are eligible for a resumption, DDF must acquire a shared lock before reading an existing ledger. The 200 ms deadline applies only to acquiring that lock. It does not limit the time spent on file I/O or the time until the hook returns. If the file system lacks ledger locks or DDF cannot acquire the lock by the deadline, DDF skips the read. If it saves an `unanchored` pending-resumption note with reason `ledger_unread`, releasing the lock or restoring access later cannot establish which starts were eligible when the resumption began. With no usable recorded session base, that saved unresolved note keeps the resumption held. If the note already preserves the original history boundary, a temporary lock failure on a later lookup can be retried against that same history.
+
+If a resumed start cannot read or recognize its saved session state and no earlier usable note preserves the resumption's context, DDF can save an `unanchored` note with reason `state_unread`. It leaves the state file unchanged. Removing that file or replacing it with an empty state does not resolve the note. With no usable recorded session base, later hooks that encounter the unresolved note remain held. The owner can abandon the resumption as described above, giving up the note's protection. DDF does not abandon it automatically.
+
 A review at the end comes too late for an agent: it works one tool call at a time. With
 Claude Code's hooks, this binary tells the agent what its own change looks like while it is
 still working, and asks a judge before it stops. `agent setup --hooks` prints the settings and
@@ -149,7 +153,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `source` is `resume`, `compact` or `clear`, for a session with no record of its own, begins
   from the commit the last session of its working tree began from (the ledger's `start`
   records), not from `HEAD`: a policy the earlier conversation loosened in a commit does not
-  judge that commit. Since 0.11.2 (KI-487), if DDF cannot verify that commit or read the ledger back to the required `start` record, it holds the resumption and records neither a session base nor a `start` record. While the note is present and the resumption is pending, later hooks that reach the check use only the history eligible when the resumption began. A later start cannot replace the earlier one. If the original history establishes that this working tree had no earlier start and the note records no failed lookup, the session can begin at the commit `HEAD` names when the check finishes. Once the session has a recorded base, these hooks do not repeat the resumption lookup. With `startup` it begins at `HEAD`, as before. **Two policies, from
+  judge that commit. Since 0.11.2 (KI-487), if DDF cannot verify that commit or read the ledger back to the required `start` record, it holds the resumption and records neither a session base nor a `start` record. While the note is present and the resumption is pending, later hooks that reach the check use only the history eligible when the resumption began. A later start cannot replace the earlier one. If the original history establishes that this working tree had no earlier start and the note records no failed lookup, the session can begin at the commit `HEAD` names when the check finishes. Once the session has a recorded base, these hooks do not repeat the resumption lookup. With `startup`, the session can begin at `HEAD` if the required project-history, policy and initialization checks permit it. **Two policies, from
   0.11.1.** Every unit of a stop (the working trees' changes, the session's own
   commits and the frontier's) is judged under the policy at the session's base, as before, and also
   under the project's **accepted policy** where its file differs: the policy file of the name the
@@ -704,7 +708,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   twice running: when the client says that it is continuing because a stop hook has just
   blocked (`stop_hook_active`), and only when the state could not be kept, the stop is
   allowed and says FAIL STANDS with the reason.
-- **Exception for unknown pending-resumption status.** If DDF cannot inspect the state directory to determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass, even for a new session. A Stop that reaches a known resumption's check and cannot resolve it also blocks. The stateless fallback below does not apply in either case. An unusable session-state file alone does not trigger this exception when DDF can establish that no pending-resumption note exists.
+- **Exception for unknown pending-resumption status.** If DDF cannot inspect the state directory to determine whether a pending-resumption note exists, `PostToolUse` reports an initialization-state hold and `Stop` blocks and records no pass, even for a new session. A Stop that reaches a known resumption's check and cannot resolve it also blocks. The stateless fallback below does not apply in either case. An unusable session-state file alone does not trigger this exception when DDF can establish that no pending-resumption note exists. If neither `XDG_STATE_HOME` nor `HOME` supplies a state location, DDF has nowhere to create the hook's scratch directory. A Stop that reaches this missing-state/scratch refusal reports UNJUDGED, judges nothing and does not block. The lack of a state location does not itself trigger an initialization-state hold. An earlier Git version, configuration or descriptor hold still blocks. If DDF can look up the note by name and establish that it is absent, inability to list the directory does not by itself trigger this hold.
 - **A stop whose state cannot be used can still judge the tree** (0.11.0, F12.d; owner decision OD-J, with the pending-resumption exception added in 0.11.2, KI-487). This stateless fallback applies only when no unresolved pending-resumption note or unknown note-presence condition requires a hold as described above. An unusable state file, a schema this build cannot read, an unusable directory where note absence can be established, an invalid key, mismatched lists or another hook holding the session's lock can still take this fallback. It judges without using the session's saved memory or lists and does not write those state files. Checking whether a pending note exists precedes that fallback; failure to inspect its directory is not proof of absence. With no session memory, it finds the project from its input as a new session does, judges the uncommitted and staged
   changes of the working trees (their patches against `HEAD`) under the policy at the commit the project's ledger names as its baseline, as 0.11.0 judged them
   (where that commit has no policy file, nothing passes: UNJUDGED), and, where the policy at
@@ -1078,7 +1082,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   stop or by an advice hook before it, and what was committed before is not judged). Each
   is said at every stop while it is true: in full the first time, afterwards in one line
   that counts such things and names the first three. None of them blocks; a stop where
-  every unit has a pass and one of them is true is allowed and is not silent. A state
+  every unit has a pass and one of them is true is allowed and is not silent. The following stateless behaviour is subject to the pending-resumption check. If the note's presence is unknown or a known resumption cannot be resolved, Stop blocks instead. A state
   file that is there and cannot be read (a link, too large, another version, damaged), a key
   file that is no key, or a state directory that is not one of its own is never "no state":
   nothing is recorded over it, each stop judges the working tree without it (the stateless
@@ -1639,11 +1643,7 @@ Stated limits, which the judge on the pull request covers:
     where the project's ledger finds it (made after the project was first recorded, with no
     stop's verdict), and not otherwise; left as it is, the working tree is judged at every
     stop without the session's memory)". A damaged one (not JSON, a schema that is not one, a
-    member missing or not what the hooks write) says why and the same about removing it. That
-    is what removing it does: the next stop takes the commit `HEAD` names as the session's
-    base, says that the session's start was not recorded, and the commits made before are
-    judged where the ledger finds them (F13.b). While the state stays as it is, each stop is
-    the stateless stop (below).
+    member missing or not what the hooks write) says why and the same about removing it. Removing the session state file does not remove the pending-resumption note or resolve a held resumption. Where no pending-resumption hold applies, the missing-start rules (F13.b) govern a removed state file. A Stop can use the stateless fallback while the unusable file remains.
     A list beside the state that is not what the state names (`.tips` or `.judged` missing,
     cut, changed, or with a line that is not one) is refused with the same cost in its own
     words: "start a new session to have its work judged (a new session begins at the commit
@@ -1653,10 +1653,7 @@ Stated limits, which the judge on the pull request covers:
     … is of schema v14, written by a newer deep-diff-forge; this one reads v10 to v13, and
     nothing was written over it". No hook writes the state, `.tips` or `.judged` then (a
     stop, an advice hook, a session's start; the lock may be taken), and the message names
-    no removal: the newer build reads its state again. The stop is the stateless stop, as
-    for any state it cannot use: it judges the working tree without the state (and the
-    frontier's commits when the ledger has its baseline), writes nothing of the state
-    directory and leaves the newer file byte for byte. A hook writes a state only after reading
+    no removal: the newer build reads its state again. The newer state file remains unchanged. A Stop can judge without it under the stateless rules above only when the pending-resumption check permits that fallback. A hook writes a state only after reading
     what is there: a stop and a session's start hold the session's lock from their read to
     their write, an advice hook reads again under the lock, and every write reads the file
     once more before its lists, in the state directory's write turn, and again just before

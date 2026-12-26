@@ -2829,7 +2829,7 @@ impl Unsettled {
                 "this build cannot read or recognize the pending-resumption note"
             }
             Self::Elsewhere => {
-                "this hook ran in a different repository or working tree. To retry the resumption, use the original repository and working tree"
+                "this hook did not run in the repository and working tree recorded for this resumption. To retry the resumption, use that repository and working tree"
             }
             Self::LedgerChanged => {
                 "the beginning of the project's ledger no longer matches the note. DDF needs the original history to verify the earlier base"
