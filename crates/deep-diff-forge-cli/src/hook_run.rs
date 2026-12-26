@@ -3057,8 +3057,8 @@ fn dirs_without_git(dir: &Path) -> Result<Option<RepositoryDirs>, Untargeted> {
 
 /// The hold of a hook that has no use of the session's state (another hook holds it, or it cannot be
 /// read), where a resumed start of its session is unresolved ([`resuming_file`]) or that cannot be
-/// told. A directory that cannot be looked into is not one with no note, and a state file this user
-/// may not open is not a damaged one: a later hook is held there for that
+/// told. A directory that cannot be looked into is not one with no note, and a state file that
+/// cannot be opened is not a damaged one: a later hook is held there for that
 /// ([`Hold::unknown_initialization`]), as it cannot tell whether its session was resumed; a start
 /// that goes on with a conversation knows that it was; a new session's start is not held.
 fn unresolved(event: Event, input: &Input) -> Option<Hold> {
@@ -3069,9 +3069,19 @@ fn unresolved(event: Event, input: &Input) -> Option<Hold> {
     if matches!(load_read(&file), Ok(Some((state, _))) if state.project.is_some()) {
         return None;
     }
+    // (nothing there, or a link or another kind of file, which is a state that is not the hooks')
+    let seen = [
+        nix::libc::ENOENT,
+        nix::libc::ENOTDIR,
+        nix::libc::ELOOP,
+        nix::libc::ENXIO,
+    ];
     let unopened = || {
-        let refused = std::io::ErrorKind::PermissionDenied;
-        read_unfollowed(&file).is_err_and(|error| error.kind() == refused)
+        read_unfollowed(&file).is_err_and(|error| {
+            error
+                .raw_os_error()
+                .is_none_or(|code| !seen.contains(&code))
+        })
     };
     let later = event != Event::SessionStart;
     match resuming_at(&file) {
