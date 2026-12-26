@@ -6828,13 +6828,14 @@ fn other_working_trees_that_are_gone_or_have_changes_are_named_at_every_stop() {
     let decision = stop_from(&root, "s", &script);
     let said = allowed(&decision);
     assert!(
-        said.contains("of this project is gone or is no working tree any more")
+        said.contains("DDF could not find the working tree \"")
+            && said.contains("/gone\" at its registered path. ")
             && said.contains("of this project has changes that are not committed, and the session's directory is not in it: they were not judged"),
         "{said}"
     );
     // at every stop while it is true: in one line after the first
     assert!(allowed(&stop_from(&root, "s", &script)).starts_with(
-        "deep-diff-forge: 2 things in this project are not judged: the working tree "
+        "deep-diff-forge: 3 things in this project are not judged: the working tree "
     ));
     // the session is recorded all the same: its commit is judged
     secret(&root, "k2.rs");
@@ -11266,21 +11267,23 @@ fn a_tree_moved_by_hand_is_unjudged_until_repaired_and_then_stands() {
     blocked(&stop_from(&linked, "s", &script));
     let before = remembered_lines();
     std::fs::rename(&linked, &moved).unwrap();
-    // U1 row S218 (lane T3a of 0.11.1): from the project, the tree whose directory is gone and
-    // where a failure stands is advised `git worktree repair`, and not prune; a tree gone with
-    // nothing standing there is the one prune is said for
+    // (from the project each is named as not at its place, with what stands there; the hook advises
+    // no command on a registration: the tree can be there and out of reach (KI-489))
     std::fs::remove_dir_all(&clean).unwrap();
     let from_project = stop_words(&stop_from(&root, "s", &script)).to_owned();
-    let gone = "\" of this project is gone or is no working tree any more: what only its own history names is not judged (";
+    for name in ["linked", "clean"] {
+        assert!(
+            from_project.contains(&format!("/{name}\" at its registered path. ")),
+            "the tree that is not at its place is not named: {from_project}"
+        );
+    }
     assert!(
-        from_project.contains(&format!("/linked{gone}if it was moved with `mv`, `git worktree repair` run where it is now records it; `git worktree prune` would forget what blocked there)")),
-        "the gone tree where a failure stands is not advised repair: {from_project}"
+        from_project.contains("A failure there has blocked a stop of this session and stands"),
+        "what stands in the moved tree is not said: {from_project}"
     );
     assert!(
-        from_project.contains(&format!(
-            "/clean{gone}`git worktree prune` forgets a linked tree that is gone;"
-        )),
-        "the gone tree where nothing stands is not advised prune: {from_project}"
+        !from_project.contains("git worktree"),
+        "a hook advises to remove or repair a registration: {from_project}"
     );
     assert_eq!(remembered_lines(), before);
     let said = allowed(&stop_from(&moved, "s", &script)).to_owned();

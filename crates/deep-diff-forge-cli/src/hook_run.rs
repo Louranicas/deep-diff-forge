@@ -51,10 +51,10 @@ use deep_diff_forge_core::PatchLineKind;
 use deep_diff_forge_core::process::{Limits, run_bounded};
 use deep_diff_forge_patch::{
     CommitAndParent, GitAcquireError, GitAcquireOptions, HeadState, InputGuards, JudgePatchError,
-    Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond_whole,
-    dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains, head_state,
-    judge_patch_probed, named_commits, named_commits_whole, registered_trees, repository_dirs,
-    staged_patch, worktrees,
+    Named, Presence, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond_whole,
+    directory_at, dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains,
+    head_state, judge_patch_probed, named_commits, named_commits_whole, registered_trees,
+    repository_dirs, staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -4576,7 +4576,17 @@ fn begin_in_ledger(
     if !write {
         return Ok(Ok(false));
     }
-    if let Some(why) = history_lost(own) {
+    let linked = work.place.git_dir != work.place.common;
+    let unknown = (linked && instance_of(&work.place.git_dir).is_none()).then(|| {
+        Why::new(
+            ReasonClass::PlaceGitFailed,
+            format!(
+                "which working tree of its repository {} is could not be read, so this session's start was not recorded",
+                shown(&work.place.top)
+            ),
+        )
+    });
+    if let Some(why) = unknown.or_else(|| history_lost(own)) {
         session.not_pending()?;
         (session.state.project, session.tips) = (None, None);
         return Ok(Err(why));
@@ -4588,9 +4598,11 @@ fn begin_in_ledger(
         Base::Commit(id) => Some(id.as_str()),
         Base::NoCommit | Base::Orphan => None,
     };
-    let baseline = session
-        .tips
-        .clone()
+    // (no first record of the project while the history of a registered tree could not be read: what
+    // it alone names would be taken for later work; Vesper's answer 29, point 9)
+    let whole = registered_trees(&work.place.common).is_ok_and(|trees| trees.all_there());
+    let baseline = (session.tips.clone())
+        .filter(|_| whole)
         .map(|tips| crate::ledger::Baseline { tips, head });
     let wait = LEDGER_WAIT.min(deadline.left());
     let first = crate::ledger::append_start(
@@ -6812,6 +6824,8 @@ enum Elsewhere {
 struct Around<'a> {
     /// The top level of each linked working tree the repository lists, as it is on disk.
     linked: Vec<PathBuf>,
+    /// These are all of them ([`Linked::placed`]).
+    all: bool,
     /// The trees something is remembered of that the repository no longer lists.
     unlisted: &'a [Unlisted],
     /// The top level of each linked tree something is remembered of ([`State::trees`]).
@@ -6946,6 +6960,14 @@ fn elsewhere(cwd: &str, place: &Place, around: &Around<'_>, deadline: Deadline) 
             {
                 let reason = format!(
                     "{words}. Whether the session's directory is another working tree could not be found out: a working tree of this project lies across that boundary ({})",
+                    shown(&cwd)
+                );
+                return Elsewhere::Failed(reason, Unfound::Under(cwd));
+            }
+            // (Git names no repository around it, and where this one's linked trees are is not known)
+            Found::NotARepository | Found::AtBoundary { .. } if !around.all => {
+                let reason = format!(
+                    "whether the session's directory is another working tree of this repository could not be found out: a registration of its linked working trees could not be read ({})",
                     shown(&cwd)
                 );
                 return Elsewhere::Failed(reason, Unfound::Under(cwd));
@@ -7483,6 +7505,14 @@ struct Linked {
     whole: bool,
 }
 
+impl Linked {
+    /// Where every linked tree of the repository is recorded is known: each administrative
+    /// directory was read, and the path each names.
+    fn placed(&self) -> bool {
+        self.whole && (self.trees.iter()).all(|(top, _)| !top.as_os_str().is_empty())
+    }
+}
+
 /// The linked working trees of the repository whose common directory is `common`.
 fn linked_instances(common: &Path) -> Linked {
     let worktrees = std::fs::canonicalize(common.join("worktrees"));
@@ -7516,7 +7546,8 @@ fn linked_instances(common: &Path) -> Linked {
             continue;
         };
         let admin = entry.path();
-        if !admin.is_dir() {
+        // (one that cannot be looked at is not one that is no directory)
+        if let Presence::NotFound = directory_at(&admin) {
             continue;
         }
         let Some(id) = instance_of(&admin) else {
@@ -9530,6 +9561,10 @@ fn unpassed_words(change: &str) -> String {
 /// recorded as the project's baseline.
 const NO_RECORD: &str = "No record of this project was found in its ledger (the ledger is new to this build, or it was removed): this stop judged the commits made since this session began, as before, under the policy at the commit it began from alone, since no accepted policy exists yet, and the commits that were there when it began are now the project's baseline. The ledger is a file the agent can write; the pull request's judge is the boundary.";
 
+/// What a stop says where the ledger has starts and no baseline: one was withheld at a session's
+/// start, because the commits that were there could not all be listed.
+const NO_FIRST_RECORD: &str = "This project's ledger has no first record of the project: a session began while not every commit that was there could be listed (a registered working tree was not at its place, or there were more commits than a record names). This stop judged the commits made since this session began, under the policy at the commit it began from alone, and recorded no baseline. A session that begins when every registered working tree can be read records one.";
+
 /// The project's ledger as a stop reads it (F13.b), with what must be said of it: a ledger
 /// with no baseline gets the commits there when the session began as one ([`NO_RECORD`]); a
 /// ledger that cannot be read gives none, which judges as before, under the policy at the
@@ -9551,6 +9586,9 @@ fn project_frontier(
     };
     match crate::ledger::frontier(own) {
         Ok(frontier) if frontier.baseline.is_some() => (frontier, None, true),
+        // (a start that could not write the first record left it out ([`begin_in_ledger`]): the list
+        // it had is not the project's, and no stop makes it that)
+        Ok(frontier) if frontier.started => (frontier, note(NO_FIRST_RECORD.to_owned()), true),
         Ok(frontier) => {
             if let Tips::Listed(tips) = tips {
                 let baseline = crate::ledger::Baseline {
@@ -10514,26 +10552,20 @@ fn standing_counted(standing: usize) -> (String, String) {
 /// What to say when the project's working trees could not be listed: nothing can be named,
 /// and what stands in the trees this stop does not judge is still said, by its number.
 /// Nothing when the project has no other tree and nothing stands elsewhere.
-fn not_listed(
-    linked: &Linked,
-    own: &BTreeSet<String>,
-    blocked: &[String],
-    error: &GitAcquireError,
-) -> Vec<Note> {
+fn not_listed(linked: &Linked, own: &BTreeSet<String>, blocked: &[String], why: &str) -> Vec<Note> {
     let elsewhere: BTreeSet<&str> = blocked
         .iter()
         .filter_map(|entry| tree_of(entry))
         .filter(|tree| !own.contains(*tree))
         .collect();
-    if linked.trees.is_empty() && elsewhere.is_empty() {
+    if linked.whole && linked.trees.is_empty() && elsewhere.is_empty() {
         return Vec::new();
     }
     let (named, sentence) = standing_counted(elsewhere.len());
     vec![Note {
         name: format!("the other working trees, which could not be listed{named}"),
         text: format!(
-            "The other working trees of this project could not be listed ({}): they were not looked at for changes that are not committed.{sentence}",
-            git_words(error)
+            "The other working trees of this project could not be listed ({why}): they were not looked at for changes that are not committed.{sentence}"
         ),
         standing: elsewhere.len(),
     }]
@@ -10579,14 +10611,25 @@ fn not_looked_at(late: (usize, usize), beyond: (usize, usize)) -> Vec<Note> {
     said
 }
 
-/// What the note of a working tree that is gone advises. Not `git worktree prune` where a
-/// failure stands in the tree: it forgets what blocked there, also in a tree moved with `mv`
-/// (seventeenth independent review of the hooks, HR17-L-2).
-fn gone_advice(stands: bool) -> &'static str {
-    if stands {
-        "if it was moved with `mv`, `git worktree repair` run where it is now records it; `git worktree prune` would forget what blocked there"
-    } else {
-        "`git worktree prune` forgets a linked tree that is gone; Git lists a main Git directory made apart under another name than `.git` as the main tree, and that entry stays"
+/// What a stop says of a registered working tree that is not a usable one at its registered path
+/// `top`: what follows its name, and the sentence. One that could not be looked at is not one that is
+/// not there, and neither is known to be removed: its registration is the person's to judge, and no
+/// removal is advised here (package NOANS of 0.11.2, register KI-489).
+fn not_there(top: &Path) -> (&'static str, String) {
+    let tree = shown_tree(top);
+    match directory_at(top) {
+        Presence::Unavailable(error) => (
+            " (could not be inspected)",
+            format!(
+                "DDF could not inspect the working tree {tree} ({error}). This stop did not judge commits that appear only in that working tree's history."
+            ),
+        ),
+        Presence::There | Presence::NotFound => (
+            " (not found where it is registered)",
+            format!(
+                "DDF could not find the working tree {tree} at its registered path. The working tree may have been moved or removed by hand, or its file system may be unmounted. This stop did not judge commits that appear only in that working tree's history."
+            ),
+        ),
     }
 }
 
@@ -10640,11 +10683,22 @@ fn other_trees(
     let trees = match worktrees(&place.top, &end.git()) {
         Ok(trees) => trees,
         Err(error) => {
-            said.extend(not_listed(linked, own, blocked, &error));
+            said.extend(not_listed(linked, own, blocked, &git_words(&error)));
             return said;
         }
     };
     let others = listed_others(&trees, judged, (&place.common, linked, unlisted), blocked);
+    // Git leaves out a tree whose records cannot be read, and succeeds: what stands there is in no
+    // line below, and which tree it is cannot be found out ([`unlisted_trees`]).
+    if !linked.whole {
+        let known: BTreeSet<String> = (own.iter().cloned())
+            .chain(others.iter().map(|(_, id, _, _)| id.clone()))
+            .collect();
+        if (blocked.iter().filter_map(|entry| tree_of(entry))).any(|tree| !known.contains(tree)) {
+            let why = "not every record of them could be read";
+            said.extend(not_listed(linked, &known, blocked, why));
+        }
+    }
     let mut looks = looks_for(&others);
     // (how many trees, in how many of them a failure stands)
     let (mut looked_at, mut beyond) = (0_usize, (0_usize, 0_usize));
@@ -10669,13 +10723,10 @@ fn other_trees(
             ""
         };
         if !tree.usable {
+            let (what, text) = not_there(&tree.path);
             said.push(Note {
-                name: name(" (gone)"),
-                text: format!(
-                    "The working tree {} of this project is gone or is no working tree any more: what only its own history names is not judged ({}).{standing}",
-                    shown_tree(&tree.path),
-                    gone_advice(stands)
-                ),
+                name: name(what),
+                text: format!("{text}{standing}"),
                 standing: usize::from(stands),
             });
             continue;
@@ -11630,6 +11681,7 @@ fn judge_units(
         .collect();
     let around = Around {
         linked: listed_tops.map(|(top, _)| top.clone()).collect(),
+        all: linked.placed(),
         unlisted: &unlisted,
         recorded: stopping.recorded,
     };
@@ -19617,10 +19669,7 @@ mod tests {
                 .starts_with(" Failures that have blocked")
         );
 
-        let error = GitAcquireError::TimedOut {
-            command: "git worktree list",
-            limit_ms: 1,
-        };
+        let error = "`git worktree list` did not finish";
         let linked = |trees: usize| Linked {
             trees: (0..trees)
                 .map(|n| (PathBuf::from(format!("/t{n}")), format!("{n}")))
@@ -19629,13 +19678,13 @@ mod tests {
         };
         let own = BTreeSet::from(["0".to_owned()]);
         let mine = vec!["0/u/k:1".to_owned()];
-        assert_eq!(not_listed(&linked(0), &own, &mine, &error), Vec::new());
+        assert_eq!(not_listed(&linked(0), &own, &mine, error), Vec::new());
         let elsewhere = vec!["0/u/k:1".to_owned(), "7/s/k:1".to_owned()];
-        let notes = not_listed(&linked(0), &own, &elsewhere, &error);
+        let notes = not_listed(&linked(0), &own, &elsewhere, error);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].standing, 1);
         assert!(notes[0].name.ends_with("(a failure stands in 1 of them)"));
-        let notes = not_listed(&linked(2), &own, &mine, &error);
+        let notes = not_listed(&linked(2), &own, &mine, error);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].standing, 0);
     }

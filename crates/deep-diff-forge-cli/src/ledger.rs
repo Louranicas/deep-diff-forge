@@ -292,6 +292,8 @@ pub(crate) struct Frontier {
     /// 0.11.1, ruling 10: one record a waiting commit at every stop could grow the ledger past
     /// what its readers read).
     pub(crate) waiting: std::collections::BTreeSet<String>,
+    /// A session's start is recorded, whatever its base.
+    pub(crate) started: bool,
     /// Why the ledger could not be read, where it could not: nothing above is known then, and a
     /// stop says that it cannot list the project's commits. [`frontier`] never gives it.
     pub(crate) unread: Option<String>,
@@ -430,6 +432,7 @@ pub(crate) fn frontier(own: &Path) -> Result<Frontier, String> {
     for record in text.lines().filter_map(record) {
         match record["kind"].as_str() {
             Some("baseline") if out.baseline.is_none() => out.baseline = baseline_of(&record),
+            Some("start") => out.started = true,
             Some("stop")
                 if record["outcome"] == "unjudged"
                     && record["unit"]

@@ -1567,11 +1567,14 @@ fn a_linked_tree_whose_record_cannot_be_read_is_not_left_out() {
     let (p, stop) = ceiling("a10f");
     records(&p, 0o444);
     let said = stop(&p);
+    let (code, _, doc, _) = p.check("k0");
     records(&p, 0o755);
+    // (it has no scratch directory of its own there, so it judges nothing and records nothing: what
+    // it did not judge is said, and no check passes on it)
     row.must(
-        (said.unjudged() || said.blocks) && !of_kind(&p.ledger(), "stop").is_empty(),
-        "ceiling: the stop is not silent, and the ledger has a record of it",
-        &(&said, of_kind(&p.ledger(), "stop")),
+        (said.unjudged() || said.blocks) && code != Some(0),
+        "ceiling: the stop is not silent, and the check does not pass",
+        &(&said, code, doc),
     );
     let again = stop(&p);
     row.must(again.blocks, "ceiling: the clean repeat blocks", &again);
@@ -1633,9 +1636,9 @@ fn a_linked_tree_whose_record_cannot_be_read_is_not_left_out() {
     let (main, there) = (p.stop("k0"), p.hook("stop", "k0", "", at));
     records(&p, 0o755);
     row.control(
-        main.text.contains("stands") && there.unjudged(),
+        main.text.contains("stands in 1 of them") && there.unjudged(),
         "that a failure stands is said from the main tree, and a stop from the tree is UNJUDGED",
-        &(main, there),
+        &(&main.text, there),
     );
     let again = p.hook("stop", "k0", "", at);
     row.control(
@@ -1886,15 +1889,15 @@ fn unknown_other_trees_are_said_when_both_lists_are_empty() {
     let trees = p.root.join(".git/worktrees");
     p.commit("C2", &[("c.rs", "fn c() {}\n")]);
     shut(&trees);
-    // the last listing of a stop is the look at the other trees
-    p.plant(listings, "fail", "*worktree list*");
+    // (at every listing: the shut directory alone ends some of them earlier than before)
+    p.plant(0, "fail", "*worktree list*");
     let said = p.stop("k0");
     mode(&trees, 0o755);
-    row.control(said.fired == 1, "the fault was met", &said);
+    row.control(said.fired > 0, "the fault was met", &said);
     row.must(
         said.text.contains("other working trees"),
         "the stop says the other working trees could not be listed",
-        &said,
+        &said.text,
     );
     row.done();
 }
