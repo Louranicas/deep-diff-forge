@@ -1210,7 +1210,7 @@ fn own_directory(own: &Path) -> Result<(), String> {
 }
 
 /// What is said of a directory of the hooks where a symbolic link or a file stands.
-fn not_own_words(dir: &Path) -> String {
+pub(crate) fn not_own_words(dir: &Path) -> String {
     format!(
         "{} is not a directory of its own (a symbolic link or a file stands there)",
         shown(dir)
@@ -4515,18 +4515,22 @@ const CONTINUING: [&str; 3] = ["resume", "compact", "clear"];
 /// and the caller keeps no state. A ledger that cannot be written decides nothing: the
 /// session's own state still holds its base.
 ///
-/// `Ok(true)` when this call wrote the project's baseline: the project is recorded from now.
+/// `Ok(Ok(true))` when this call wrote the project's baseline: the project is recorded from now.
 /// Without `write` (another hook of the session holds its state) the base is looked up and nothing
 /// is written.
+///
+/// `Ok(Err)`: the project's history cannot be used ([`history_lost`]). Nothing is written, and the
+/// session has no base and no list of commits: the caller says why, and the session's next hook is
+/// its first again (package NOANS of 0.11.2, register KI-489).
 fn begin_in_ledger(
     input: &Input,
     session: &mut Session,
     work: &mut Work,
     deadline: Deadline,
     write: bool,
-) -> Result<bool, Hold> {
+) -> Result<Result<bool, Why>, Hold> {
     if !work.fresh {
-        return Ok(false);
+        return Ok(Ok(false));
     }
     let own = &work.place.own;
     let worktree = tree_instance(&work.place);
@@ -4568,8 +4572,16 @@ fn begin_in_ledger(
             });
         }
     }
-    if !write || own_directory(own).is_err() {
-        return Ok(false);
+    if !write {
+        return Ok(Ok(false));
+    }
+    if let Some(why) = history_lost(own) {
+        session.not_pending()?;
+        (session.state.project, session.tips) = (None, None);
+        return Ok(Err(why));
+    }
+    if own_directory(own).is_err() {
+        return Ok(Ok(false));
     }
     let base = match &work.project.base {
         Base::Commit(id) => Some(id.as_str()),
@@ -4580,15 +4592,36 @@ fn begin_in_ledger(
         .clone()
         .map(|tips| crate::ledger::Baseline { tips, head });
     let wait = LEDGER_WAIT.min(deadline.left());
-    Ok(crate::ledger::append_start(
+    let first = crate::ledger::append_start(
         own,
         &input.session,
         &worktree,
         base,
         baseline.as_ref(),
         wait,
-    )
-    .unwrap_or(false))
+    );
+    Ok(Ok(first.unwrap_or(false)))
+}
+
+/// Why a session cannot begin beside the project's records in `own`, where it cannot
+/// ([`crate::ledger::history`]): a ledger that is damaged or cannot be read, one that is missing or
+/// has no first record while the policy record names one, or a policy record that cannot be read. A
+/// base taken from `HEAD` then would be the start of another history.
+fn history_lost(own: &Path) -> Option<Why> {
+    use crate::ledger::History;
+    let lost = |text: String| Some(Why::new(ReasonClass::ChainPolicyMissing, text));
+    match crate::ledger::history(own) {
+        History::Usable => None,
+        History::Missing => lost("This project's policy record refers to earlier project history, but the ledger for that history is missing. DDF left the policy record unchanged and recorded neither a replacement project baseline nor a base for this session.".to_owned()),
+        History::NoFirstRecord(binding) => {
+            Some(disagreement(&binding, &now_words(&binding, None)))
+        }
+        History::Damaged(cause) => lost(format!(
+            "DDF could not use this project's ledger ({}). It added nothing to the ledger and recorded no new base for this session. DDF does not repair the ledger. Starting a new session will not repair it either.",
+            deep_diff_forge_core::display_safe(&cause)
+        )),
+        History::RecordUnread(cause) => Some(record_unreadable(&cause)),
+    }
 }
 
 /// Whether this hook of `session` goes on with a conversation: a start that says so, or any hook
@@ -5447,7 +5480,7 @@ fn post_tool(input: &Input, args: &[String]) -> Result<Option<String>, Hold> {
                 ));
             }
             let write = !matches!(turn, Some(Turn::Taken));
-            begin_in_ledger(input, &mut session, &mut work, deadline, write)?;
+            let begun = begin_in_ledger(input, &mut session, &mut work, deadline, write)?;
             if let Some(turn) = turn {
                 // (another hook of the session is at work on its state: nothing is written, the
                 // note stands, and nothing is said, as where the advice cannot be kept)
@@ -5459,13 +5492,14 @@ fn post_tool(input: &Input, args: &[String]) -> Result<Option<String>, Hold> {
                         .map(|()| hook::unrecorded_output(&why)));
                 }
             }
-            bind_on_first_use(&work.place, &policy_name(args), deadline);
-            let advice = advice_for(
-                &work,
-                &mut session.state,
-                args,
-                deadline.with_project(&work.place),
-            );
+            let advice = match begun {
+                Ok(_) => {
+                    bind_on_first_use(&work.place, &policy_name(args), deadline);
+                    let deadline = deadline.with_project(&work.place);
+                    advice_for(&work, &mut session.state, args, deadline)
+                }
+                Err(why) => Err(why.text),
+            };
             (Some(work.place.own), advice)
         }
     };
@@ -5614,6 +5648,18 @@ fn locate_at_start(
     Ok(located)
 }
 
+/// A session that is resumed with its list of commits gone, or its list of judged commits, is not
+/// one whose stops will be judged: its start says so now, not only its stop (fifth independent
+/// review of the hooks, HR5-L-6).
+fn lists_damaged(session: &Session, work: &Work) -> Option<Why> {
+    if work.fresh {
+        return None;
+    }
+    let lists = session.tips(&work.project).and_then(|_| session.judged());
+    let why = lists.err()?;
+    Some(Why::new(ReasonClass::StateListsDamaged, why))
+}
+
 /// At the start of a session: what the hooks will do, what the session's changes are measured
 /// from, and whether a stop can be judged here. `Err`: it goes on with a conversation whose earlier
 /// base is not verified, and no base and no `start` record is written ([`begin_in_ledger`]). One
@@ -5657,14 +5703,11 @@ fn session_start(
         return Ok(Some(hook::contract_trouble(&why)));
     }
     let write = !matches!(turn, Turn::Taken);
-    let first_record = begin_in_ledger(input, &mut session, &mut work, deadline, write)?;
-    // A session that is resumed with its list of commits gone, or its list of judged commits,
-    // is not one whose stops will be judged: say so now, not only at the stop (fifth
-    // independent review of the hooks, HR5-L-6).
-    if !work.fresh
-        && let Err(why) = session.tips(&work.project).and_then(|_| session.judged())
-    {
-        let why = Why::new(ReasonClass::StateListsDamaged, why);
+    let first_record = match begin_in_ledger(input, &mut session, &mut work, deadline, write)? {
+        Ok(first_record) => first_record,
+        Err(why) => return Ok(Some(hook::contract_trouble(&why))),
+    };
+    if let Some(why) = lists_damaged(&session, &work) {
         return Ok(Some(hook::contract_trouble(&why)));
     }
     if work.fresh
@@ -7172,6 +7215,8 @@ struct Judging {
     units: Vec<TreeJudged>,
     /// The commits the project's frontier gave this stop beside the session's own (F13.b).
     frontier: BTreeSet<String>,
+    /// The commits the ledger has no verdict for could not be listed ([`unlisted_unit`]).
+    cut: bool,
     /// What must be said beside the verdict, at every stop while it is true.
     beside: Vec<Note>,
     /// The commits this stop has an answer for, each with it as the session's file writes it.
@@ -8510,16 +8555,21 @@ fn session_commits(stopping: &Stopping<'_>, tips: &[String]) -> Result<Vec<Commi
 /// The commits a stop judges (F13.b): the session's `listed`, and before them every commit the
 /// same sources lead to that the project's baseline does not and that no stop record of the
 /// ledger gave a verdict, whichever session made it (a session that ended before its stop, one
-/// whose state was removed). With no baseline, or when Git cannot list them, `listed` alone, as
-/// before, and the second is said. Nothing is ever taken out of `listed`: a commit another
+/// whose state was removed). With no baseline `listed` alone, as before; the same where the
+/// ledger could not be read or Git cannot list them, and `unlisted` then says why: the stop is not
+/// one that judged everything ([`unlisted_unit`]). Nothing is ever taken out of `listed`: a commit another
 /// session judged is judged by this one too when it is the session's own (a commit found by
 /// several sessions holds each once, L11).
 fn with_frontier(
     stopping: &Stopping<'_>,
     listed: Vec<CommitAndParent>,
-    beside: &mut Vec<Note>,
+    unlisted: &mut Option<Why>,
     ids: &mut BTreeSet<String>,
 ) -> Vec<CommitAndParent> {
+    if let Some(cause) = &stopping.frontier.unread {
+        *unlisted = Some(Why::new(ReasonClass::PlaceGitFailed, cause.clone()));
+        return listed;
+    }
     let Some(baseline) = &stopping.frontier.baseline else {
         return listed;
     };
@@ -8532,14 +8582,7 @@ fn with_frontier(
     let wider = match wider {
         Ok(wider) => wider,
         Err(error) => {
-            beside.push(Note {
-                name: "the project's frontier".to_owned(),
-                text: format!(
-                    "The commits made since the project's ledger first recorded it could not be listed ({}): only this session's commits were judged.",
-                    git_words(&error)
-                ),
-                standing: 0,
-            });
+            *unlisted = Some(Why::new(git_class(&error), git_words(&error)));
             return listed;
         }
     };
@@ -8553,6 +8596,34 @@ fn with_frontier(
     let mut out = listed;
     out.extend(theirs);
     out
+}
+
+/// The unit of a stop that could not list the commits the project's ledger has no verdict for
+/// (`cause`, [`with_frontier`]): with `judged`, the number of this session's commits that got a
+/// verdict at this stop, or `None` for the stop without the session's state, which judges no other.
+fn unlisted_unit(cause: &Why, judged: Option<usize>) -> TreeJudged {
+    let first = format!(
+        "DDF could not list all commits made since the ledger first recorded the project ({}).",
+        deep_diff_forge_core::display_safe(&cause.text)
+    );
+    let reason = match judged {
+        None => {
+            format!("{first} This stop judged no commits from this session or any other.")
+        }
+        Some(0) => format!("{first} This stop judged no commits."),
+        Some(count) => format!(
+            "{first} This stop judged {count} of this session's commits. DDF could not tell whether there were more commits to judge."
+        ),
+    };
+    TreeJudged {
+        tag: String::new(),
+        what: "The commits of this session".to_owned(),
+        judged: Some(Judged::Unjudged {
+            reason,
+            class: cause.class,
+        }),
+        holds: Holds::Now,
+    }
 }
 
 /// Why a project has no accepted policy (release 0.11.1, R6 a and b): its stops judge under the
@@ -8690,7 +8761,19 @@ type Reached = (Option<String>, Option<String>, Option<Vec<u8>>);
 fn ledger_unreadable() -> Why {
     Why::new(
         ReasonClass::ChainPolicyMissing,
-        "this project's ledger cannot be read whole (it is larger than its readers read, not a regular file, not text, or cannot be opened or read), so its accepted policy cannot be had: no change passes until a person deals with the file (`chain.policy_missing`)",
+        "this project's ledger cannot be read whole (it is larger than its readers read, not a regular file, not text, holds a line that is not a record of this build, or cannot be opened or read), so its accepted policy cannot be had: no change passes until a person deals with the file (`chain.policy_missing`)",
+    )
+}
+
+/// Why the accepted policy cannot be had while the project's policy record cannot be read whole,
+/// for `why`.
+fn record_unreadable(why: &str) -> Why {
+    Why::new(
+        ReasonClass::ChainPolicyMissing,
+        format!(
+            "this project's policy record cannot be read whole ({}), so its accepted policy is not known (`chain.policy_missing`)",
+            deep_diff_forge_core::display_safe(why)
+        ),
     )
 }
 
@@ -8794,16 +8877,7 @@ fn accepted_policy(
     };
     let record = match record {
         Ok(record) => record.as_ref(),
-        Err(why) => {
-            let why = Why::new(
-                ReasonClass::ChainPolicyMissing,
-                format!(
-                    "this project's policy record cannot be read whole ({}), so its accepted policy is not known (`chain.policy_missing`)",
-                    deep_diff_forge_core::display_safe(why)
-                ),
-            );
-            return (Accepted::Unreadable(why), derived);
-        }
+        Err(why) => return (Accepted::Unreadable(record_unreadable(why)), derived),
     };
     let binding = record.and_then(|r| r.binding.as_ref()).map(|(b, _)| b);
     derived.bound = binding.map(|b| b.policy.clone());
@@ -9430,7 +9504,10 @@ fn project_frontier(
             (frontier, note(NO_RECORD.to_owned()), true)
         }
         Err(why) => (
-            crate::ledger::Frontier::default(),
+            crate::ledger::Frontier {
+                unread: Some(why.clone()),
+                ..crate::ledger::Frontier::default()
+            },
             note(format!(
                 "The project's ledger could not be read ({}): this stop judged the commits made since this session began, as before, under the policy at the commit this session began from, and the project's accepted policy cannot be had while the ledger cannot be read, so a change that policy does not fail or hold is UNJUDGED. A ledger that a session's commits and stops have grown past what its readers read stays so until a person deals with the file; the pull request's judge is the boundary.",
                 deep_diff_forge_core::display_safe(&why)
@@ -11523,9 +11600,10 @@ fn judge_units(
     // were there when it began leads to. With no list of those, none can be told from the
     // others, and that is said at every stop; what is not committed was judged above all
     // the same.
+    let mut unlisted_why = None;
     let listed = match tips {
         Tips::Listed(tips) => session_commits(stopping, tips)
-            .map(|listed| with_frontier(stopping, listed, &mut out.beside, &mut out.frontier)),
+            .map(|listed| with_frontier(stopping, listed, &mut unlisted_why, &mut out.frontier)),
         // What follows from it stands first, and the whole has room in what a message shows
         // of a reason ([`hook::REASON_CHARS`]): the cause stood first, and every stop of
         // such a session read "… cannot be told from them: they are not." (eleventh
@@ -11535,7 +11613,7 @@ fn judge_units(
         Tips::Stateless => Ok(with_frontier(
             stopping,
             Vec::new(),
-            &mut out.beside,
+            &mut unlisted_why,
             &mut BTreeSet::new(),
         )),
         Tips::Unavailable(why) => Err(Why::new(
@@ -11555,6 +11633,17 @@ fn judge_units(
                 mark_frontier(units, &frontier);
             }
             out.frontier = frontier;
+            if let Some(cause) = unlisted_why {
+                let own = |id: &String| listed.iter().any(|(listed, _)| listed == id);
+                let verdict = |said: &str| ["p", "f:", "h:"].iter().any(|v| said.starts_with(v));
+                let judged = (out.commits.iter())
+                    .filter(|(id, said)| own(id) && verdict(said))
+                    .count();
+                let stateless = matches!(tips, Tips::Stateless);
+                out.cut = true;
+                out.units
+                    .push(unlisted_unit(&cause, (!stateless).then_some(judged)));
+            }
         }
         Err(reason) => out.units.push(TreeJudged {
             tag: String::new(),
@@ -12925,7 +13014,9 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
         session.not_pending()?;
         return Ok(Some(hook::unjudged_output(&why.text)));
     }
-    begin_in_ledger(input, &mut session, &mut work, deadline, true)?;
+    if let Err(why) = begin_in_ledger(input, &mut session, &mut work, deadline, true)? {
+        return Ok(Some(hook::unjudged_output(&why.text)));
+    }
     // The project and the base are recorded before anything else can fail.
     let mut unsaved = session.keep_in(&turn, write_wait(deadline)).err();
     let mut beside: Vec<Note> = Vec::new();
@@ -13340,11 +13431,12 @@ fn head_differs(
 
 /// What heads the message of a stop whose session state could not be used ([`stateless_stop`]).
 /// `accepted` is the project's accepted policy and `two` whether the tree was judged under it
-/// beside the policy at `HEAD` (release 0.11.1, T11; `name` is the policy file's).
+/// beside the policy at `HEAD` (release 0.11.1, T11; `name` is the policy file's). `commits` is
+/// whether the ledger's commits were judged, `cut` whether they could not be listed.
 fn stateless_head(
     why: &Why,
     (accepted, two, name): (&Accepted, bool, &str),
-    commits: bool,
+    (commits, cut): (bool, bool),
 ) -> String {
     const AT_HEAD: &str = "so the tree was judged under the policy at HEAD, which a commit of this session can have changed.";
     let policy = match accepted {
@@ -13374,6 +13466,7 @@ fn stateless_head(
         Accepted::Policy { .. } => String::new(),
     };
     let commits = match (commits, why.class) {
+        _ if cut => "no commit was judged because DDF could not complete the commit list",
         (true, _) => {
             "so were the commits the project's ledger has no verdict for (this session's own among them), each once: the ledger keeps their verdicts"
         }
@@ -13432,15 +13525,20 @@ fn stateless_stop(
     let deadline = deadline.with_project(&work.place);
     let name = policy_name(args);
     // the ledger and the policy record under the project lock (release 0.11.1, ruling 4)
+    let mut unread = None;
     let (read, projected) = locked_project_policy(
         &work.place,
-        || crate::ledger::frontier(&work.place.own).ok(),
+        || {
+            let read = crate::ledger::frontier(&work.place.own);
+            read.map_err(|why| unread = Some(why)).ok()
+        },
         &name,
         deadline,
         PROJECT_LOCK_WAIT,
     );
     let accepted = &projected.accepted;
     let mut frontier = read.unwrap_or_default();
+    frontier.unread = unread;
     // Half 1 is 0.11.0's choice exactly: the commit the ledger first recorded, else HEAD. Its
     // absence is what it was in 0.11.0 (UNJUDGED, `chain.policy_missing`; a commit that is gone:
     // Git's words). In 7cdc8b9d half 1 was HEAD's policy, which a commit of the session can have
@@ -13487,9 +13585,9 @@ fn stateless_stop(
     };
     // With the session's lock held by another hook, that hook answers for the commits (when it
     // is a stop): judging them here too would judge each twice at once, and block twice.
-    let commits = frontier.baseline.is_some() && why.class != ReasonClass::StateLockBusy;
+    let answers = why.class != ReasonClass::StateLockBusy;
+    let commits = frontier.baseline.is_some() && answers;
     let two = matches!(second, Some(SecondHalf::Policy { .. }));
-    let head = stateless_head(why, (accepted, two, &name), commits);
     let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd))).map_err(scratch_failed)?;
     let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
@@ -13513,9 +13611,10 @@ fn stateless_stop(
         number: 1,
         recorded: &none,
         active: input.stop_hook_active,
-        frontier: if commits { &frontier } else { &no_commits },
+        frontier: if answers { &frontier } else { &no_commits },
     };
     let judging = judge_units(&stopping, &Tips::Stateless, &[], &[]).map_err(scratch_failed)?;
+    let head = stateless_head(why, (accepted, two, &name), (commits, judging.cut));
     let words = "the working tree's changes against the commit HEAD names, judged without this session's state";
     let mut decision = hook::decide_stop_trees(&judging.units, &[], words);
     // nothing remembers what blocked: the closing sentence says what happens without it

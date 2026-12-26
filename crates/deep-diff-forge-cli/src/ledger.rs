@@ -22,9 +22,9 @@ pub(crate) const VERSION: u64 = 1;
 pub(crate) const FILE: &str = "ledger.jsonl";
 /// The salt of the digests of what is not committed: 32 bytes from the system, in hex.
 const SALT: &str = "ledger.salt";
-/// The most of the ledger's end that a stop's append reads (to count the checks since its
-/// session's last stop, and to see a newer build's records); the frontier reads the whole
-/// ledger, up to [`WHOLE`].
+/// The most of the ledger's end that a stop's append looks through for the checks since its
+/// session's last stop and for a newer build's records; every reader reads the whole ledger, up to
+/// [`WHOLE`], and so does an append before it adds anything ([`check`]).
 const TAIL: u64 = 1 << 20;
 
 /// What a unit of a stop is to the ledger.
@@ -94,8 +94,8 @@ pub(crate) fn append_stop(
     } else {
         None
     };
-    append(own, wait, |tail| {
-        let checks = checks_since(tail, &key);
+    append(own, wait, |bytes| {
+        let checks = checks_since(&tail_of(bytes), &key);
         units
             .iter()
             .map(|unit| {
@@ -133,7 +133,8 @@ pub(crate) fn append_stop(
 }
 
 /// Append the record of one run of `agent check --session` that judged `units` units, `failed`
-/// of them not a pass.
+/// of them not a pass. Where the ledger is missing beside a policy record that names its history no
+/// other is begun ([`History::Missing`]).
 pub(crate) fn append_check(
     own: &Path,
     session: &str,
@@ -141,6 +142,7 @@ pub(crate) fn append_check(
     failed: usize,
     wait: Duration,
 ) -> Result<(), String> {
+    not_begun_anew(own)?;
     append(own, wait, |_| {
         vec![json!({
             "v": VERSION, "kind": "check", "session": session_key(session),
@@ -173,9 +175,10 @@ fn salted(salt: &str, digest: &str) -> String {
     )
 }
 
-/// Open the ledger in `own` for appending, take its lock, give `records` what is at its end and
-/// append what it returns, in one write. A ledger that holds a record of a newer build is kept
-/// as it is: nothing is written to it.
+/// Open the ledger in `own` for appending, take its lock, give `records` its bytes and append what it
+/// returns, in one write. A ledger that is not whole ([`check`]: damage, a record of a newer build,
+/// more than [`WHOLE`]) is kept as it is: no byte is added to it, whatever the record says (package
+/// NOANS of 0.11.2, register KI-489; Vesper's answer 30, point 6).
 #[expect(
     clippy::disallowed_methods,
     reason = "the ledger door: a hook waits a bounded time, in short sleeps, for another writer of the ledger"
@@ -183,7 +186,7 @@ fn salted(salt: &str, digest: &str) -> String {
 fn append(
     own: &Path,
     wait: Duration,
-    records: impl FnOnce(&[Value]) -> Vec<Value>,
+    records: impl FnOnce(&[u8]) -> Vec<Value>,
 ) -> Result<(), String> {
     use nix::fcntl::{Flock, FlockArg};
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -216,43 +219,45 @@ fn append(
         }
     };
     let handle: &mut std::fs::File = &mut lock;
-    let length = handle
-        .metadata()
-        .map_err(|e| format!("it could not be read: {e}"))?
-        .len();
-    let mut end = Vec::new();
+    let mut bytes = Vec::new();
     handle
-        .seek(std::io::SeekFrom::Start(length.saturating_sub(TAIL)))
-        .and_then(|_| std::io::Read::take(&mut *handle, TAIL).read_to_end(&mut end))
+        .seek(std::io::SeekFrom::Start(0))
+        .and_then(|_| std::io::Read::take(&mut *handle, WHOLE + 1).read_to_end(&mut bytes))
         .map_err(|e| format!("it could not be read: {e}"))?;
-    let text = String::from_utf8_lossy(&end);
-    // a cut at the start of what was read leaves a part of a line: it is not a record
-    let whole = if length > TAIL {
-        text.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        &text
-    };
-    let mut tail = Vec::new();
-    for line in whole.lines() {
-        let Some(record) = record(line) else { continue };
-        if let Some(newer) = record["v"].as_u64().filter(|v| *v > VERSION) {
-            return Err(format!(
-                "it holds records of a newer build (v{newer}; this one writes v{VERSION}), so nothing was written to it"
-            ));
-        }
-        tail.push(record);
+    if let Some(newer) =
+        (tail_of(&bytes).iter()).find_map(|r| r["v"].as_u64().filter(|v| *v > VERSION))
+    {
+        return Err(format!(
+            "it holds records of a newer build (v{newer}; this one writes v{VERSION}), so nothing was written to it"
+        ));
     }
+    check(&bytes, &shown(own)).map_err(|why| format!("{why}, so nothing was written to it"))?;
     let mut out = String::new();
-    if end.last().is_some_and(|last| *last != b'\n') {
+    if bytes.last().is_some_and(|last| *last != b'\n') {
         out.push('\n');
     }
-    for record in records(&tail) {
+    for record in records(&bytes) {
         out.push_str(&record.to_string());
         out.push('\n');
     }
     handle
         .write_all(out.as_bytes())
         .map_err(|e| format!("it could not be written: {e}"))
+}
+
+/// The records at the end of the ledger's `bytes`, in the last [`TAIL`] of them.
+fn tail_of(bytes: &[u8]) -> Vec<Value> {
+    let from = bytes
+        .len()
+        .saturating_sub(usize::try_from(TAIL).unwrap_or(usize::MAX));
+    let text = String::from_utf8_lossy(bytes.split_at(from).1);
+    // a cut at the start of what is looked at leaves a part of a line: it is not a record
+    let whole = if from > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    whole.lines().filter_map(record).collect()
 }
 
 /// The most commits a `baseline` record lists; a project that names more has none, and its
@@ -287,6 +292,9 @@ pub(crate) struct Frontier {
     /// 0.11.1, ruling 10: one record a waiting commit at every stop could grow the ledger past
     /// what its readers read).
     pub(crate) waiting: std::collections::BTreeSet<String>,
+    /// Why the ledger could not be read, where it could not: nothing above is known then, and a
+    /// stop says that it cannot list the project's commits. [`frontier`] never gives it.
+    pub(crate) unread: Option<String>,
 }
 
 impl Frontier {
@@ -360,26 +368,20 @@ pub(crate) fn snapshot_sha256_of(
     deep_diff_forge_core::sha256_hex(text.as_bytes())
 }
 
-/// The first whole `baseline` record of the ledger in `own`, as [`frontier`] takes it, from the
-/// same read: the whole file, which must be a regular file of at most [`WHOLE`] bytes and text
-/// throughout (so this errs exactly where [`frontier`] errs: release 0.11.1, ruling 10, F1),
-/// with the lines parsed only up to that record. What a stop compares again under the project
-/// lock before its append (ruling 4). `Ok(None)` when there is no ledger or no whole baseline.
+/// The first `baseline` record of the ledger in `own`, as [`frontier`] takes it, and with an error
+/// exactly where [`frontier`] has one: the ledger must be whole ([`sound_bytes`]). What a stop
+/// compares again under the project lock before its append (ruling 4). `Ok(None)` when there is no
+/// ledger or no baseline in it.
 pub(crate) fn first_baseline(own: &Path) -> Result<Option<Baseline>, String> {
-    let Some(text) = whole_text(own)? else {
-        return Ok(None);
-    };
-    for line in text.lines() {
-        let Some(record) = record(line).filter(|r| r["v"] == VERSION) else {
-            continue;
-        };
-        if record["kind"] == "baseline"
-            && let Some(baseline) = baseline_of(&record)
-        {
-            return Ok(Some(baseline));
-        }
-    }
-    Ok(None)
+    Ok(sound_bytes(own)?.as_deref().and_then(baseline_in))
+}
+
+/// The first `baseline` record in the ledger's `bytes`.
+fn baseline_in(bytes: &[u8]) -> Option<Baseline> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    (text.lines().filter_map(record))
+        .filter(|r| r["v"] == VERSION && r["kind"] == "baseline")
+        .find_map(|r| baseline_of(&r))
 }
 
 /// The SHA-256 of `tips` one a line, as a `baseline` record names them.
@@ -414,20 +416,18 @@ fn baseline_of(record: &Value) -> Option<Baseline> {
     (counted && sealed && tips.len() <= BASELINE_TIPS).then_some(Baseline { tips, head })
 }
 
-/// What the ledger in `own` gives a stop ([`Frontier`]); an empty one when there is no ledger.
-/// A line that is not a record, a record of another version and a record that is not whole are
-/// passed over: each can only leave a commit unjudged-by-record, so judged again, never the
-/// reverse. The first whole `baseline` record is the project's. `Err`: the ledger is not a
-/// regular file, is larger than the most a reader reads, or cannot be read.
+/// What the ledger in `own` gives a stop ([`Frontier`]); an empty one when there is no ledger. The
+/// first `baseline` record is the project's. `Err`: the ledger is not whole ([`sound_bytes`]). A line
+/// that is not a record was passed over until 0.11.2, on the ground that it could only have a commit
+/// judged again; but it can be the baseline, for which a stop then made another of what was there by
+/// then, or the newest start (package NOANS, register KI-489; Vesper's answer 29, point 6).
 pub(crate) fn frontier(own: &Path) -> Result<Frontier, String> {
     let mut out = Frontier::default();
-    let Some(text) = whole_text(own)? else {
+    let Some(bytes) = sound_bytes(own)? else {
         return Ok(out);
     };
-    for line in text.lines() {
-        let Some(record) = record(line).filter(|r| r["v"] == VERSION) else {
-            continue;
-        };
+    let text = String::from_utf8_lossy(&bytes);
+    for record in text.lines().filter_map(record) {
         match record["kind"].as_str() {
             Some("baseline") if out.baseline.is_none() => out.baseline = baseline_of(&record),
             Some("stop")
@@ -616,7 +616,9 @@ fn last_start(bytes: &[u8], key: &str, worktree: &str) -> Result<Option<String>,
 
 /// Record that the session `session` found the project in the working tree `worktree` and
 /// began from `base` (a `start` record, F13.b), and, when the ledger has no baseline yet, the
-/// project's baseline first. `Ok(true)` when the baseline was written by this call.
+/// project's baseline first. `Ok(true)` when the baseline was written by this call. Where the ledger
+/// is missing beside a policy record that names its history no other is begun
+/// ([`History::Missing`]).
 pub(crate) fn append_start(
     own: &Path,
     session: &str,
@@ -626,11 +628,14 @@ pub(crate) fn append_start(
     wait: Duration,
 ) -> Result<bool, String> {
     let baseline = baseline.filter(|b| b.tips.len() <= BASELINE_TIPS);
-    let needs = baseline.filter(|_| matches!(frontier(own), Ok(f) if f.baseline.is_none()));
+    not_begun_anew(own)?;
+    let mut first = false;
     let key = session_key(session);
-    append(own, wait, |_| {
+    append(own, wait, |bytes| {
         let mut out = Vec::new();
-        if let Some(baseline) = needs {
+        // (looked for under the lock: of two starts at once only one writes it)
+        if let Some(baseline) = baseline.filter(|_| baseline_in(bytes).is_none()) {
+            first = true;
             out.push(json!({
                 "v": VERSION, "kind": "baseline", "head": baseline.head,
                 "tips_count": baseline.tips.len(), "tips_sha256": tips_sha256(&baseline.tips),
@@ -644,7 +649,7 @@ pub(crate) fn append_start(
         }
         out
     })?;
-    Ok(needs.is_some())
+    Ok(first)
 }
 
 /// Write the project's baseline when the ledger in `own` has none: at a stop whose session
@@ -654,17 +659,84 @@ pub(crate) fn append_baseline(
     baseline: &Baseline,
     wait: Duration,
 ) -> Result<bool, String> {
-    if frontier(own)?.baseline.is_some() || baseline.tips.len() > BASELINE_TIPS {
+    if first_baseline(own)?.is_some() || baseline.tips.len() > BASELINE_TIPS {
         return Ok(false);
     }
-    append(own, wait, |_| {
-        vec![json!({
+    let mut written = false;
+    append(own, wait, |bytes| {
+        written = baseline_in(bytes).is_none();
+        let record = json!({
             "v": VERSION, "kind": "baseline", "head": baseline.head,
             "tips_count": baseline.tips.len(), "tips_sha256": tips_sha256(&baseline.tips),
             "tips": baseline.tips,
-        })]
+        });
+        written.then_some(record).into_iter().collect()
     })?;
-    Ok(true)
+    Ok(written)
+}
+
+/// What the ledger in `own` is to a session that begins ([`history`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum History {
+    /// The project's history is there and whole, or the project has none yet.
+    Usable,
+    /// There is no ledger, and the project's policy record, which is made beside a ledger's first
+    /// record, names one.
+    Missing,
+    /// The ledger is whole and has no first record, and the policy record names one.
+    NoFirstRecord(crate::policy_record::Binding),
+    /// The ledger is there and cannot be used as it stands, for this reason.
+    Damaged(String),
+    /// The policy record is there and cannot be read whole, for this reason.
+    RecordUnread(String),
+}
+
+/// Whether what the project's records in `own` say of its history can be used, for a session that
+/// begins: a ledger that is not there is "no history yet" only where the policy record names none
+/// (Vesper's answer 33, point 8).
+pub(crate) fn history(own: &Path) -> History {
+    match std::fs::symlink_metadata(own) {
+        Ok(found) if found.file_type().is_dir() => {}
+        Ok(_) => return History::Damaged(crate::hook_run::not_own_words(own)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return History::Usable,
+        Err(e) => return History::Damaged(format!("its directory could not be read: {e}")),
+    }
+    // (the policy record first: it is made after the ledger's first record, so one that is there
+    // now says that record was written, whatever another session's start writes meanwhile)
+    let record = crate::policy_record::read(own);
+    let bytes = match sound_bytes(own) {
+        Ok(bytes) => bytes,
+        Err(why) => return History::Damaged(why),
+    };
+    let binding = match record {
+        Ok(record) => record.and_then(|record| record.binding),
+        Err(why) => return History::RecordUnread(why),
+    };
+    match (bytes, binding) {
+        (None, Some(_)) => History::Missing,
+        (Some(bytes), Some((binding, _))) if baseline_in(&bytes).is_none() => {
+            History::NoFirstRecord(binding)
+        }
+        _ => History::Usable,
+    }
+}
+
+/// `Err` where an append would begin a ledger in the place of one that is missing
+/// ([`History::Missing`]), or where the policy record cannot say whether it would.
+fn not_begun_anew(own: &Path) -> Result<(), String> {
+    // (in this order as in [`history`])
+    let record = crate::policy_record::read(own);
+    if !matches!(opened(own), Ok(None)) {
+        return Ok(());
+    }
+    match record {
+        Ok(record) if record.as_ref().is_none_or(|r| r.binding.is_none()) => Ok(()),
+        Ok(_) => Err(
+            "it is missing, and this project's policy record names the history it held, so no other was begun"
+                .to_owned(),
+        ),
+        Err(why) => Err(format!("it is missing, and {why}, so no other was begun")),
+    }
 }
 
 /// The key of a session in the ledger ([`session_key`]), for a test that reads `start` records.
@@ -961,6 +1033,19 @@ fn whole(own: &Path) -> Result<Vec<Value>, String> {
         return Err(format!("the last line of the ledger {shown} is not whole"));
     }
     let mut records = Vec::new();
+    each_record(&text, (0, &shown), |record| records.push(record))?;
+    Ok(records)
+}
+
+/// Give `each` the records of `text`, lines of the ledger `shown` after `before` others, in order.
+/// `Err` at the first line that is no record of this build, whole as its kind is written
+/// ([`is_whole_record`]): what is not a record is never passed over, wherever it stands. A last
+/// line without its newline is a record where it is one.
+fn each_record(
+    text: &str,
+    (before, shown): (usize, &str),
+    mut each: impl FnMut(Value),
+) -> Result<(), String> {
     for (at, line) in text
         .lines()
         .enumerate()
@@ -969,7 +1054,7 @@ fn whole(own: &Path) -> Result<Vec<Value>, String> {
         let damaged = || {
             format!(
                 "line {} of the ledger {shown} is not a record of this build",
-                at + 1
+                before + at + 1
             )
         };
         let record = record(line).ok_or_else(damaged)?;
@@ -985,9 +1070,64 @@ fn whole(own: &Path) -> Result<Vec<Value>, String> {
         if !is_whole_record(&record) {
             return Err(damaged());
         }
-        records.push(record);
+        each(record);
     }
-    Ok(records)
+    Ok(())
+}
+
+/// The ledger in `own` as a message names it.
+fn shown(own: &Path) -> String {
+    crate::hook::shown_path(&own.join(FILE).to_string_lossy())
+}
+
+thread_local! {
+    /// The first bytes that [`check`] found whole, up to a newline: how many, and their SHA-256. A
+    /// stop reads the ledger some five times, once under the lock its writers wait for.
+    static CHECKED: std::cell::RefCell<(usize, String)> = const { std::cell::RefCell::new((0, String::new())) };
+}
+
+/// `Err` where the ledger's `bytes` are not whole: over [`WHOLE`], not text, or with a line that is
+/// no record of this build ([`each_record`]). Bytes this process found whole before are not parsed
+/// again.
+fn check(bytes: &[u8], shown: &str) -> Result<(), String> {
+    if bytes.len() as u64 > WHOLE {
+        return Err(format!("the ledger {shown} is larger than {WHOLE} bytes"));
+    }
+    let known = CHECKED.with_borrow(|(count, sha256)| {
+        bytes
+            .get(..*count)
+            .is_some_and(|first| deep_diff_forge_core::sha256_hex(first) == *sha256)
+            .then_some(*count)
+    });
+    let (first, rest) = bytes.split_at(known.unwrap_or(0));
+    let text = std::str::from_utf8(rest).map_err(|_| format!("the ledger {shown} is not text"))?;
+    let before = first.split(|byte| *byte == b'\n').count() - 1;
+    each_record(text, (before, shown), |_| ())?;
+    let lines = (bytes.iter().rposition(|byte| *byte == b'\n')).map_or(0, |at| at + 1);
+    let sha256 = deep_diff_forge_core::sha256_hex(bytes.split_at(lines).0);
+    CHECKED.with_borrow_mut(|checked| *checked = (lines, sha256));
+    Ok(())
+}
+
+/// The bytes of the ledger in `own` for a reader that decides by them, `None` where there is none.
+/// `Err` where they are not whole ([`check`]). What reads as damage may be a record another hook is
+/// writing: it is looked at again under the lock ([`whole_bytes`]) before it is said.
+fn sound_bytes(own: &Path) -> Result<Option<Vec<u8>>, String> {
+    let shown = shown(own);
+    let Some(file) = opened(own)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(WHOLE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("the ledger {shown} could not be read: {e}"))?;
+    if check(&bytes, &shown).is_ok() {
+        return Ok(Some(bytes));
+    }
+    let Some(bytes) = whole_bytes(own)? else {
+        return Ok(None);
+    };
+    check(&bytes, &shown).map(|()| Some(bytes))
 }
 
 /// The outcomes a stop record gives a unit, the worst first, as [`verdict`] ranks them.
@@ -1657,22 +1797,62 @@ mod tests {
         accepted("a member this build does not write", &extra);
     }
 
-    /// The frontier's reader stays conservative: a stop record with no outcome, which `whole`
-    /// refuses, is passed over there, so its commit is judged again, and the frontier is read.
+    /// The frontier's reader refuses what `whole` refuses (package NOANS of 0.11.2; until then it
+    /// passed over a stop record with no outcome), but for a whole last record without its newline.
     #[test]
-    fn the_frontier_passes_over_a_record_that_verify_branch_refuses() {
+    fn the_frontier_refuses_a_record_that_verify_branch_refuses() {
         let (_scratch, own, text) = written("frontier");
         let mut damaged = first(&text, "stop", |r| r["outcome"] == "pass");
         damaged["unit"] = json!(format!("commit:{OTHER}"));
         damaged.as_object_mut().unwrap().remove("outcome");
         assert!(read_with(&own, &text, &damaged).is_err());
-        let found = frontier(&own).unwrap_or_else(|e| panic!("the frontier was refused: {e}"));
-        assert!(!found.judged.contains(OTHER), "{found:?}");
-        assert!(found.judged.contains(ID), "{found:?}");
-        assert!(found.baseline.is_some(), "{found:?}");
+        for refused in [frontier(&own).map(|_| ()), first_baseline(&own).map(|_| ())] {
+            let why = refused.unwrap_err();
+            assert!(why.contains("is not a record of this build"), "{why}");
+        }
         damaged["outcome"] = json!("pass");
         assert!(read_with(&own, &text, &damaged).is_ok());
         assert!(frontier(&own).unwrap().judged.contains(OTHER));
+        std::fs::write(own.join(FILE), text.trim_end()).unwrap();
+        assert!(whole(&own).is_err());
+        assert!(frontier(&own).unwrap().judged.contains(ID));
+        assert!(first_baseline(&own).unwrap().is_some());
+    }
+
+    /// No writer adds a byte to a ledger that is not whole, wherever the damage is and also where
+    /// this process read the ledger whole before.
+    #[test]
+    fn nothing_is_appended_to_a_ledger_that_is_not_whole() {
+        let (_scratch, own, text) = written("append");
+        assert!(frontier(&own).is_ok());
+        let baseline = Baseline {
+            tips: vec![ID.to_owned()],
+            head: Some(ID.to_owned()),
+        };
+        let wait = Duration::from_millis(200);
+        let half = text.len() / 2;
+        let cases = [
+            ("cut at the end", text.as_bytes()[..text.len() - 9].to_vec()),
+            (
+                "cut inside",
+                [&text.as_bytes()[..half], &text.as_bytes()[half + 9..]].concat(),
+            ),
+            ("not text", [text.as_bytes(), b"\xff\n"].concat()),
+            ("another line", [text.as_bytes(), b"a line\n"].concat()),
+        ];
+        for (how, bytes) in cases {
+            std::fs::write(own.join(FILE), &bytes).unwrap();
+            assert!(
+                append_start(&own, "n", "t", Some(ID), Some(&baseline), wait).is_err(),
+                "{how}"
+            );
+            assert!(append_baseline(&own, &baseline, wait).is_err(), "{how}");
+            assert!(append_check(&own, "n", 1, 0, wait).is_err(), "{how}");
+            assert_eq!(std::fs::read(own.join(FILE)).unwrap(), bytes, "{how}");
+        }
+        std::fs::write(own.join(FILE), &text).unwrap();
+        append_check(&own, "n", 1, 0, wait).unwrap();
+        assert!(std::fs::read_to_string(own.join(FILE)).unwrap().len() > text.len());
     }
 
     /// Release 0.11.1, ruling 4: every stop record of this build carries the digest of what the
