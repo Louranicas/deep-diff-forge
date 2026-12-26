@@ -3487,7 +3487,10 @@ fn a_resumption_beside_a_missing_history_is_not_begun_from_head_when_it_is_back(
             }
             for said in [p.stop("k2"), p.stop_active("k2")] {
                 row.must(
-                    said.blocks && said.text.contains("could not verify an earlier start"),
+                    said.blocks
+                        && said.text.contains(
+                            "could not read the project's ledger when the resumption began",
+                        ),
                     &format!("{how}, {next}: with the ledger back a stop is held"),
                     &said,
                 );

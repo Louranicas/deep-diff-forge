@@ -565,10 +565,39 @@ pub(crate) enum StartUnknown {
     Hidden,
 }
 
-/// The extent of the ledger in `own` now, read whole under its lock ([`whole_bytes`]); `Err` where
-/// that is not had: what is read beside a writer is no one moment's ledger.
+/// The extent of the ledger in `own` now, for a resumption that begins: read whole under its lock
+/// ([`whole_bytes`]). `Err` where that is not had: what is read beside a writer is no one moment's
+/// ledger. `Err` too where the policy record cannot be read, or names a history that the ledger does
+/// not begin with: a ledger that is missing or empty then is an unavailable history, and not one with
+/// no start in it (register KI-506; Vesper's answers 49, point 2, and 50). One that is missing with no
+/// history named is empty. A damaged one keeps its extent, which says so ([`StartUnknown::Hidden`]).
+///
+/// That an extent was had says nothing of the project's history now ([`history`]).
 pub(crate) fn extent(own: &Path) -> Result<Extent, String> {
-    Ok(whole_bytes(own)?.map_or_else(Extent::empty, |bytes| Extent::of(&bytes)))
+    extent_by(own, || whole_bytes(own))
+}
+
+/// [`extent`] of the bytes that `read` gives: asked for once, after the policy record, and both what
+/// is refused and what is returned are of those bytes.
+fn extent_by(
+    own: &Path,
+    mut read: impl FnMut() -> Result<Option<Vec<u8>>, String>,
+) -> Result<Extent, String> {
+    // (the policy record first, as in [`history`])
+    let binding = crate::policy_record::bound(own)?;
+    let bytes = read()?;
+    let extent = (bytes.as_deref()).map_or_else(Extent::empty, Extent::of);
+    let damaged = extent.sound_bytes != extent.bytes;
+    // (what stands before any damage is what the ledger begins with, whatever the damage was)
+    let sound = usize::try_from(extent.sound_bytes).unwrap_or(usize::MAX);
+    let first = bytes
+        .as_deref()
+        .map(|bytes| bytes.get(..sound).unwrap_or(bytes));
+    match held(first, binding) {
+        History::Usable => Ok(extent),
+        History::NoFirstRecord(_) if damaged => Ok(extent),
+        _ => Err("the ledger does not hold the history the policy record names".to_owned()),
+    }
 }
 
 /// The commit the last session of the working tree `worktree` other than `session` began from, by
@@ -745,9 +774,15 @@ pub(crate) fn history(own: &Path) -> History {
         Ok(binding) => binding,
         Err(why) => return History::RecordUnread(why),
     };
+    held(bytes.as_deref(), binding)
+}
+
+/// [`history`] of a whole ledger's `bytes` (`None`: there is none) beside the policy record's
+/// `binding`.
+fn held(bytes: Option<&[u8]>, binding: Option<crate::policy_record::Binding>) -> History {
     match (bytes, binding) {
         (None, Some(_)) => History::Missing,
-        (Some(bytes), Some(binding)) => match baseline_in(&bytes) {
+        (Some(bytes), Some(binding)) => match baseline_in(bytes) {
             None => History::NoFirstRecord(binding),
             Some(now) if !named_by(&binding, &now) => History::OtherFirstRecord(binding, now),
             Some(_) => History::Usable,
@@ -2028,6 +2063,88 @@ mod tests {
         assert!(!append_start(&own, "n", "t", Some(ID), Some(&other), Some(&held), wait).unwrap());
         append_check(&own, "n", 1, 0, Some(&held), wait).unwrap();
         assert_eq!(first_baseline(&own).unwrap(), Some(first));
+    }
+
+    /// What a resumption's note is measured by is refused and measured from one reading of the ledger,
+    /// made after the policy record's (register KI-506; Vesper's answer 50, point 2): what stands on
+    /// disk meanwhile is not asked. Missing or empty beside a named history, another first record and a
+    /// policy record that cannot be read give no extent, damaged or not; damage alone keeps its own; and
+    /// with no history named, no ledger is an empty one.
+    #[test]
+    fn an_extent_is_refused_and_measured_from_one_reading() {
+        let (_scratch, own, text) = written("one-reading");
+        let record = own.join("policy.jsonl");
+        let read = |snapshot: Option<&str>| {
+            let mut asked = 0;
+            let found = extent_by(&own, || {
+                asked += 1;
+                // (a second reading would be told from the first)
+                let given = if asked == 1 {
+                    snapshot
+                } else {
+                    Some("{\"again\"\n")
+                };
+                Ok(given.map(|text| text.as_bytes().to_vec()))
+            });
+            assert_eq!(asked, 1, "THE LEDGER was read more than once");
+            found
+        };
+        let of = |text: &str| Ok(Extent::of(text.as_bytes()));
+        assert!(!record.exists(), "(control) no history is named");
+        assert_eq!(read(None), Ok(Extent::empty()), "none named, no ledger");
+        assert_eq!(read(Some("")), Ok(Extent::empty()), "none named, empty");
+
+        let first = first_baseline(&own).unwrap().unwrap();
+        let binding = crate::policy_record::Binding {
+            policy: "warden.toml".to_owned(),
+            baseline_head: first.head.clone(),
+            baseline_tips_sha256: tips_sha256(&first.tips),
+            policy_sha256: None,
+        };
+        let held = crate::policy_record::lock(&own, Duration::from_secs(5)).unwrap();
+        let named = crate::policy_record::binding_value(&binding);
+        crate::policy_record::append(&own, &held, &named).unwrap();
+        let named = std::fs::read(&record).unwrap();
+        let tips = ["e".repeat(40)];
+        let other = json!({"v": VERSION, "kind": "baseline", "head": first.head, "tips_count": 1,
+            "tips_sha256": tips_sha256(&tips), "tips": tips});
+        let (other, cut) = (format!("{other}\n"), "{\"v\":1,\"ki\n");
+        // (on disk the other of the two each time: what is refused is not looked up there)
+        let on_disk = |text: &str| std::fs::write(own.join(FILE), text).unwrap();
+        on_disk("");
+        assert_eq!(read(Some(&text)), of(&text), "the history");
+        for damaged in [
+            format!("{text}{cut}"),
+            format!("{cut}{text}"),
+            cut.to_owned(),
+        ] {
+            assert_eq!(read(Some(&damaged)), of(&damaged), "damaged: {damaged:.40}");
+        }
+        on_disk(&text);
+        for (how, snapshot) in [
+            ("missing", None),
+            ("empty", Some(String::new())),
+            ("another first record", Some(other.clone())),
+            (
+                "another first record, damage after it",
+                Some(format!("{other}{cut}")),
+            ),
+        ] {
+            assert!(read(snapshot.as_deref()).is_err(), "{how}");
+        }
+        std::fs::write(&record, "{\"v\":1}\n").unwrap();
+        for snapshot in [text.clone(), format!("{text}{cut}")] {
+            // (refused before the ledger is asked for)
+            let refused = extent_by(&own, || Ok(Some(snapshot.clone().into_bytes())));
+            assert!(refused.is_err(), "no policy record to read");
+        }
+        std::fs::write(&record, &named).unwrap();
+        // (the policy record was read before: that it goes meanwhile does not make this no history)
+        let gone = extent_by(&own, || {
+            std::fs::remove_file(&record).unwrap();
+            Ok(None)
+        });
+        assert!(gone.is_err(), "THE POLICY RECORD was read after the ledger");
     }
 
     /// Release 0.11.1, ruling 4: every stop record of this build carries the digest of what the
