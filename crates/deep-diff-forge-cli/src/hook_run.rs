@@ -51,9 +51,9 @@ use deep_diff_forge_core::PatchLineKind;
 use deep_diff_forge_core::process::{Limits, run_bounded};
 use deep_diff_forge_patch::{
     CommitAndParent, GitAcquireError, GitAcquireOptions, HeadState, InputGuards, JudgePatchError,
-    Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond, dirty_submodules,
-    file_at_commit, has_uncommitted_changes, head_contains, head_state, judge_patch_probed,
-    named_commits, repository_dirs, staged_patch, worktrees,
+    Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
+    commits_beyond_whole, dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains,
+    head_state, judge_patch_probed, named_commits, repository_dirs, staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -6268,57 +6268,82 @@ pub(crate) struct Bound {
 /// a commit with one parent (a merge brings in commits the pair does not name, a root commit has
 /// no base), in a repository forge-warden's bound mode admits as it is (its Git directory with
 /// no `shallow` file and no object alternates, its path with no `:` and no control character:
-/// forge-warden refuses each with exit 3). Any other commit is judged as before.
+/// forge-warden refuses each with exit 3). Any other commit is judged as before. `Err`: one of these
+/// could not be read, which is not that the commit is another one: without its range it would get a
+/// verdict for good that the judge could not verify (package NOANS of 0.11.2, register KI-489).
 fn bound_of(
     place: &Place,
     (id, parent): &CommitAndParent,
     list: &Path,
     deadline: Deadline,
-) -> Option<Bound> {
-    let parent = parent.as_deref()?;
+) -> Result<Option<Bound>, Why> {
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
+    let unread = |class: ReasonClass, why: &str| {
+        Why::new(
+            class,
+            format!("whether the judge can verify this commit's range could not be read: {why}"),
+        )
+    };
     let repo = place.common.as_path();
-    let admitted = repo
+    if !repo
         .to_str()
         .is_some_and(|path| !path.contains(':') && !path.chars().any(char::is_control))
-        && !repo.join("shallow").exists()
-        && !repo.join("objects/info/alternates").exists()
-        && !repo.join("objects/info/http-alternates").exists();
+    {
+        return Ok(None);
+    }
+    for refused in [
+        "shallow",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+    ] {
+        match repo.join(refused).try_exists() {
+            Ok(false) => {}
+            Ok(true) => return Ok(None),
+            Err(error) => {
+                let why = format!("the repository's file {refused}: {error}");
+                return Err(unread(ReasonClass::PlaceGitFailed, &why));
+            }
+        }
+    }
     // one parent: the commits the commit leads to and its parent does not are it alone
-    let alone = commits_beyond(
+    let beyond = commits_beyond_whole(
         &place.top,
         std::slice::from_ref(id),
-        &[parent.to_owned()],
+        std::slice::from_ref(parent),
         list,
         &deadline.git(),
     )
-    .is_ok_and(|beyond| beyond.len() == 1 && beyond[0].0 == *id);
-    (admitted && alone).then(|| Bound {
-        repo: repo.to_path_buf(),
-        base: parent.to_owned(),
-        head: id.clone(),
-    })
+    .map_err(|error| unread(git_class(&error), &git_words(&error)))?;
+    Ok(
+        matches!(beyond.as_slice(), [(only, _)] if only == id).then(|| Bound {
+            repo: repo.to_path_buf(),
+            base: parent.clone(),
+            head: id.clone(),
+        }),
+    )
 }
 
 /// Whether the judge `program` takes bound mode: its usage of `check` names `--repo`
 /// (forge-warden from its unreleased 0.3.0 line; the released 0.2.1 does not). Asked once a stop, in a
-/// bounded run; a judge that cannot be asked is judged as before.
-fn takes_bound_mode(program: &Path, deadline: Deadline) -> bool {
-    // a refused start is a judge that cannot be asked: judged as before, where the run refuses
-    let Ok(mut command) = prepared(program, Started::Judge) else {
-        return false;
-    };
+/// bounded run. `Err` says why there is no answer: a judge that could not be asked, or whose help
+/// ends in a failure, is not one without bound mode (Vesper's answer 29, point 5).
+fn takes_bound_mode(program: &Path, deadline: Deadline) -> Result<bool, String> {
+    let mut command = prepared(program, Started::Judge)?;
     command.arg("check").arg("--help");
     let limits = Limits {
         time: deadline.left().min(Duration::from_secs(2)),
         stdout_bytes: 64 * 1024,
         stderr_bytes: 64 * 1024,
     };
-    run_bounded(&mut command, b"", limits).is_ok_and(|done| {
-        done.status.success()
-            && String::from_utf8_lossy(&done.stdout)
-                .split_whitespace()
-                .any(|word| word == "--repo")
-    })
+    let done = run_bounded(&mut command, b"", limits).map_err(|stopped| stopped.to_string())?;
+    if !done.status.success() {
+        return Err(done.status.to_string());
+    }
+    Ok(String::from_utf8_lossy(&done.stdout)
+        .split_whitespace()
+        .any(|word| word == "--repo"))
 }
 
 /// A verdict of a bound run is about the pair it was asked about only when its claims name it,
@@ -6367,8 +6392,9 @@ struct Bench<'a> {
     ranked_by: std::cell::RefCell<Option<PathBuf>>,
     /// The seals of the last run of the judge, for the ledger (F11).
     sealed: std::cell::RefCell<Option<crate::ledger::Seals>>,
-    /// Whether the judge takes bound mode ([`takes_bound_mode`]), asked at the first commit.
-    bound_mode: std::cell::OnceCell<bool>,
+    /// Whether the judge takes bound mode ([`takes_bound_mode`]), asked at the first commit; why
+    /// that is not known is kept for this stop alone.
+    bound_mode: std::cell::OnceCell<Result<bool, String>>,
 }
 
 impl<'a> Bench<'a> {
@@ -6463,7 +6489,10 @@ impl<'a> Bench<'a> {
         (after, part): (After, Part),
         bound: Option<&Bound>,
     ) -> (Judged, bool) {
-        let bound = self.bound(bound);
+        let bound = match self.bound(bound) {
+            Ok(bound) => bound,
+            Err(unknown) => return (unknown, false),
+        };
         let patch_file = self.scratch.0.join(name);
         if let Err(error) = std::fs::write(&patch_file, patch) {
             return (
@@ -6574,12 +6603,22 @@ impl<'a> Bench<'a> {
 
 impl Bench<'_> {
     /// `bound` when this judge takes bound mode ([`takes_bound_mode`], asked once), else none.
-    fn bound<'b>(&self, bound: Option<&'b Bound>) -> Option<&'b Bound> {
-        bound.filter(|_| {
-            *self
-                .bound_mode
-                .get_or_init(|| takes_bound_mode(&self.program, self.deadline))
-        })
+    /// `Err`: that is not known, and a commit that could be bound is not judged without its range.
+    fn bound<'b>(&self, bound: Option<&'b Bound>) -> Result<Option<&'b Bound>, Judged> {
+        let Some(bound) = bound else {
+            return Ok(None);
+        };
+        let asked = || takes_bound_mode(&self.program, self.deadline);
+        match self.bound_mode.get_or_init(asked) {
+            Ok(takes) => Ok(takes.then_some(bound)),
+            Err(why) => Err(Judged::Unjudged {
+                reason: format!(
+                    "the judge's `check --help` failed ({}), so DDF cannot tell whether the judge supports bound mode",
+                    deep_diff_forge_core::display_safe(why)
+                ),
+                class: ReasonClass::ChainNotAVerdict,
+            }),
+        }
     }
 
     /// One run of the judge on a commit, in bound mode where `bound` names it. When forge-warden
@@ -7849,7 +7888,10 @@ impl<'a> Judge<'a> {
             }
         };
         // (a bound verdict is about its pair: the same patch of another commit is asked again)
-        let bound = bench.bound(bound);
+        let bound = match bench.bound(bound) {
+            Ok(bound) => bound,
+            Err(unknown) => return (unknown, false),
+        };
         let mode = bound.map_or_else(|| "unbound".to_owned(), |b| format!("bound:{}", b.head));
         let key = format!("{digest}:{}:{mode}", bench.policy_sha256);
         last[at] = Some(key.clone());
@@ -8923,7 +8965,19 @@ fn accepted_policy(
         // a cut cannot be told from. A HEAD that shares history with it (a branch forked before
         // it, a session begun behind it) is no cut: the history between them is there, and the
         // accepted policy is defined, as in a complete repository (R6, "Not UNJUDGED").
-        if place.common.join("shallow").exists() {
+        let cut = match place.common.join("shallow").try_exists() {
+            Ok(cut) => cut,
+            Err(error) => {
+                let why = Why::new(
+                    ReasonClass::PlaceGitFailed,
+                    format!(
+                        "whether this clone is shallow could not be read ({error}), so the accepted policy cannot be read"
+                    ),
+                );
+                return (Accepted::Unreadable(why), derived);
+            }
+        };
+        if cut {
             let shallow = |words: String| {
                 (
                     Accepted::Unreadable(Why::new(ReasonClass::PlaceShallowParent, words)),
@@ -9584,7 +9638,13 @@ fn judge_commit(
     );
     Ok(match patch {
         Ok(bytes) if bytes.is_empty() => (Judged::Pass, false),
-        Ok(bytes) => (tribunal.judge(&bytes, bound.as_ref()), false),
+        Ok(bytes) => match bound {
+            Ok(bound) => (tribunal.judge(&bytes, bound.as_ref()), false),
+            Err(Why { text, class }) => {
+                let reason = text;
+                (Judged::Unjudged { reason, class }, false)
+            }
+        },
         Err(JudgePatchError::Failed(error)) => (
             Judged::Unjudged {
                 reason: format!(
@@ -13399,20 +13459,22 @@ fn head_half(
     name: &str,
     deadline: Deadline,
 ) -> Option<SecondHalf> {
-    let git = deadline.git();
-    let at_head = file_at_commit(&place.top, head, name, &git)
-        .ok()
-        .flatten()?;
-    let at_base = file_at_commit(&place.top, base, name, &git);
-    (!matches!(at_base, Ok(Some(ref same)) if *same == at_head)).then(|| SecondHalf::Policy {
-        commit: head.to_owned(),
-        bytes: at_head,
-    })
+    // (a file that cannot be read at `base` is half 1's to say: the one at `HEAD` is judged under)
+    let at_base = file_at_commit(&place.top, base, name, &deadline.git());
+    head_differs(
+        place,
+        head,
+        name,
+        at_base.ok().flatten().as_deref(),
+        deadline,
+    )
 }
 
 /// The stateless stop's half 2 beside the accepted policy (ruling 9): the policy file `name` at
 /// `HEAD` (the commit `head`) where it is there and is not the bytes `against` (with none to
-/// compare, wherever it is there).
+/// compare, wherever it is there). One that cannot be read is a policy that judges nothing, never
+/// none: what the other half does not fail or hold is UNJUDGED (package NOANS of 0.11.2, register
+/// KI-489).
 fn head_differs(
     place: &Place,
     head: &str,
@@ -13420,22 +13482,32 @@ fn head_differs(
     against: Option<&[u8]>,
     deadline: Deadline,
 ) -> Option<SecondHalf> {
-    let at_head = file_at_commit(&place.top, head, name, &deadline.git())
-        .ok()
-        .flatten()?;
-    (against != Some(at_head.as_slice())).then(|| SecondHalf::Policy {
-        commit: head.to_owned(),
-        bytes: at_head,
-    })
+    match file_at_commit(&place.top, head, name, &deadline.git()) {
+        Ok(at_head) => at_head
+            .filter(|at_head| against != Some(at_head.as_slice()))
+            .map(|bytes| SecondHalf::Policy {
+                commit: head.to_owned(),
+                bytes,
+            }),
+        Err(error) => Some(SecondHalf::Unreadable(Why::new(
+            git_class(&error),
+            format!(
+                "the policy file {} at HEAD (commit {}) could not be read from Git: {}",
+                hook::shown_path(name),
+                seven(head),
+                git_words(&error)
+            ),
+        ))),
+    }
 }
 
 /// What heads the message of a stop whose session state could not be used ([`stateless_stop`]).
-/// `accepted` is the project's accepted policy and `two` whether the tree was judged under it
-/// beside the policy at `HEAD` (release 0.11.1, T11; `name` is the policy file's). `commits` is
+/// `accepted` is the project's accepted policy and `second` the one at `HEAD` where the tree was
+/// judged under it too or it could not be read (release 0.11.1, T11; `name` is the policy file's). `commits` is
 /// whether the ledger's commits were judged, `cut` whether they could not be listed.
 fn stateless_head(
     why: &Why,
-    (accepted, two, name): (&Accepted, bool, &str),
+    (accepted, second, name): (&Accepted, Option<&SecondHalf>, &str),
     (commits, cut): (bool, bool),
 ) -> String {
     const AT_HEAD: &str = "so the tree was judged under the policy at HEAD, which a commit of this session can have changed.";
@@ -13447,7 +13519,7 @@ fn stateless_head(
             format!(" This project's ledger names no commit for its first record, {AT_HEAD}")
         }
         // (half 1 is that commit's policy, as in 0.11.0: none, so nothing passes)
-        Accepted::None(NoAccepted::NoFile) if two => format!(
+        Accepted::None(NoAccepted::NoFile) if second.is_some() => format!(
             " The commit this project's ledger first recorded has no file {}: a change is UNJUDGED, as before, unless the policy at HEAD, which a commit of this session can have changed, fails or holds it.",
             hook::shown_path(name)
         ),
@@ -13455,10 +13527,12 @@ fn stateless_head(
             " The commit this project's ledger first recorded has no file {}, and neither has HEAD: nothing could be judged, as before.",
             hook::shown_path(name)
         ),
-        Accepted::Policy { commit, .. } if two => format!(
-            " The tree was judged under the policy at HEAD and under the project's accepted policy (the one at commit {}), whose files differ; the stricter answer stands.",
-            hook::short_id(commit, 7)
-        ),
+        Accepted::Policy { commit, .. } if matches!(second, Some(SecondHalf::Policy { .. })) => {
+            format!(
+                " The tree was judged under the policy at HEAD and under the project's accepted policy (the one at commit {}), whose files differ; the stricter answer stands.",
+                hook::short_id(commit, 7)
+            )
+        }
         Accepted::Unreadable(why) => format!(
             " The project's accepted policy cannot be had ({}): a change is UNJUDGED unless the policy at HEAD fails or holds it.",
             deep_diff_forge_core::display_safe(&why.text)
@@ -13587,7 +13661,6 @@ fn stateless_stop(
     // is a stop): judging them here too would judge each twice at once, and block twice.
     let answers = why.class != ReasonClass::StateLockBusy;
     let commits = frontier.baseline.is_some() && answers;
-    let two = matches!(second, Some(SecondHalf::Policy { .. }));
     let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd))).map_err(scratch_failed)?;
     let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
@@ -13614,7 +13687,11 @@ fn stateless_stop(
         frontier: if answers { &frontier } else { &no_commits },
     };
     let judging = judge_units(&stopping, &Tips::Stateless, &[], &[]).map_err(scratch_failed)?;
-    let head = stateless_head(why, (accepted, two, &name), (commits, judging.cut));
+    let head = stateless_head(
+        why,
+        (accepted, second.as_ref(), &name),
+        (commits, judging.cut),
+    );
     let words = "the working tree's changes against the commit HEAD names, judged without this session's state";
     let mut decision = hook::decide_stop_trees(&judging.units, &[], words);
     // nothing remembers what blocked: the closing sentence says what happens without it
@@ -15103,7 +15180,10 @@ pub(crate) fn check_units(
             let judged =
                 match commit_patch(&place.top, parent.as_deref(), id, &sub, &deadline.git()) {
                     Ok(bytes) if bytes.is_empty() => (Judged::Pass, None),
-                    Ok(bytes) => judge(&bytes, bound.as_ref()),
+                    Ok(bytes) => match bound {
+                        Ok(bound) => judge(&bytes, bound.as_ref()),
+                        Err(why) => unjudged(why),
+                    },
                     Err(e) => unjudged(Why::new(
                         patch_error_class(&e),
                         format!("the commit could not be read from Git: {}", patch_words(&e)),
@@ -15857,7 +15937,7 @@ fn gate_in(
     };
     let bound = program
         .as_deref()
-        .is_some_and(|program| takes_bound_mode(program, deadline));
+        .is_some_and(|program| takes_bound_mode(program, deadline) == Ok(true));
     checks.extend(chain_checks(&name, &verdict, bound));
     let (patch, dirty) = patch_check(place, scratch.as_ref(), rev, &at, deadline);
     checks.push(patch);
@@ -25113,8 +25193,7 @@ mod preparer_tests {
     fn the_judge_s_usage_reads_first() {
         deep_diff_forge_testkit::clean_rerun!(the_judge_s_usage_reads_first);
         each_answer("usage", Started::Judge, |judge| {
-            assert!(!takes_bound_mode(judge, deadline()));
-            None
+            takes_bound_mode(judge, deadline()).err()
         });
     }
 
