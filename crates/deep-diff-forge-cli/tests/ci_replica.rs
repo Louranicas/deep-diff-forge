@@ -374,10 +374,12 @@ fn every_test_run_starts_clean_and_the_replica_hands_the_test_step_a_descriptor(
     let read = |path: &str| std::fs::read_to_string(format!("{root}/{path}")).unwrap();
     let workflow = read(".github/workflows/ci.yml");
     assert!(
-        ci_run(&workflow, "linux-arm64", "test on Linux arm64")
-            .is_some_and(|run| run.starts_with("scripts/clean_child_boundary.sh ")
-                && run.ends_with(" cargo test --workspace --locked --no-fail-fast")),
-        "the arm64 job starts its tests through the clean start"
+        ci_run(&workflow, "linux-arm64", "test on Linux arm64").is_some_and(|run| run
+            .starts_with("scripts/clean_child_boundary.sh ")
+            && run.ends_with(
+                " scripts/recorded_tests.sh cargo test --workspace --locked --no-fail-fast"
+            )),
+        "the arm64 job starts its tests through the clean start, and their records are checked"
     );
     let sourced = ". \"$(dirname \"$0\")/clean_child_boundary.sh\"";
     for (script, start, call) in [

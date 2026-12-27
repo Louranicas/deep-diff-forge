@@ -190,17 +190,35 @@ fn mutation_repo(s: &Scratch) -> (PathBuf, String) {
     let log = s.0.join("cargo.log");
     tool(
         &s.0.join("bin/cargo"),
-        &format!("echo \"$@\" >> '{}'\n", log.display()),
+        // (as cargo mutants leaves its results where it had no mutant to test)
+        &format!(
+            "echo \"$@\" >> '{}'\nfor out; do :; done\nmkdir -p \"$out/mutants.out\"\necho '[]' > \"$out/mutants.out/mutants.json\"\n",
+            log.display()
+        ),
     );
     (repo, path_with(&s.0.join("bin")))
 }
 
-fn diff_mutation(dir: &Path, path: &str, out: &Path) -> Output {
-    let out = run(Command::new("bash")
+fn diff_mutation_command<'a>(
+    command: &'a mut Command,
+    dir: &Path,
+    path: &str,
+    out: &Path,
+) -> &'a mut Command {
+    command
         .current_dir(dir)
         .env("PATH", path)
         .env("DDF_MUTATION_OUT", out)
-        .args([&format!("{ROOT}/scripts/diff_mutation.sh"), "HEAD~1", "0/4"]));
+        .args([&format!("{ROOT}/scripts/diff_mutation.sh"), "HEAD~1", "0/4"])
+}
+
+fn diff_mutation(dir: &Path, path: &str, out: &Path) -> Output {
+    let out = run(diff_mutation_command(
+        &mut Command::new("bash"),
+        dir,
+        path,
+        out,
+    ));
     assert!(
         out.status.success(),
         "{}",
@@ -669,11 +687,13 @@ fn the_test_step_runs_cargo_without_a_handed_descriptor() {
         &format!("{FD7} >> '{}'\n{CARGO}", seen.display()),
     );
     let calls = s.0.join("calls");
+    let records = attempt_records(&s.0);
     let handed = |what: &str| {
         run(Command::new("bash")
             .args(["-c", &format!("exec 7</dev/null; exec {what}")])
             .current_dir(ROOT)
             .env("PATH", path_with(&bin))
+            .env("RECORDS", &records)
             .env("CALLS", &calls))
     };
     let dirty = handed("cargo test");
@@ -1535,6 +1555,9 @@ fn listed(list: &str) -> Vec<String> {
 /// A stand-in `cargo` that writes each call's arguments as a line of `$CALLS`, answers a call
 /// with `--test-threads=1` with a passing line for each name after `--` (all but `$DROP`), and
 /// exits with `$PASS1` on any other call.
+///
+/// On any other call it shows the log `$RECORDS` first: the attempt records of a whole run of the
+/// hook tests, which the step requires of its first pass on Linux.
 const CARGO: &str = r#"printf '%s\n' "$*" >>"$CALLS"
 case " $* " in
 *" --test-threads=1 "*)
@@ -1547,8 +1570,25 @@ case " $* " in
   done
   exit 0 ;;
 esac
+[ -z "${RECORDS:-}" ] || cat "$RECORDS"
 exit "${PASS1:-0}"
 "#;
+
+/// The log of a whole run of the hook tests, as the checker's own tests make it, in `dir`; on a
+/// system that has none of those tests, an empty one.
+fn attempt_records(dir: &Path) -> PathBuf {
+    let log = dir.join("attempts.log");
+    if cfg!(target_os = "linux") {
+        let made = run(Command::new("python3")
+            .args(["-I", &format!("{ROOT}/scripts/test_hook_attempts.py")])
+            .arg("sample")
+            .arg(&log));
+        assert!(made.status.success(), "{made:?}");
+    } else {
+        std::fs::write(&log, "").unwrap();
+    }
+    log
+}
 
 /// Runs `scripts/test_step.sh` in `checkout` with the stand-in `cargo`: (its output, the
 /// calls, each split into words).
@@ -1557,7 +1597,12 @@ fn test_step(s: &Scratch, checkout: &Path, pass1: u8, drop: &str) -> (Output, Ve
     tool(&bin.join("cargo"), CARGO);
     let calls = s.0.join("calls");
     let _ = std::fs::remove_file(&calls);
+    let records = s.0.join("attempts.log");
+    if !records.exists() {
+        attempt_records(&s.0);
+    }
     let out = run(Command::new("bash")
+        .env("RECORDS", &records)
         .arg(format!("{ROOT}/scripts/test_step.sh"))
         .current_dir(checkout)
         .env("PATH", path_with(&bin))
@@ -1675,6 +1720,116 @@ fn the_test_step_runs_every_load_sensitive_test_alone_after_the_others() {
     std::fs::write(&list, "# none\n").unwrap();
     let (out, calls) = test_step(&s, &checkout, 0, "");
     assert!(!out.status.success() && calls.is_empty(), "{out:?}");
+}
+
+/// Lane TIDY (registers KI-498 and KI-501; Vesper's answer 55, section 5): the three runs of the
+/// whole suite that a Linux job makes hold their log against the plan of the hook tests' attempts:
+/// the test step, the arm64 job's pass and the mutation baseline. Each passes on a whole run's
+/// records and fails where they are missing or one is cut, though every test passed; and each keeps
+/// the run's own failure.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_whole_run_requires_the_hook_tests_attempt_records() {
+    const CLI: Option<&str> = Some("--package=deep-diff-forge-cli@0.11.2 --package=x@1.0.0");
+    const OTHER: Option<&str> = Some("--package=deep-diff-forge-patch@0.11.2");
+    let s = scratch("attempt-records");
+    let good = std::fs::read_to_string(attempt_records(&s.0)).unwrap();
+    let log = s.0.join("attempts.log");
+    let cut = {
+        let at = good.find("\"kind\": \"calibrated\"").unwrap();
+        format!("{}\n{}", &good[..at], &good[at..])
+    };
+    let said = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+
+    let recorded = |code: u8| {
+        run(Command::new("bash")
+            .arg(format!("{ROOT}/scripts/recorded_tests.sh"))
+            .args(["bash", "-c", "cat \"$0\"; exit \"$1\""])
+            .arg(&log)
+            .arg(code.to_string()))
+    };
+    let (repo, path) = mutation_repo(&s);
+    commit(&repo, "crates/x/src/lib.rs", "fn a() -> i32 { 1 }\n");
+    // `ran`: what the baseline's own command names, as cargo mutants writes it; `None`: no log
+    let mutated = |code: u8, ran: Option<&str>, mutants: &str| {
+        let out = s.0.join("out");
+        let _ = std::fs::remove_dir_all(&out);
+        let results = out.join("mutants.out");
+        let copy = ran.map_or_else(String::new, |ran| {
+            let commands = format!(
+                "*** /b/cargo test --no-run --verbose {ran}\n*** /b/cargo test --verbose {ran}\n"
+            );
+            format!(
+                "mkdir '{0}/log'; {{ printf '%s' '{commands}'; cat '{1}'; }} > '{0}/log/baseline.log'",
+                results.display(),
+                log.display()
+            )
+        });
+        let text = format!(
+            "mkdir -p '{0}'; echo '{mutants}' > '{0}/mutants.json'\n{copy}\nexit {code}\n",
+            results.display()
+        );
+        tool(&s.0.join("bin/cargo"), &text);
+        run(diff_mutation_command(
+            &mut Command::new("bash"),
+            &repo,
+            &path,
+            &out,
+        ))
+    };
+
+    for (text, passes, words) in [
+        (good.as_str(), true, "HOOK-ATTEMPTS PASS: "),
+        ("", false, "records of 0 runs, not of one"),
+        (cut.as_str(), false, "a record that is cut or mixed"),
+    ] {
+        std::fs::write(&log, text).unwrap();
+        let (step, _) = test_step(&s, Path::new(ROOT), 0, "");
+        for (what, out) in [
+            ("the test step", step),
+            ("the arm64 pass", recorded(0)),
+            ("the mutation baseline", mutated(0, CLI, "[1]")),
+            ("a whole baseline", mutated(0, Some("--workspace"), "[1]")),
+        ] {
+            assert_eq!(out.status.success(), passes, "{what}: {}", said(&out));
+            assert!(said(&out).contains(words), "{what}: {}", said(&out));
+        }
+    }
+    // a run that failed is that failure, its records whole
+    std::fs::write(&log, &good).unwrap();
+    assert_eq!(recorded(101).status.code(), Some(101));
+    assert_eq!(mutated(4, CLI, "[1]").status.code(), Some(4));
+    // no baseline's log: only where there was no mutant to test
+    let none = mutated(0, None, "[]");
+    assert!(none.status.success(), "{}", said(&none));
+    let lost = mutated(0, None, "[1]");
+    assert!(!lost.status.success(), "{}", said(&lost));
+    assert!(said(&lost).contains("its attempt records are missing"));
+    // the baseline of a shard with no mutant in the CLI does not run the hook tests: no records, and
+    // some are wrong; and one that does not say what it ran is refused
+    let some = mutated(0, OTHER, "[1]");
+    assert!(!some.status.success(), "{}", said(&some));
+    std::fs::write(&log, "test a ... ok\n").unwrap();
+    let none = mutated(0, OTHER, "[1]");
+    assert!(none.status.success(), "{}", said(&none));
+    assert!(said(&none).contains("did not run the hook tests"));
+    std::fs::write(&log, &good).unwrap();
+    let unsaid = mutated(0, Some(""), "[1]");
+    assert!(!unsaid.status.success(), "{}", said(&unsaid));
+    assert!(said(&unsaid).contains("does not say which tests it ran"));
+    // where the diff has no mutant there are no results at all, and an earlier run's are not read
+    std::fs::write(&log, "HOOK-ATTEMPT an earlier run's\n").unwrap();
+    assert!(!mutated(0, CLI, "[1]").status.success());
+    tool(&s.0.join("bin/cargo"), "exit 0\n");
+    let none = run(diff_mutation_command(
+        &mut Command::new("bash"),
+        &repo,
+        &path,
+        &s.0.join("out"),
+    ));
+    assert!(none.status.success(), "{}", said(&none));
+    assert!(said(&none).contains("no baseline ran"), "{}", said(&none));
+    assert!(s.0.join("out/mutants.out.old/log/baseline.log").exists());
 }
 
 // --- release.yml's own checks, run for real (lane T3e of 0.11.1) ----------------------------

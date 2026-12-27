@@ -49,6 +49,51 @@ fi
 # child: every shard's unmutated baseline failed in run 49355013795. Measured locally with the same
 # version: with its jobserver a test binary held four inheritable descriptors on that pipe; without
 # it, none. The clean start above cannot close them: cargo mutants makes them after it.
+# An earlier run's results are put aside, as cargo mutants does itself where it writes new ones: it
+# writes none at all where the diff has no mutant, and the earlier ones would be read as this run's.
+results="$out/mutants.out"
+if [ -e "$results" ]; then
+  rm -rf -- "$results.old"
+  mv -- "$results" "$results.old"
+fi
+mutants=0
 cargo mutants --no-config --in-diff "$out/pr.diff" --test-workspace true --jobserver false \
   --timeout-multiplier 2 --minimum-test-timeout 2400 \
-  --shard "$shard" --output "$out"
+  --shard "$shard" --output "$out" || mutants=$?
+# The unmutated baseline runs the tests of the packages the shard's mutants are in, not the whole
+# workspace's as each mutant does (measured, cargo-mutants 27.1.0). Where they are the CLI's too, its
+# log is held against the plan of the hook tests' attempts (scripts/hook_attempts.py; registers
+# KI-498, KI-501), whatever cargo mutants answered; the job keeps it (ci.yml). Where they are not, the
+# log names the packages it ran, and may hold no record. Where there is no mutant no baseline runs (measured,
+# cargo-mutants 27.1.0): it exits 0 and leaves no results where the diff has none, and an empty list
+# where the shard has none. A run that has mutants and left no log of its baseline fails, and so does
+# a log that does not say what it ran.
+records=0
+if [ -f "$results/log/baseline.log" ]; then
+  ran=$(grep -a '^\*\*\* .*cargo test ' "$results/log/baseline.log" | grep -v -e ' --no-run ' | head -n 1 || true)
+  case "$ran " in
+  *" --workspace "* | *" --package=deep-diff-forge-cli@"*)
+    python3 -I "$scripts_dir/hook_attempts.py" --system "$(uname -s)" "$results/log/baseline.log" || records=1
+    ;;
+  *" --package="*)
+    echo "diff mutation: the baseline did not run the hook tests, so there are no attempt records: $ran"
+    if grep -aq 'HOOK-ATTEMPT ' "$results/log/baseline.log"; then
+      echo "diff mutation: and yet its log holds some"
+      records=1
+    fi
+    ;;
+  *)
+    echo "diff mutation: the baseline's log does not say which tests it ran: $results/log/baseline.log"
+    records=1
+    ;;
+  esac
+elif [ "$mutants" -eq 0 ] && { [ ! -e "$results" ] ||
+  [ "$(tr -d '[:space:]' < "$results/mutants.json" 2>/dev/null)" = "[]" ]; }; then
+  echo "diff mutation: no mutant in shard $shard, so no baseline ran and there are no attempt records"
+else
+  echo "diff mutation: no log of the baseline at $results/log/baseline.log: its attempt records are missing"
+  records=1
+fi
+echo "diff mutation: cargo mutants rc=$mutants, attempt records rc=$records"
+[ "$mutants" -eq 0 ] || exit "$mutants"
+exit "$records"

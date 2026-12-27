@@ -5625,6 +5625,8 @@ fn session_start(
     pending: &Pending,
 ) -> Result<Option<String>, Hold> {
     let deadline = Deadline::after(START_LIMIT);
+    #[cfg(all(test, target_os = "linux"))]
+    start_clock::begins(&input.session, deadline);
     // What a start reads of the session and what it records are one step, which no other
     // hook of the session is in the middle of ([`session_lock`]).
     let turn = session_lock(&input.session, START_LOCK_WAIT);
@@ -5711,6 +5713,8 @@ fn session_start(
         .filter(|check| !check.ok && !check.detail.starts_with(NOT_CHECKED))
         .map(|check| (check.name.to_owned(), check.detail.clone()))
         .collect();
+    #[cfg(all(test, target_os = "linux"))]
+    start_clock::closes(&not_ready);
     let mut said = hook::contract(
         &top,
         StartBase::Commit {
@@ -15515,7 +15519,13 @@ fn patch_check(
                 let once = |why: String| {
                     format!("a stop here would hold once, then be UNJUDGED: the change could not be read from Git: {why}")
                 };
-                judge_patch_probed(&place.top, rev, &work, &deadline.git(), &opens).map_err(
+                let git = deadline.git();
+                #[cfg(all(test, target_os = "linux"))]
+                let call = start_clock::called("patch", &git);
+                let made = judge_patch_probed(&place.top, rev, &work, &git, &opens);
+                #[cfg(all(test, target_os = "linux"))]
+                start_clock::ended(call, start_clock::patch_end(&made));
+                made.map_err(
                     |error| match error {
                         JudgePatchError::NoBase => format!("{at} names no commit"),
                         JudgePatchError::Unreadable {
@@ -15532,7 +15542,13 @@ fn patch_check(
             // tree, and a stop then has no verdict on it (HR5-L-6)
             .and_then(|patch| {
                 let index = scratch.sub("index")?;
-                staged_patch(&place.top, rev, &index, &deadline.git()).map_err(|error| {
+                let git = deadline.git();
+                #[cfg(all(test, target_os = "linux"))]
+                let call = start_clock::called("patch", &git);
+                let made = staged_patch(&place.top, rev, &index, &git);
+                #[cfg(all(test, target_os = "linux"))]
+                start_clock::ended(call, start_clock::patch_end(&made));
+                made.map_err(|error| {
                     format!(
                         "a stop here would be UNJUDGED for what is staged: {}",
                         match &error {
@@ -15760,9 +15776,14 @@ fn gate_in(
 /// recorded with no list, and its commits are UNJUDGED at every stop.
 fn commits_check(place: Option<&Place>, deadline: Deadline) -> GateCheck {
     let listed = match place {
-        Some(place) => named_commits(&place.top, Named::Everything, &deadline.git())
-            .map(|commits| commits.len())
-            .map_err(|error| match &error {
+        Some(place) => {
+            let git = deadline.git();
+            #[cfg(all(test, target_os = "linux"))]
+            let call = start_clock::called("commits", &git);
+            let named = named_commits(&place.top, Named::Everything, &git);
+            #[cfg(all(test, target_os = "linux"))]
+            start_clock::ended(call, named.as_ref().map(drop).map_err(Some));
+            named.map(|commits| commits.len()).map_err(|error| match &error {
                 // (a refusal: the session is recorded with no list of them, and what is
                 // not committed is judged; [`record`])
                 GitAcquireError::InvalidSelection { .. } => format!(
@@ -15773,7 +15794,8 @@ fn commits_check(place: Option<&Place>, deadline: Deadline) -> GateCheck {
                     "a session here could not be recorded and its stops would be UNJUDGED: the commits the repository names could not be listed: {}",
                     git_words(&error)
                 ),
-            }),
+            })
+        }
         None => Err(not_checked("it needs the repository")),
     };
     check(
@@ -25062,6 +25084,139 @@ mod preparer_tests {
     }
 }
 
+/// What a session's start did of its own time, for the tests that try one again (register KI-501;
+/// Vesper's answer 55, section 3). It is in no build but the tests' own. It only looks: at the
+/// start's deadline, and at each reading of its last two links (`patch`, `commits`) as it is asked
+/// for and as it fails. It changes no limit, no answer and no command, and writes nothing.
+///
+/// A link that is not ready proves nothing of the start's time by itself: a call can have a shorter
+/// limit of its own, and what follows it can then use the time up. So for each reading its own limit
+/// is kept beside what the start had left when it was asked for, and what the start had left when it
+/// failed, read before anything is made of the failure.
+///
+/// (`cfg(test)` stands alone, as at the test modules: cargo mutants 27.1.0 does not read `all(test, …)`
+/// as test code, and mutates it.)
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod start_clock {
+    use super::{Deadline, Duration, GitAcquireError, GitAcquireOptions, JudgePatchError};
+    use std::cell::{Cell, RefCell};
+
+    /// One reading of a link that failed.
+    #[derive(Debug, Clone)]
+    pub(super) struct Failed {
+        pub(super) link: &'static str,
+        /// What Git's reading failed with; `None`: it failed for another cause.
+        pub(super) error: Option<GitAcquireError>,
+        /// The time limit its Git was given.
+        pub(super) limit: Duration,
+        /// What the start had left just after that limit was taken, and when the reading failed.
+        pub(super) left_at_call: Duration,
+        pub(super) left_at_result: Duration,
+    }
+
+    /// One session's start in one event.
+    #[derive(Debug, Clone)]
+    pub(super) struct Start {
+        event: u64,
+        session: String,
+        deadline: Deadline,
+        pub(super) failed: Vec<Failed>,
+        /// The links it called not ready, with its words; `None`: it returned before that.
+        pub(super) not_ready: Option<Vec<(String, String)>>,
+    }
+
+    /// A reading that is under way.
+    pub(super) struct Call(&'static str, Duration, Duration);
+
+    /// More failed readings than a start has are not kept.
+    const KEPT: usize = 8;
+
+    thread_local! {
+        static EVENT: Cell<u64> = const { Cell::new(0) };
+        static SEEN: RefCell<Option<Start>> = const { RefCell::new(None) };
+    }
+
+    /// Before each event: nothing is kept of an earlier one.
+    pub(super) fn next_event() {
+        EVENT.set(EVENT.get() + 1);
+        SEEN.set(None);
+    }
+
+    pub(super) fn begins(session: &str, deadline: Deadline) {
+        SEEN.set(Some(Start {
+            event: EVENT.get(),
+            session: session.to_owned(),
+            deadline,
+            failed: Vec::new(),
+            not_ready: None,
+        }));
+    }
+
+    pub(super) fn called(link: &'static str, git: &GitAcquireOptions) -> Option<Call> {
+        SEEN.with_borrow(|seen| {
+            let left = seen.as_ref()?.deadline.left();
+            Some(Call(link, git.time_limit, left))
+        })
+    }
+
+    /// The reading ended as `end` says; an error is of Git's own reading or (`None`) another.
+    pub(super) fn ended(call: Option<Call>, end: Result<(), Option<&GitAcquireError>>) {
+        SEEN.with_borrow_mut(|seen| {
+            let (Some(start), Some(Call(link, limit, left_at_call)), Err(error)) =
+                (seen, call, end)
+            else {
+                return;
+            };
+            let left_at_result = start.deadline.left();
+            if start.failed.len() < KEPT {
+                start.failed.push(Failed {
+                    link,
+                    error: error.cloned(),
+                    limit,
+                    left_at_call,
+                    left_at_result,
+                });
+            }
+        });
+    }
+
+    pub(super) fn patch_end<T>(
+        made: &Result<T, JudgePatchError>,
+    ) -> Result<(), Option<&GitAcquireError>> {
+        made.as_ref().map(drop).map_err(|error| match error {
+            JudgePatchError::Failed(error) | JudgePatchError::Unreadable { error, .. } => {
+                Some(error)
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn closes(not_ready: &[(String, String)]) {
+        SEEN.with_borrow_mut(|seen| {
+            if let Some(start) = seen {
+                start.not_ready = Some(not_ready.to_vec());
+            }
+        });
+    }
+
+    /// What was seen of the start of `session` in this event, once; `Err`: nothing, or of another
+    /// event or session, or of a start that returned before it had looked at its links.
+    pub(super) fn taken(session: &str) -> Result<Start, String> {
+        let start = SEEN.take().ok_or("no witness of a start in this event")?;
+        if start.event != EVENT.get() {
+            return Err("the witness is another event's".to_owned());
+        }
+        if start.session != session {
+            return Err(format!("the witness is the session {}'s", start.session));
+        }
+        if start.not_ready.is_none() {
+            return Err("the start returned before it had looked at its links".to_owned());
+        }
+        Ok(start)
+    }
+}
+
 /// Lane PDOOR, rulings 12 and 13 (Vesper's answer 14): a Git start the descriptor reading refuses
 /// during a hook's event. The event runs in this process ([`said`]), in a clean re-run with the
 /// readings of the product: the command itself restarts to close what it inherits
@@ -25079,6 +25234,8 @@ mod preparer_tests {
 mod descriptor_hold_tests {
     use super::*;
     use deep_diff_forge_testkit::{Scratch, rerun};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Vesper's two texts (`H2`, `H3`), and the late one that case A keeps, written out here: the
     /// product's constants are held against them.
@@ -25152,6 +25309,162 @@ mod descriptor_hold_tests {
         std::env::var_os(name)
     }
 
+    /// The attempts of the members that try an event again are written down, each when it begins and
+    /// when it ended, for a run that passes too (register KI-501; Vesper's answer 55, section 5): one
+    /// line each, this and a JSON object, which `scripts/hook_attempts.py` holds against a plan of its
+    /// own. The re-run writes its lines on its standard error, and the harness's process passes them
+    /// on past its capture ([`rerun_in`]).
+    const ATTEMPT_RECORD: &str = "HOOK-ATTEMPT ";
+    /// Where a re-run's records belong: the run's name and the re-run's number.
+    const RECORDS_OF: &str = "DDF_TEST_RECORDS_OF";
+
+    /// One line on this process's standard error, in one write: a pipe takes that much whole
+    /// (`PIPE_BUF`), so no other writer's text gets into it. It begins on a line of its own whatever
+    /// was written before. A longer one, or one that is not written, fails the member: a record is
+    /// never cut.
+    fn write_record(line: &str) {
+        use std::io::Write as _;
+        let text = format!("\n{line}\n");
+        assert!(
+            text.len() <= 4096,
+            "a record of {} bytes: {line}",
+            text.len()
+        );
+        let mut stderr = std::io::stderr().lock();
+        let written = loop {
+            match stderr.write(text.as_bytes()) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                written => break written,
+            }
+        };
+        assert_eq!(written.ok(), Some(text.len()), "a record was not written");
+    }
+
+    fn put_record(run: &str, process: usize, kind: &str, facts: Value) {
+        static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+        let number = WRITTEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut record = json!({
+            "v": 1, "id": run, "process": process, "seq": number, "kind": kind,
+        });
+        let Value::Object(facts) = facts else {
+            panic!("no facts: {facts}");
+        };
+        record.as_object_mut().unwrap().extend(facts);
+        write_record(&format!("{ATTEMPT_RECORD}{record}"));
+    }
+
+    /// A record of the harness's process; its first says which run this is and on what.
+    fn harness_record(kind: &str, facts: Value) {
+        put_record(run_name(), 0, kind, facts);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the run's own name in its records, made once outside every event"
+    )]
+    fn run_name() -> &'static str {
+        static RUN: OnceLock<String> = OnceLock::new();
+        RUN.get_or_init(|| {
+            let began = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            let run = format!("{}-{}", std::process::id(), began.as_nanos());
+            let hosted = [
+                "GITHUB_SHA",
+                "GITHUB_RUN_ID",
+                "GITHUB_RUN_ATTEMPT",
+                "GITHUB_JOB",
+            ];
+            let hosted = hosted.map(|name| var(name).map(|value| value.display().to_string()));
+            let facts = json!({
+                "pid": std::process::id(), "began": began.as_secs(), "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH, "hosted": hosted,
+            });
+            put_record(&run, 0, "run", facts);
+            run
+        })
+    }
+
+    /// A record of a re-run, with the member and its part.
+    fn rerun_record(kind: &str, facts: Value) {
+        let belongs = var(RECORDS_OF).expect("the re-run's records belong to no run");
+        let (run, process) = belongs.to_str().unwrap().rsplit_once(' ').unwrap();
+        let mut facts = facts;
+        facts["test"] = json!(var(rerun::MARKER).unwrap().to_str().unwrap());
+        facts["part"] = json!(part_here());
+        put_record(run, process.parse().unwrap(), kind, facts);
+    }
+
+    fn part_here() -> Option<usize> {
+        var(PART).and_then(|part| part.to_str()?.parse().ok())
+    }
+
+    /// An attempt at an event: what it is an attempt at, its session, its number and of how many.
+    struct Attempt<'a> {
+        series: &'a str,
+        position: Option<usize>,
+        session: &'a str,
+        number: usize,
+        of: usize,
+    }
+
+    impl Attempt<'_> {
+        fn facts(&self) -> Value {
+            json!({
+                "series": self.series, "position": self.position, "session": self.session,
+                "attempt": self.number, "of": self.of,
+            })
+        }
+
+        fn begins(&self) {
+            rerun_record("begin", self.facts());
+        }
+
+        /// How it ended: `outcome` and why, with what the case shows and what was seen of the
+        /// start's clock (the facts of [`Case::seen`]).
+        fn ended(&self, outcome: &str, why: &str, seen: Value) {
+            const SHOWN: usize = 600;
+            let mut facts = self.facts();
+            facts["outcome"] = json!(outcome);
+            let all = why.chars().count();
+            facts["why"] = json!(if all > SHOWN {
+                let shown: String = why.chars().take(SHOWN).collect();
+                format!("{shown} [the first {SHOWN} of {all} characters]")
+            } else {
+                why.to_owned()
+            });
+            let Value::Object(seen) = seen else {
+                panic!("no facts: {seen}");
+            };
+            facts.as_object_mut().unwrap().extend(seen);
+            rerun_record("end", facts);
+        }
+    }
+
+    /// The failed readings of a start as a record has them, or why there is no witness.
+    fn clock_facts(clock: &Result<start_clock::Start, String>) -> Value {
+        let start = match clock {
+            Ok(start) => start,
+            Err(why) => return json!(why),
+        };
+        let micros = |time: Duration| u64::try_from(time.as_micros()).unwrap();
+        let read = |read: &start_clock::Failed| {
+            let (command, limit_ms) = match &read.error {
+                Some(GitAcquireError::TimedOut { command, limit_ms }) => {
+                    (json!(command), json!(u64::try_from(*limit_ms).unwrap()))
+                }
+                _ => (Value::Null, Value::Null),
+            };
+            json!({
+                "link": read.link, "timed_out": !limit_ms.is_null(), "command": command,
+                "limit_ms": limit_ms, "limit_us": micros(read.limit),
+                "left_at_call_us": micros(read.left_at_call),
+                "left_at_result_us": micros(read.left_at_result),
+            })
+        };
+        start.failed.iter().map(read).collect()
+    }
+
     /// `true` in the re-run of `test`; otherwise re-run it with a place of its own (a home, a
     /// state directory and a project directory in it, the stand-ins first on `PATH`), and
     /// `false`: the caller returns.
@@ -25160,12 +25473,15 @@ mod descriptor_hold_tests {
             rerun::started_clean();
             return true;
         }
+        let name = rerun::test_name(test);
+        harness_record("member", json!({"test": name, "parts": null}));
         let (_scratch, base) = place();
         let (code, stdout, stderr) = rerun_in(test, &base, &[]);
         assert!(
             code == Some(0) && stdout.contains("test result: ok. 1 passed;"),
             "the re-run of {test} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
         );
+        harness_record("member-close", json!({"test": name, "children": 1}));
         false
     }
 
@@ -25183,9 +25499,12 @@ mod descriptor_hold_tests {
     fn in_part(test: &str, parts: std::ops::Range<usize>) -> Option<usize> {
         if var(rerun::MARKER).is_some() {
             rerun::started_clean();
-            let part = var(PART).and_then(|part| part.to_str()?.parse().ok());
-            return Some(part.unwrap_or_else(|| panic!("no part")));
+            return Some(part_here().unwrap_or_else(|| panic!("no part")));
         }
+        let name = rerun::test_name(test);
+        let planned = json!([parts.start, parts.end]);
+        harness_record("member", json!({"test": name, "parts": planned}));
+        let children = parts.len();
         for part in parts {
             let (_scratch, base) = place();
             let (code, stdout, stderr) = rerun_in(test, &base, &[(PART, part.to_string())]);
@@ -25194,6 +25513,7 @@ mod descriptor_hold_tests {
                 "part {part} of {test} failed or did not run ({code:?}):\n{stdout}\n{stderr}"
             );
         }
+        harness_record("member-close", json!({"test": name, "children": children}));
         None
     }
 
@@ -25205,8 +25525,11 @@ mod descriptor_hold_tests {
     }
 
     /// The re-run of `test` with its place at `base` and `more` in its environment: its exit code
-    /// and what it printed.
+    /// and what it printed. Every re-run of the module is made here: its records are passed on, with
+    /// one of its beginning and one of its own result, before its caller judges it, so for one that
+    /// failed too.
     fn rerun_in(test: &str, base: &Path, more: &[(&str, String)]) -> (Option<i32>, String, String) {
+        static CHILDREN: AtomicUsize = AtomicUsize::new(0);
         let mut path = base.join("bin").into_os_string();
         path.push(":");
         path.push(var("PATH").expect("PATH"));
@@ -25220,9 +25543,32 @@ mod descriptor_hold_tests {
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
         ]
         .map(|(name, value)| (OsString::from(name), value));
+        let name = rerun::test_name(test);
+        let child = CHILDREN.fetch_add(1, Ordering::SeqCst) + 1;
+        let part = more.iter().find(|(name, _)| *name == PART);
+        let part = part.map(|(_, part)| part.parse::<usize>().unwrap());
+        let known = json!({"test": name, "part": part, "child": child});
+        harness_record("open", known.clone());
+        let belongs = (RECORDS_OF.into(), format!("{} {child}", run_name()).into());
         let more = more.iter().map(|(name, value)| (name.into(), value.into()));
-        let env: Vec<_> = env.into_iter().chain(more).collect();
-        rerun::rerun_with(rerun::test_name(test), &env, None)
+        let env: Vec<_> = env.into_iter().chain(more).chain([belongs]).collect();
+        let (code, stdout, stderr) = rerun::rerun_with(name, &env, None);
+        let records = stderr
+            .lines()
+            .filter(|line| line.starts_with(ATTEMPT_RECORD));
+        let passed_on = records.map(write_record).count();
+        let mut closed = known;
+        let result = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("test result: "));
+        let digest = |text: &str| deep_diff_forge_core::sha256_hex(text.as_bytes());
+        closed["code"] = json!(code);
+        closed["result"] = json!(result);
+        closed["records"] = json!(passed_on);
+        closed["stdout_sha256"] = json!(digest(&stdout));
+        closed["stderr_sha256"] = json!(digest(&stderr));
+        harness_record("child", closed);
+        (code, stdout, stderr)
     }
 
     const PLACE: &str = r#"set -e
@@ -25278,9 +25624,10 @@ END
 chmod 755 "$0/bin/git"
 "#;
     /// [`STAND_IN`] for the sweep: it notes too, in a file of its own for each start, when it was
-    /// called, when the real Git began, and with which status that ended.
+    /// called, when the real Git began, and with which status that ended. Its start `$3` ends with
+    /// status 128 in place of the real Git ([`Case::failing`]).
     const TRACED: &str = r#"set -e
-rm -rf "$0/starts" "$0/marks" "$0/reached" "$0/held" "$0/judged" "$0/accepted" "$0/over" "$0/trace" "$0/bin/git"
+rm -rf "$0/starts" "$0/marks" "$0/reached" "$0/held" "$0/judged" "$0/accepted" "$0/trace" "$0/bin/git"
 mkdir "$0/trace"
 cat >"$0/bin/git" <<END
 #!/bin/sh
@@ -25293,6 +25640,7 @@ if [ \$n -eq $2 ]; then
   : >'$0/reached'; i=0
   while [ ! -e '$0/held' ] && [ \$i -lt 2000 ]; do sleep 0.01; i=\$((i+1)); done
 fi
+if [ "\$n" = '$3' ]; then echo 128 >'$0/trace/'\$n.ended; exit 128; fi
 : >'$0/trace/'\$n.git
 '$1' "\$@"
 rc=\$?
@@ -25398,6 +25746,12 @@ cd "$0/repo"
             self.shell(script, &[self.git.to_str().unwrap(), &after]);
         }
 
+        /// [`TRACED`], which stands still at its start `after` and fails at its start `fails`, from 1.
+        fn failing(&self, after: usize, fails: usize) {
+            let (after, fails) = (after.to_string(), fails.to_string());
+            self.shell(TRACED, &[self.git.to_str().unwrap(), &after, &fails]);
+        }
+
         /// [`Case::stand_in`] for a command's run, which notes the policy record at each start too.
         fn stand_in_for_a_command(&self, after: usize) {
             let after = after.to_string();
@@ -25472,6 +25826,7 @@ cd "$0/repo"
         ) -> Result<Option<String>, String> {
             deep_diff_forge_core::git_admission::begin_request();
             deep_diff_forge_patch::clear_configuration_refusal_met();
+            start_clock::next_event();
             let input = json!({
                 "hook_event_name": event.claude_name(),
                 "session_id": session,
@@ -26501,7 +26856,6 @@ echo '# a later policy' >>warden.toml
             } else {
                 self.while_held(held, hook)
             };
-            std::fs::write(self.base.join("over"), "").unwrap();
             let took = CLOCK.saturating_sub(clock.left());
             let starts = self.starts();
             let json = said.as_ref().ok().and_then(Option::as_ref);
@@ -26590,7 +26944,10 @@ echo '# a later policy' >>warden.toml
         /// KI-501). Only a launch that the held descriptor refused is the position's answer: a hold for
         /// another cause can have the same words. Without it, a barrier that was reached and a
         /// listing that was refused are red at once.
-        fn exercised(&self, after: usize, clean: &Clean) -> (String, String, String) {
+        ///
+        /// Each attempt is written down ([`ATTEMPT_RECORD`]) as it begins and before anything is
+        /// asserted of how it ended.
+        fn exercised(&self, after: usize, clean: &Clean) -> Exercised {
             self.shell(KEEP, &[]);
             let before = self.records();
             for attempt in 1..=ATTEMPTS {
@@ -26598,31 +26955,52 @@ echo '# a later policy' >>warden.toml
                 let session = format!("sweep-{after}-{attempt}");
                 let ledger = self.record(crate::ledger::FILE);
                 let at = (after, Held::Inheritable);
+                let tried = Attempt {
+                    series: "sweep",
+                    position: Some(after),
+                    session: &session,
+                    number: attempt,
+                    of: ATTEMPTS,
+                };
+                tried.begins();
                 let said = self.refused_by(TRACED, Event::SessionStart, &session, at);
-                let reached = self.base.join("reached").exists();
-                let refused = deep_diff_forge_patch::descriptor_refusal_met().is_some();
-                let unlisted = deep_diff_forge_patch::configuration_refusal_met().is_some();
+                let clock = start_clock::taken(&session);
+                let seen = self.seen(&session, &clock_facts(&clock));
+                let (reached, refused, unlisted) = barrier_and_refusals(&seen);
                 eprintln!(
                     "{shown}: barrier at wrapper {after} reached: {reached}; launch {} refused: {refused}, a listing: {unlisted}; meant: {}",
                     after + 1,
                     clean.starts[after]
                 );
-                if refused && (reached || after == 0) {
-                    return (session, ledger, said);
+                let end = if refused && (reached || after == 0) {
+                    Ok(None)
+                } else if reached {
+                    Err("REACHED, and no launch was refused".to_owned())
+                } else if refused || unlisted {
+                    Err("NOT REACHED, and not to be tried again: another refusal".to_owned())
+                } else {
+                    self.readiness_limited(&session, &before, &said, (after, clean), &clock)
+                        .map(Some)
+                        .map_err(|why| format!("NOT REACHED, and not to be tried again: {why}"))
+                };
+                match &end {
+                    Ok(None) => tried.ended("exercised", "", seen),
+                    Ok(Some(cut)) => tried.ended("retry", cut, seen),
+                    Err(why) => tried.ended("red", why, seen),
                 }
-                assert!(
-                    !reached,
-                    "{shown}: REACHED, and no launch was refused: {said}"
-                );
-                assert!(
-                    !refused && !unlisted,
-                    "{shown}: NOT REACHED, and not to be tried again: another refusal: {said}"
-                );
-                match self.readiness_limited(&session, &before, &said, (after, clean)) {
-                    Ok(cut) => eprintln!("{shown}: NOT REACHED in the start's own time: {cut}"),
-                    Err(why) => {
-                        panic!("{shown}: NOT REACHED, and not to be tried again: {why}: {said}")
+                match end {
+                    Ok(None) => {
+                        return Exercised {
+                            session,
+                            attempt,
+                            ledger,
+                            said,
+                        };
                     }
+                    Ok(Some(cut)) => {
+                        eprintln!("{shown}: NOT REACHED in the start's own time: {cut}");
+                    }
+                    Err(why) => panic!("{shown}: {why}: {said}"),
                 }
                 self.shell(PUT_BACK, &[]);
                 assert_eq!(self.records(), before, "(control) other records: {shown}");
@@ -26632,15 +27010,36 @@ echo '# a later policy' >>warden.toml
             );
         }
 
+        /// What the case shows of the event just ended, for its record: the barrier, the two
+        /// refusals, and of `session` the base it kept, its note and its `start` records.
+        fn seen(&self, session: &str, witness: &Value) -> Value {
+            let base = self.kept_base(session).map(|base| match base {
+                Base::Commit(id) => id,
+                other => format!("{other:?}"),
+            });
+            json!({
+                "barrier": self.base.join("reached").exists(),
+                "refused": deep_diff_forge_patch::descriptor_refusal_met().is_some(),
+                "unlisted": deep_diff_forge_patch::configuration_refusal_met().is_some(),
+                "starts": self.starts().len(),
+                "base": base,
+                "note": self.note(session).is_some(),
+                "start_records": self.start_bases(session),
+                "witness": witness,
+            })
+        }
+
         /// Whether the start of `session`, whose barrier at `after` was not reached and which met no
         /// refusal, began the session whole and then ran out of its own time in the readiness checks
-        /// that follow, and nothing else: with what it was cut at, or why not.
+        /// that follow, and nothing else: with what it was cut at, or why not. That its time ran out is
+        /// read from what was seen of its own clock (`clock`, [`ran_out`]), not from files' times.
         fn readiness_limited(
             &self,
             session: &str,
             before: &[(PathBuf, Vec<u8>)],
             said: &str,
             (after, clean): (usize, &Clean),
+            clock: &Result<start_clock::Start, String>,
         ) -> Result<String, String> {
             // Its commands are the clean start's as far as they go, and each that ended ended so; at
             // most one was cut, after the base was verified.
@@ -26662,13 +27061,6 @@ echo '# a later policy' >>warden.toml
                 only(count <= cut + 1, "a start after the one that was cut")?;
                 only(!able(&starts[cut - 1]), "no whole listing after a command")?;
             }
-            // Its time ran out: the start's own, which begins after the entry look.
-            let at =
-                |name: &str| std::fs::metadata(self.base.join(name)).and_then(|f| f.modified());
-            let looked = at(&format!("trace/{ENTRY_LOOK}.ended")).map_err(|e| e.to_string())?;
-            let over = at("over").map_err(|e| e.to_string())?;
-            let took = over.duration_since(looked).unwrap_or_default();
-            only(took >= START_LIMIT, "it ended before its time ran out")?;
             // What it keeps is what the clean start kept, with the same list of commits, whole.
             let dir = self.base.join("state/deep-diff-forge/hooks");
             let file = state_file(&dir, session);
@@ -26727,13 +27119,75 @@ echo '# a later policy' >>warden.toml
                 "another start record",
             )?;
             let unread = unavailable(said, &clean.said)?;
+            let clock = ran_out(clock, &unread)?;
             Ok(format!(
-                "after {took:?} at start {} of {}, {}; {count} called; not ready: {unread:?}",
+                "at start {} of {}; {count} called; not ready: {unread:?}; {clock}",
                 cut + 1,
                 clean.starts.len(),
-                clean.starts[cut]
             ))
         }
+    }
+
+    /// An attempt that exercised its position: its session and number, the ledger before it, and what
+    /// the start said.
+    struct Exercised {
+        session: String,
+        attempt: usize,
+        ledger: String,
+        said: String,
+    }
+
+    /// The barrier, the launch's refusal and the listing's, of [`Case::seen`].
+    fn barrier_and_refusals(seen: &Value) -> (bool, bool, bool) {
+        (
+            seen["barrier"] == true,
+            seen["refused"] == true,
+            seen["unlisted"] == true,
+        )
+    }
+
+    /// Whether each of the links `unread` was not read because the start's own time ran out, and for
+    /// no other reason (Vesper's answers 46, point 1, and 55, section 3): in this event's start its
+    /// reading failed as a Git command stopped at its limit; that limit was no shorter than what the
+    /// start had left when the reading was asked for; when it failed the start had nothing left; and
+    /// the start's words for the link are that failure's. `Err`: which of these is not so.
+    fn ran_out(
+        clock: &Result<start_clock::Start, String>,
+        unread: &[&str],
+    ) -> Result<String, String> {
+        let start = clock.as_ref().map_err(Clone::clone)?;
+        only(!unread.is_empty(), "every link was read")?;
+        let mut shown = Vec::new();
+        for link in unread {
+            let because = |why: &str| format!("{link}: {why}");
+            let mut failed = start.failed.iter().filter(|read| read.link == *link);
+            let (Some(read), None) = (failed.next(), failed.next()) else {
+                return Err(because("not one failed reading was seen"));
+            };
+            let Some(GitAcquireError::TimedOut { limit_ms, .. }) = &read.error else {
+                return Err(because("it did not fail at a time limit"));
+            };
+            only(
+                *limit_ms == read.limit.as_millis() && read.limit >= read.left_at_call,
+                &because("a call's own limit, shorter than the start's time, stopped it"),
+            )?;
+            only(
+                read.left_at_result.is_zero(),
+                &because("the start had time left when it was stopped"),
+            )?;
+            let words = git_words(read.error.as_ref().unwrap());
+            let said = start.not_ready.iter().flatten();
+            let mut said = said.filter(|(name, _)| name == link);
+            let same = said
+                .next()
+                .is_some_and(|(_, detail)| detail.ends_with(&words));
+            only(same, &because("the start says another reason"))?;
+            shown.push(format!(
+                "{link}: {:?} left when asked for, its limit {:?}, none left at {words}",
+                read.left_at_call, read.limit
+            ));
+        }
+        Ok(shown.join("; "))
     }
 
     /// How often a position of the sweep that a start's own time did not reach is tried in all.
@@ -27051,21 +27505,37 @@ echo '# a later policy' >>warden.toml
                 let session = format!("{name}-{attempt}");
                 before(attempt);
                 self.plain_session(&session);
+                let tried = Attempt {
+                    series: name,
+                    position: None,
+                    session: &session,
+                    number: attempt,
+                    of: PLAIN_ATTEMPTS,
+                };
+                tried.begins();
                 let end = self.tool_end(&session);
                 let starts = self.starts().len();
                 eprintln!(
                     "{session}, of {PLAIN_ATTEMPTS} attempts: {end:?}, {starts} starts noted"
                 );
-                match end {
-                    Err(why) => return Err(format!("NOT TRIED AGAIN: {session}: {why}")),
-                    Ok(End::Completed) => {
-                        let base = self.kept_base(&session);
-                        if base != Some(self.head()) {
-                            return Err(format!("ANOTHER BASE: {session}: {base:?}"));
-                        }
-                        return Ok((session, ends));
+                let base = self.kept_base(&session);
+                let end = match end {
+                    Err(why) => Err(format!("NOT TRIED AGAIN: {session}: {why}")),
+                    Ok(End::Completed) if base != Some(self.head()) => {
+                        Err(format!("ANOTHER BASE: {session}: {base:?}"))
                     }
-                    Ok(end) => ends.push(end),
+                    Ok(end) => Ok(end),
+                };
+                let (outcome, why) = match &end {
+                    Ok(End::Completed) => ("completed", ""),
+                    Ok(End::Unlisted) => ("unlisted", ""),
+                    Ok(End::OutOfTime(reason)) => ("out_of_time", reason.as_str()),
+                    Err(why) => ("refused", why.as_str()),
+                };
+                tried.ended(outcome, why, self.seen(&session, &Value::Null));
+                match end? {
+                    End::Completed => return Ok((session, ends)),
+                    end => ends.push(end),
                 }
             }
             Err(format!(
@@ -27270,6 +27740,256 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
         assert!(other.is_err(), "ANOTHER HOLD was taken: {other:?}");
     }
 
+    /// A resumed start for the controls of [`ran_out`]: what it said, the records before it, and what
+    /// was seen of its clock.
+    struct Tried {
+        session: String,
+        said: String,
+        before: Vec<(PathBuf, Vec<u8>)>,
+        clock: Result<start_clock::Start, String>,
+    }
+
+    impl Case {
+        /// The start of the resumed `session` that stands still at its start `after` until its time
+        /// is over, and whose start `fails` ends with status 128 (0: none does).
+        fn tried(&self, session: &str, (after, fails): (usize, usize)) -> Tried {
+            self.failing(after, fails);
+            let before = self.records();
+            let said = self.resume(session);
+            Tried {
+                session: session.to_owned(),
+                said,
+                before,
+                clock: start_clock::taken(session),
+            }
+        }
+
+        /// Whether the sweep would try that start again, for a barrier at the last start.
+        fn again(&self, tried: &Tried, clean: &Clean) -> Result<String, String> {
+            let at = (clean.starts.len() - 1, clean);
+            self.readiness_limited(&tried.session, &tried.before, &tried.said, at, &tried.clock)
+        }
+
+        /// The two files whose times were once taken for the start's clock, as they would be `apart`
+        /// seconds after each other.
+        fn file_times(&self, apart: i64) {
+            let looked = self.base.join(format!("trace/{ENTRY_LOOK}.ended"));
+            let over = self.base.join("over");
+            std::fs::write(&over, "").unwrap();
+            let middle = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let gap = Duration::from_secs(apart.unsigned_abs());
+            let over_at = if apart < 0 {
+                middle - gap
+            } else {
+                middle + gap
+            };
+            for (file, time) in [(looked, middle), (over, over_at)] {
+                let file = std::fs::File::options().append(true).open(file).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        }
+    }
+
+    /// Vesper's answers 46, point 1, and 55, section 3 (register KI-501): a resumed start is tried
+    /// again only where its own time ran out at a link it had not read. The first part: one that
+    /// stands still at the commits' listing until its time is over is, whatever the times of the
+    /// two files are that were once taken for its clock; and no witness, an earlier event's, another
+    /// session's, of a start that returned early, or one that differs in one fact, permits it. The
+    /// second: a listing that fails with status 128, and the same beside another that did run out of
+    /// the time, with those files' times 20 s apart. The third: a reading with a shorter limit of its
+    /// own, while the start has time and where that runs out only afterwards.
+    #[test]
+    fn a_start_is_tried_again_only_where_its_own_time_ran_out() {
+        let name = "::a_start_is_tried_again_only_where_its_own_time_ran_out";
+        let Some(part) = in_part(&format!("{}{name}", module_path!()), 0..3) else {
+            return;
+        };
+        let (case, clean) = resumed_place_by(TRACED);
+        let unread = not_ready(&clean.said);
+        let whole = !unread.iter().any(|name| READ_LAST.contains(name));
+        assert!(whole, "(control) THE CLEAN START was cut short: {unread:?}");
+        match part {
+            0 => a_genuine_timeout(&case, &clean),
+            1 => a_failure_that_is_no_timeout(&case, &clean),
+            _ => a_shorter_limit(&case),
+        }
+    }
+
+    /// The number, from 1, of the last start in `starts` that lists the refs: the commits' link.
+    fn commits_at(starts: &[String]) -> usize {
+        let at = starts
+            .iter()
+            .rposition(|start| start.contains(" for-each-ref "));
+        at.expect("(control) no listing of the refs") + 1
+    }
+
+    fn a_genuine_timeout(case: &Case, clean: &Clean) {
+        let mut tried = case.tried("genuine", (commits_at(&clean.starts), 0));
+        let unread = unavailable(&tried.said, &clean.said).unwrap();
+        for apart in [0, -20, 20] {
+            case.file_times(apart);
+            let clock = ran_out(&tried.clock, &unread);
+            assert!(
+                clock.is_ok(),
+                "A GENUINE TIMEOUT, files {apart} s apart: {clock:?}"
+            );
+            let again = case.again(&tried, clean);
+            assert!(
+                again.is_ok(),
+                "A GENUINE TIMEOUT, files {apart} s apart: {again:?}"
+            );
+        }
+        eprintln!("genuine: {:?}", ran_out(&tried.clock, &unread));
+
+        // one fact of it changed at a time
+        let start = tried.clock.as_ref().unwrap();
+        let changed = |change: &dyn Fn(&mut start_clock::Start)| {
+            let mut other = start.clone();
+            change(&mut other);
+            ran_out(&Ok(other), &unread).expect_err("ANOTHER FACT was taken")
+        };
+        let millisecond = Duration::from_millis(1);
+        for (why, words) in [
+            (
+                changed(&|start| start.failed[0].left_at_result = millisecond),
+                "the start had time left when it was stopped",
+            ),
+            (
+                changed(&|start| start.failed[0].left_at_call += Duration::from_secs(1)),
+                "a call's own limit, shorter than the start's time, stopped it",
+            ),
+            (
+                changed(&|start| start.failed[0].limit += millisecond),
+                "a call's own limit, shorter than the start's time, stopped it",
+            ),
+            (
+                changed(&|start| start.failed[0].error = None),
+                "it did not fail at a time limit",
+            ),
+            (
+                changed(&|start| start.failed.clear()),
+                "not one failed reading was seen",
+            ),
+            (
+                changed(&|start| start.failed.extend(start.failed.clone())),
+                "not one failed reading was seen",
+            ),
+            (
+                changed(&|start| {
+                    for (_, detail) in start.not_ready.iter_mut().flatten() {
+                        detail.push('.');
+                    }
+                }),
+                "the start says another reason",
+            ),
+        ] {
+            assert!(why.ends_with(words), "{why}, not: {words}");
+        }
+        let none = ran_out(&tried.clock, &[]).expect_err("NO LINK was taken");
+        assert_eq!(none, "every link was read");
+
+        // a witness is of its event and its session, once, and of a start that looked at its links
+        tried.clock = start_clock::taken("genuine");
+        let nothing = Err("no witness of a start in this event".to_owned());
+        let clock = ran_out(&tried.clock, &unread).map(drop);
+        assert_eq!(clock, nothing, "NO WITNESS");
+        let again = case.again(&tried, clean).map(drop);
+        assert_eq!(again, nothing, "NO WITNESS");
+        case.stand_in_by(TRACED, 0);
+        let _ = case.resume("earlier");
+        let _ = case
+            .event_of(Event::PostTool, ("earlier", ""), false)
+            .unwrap();
+        let earlier = start_clock::taken("earlier").map(drop);
+        assert_eq!(earlier, nothing, "AN EARLIER EVENT'S WITNESS");
+        let _ = case.resume("other");
+        let other = start_clock::taken("genuine").map(drop);
+        let of_other = Err("the witness is the session other's".to_owned());
+        assert_eq!(other, of_other, "ANOTHER SESSION'S WITNESS");
+        let dir = case.base.join("state/deep-diff-forge/hooks");
+        std::fs::write(state_file(&dir, "early"), "{").unwrap();
+        let _ = case.resume("early");
+        let early = start_clock::taken("early").map(drop);
+        let returned = Err("the start returned before it had looked at its links".to_owned());
+        assert_eq!(early, returned, "AN EARLY RETURN'S WITNESS");
+    }
+
+    fn a_failure_that_is_no_timeout(case: &Case, clean: &Clean) {
+        const FAILED: &str = "it did not fail at a time limit";
+        let tried = case.tried("failed", (0, commits_at(&clean.starts)));
+        let ended = case.ended();
+        assert_eq!(ended.last(), Some(&Some(128)), "(control) {ended:?}");
+        case.file_times(20);
+        let unread = unavailable(&tried.said, &clean.said).unwrap();
+        assert_eq!(unread, ["commits"], "(control)");
+        let why = ran_out(&tried.clock, &unread).expect_err("A FAILURE was taken for a timeout");
+        assert_eq!(why, format!("commits: {FAILED}"));
+        let why = case
+            .again(&tried, clean)
+            .expect_err("A FAILURE is tried again");
+        assert_eq!(why, "other statuses");
+
+        // the patch's reading fails so, and the commits' then runs out of the start's time
+        let files = clean
+            .starts
+            .iter()
+            .position(|start| start.contains(" ls-files -t "));
+        let files = files.expect("(control) no listing of the files") + 1;
+        let _ = case.tried("failed-patch", (0, files));
+        let commits = commits_at(&case.starts());
+        let tried = case.tried("failed-late", (commits, files));
+        case.file_times(20);
+        let unread = unavailable(&tried.said, &clean.said).unwrap();
+        assert_eq!(unread, ["patch", "commits"], "(control)");
+        let over = ran_out(&tried.clock, &["commits"]);
+        assert!(over.is_ok(), "(control) its time did not run out: {over:?}");
+        let why = ran_out(&tried.clock, &unread);
+        let why = why.expect_err("A FAILURE beside a timeout was taken for one");
+        assert_eq!(why, format!("patch: {FAILED}"));
+        case.again(&tried, clean)
+            .expect_err("A FAILURE beside a timeout is tried again");
+    }
+
+    fn a_shorter_limit(case: &Case) {
+        let own = Duration::from_millis(300);
+        let place = place_of(&case.base.join("repo"), Deadline::after(START_LIMIT)).unwrap();
+        // (the first asks for Git's version too)
+        for _ in 0..2 {
+            case.stand_in_by(TRACED, 0);
+            let read = commits_check(Some(&place), Deadline::after(START_LIMIT));
+            assert!(read.ok, "(control) {}", read.detail);
+        }
+        let listing = commits_at(&case.starts());
+        let looked = |time: Duration, limit: Option<Duration>, later: bool| {
+            case.stand_in_by(TRACED, listing);
+            start_clock::next_event();
+            let start = Deadline::after(time);
+            start_clock::begins("limited", start);
+            let deadline = limit.map_or(start, |limit| start.within(limit));
+            let link = commits_check(Some(&place), deadline);
+            let left = start.left();
+            while later && !start.left().is_zero() {
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+            start_clock::closes(&[(link.name.to_owned(), link.detail.clone())]);
+            assert!(!link.ok, "(control) {}", link.detail);
+            let ended = ran_out(&start_clock::taken("limited"), &["commits"]);
+            (left, start.left(), ended)
+        };
+        let (_, _, ended) = looked(own, None, false);
+        assert!(ended.is_ok(), "(control) the start's own time: {ended:?}");
+        for later in [false, true] {
+            let (left, at_the_end, ended) = looked(own * 5, Some(own), later);
+            assert!(!left.is_zero(), "(control) no time was left");
+            assert_eq!(at_the_end.is_zero(), later, "(control)");
+            let why = ended.expect_err("A SHORTER LIMIT was taken for the start's time");
+            assert_eq!(
+                why, "commits: a call's own limit, shorter than the start's time, stopped it",
+                "and the start's time ran out later: {later}"
+            );
+        }
+    }
+
     /// Every start of a resumed start, its first among them, refused once, then the same start with
     /// nothing refused (Vesper's answer 26, point 5: "Read the persisted base and ledger, not merely
     /// the outward HOLD"): each is held, a base it recorded is the earlier session's, and after the
@@ -27288,6 +28008,7 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
         let Some(part) = in_part(&test, fifth * EACH..(fifth + 1) * EACH) else {
             return;
         };
+        rerun_record("calibrating", json!({}));
         let (case, place) = resumed_place_by(TRACED);
         let (clean, verify) = (&place.starts, place.verify);
         assert!(ENTRY_LOOK <= verify[0], "{clean:#?}");
@@ -27303,10 +28024,19 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
             let listed = clean[n + 1].contains(" config --list ") && place.ended[n + 1] == Some(0);
             assert!(listed, "(control) no listing after {}", clean[n]);
         }
-        let mut refused = 0;
+        let calibrated = json!({
+            "positions": clean.len(), "parts": SWEEP_PARTS, "base": place.base, "verify": verify,
+        });
+        rerun_record("calibrated", calibrated);
+        let mut refused = Vec::new();
         for after in (part..clean.len()).step_by(SWEEP_PARTS) {
             let shown = format!("{after}, {}", clean[after]);
-            let (session, ledger, said) = case.exercised(after, &place);
+            let Exercised {
+                session,
+                attempt,
+                ledger,
+                said,
+            } = case.exercised(after, &place);
             let words = words_at(clean, after, Held::Inheritable);
             // (at the entry's look the note is said to be kept, and at no other start)
             let at_look = if after < ENTRY_LOOK { KEPT } else { "" };
@@ -27317,12 +28047,18 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
             let recorded = case.then_clean(&session, (&ledger, &said), next, &place.base, &shown);
             // (a base is recorded only when all three starts that verify it are done)
             assert_eq!(recorded, after > verify[2], "{shown}: {said}");
-            refused += 1;
+            let done = json!({
+                "position": after, "session": session, "attempt": attempt, "recorded": recorded,
+            });
+            rerun_record("position", done);
+            refused.push(after);
         }
-        assert!(refused > 0, "part {part}: nothing was refused");
+        assert!(!refused.is_empty(), "part {part}: nothing was refused");
+        rerun_record("summary", json!({"positions": refused}));
         eprintln!(
-            "{} starts of a resumed start; part {part} refused {refused} of them once each; {ENTRY_LOOK} at the entry's look, {} with no base recorded",
+            "{} starts of a resumed start; part {part} refused {} of them once each; {ENTRY_LOOK} at the entry's look, {} with no base recorded",
             clean.len(),
+            refused.len(),
             verify[2] + 1
         );
     }

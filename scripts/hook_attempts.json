@@ -1,0 +1,32 @@
+{
+  "why": "What scripts/hook_attempts.py expects a run of the hook tests on Linux to have done. It is written by hand and is not read by the tests: a sweep that became shorter, or a member that is gone, differs from it. `positions` is the number of Git starts of a clean resumed start; a change of the hooks that alters it changes this file in the same commit.",
+  "module": "hook_run::descriptor_hold_tests",
+  "attempts": 3,
+  "sweep": {
+    "positions": 85,
+    "parts": 45,
+    "members": {
+      "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_first_fifth": [0, 9],
+      "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_second_fifth": [9, 18],
+      "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_third_fifth": [18, 27],
+      "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_fourth_fifth": [27, 36],
+      "a_resumed_start_refused_anywhere_keeps_or_recovers_the_earlier_base_fifth_fifth": [36, 45]
+    }
+  },
+  "plain": {
+    "an_empty_replacement_state_does_not_discharge_a_pending_resumption": {
+      "plain": "completed"
+    },
+    "a_plain_tool_end_is_tried_again_after_a_timeout_and_a_listing_hold_only": {
+      "clean": "completed",
+      "mixed": ["out_of_time", "unlisted", "completed"]
+    },
+    "a_plain_tool_end_that_never_completes_or_says_nothing_is_no_clean_one": {
+      "clean": "completed",
+      "never": ["out_of_time", "out_of_time", "out_of_time"]
+    },
+    "an_event_with_a_start_that_was_not_counted_is_refused": {
+      "cut": ["refused"]
+    }
+  }
+}

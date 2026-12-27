@@ -145,9 +145,10 @@ jobs:
           scripts/git_admission_check.sh sentinel
       # Lane PDOOR (ruling 5, A3.1): the runner hands its steps inheritable descriptors above 2;
       # scripts/clean_child_boundary.sh closes them before cargo starts the test binaries, as the
-      # gate's test step (scripts/test_step.sh) does.
+      # gate's test step (scripts/test_step.sh) does. scripts/recorded_tests.sh holds the run's log
+      # against the plan of the hook tests' attempts, as that step does (KI-498, KI-501).
       - name: test on Linux arm64
-        run: scripts/clean_child_boundary.sh "test on Linux arm64" "the test run" cargo test --workspace --locked --no-fail-fast
+        run: scripts/clean_child_boundary.sh "test on Linux arm64" "the test run" scripts/recorded_tests.sh cargo test --workspace --locked --no-fail-fast
       # The release smoke checks the shipped (release) binary; this is the early warning on the
       # debug binary the tests built.
       - name: glibc floor of the arm64 binary
@@ -261,6 +262,8 @@ jobs:
         run: python3 -I scripts/security/test_daemon_soak.py
       - name: bench comparison regressions
         run: python3 -I scripts/test_bench_compare.py
+      - name: hook attempt record regressions
+        run: python3 -I scripts/test_hook_attempts.py
       - name: hostile daemon soak smoke
         env:
           DDF_SOAK_SECONDS: 10
@@ -426,6 +429,18 @@ jobs:
           DDF_MUTATION_OUT: ${{ runner.temp }}/ddf-diff-mutation
           CARGO_TARGET_DIR: ${{ runner.temp }}/ddf-diff-mutation-target
         run: scripts/diff_mutation.sh "origin/$BASE_REF" "$SHARD/4"
+      # The unmutated baseline's own output, raw, with the hook tests' attempt records in it
+      # (scripts/hook_attempts.py checks them in the step above): kept where the step passed, failed
+      # or was cancelled. A shard with no mutant has none, and the baseline of a shard whose mutants are
+      # all in other packages than the CLI has no attempt records.
+      - name: keep the baseline's log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (node24)
+        with:
+          name: diff-mutation-baseline-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ddf-diff-mutation/mutants.out/log/baseline.log
+          if-no-files-found: warn
+          retention-days: 30
 
   # Plan 2026-10-30 (M2): the pull request's head against its merge base, built and run on one
   # runner, alternating three times; each workload's best median per side is compared
