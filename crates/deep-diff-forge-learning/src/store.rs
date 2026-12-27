@@ -29,8 +29,121 @@ const RECEIPTS_FILE: &str = "receipts/strategy.jsonl";
 const MAX_RECEIPTS_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum size of one JSONL record, including its newline.
 const MAX_RECEIPT_LINE_BYTES: usize = 1024 * 1024;
-/// Maximum number of records materialized by [`load_receipts`].
-const MAX_RECEIPTS: usize = 100_000;
+/// The record budget: the most records [`load_receipts`] and [`count_receipts`] read, and the
+/// most [`append_receipt`] lets the store hold (a store over it cannot be read: [`StoreRefusal`]).
+pub const MAX_RECEIPTS: usize = 100_000;
+/// How long [`append_receipt`] waits for another writer's lock on the store before it refuses.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why the store refused a call, in a form a caller can word (register KI-279; review 1 of lane
+/// LEARN, rows 1 to 3). Carried as the inner error of an [`std::io::ErrorKind::InvalidData`] I/O
+/// error; [`store_refusal`] finds it. Its `Debug` holds its words, as the `&str` it replaced did.
+/// Where a store crosses two budgets, the readers and the writer meet them in one order (size on
+/// open; then, line by line, the per-record budget, the size, UTF-8 and the record count), so they
+/// name the same first cause.
+#[derive(Clone, PartialEq, Eq)]
+pub enum StoreRefusal {
+    /// The store holds [`MAX_RECEIPTS`] records: one more would make it unreadable, so
+    /// [`append_receipt`] wrote nothing.
+    RecordsFull,
+    /// The store holds more than [`MAX_RECEIPTS`] records and cannot be read (0.11.1 and earlier
+    /// could write past the budget). Nothing removes records from it but its user.
+    RecordsOver,
+    /// The store is readable, but the receipt (with the newline it may need before it) takes
+    /// `needed` bytes and only `free` are left of the 64 MiB size budget; nothing was written.
+    NoRoom {
+        /// Bytes left of the size budget.
+        free: u64,
+        /// Bytes this append needs.
+        needed: u64,
+    },
+    /// The store is larger than the 64 MiB size budget and cannot be read (two writers of 0.11.1
+    /// or earlier at once could write past it).
+    BytesOver,
+    /// The store's last line has no final newline and is at the 1 MiB per-record budget: the
+    /// newline the writer would put after it would take it over; nothing was written.
+    LastLineFull,
+    /// The store holds a line longer than the 1 MiB per-record budget (its newline included) and
+    /// cannot be read (review 2 of lane LEARN, row 2). Not [`StoreRefusal::LastLineFull`], which a
+    /// readable store gets on a write.
+    LineOver,
+    /// The store's path named another file (or none) once the writer had the lock: the store was
+    /// replaced or moved while it waited; nothing was written.
+    Replaced,
+    /// The system refused the append part-way (a full disk, or a file-size limit when the
+    /// process ignores SIGXFSZ; by default that signal ends the process): `write` is its error.
+    /// `restore` is `None` when that worked (nothing was recorded), else its error: the store's
+    /// last line may then be incomplete (review 2 of lane LEARN, row 1).
+    WriteFailed {
+        /// The system's error for the write.
+        write: String,
+        /// The system's error for setting the length back, if it failed.
+        restore: Option<String>,
+    },
+}
+
+impl std::fmt::Display for StoreRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RecordsFull => {
+                f.write_str("receipt store holds its record-count budget; nothing was appended")
+            }
+            Self::RecordsOver => f.write_str("receipt store exceeds the record-count budget"),
+            Self::NoRoom { free, needed } => write!(
+                f,
+                "receipt store has {free} bytes left of its on-disk size budget and the receipt needs {needed}; nothing was appended"
+            ),
+            Self::BytesOver => f.write_str("receipt store exceeds the on-disk size budget"),
+            Self::LastLineFull => f.write_str(
+                "receipt store's last line has no final newline and is at the per-record budget: the newline before this receipt would pass it; nothing was appended",
+            ),
+            Self::LineOver => f.write_str("receipt record exceeds the per-record budget"),
+            Self::Replaced => f.write_str(
+                "receipt store was replaced or moved while this write waited; nothing was appended",
+            ),
+            Self::WriteFailed {
+                write,
+                restore: None,
+            } => write!(
+                f,
+                "receipt store write failed ({write}) and the store was set back to its length before it; nothing was appended"
+            ),
+            Self::WriteFailed {
+                write,
+                restore: Some(restore),
+            } => write!(
+                f,
+                "receipt store write failed ({write}) and setting the store back to its length failed ({restore}): its last line may be incomplete"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Debug for StoreRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StoreRefusal")
+            .field(&self.to_string())
+            .finish()
+    }
+}
+
+impl std::error::Error for StoreRefusal {}
+
+/// The refusal behind `error`, when the store's budgets or its replacement refused the call.
+#[must_use]
+pub fn store_refusal(error: &LearningError) -> Option<StoreRefusal> {
+    match error {
+        LearningError::Io(io) => io
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<StoreRefusal>())
+            .cloned(),
+        _ => None,
+    }
+}
+
+fn refused(why: StoreRefusal) -> LearningError {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, why).into()
+}
 
 /// Pure resolver for the learning directory, given the two relevant env values.
 ///
@@ -89,9 +202,29 @@ pub fn receipts_path(dir: &Path) -> PathBuf {
 /// final newline) gets one first, so the new receipt is its own line and is
 /// never glued onto the last one.
 ///
+/// Budget refusals leave the file unchanged (register KI-279): under an exclusive `flock` of
+/// the store, taken before the store is read and held until the write, it reads the store's
+/// lines as [`load_receipts`] does (one function, `scan_lines`) and appends only when the store
+/// then holds at most [`MAX_RECEIPTS`] records and 64 MiB. Two writers at once are counted one
+/// after the other. After a write
+/// error the writer tries to restore the original length while holding the lock. If restoration
+/// succeeds, nothing was recorded. If it fails, the CLI reports both errors and part of the
+/// append may remain. A writer killed during the write (a signal, including the SIGXFSZ that a
+/// file-size limit sends by default, a crash, power) cannot take it back. If a writer stops
+/// before it restores the file, check the store before retrying. A partial JSON receipt can make
+/// it unreadable. A complete receipt missing only its newline already counts, and retrying can
+/// duplicate it. (Before 0.11.2 the record count was not checked, the size was checked without
+/// a lock, and a cut write stayed.)
+///
 /// # Errors
 /// Returns an error if the directory cannot be created, the receipt cannot be
-/// serialized, or the write fails.
+/// serialized, the write fails, another writer holds the store's lock for longer than
+/// 10 s, or the lock cannot be taken (a filesystem that refuses file locks); as a
+/// [`StoreRefusal`]: the store cannot be read for a budget ([`StoreRefusal::RecordsOver`],
+/// [`StoreRefusal::BytesOver`]), a budget would be passed ([`StoreRefusal::RecordsFull`],
+/// [`StoreRefusal::NoRoom`], [`StoreRefusal::LastLineFull`]), or the store was replaced while
+/// this writer waited ([`StoreRefusal::Replaced`]); an error of [`load_receipts`]'s line reading
+/// (the per-record budget, UTF-8) for a store its readers refuse for that.
 pub fn append_receipt(dir: &Path, receipt: &StrategyReceipt) -> Result<(), LearningError> {
     validate_receipt_for_storage(receipt)?;
     let path = receipts_path(dir);
@@ -111,22 +244,134 @@ pub fn append_receipt(dir: &Path, receipt: &StrategyReceipt) -> Result<(), Learn
         ));
     }
     let mut file = open_receipts_for_append(&path)?;
+    lock_exclusive(&file)?;
+    // Everything below is under the lock, and read through the handle that writes. The lock is
+    // on the file that was opened: one renamed over the store while this writer waited (an
+    // editor's save) is not it, and a record appended here would be in no store.
+    still_the_store(&path, &file)?;
     let current_len = file.metadata()?.len();
-    if current_len > 0 {
-        // Writes still go to the end (O_APPEND); the seek only reads the last byte.
-        let mut last = [0_u8];
-        file.seek(SeekFrom::End(-1))?;
-        file.read_exact(&mut last)?;
-        if last != *b"\n" {
-            line.insert(0, '\n');
+    // First the store as its readers read it (the same refusals in the same order), then the room
+    // this receipt needs: a store that is unreadable is named so on a write too.
+    file.seek(SeekFrom::Start(0))?;
+    let scan = scan_lines(&mut BufReader::new(&file), |_, _| Ok(()))?;
+    if scan.records >= MAX_RECEIPTS {
+        return Err(refused(StoreRefusal::RecordsFull));
+    }
+    if scan.open_tail > 0 {
+        // The newline put after an unterminated final line belongs to that line when it is read:
+        // a line at the per-record budget would pass it (a blank one too: the length is checked
+        // before blanks are skipped).
+        if scan.open_tail >= MAX_RECEIPT_LINE_BYTES {
+            return Err(refused(StoreRefusal::LastLineFull));
+        }
+        line.insert(0, '\n');
+    }
+    let needed = line.len() as u64;
+    if current_len.saturating_add(needed) > MAX_RECEIPTS_BYTES {
+        return Err(refused(StoreRefusal::NoRoom {
+            free: MAX_RECEIPTS_BYTES.saturating_sub(current_len),
+            needed,
+        }));
+    }
+    write_or_restore(&file, current_len, line.as_bytes(), |mut file, bytes| {
+        file.write_all(bytes)
+    })
+}
+
+/// Append `bytes` to the locked store `file` of `length` bytes through `write`; when the write
+/// fails (the system refused it part-way: a full disk, or a file-size limit when the process
+/// ignores SIGXFSZ), set the file back to `length` on the same descriptor, still under the lock,
+/// so that, when that succeeds, no part of the record stays in the store
+/// ([`StoreRefusal::WriteFailed`]; review 2 of lane LEARN, row 1). A writer killed during the
+/// write (a signal, including the default SIGXFSZ of a file-size limit, a crash, power) cannot do
+/// this. If a writer stops before it restores the file, check the store before retrying. A
+/// partial JSON receipt can make it unreadable. A complete receipt missing only its newline
+/// already counts, and retrying can duplicate it.
+fn write_or_restore(
+    file: &File,
+    length: u64,
+    bytes: &[u8],
+    write: impl FnOnce(&File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), LearningError> {
+    let Err(error) = write(file, bytes) else {
+        return Ok(());
+    };
+    let restore = file.set_len(length).err().map(|error| error.to_string());
+    Err(refused(StoreRefusal::WriteFailed {
+        write: error.to_string(),
+        restore,
+    }))
+}
+
+/// The store's path still names `file`, a regular file that is not a link (review 1 of lane
+/// LEARN, row 2). Checked after the lock is taken; a replacement after this check and before the
+/// append is the advisory lock's limit (a program that does not take the lock is not held by it).
+#[cfg(unix)]
+fn still_the_store(path: &Path, file: &File) -> Result<(), LearningError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let opened = file.metadata()?;
+    let replaced = || refused(StoreRefusal::Replaced);
+    match fs::symlink_metadata(path) {
+        Ok(named)
+            if named.file_type().is_file()
+                && (named.dev(), named.ino()) == (opened.dev(), opened.ino()) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(replaced()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(replaced()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Outside Unix there is no lock to wait for (the supported platforms are Linux and macOS).
+#[cfg(not(unix))]
+fn still_the_store(_path: &Path, _file: &File) -> Result<(), LearningError> {
+    Ok(())
+}
+
+/// Take an exclusive `flock` of the store, waiting at most [`LOCK_WAIT`] for another writer.
+/// It is released when `file` is closed.
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the store's lock door: a writer waits a bounded time, in short sleeps, for another writer of the store"
+)]
+fn lock_exclusive(file: &File) -> Result<(), LearningError> {
+    use rustix::fs::{FlockOperation, flock};
+    let start = std::time::Instant::now();
+    loop {
+        match flock(file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR)
+                if start.elapsed() < LOCK_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "another writer held the receipt store's lock; nothing was appended",
+                )
+                .into());
+            }
+            Err(errno) => {
+                let error = std::io::Error::from(errno);
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "the receipt store's lock (flock) could not be taken: {error}; nothing was appended"
+                    ),
+                )
+                .into());
+            }
         }
     }
-    if current_len.saturating_add(line.len() as u64) > MAX_RECEIPTS_BYTES {
-        return Err(invalid_data(
-            "receipt store exceeds the on-disk size budget",
-        ));
-    }
-    file.write_all(line.as_bytes())?;
+}
+
+/// Outside Unix the store is not locked (the supported platforms are Linux and macOS).
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &File) -> Result<(), LearningError> {
     Ok(())
 }
 
@@ -239,9 +484,7 @@ fn validate_receipts_file(path_metadata: &fs::Metadata, file: &File) -> Result<(
         }
     }
     if file_metadata.len() > MAX_RECEIPTS_BYTES {
-        return Err(invalid_data(
-            "receipt store exceeds the on-disk size budget",
-        ));
+        return Err(refused(StoreRefusal::BytesOver));
     }
     Ok(())
 }
@@ -286,17 +529,67 @@ fn open_receipts_for_read(path: &Path) -> Result<Option<File>, LearningError> {
     existing_receipts_file(path).map(|entry| entry.map(|(_, file)| file))
 }
 
-fn read_capped_line(
-    reader: &mut BufReader<File>,
-    line: &mut Vec<u8>,
-) -> Result<usize, LearningError> {
+fn read_capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usize, LearningError> {
     let read = reader
         .take(MAX_RECEIPT_LINE_BYTES as u64 + 1)
         .read_until(b'\n', line)?;
     if line.len() > MAX_RECEIPT_LINE_BYTES {
-        return Err(invalid_data("receipt record exceeds the per-record budget"));
+        return Err(refused(StoreRefusal::LineOver));
     }
     Ok(read)
+}
+
+/// Read the store's lines as every reader and the writer read them: each line within the
+/// per-record budget, the whole within the size budget, valid UTF-8, a blank line no record,
+/// and at most [`MAX_RECEIPTS`] records ([`StoreRefusal::RecordsOver`] for one more). `record` gets
+/// each record's line number and trimmed text. Returns the number of records and the length of
+/// an unterminated final line. One function, so the count [`append_receipt`] checks is the count
+/// [`load_receipts`] refuses on (KI-279). It checks the physical budgets and UTF-8 only: what a
+/// record holds is `record`'s to check (only [`load_receipts`] parses it).
+fn scan_lines(
+    reader: &mut impl BufRead,
+    mut record: impl FnMut(usize, &str) -> Result<(), LearningError>,
+) -> Result<Scan, LearningError> {
+    let mut line = Vec::new();
+    let mut total_read = 0_u64;
+    let mut number = 0_usize;
+    let mut records = 0_usize;
+    let mut open_tail = 0_usize;
+    loop {
+        line.clear();
+        let read = read_capped_line(reader, &mut line)?;
+        if read == 0 {
+            break;
+        }
+        // A line without its newline can only be the last one.
+        open_tail = if line.ends_with(b"\n") { 0 } else { line.len() };
+        number += 1;
+        total_read = total_read.saturating_add(read as u64);
+        if total_read > MAX_RECEIPTS_BYTES {
+            return Err(refused(StoreRefusal::BytesOver));
+        }
+        let line = std::str::from_utf8(&line)
+            .map_err(|_| invalid_data("receipt store contains invalid UTF-8"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if records >= MAX_RECEIPTS {
+            return Err(refused(StoreRefusal::RecordsOver));
+        }
+        record(number, trimmed)?;
+        records += 1;
+    }
+    Ok(Scan { records, open_tail })
+}
+
+/// What [`scan_lines`] found.
+struct Scan {
+    /// The records (non-blank lines).
+    records: usize,
+    /// The length of the final line when it has no newline (a torn write or a hand edit), else 0.
+    /// The writer puts a newline after it, which makes it one byte longer (KI-279, review 1).
+    open_tail: usize,
 }
 
 /// Load all receipts under `dir`.
@@ -311,42 +604,15 @@ fn read_capped_line(
 ///
 /// # Errors
 /// Returns an error if the file exists but cannot be read, or if a non-blank
-/// line fails to parse.
+/// line fails to parse; [`StoreRefusal::RecordsOver`] for a store of more than
+/// [`MAX_RECEIPTS`] records.
 pub fn load_receipts(dir: &Path) -> Result<Vec<StrategyReceipt>, LearningError> {
     let path = receipts_path(dir);
     let Some(file) = open_receipts_for_read(&path)? else {
         return Ok(Vec::new());
     };
-    let reader = BufReader::new(file);
-    let mut reader = reader;
     let mut receipts = Vec::new();
-    let mut line = Vec::new();
-    let mut total_read = 0_u64;
-    let mut number = 0_usize;
-    loop {
-        line.clear();
-        let read = read_capped_line(&mut reader, &mut line)?;
-        if read == 0 {
-            break;
-        }
-        number += 1;
-        total_read = total_read.saturating_add(read as u64);
-        if total_read > MAX_RECEIPTS_BYTES {
-            return Err(invalid_data(
-                "receipt store grew beyond the on-disk size budget while reading",
-            ));
-        }
-        let line = std::str::from_utf8(&line)
-            .map_err(|_| invalid_data("receipt store contains invalid UTF-8"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if receipts.len() >= MAX_RECEIPTS {
-            return Err(invalid_data(
-                "receipt store exceeds the record-count budget",
-            ));
-        }
+    scan_lines(&mut BufReader::new(file), |number, trimmed| {
         let receipt = StrategyReceipt::from_stored_json(trimmed)
             .and_then(|receipt| validate_receipt_for_storage(&receipt).map(|()| receipt))
             .map_err(|error| {
@@ -356,47 +622,22 @@ pub fn load_receipts(dir: &Path) -> Result<Vec<StrategyReceipt>, LearningError> 
                 ))
             })?;
         receipts.push(receipt);
-    }
+        Ok(())
+    })?;
     Ok(receipts)
 }
 
 /// Count receipts under `dir` without fully materializing them.
 ///
 /// # Errors
-/// Returns an error if the file exists but cannot be read.
+/// Returns an error if the file exists but cannot be read; [`StoreRefusal::RecordsOver`] for a store
+/// of more than [`MAX_RECEIPTS`] records.
 pub fn count_receipts(dir: &Path) -> Result<usize, LearningError> {
     let path = receipts_path(dir);
     let Some(file) = open_receipts_for_read(&path)? else {
         return Ok(0);
     };
-    let mut reader = BufReader::new(file);
-    let mut n = 0;
-    let mut line = Vec::new();
-    let mut total_read = 0_u64;
-    loop {
-        line.clear();
-        let read = read_capped_line(&mut reader, &mut line)?;
-        if read == 0 {
-            break;
-        }
-        total_read = total_read.saturating_add(read as u64);
-        if total_read > MAX_RECEIPTS_BYTES {
-            return Err(invalid_data(
-                "receipt store grew beyond the on-disk size budget while reading",
-            ));
-        }
-        let line = std::str::from_utf8(&line)
-            .map_err(|_| invalid_data("receipt store contains invalid UTF-8"))?;
-        if !line.trim().is_empty() {
-            n += 1;
-            if n > MAX_RECEIPTS {
-                return Err(invalid_data(
-                    "receipt store exceeds the record-count budget",
-                ));
-            }
-        }
-    }
-    Ok(n)
+    scan_lines(&mut BufReader::new(file), |_, _| Ok(())).map(|scan| scan.records)
 }
 
 #[cfg(test)]
@@ -744,27 +985,467 @@ mod tests {
         }
     }
 
-    /// An append that would take the store past its on-disk budget is refused, and the store is
-    /// left as it was. A store exactly at the budget is still readable.
+    /// A store of `n` copies of one receipt's line, written as a hand edit would (0600).
+    fn store_of(dir: &Path, n: usize) -> Vec<u8> {
+        let mut one = receipt(Strategy::Patch, ReviewOutcome::Accepted)
+            .to_json()
+            .unwrap();
+        one.push('\n');
+        let body = one.repeat(n).into_bytes();
+        write_private(&receipts_path(dir), &body);
+        body
+    }
+
+    /// Register KI-279. A store one
+    /// record under the budget takes one more and is still read whole; a store at the budget
+    /// refuses the next by [`StoreRefusal::RecordsFull`] and is left byte for byte as it was, and still
+    /// read. (0.11.1 appended record 100,001, said "recorded", and from then on every read
+    /// failed.)
     #[test]
-    fn append_refuses_to_grow_the_store_past_its_budget() {
+    fn an_append_at_the_record_budget_is_refused_and_writes_nothing() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        store_of(&dir, MAX_RECEIPTS - 1);
+        append_receipt(&dir, &receipt(Strategy::Syntax, ReviewOutcome::Accepted)).unwrap();
+        assert_eq!(load_receipts(&dir).unwrap().len(), MAX_RECEIPTS);
+        let before = fs::read(receipts_path(&dir)).unwrap();
+        let refused = append_receipt(&dir, &receipt(Strategy::Syntax, ReviewOutcome::Accepted))
+            .expect_err("an append past the record budget was written");
+        assert_eq!(
+            store_refusal(&refused),
+            Some(StoreRefusal::RecordsFull),
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().contains("record-count budget"),
+            "{refused}"
+        );
+        assert_eq!(
+            fs::read(receipts_path(&dir)).unwrap(),
+            before,
+            "the store changed"
+        );
+        assert_eq!(count_receipts(&dir).unwrap(), MAX_RECEIPTS);
+        assert_eq!(load_receipts(&dir).unwrap().len(), MAX_RECEIPTS);
+    }
+
+    /// Review 1 of lane LEARN (both readers, F1 / LEARN-A-M1): the newline the writer puts after
+    /// an unterminated final line makes that line one byte longer when it is read. A final line
+    /// at the per-record budget, a receipt padded with spaces or a line of white space only, is
+    /// readable; the append that would take it over is refused and writes nothing, and the store
+    /// stays readable. One byte below, the append is kept and the store is read whole.
+    #[test]
+    fn an_unterminated_last_line_at_the_per_record_budget_takes_no_append() {
+        let mut padded = receipt(Strategy::Patch, ReviewOutcome::Accepted)
+            .to_json()
+            .unwrap()
+            .into_bytes();
+        let blank = vec![b' '; MAX_RECEIPT_LINE_BYTES];
+        padded.resize(MAX_RECEIPT_LINE_BYTES, b' ');
+        for (last, records) in [(padded, 1), (blank, 0)] {
+            let scratch = Scratch::new("learn-store");
+            let dir = scratch.join("store");
+            let path = receipts_path(&dir);
+            write_private(&path, &last);
+            assert_eq!(load_receipts(&dir).unwrap().len(), records);
+            let refused = append_receipt(&dir, &receipt(Strategy::Syntax, ReviewOutcome::Accepted))
+                .expect_err("an append took the last line past the per-record budget");
+            assert!(
+                refused.to_string().contains("per-record budget"),
+                "{refused}"
+            );
+            assert!(
+                refused.to_string().contains("nothing was appended"),
+                "{refused}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), last, "the store changed");
+            assert_eq!(load_receipts(&dir).unwrap().len(), records);
+
+            write_private(&path, &last[..MAX_RECEIPT_LINE_BYTES - 1]);
+            append_receipt(&dir, &receipt(Strategy::Syntax, ReviewOutcome::Accepted)).unwrap();
+            assert_eq!(load_receipts(&dir).unwrap().len(), records + 1);
+        }
+    }
+
+    /// A store already over the budget (0.11.1 could write one) is refused by
+    /// [`StoreRefusal::RecordsOver`] by both readers and by the writer, which appends nothing to it: the
+    /// store is its user's data and is never trimmed.
+    #[test]
+    fn a_store_over_the_record_budget_is_refused_by_name_and_left_as_it_is() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        let before = store_of(&dir, MAX_RECEIPTS + 1);
+        let refusals = [
+            count_receipts(&dir).map(drop),
+            load_receipts(&dir).map(drop),
+            append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted)),
+        ];
+        for refused in refusals {
+            let refused = refused.expect_err("a store over the record budget was accepted");
+            assert_eq!(
+                store_refusal(&refused),
+                Some(StoreRefusal::RecordsOver),
+                "{refused}"
+            );
+            assert_eq!(
+                refused.to_string(),
+                "io error: receipt store exceeds the record-count budget"
+            );
+        }
+        assert_eq!(
+            fs::read(receipts_path(&dir)).unwrap(),
+            before,
+            "the store changed"
+        );
+    }
+
+    /// Writers that start together while another holds the store's lock: in the order they get
+    /// it, each counts the store as the one before it left it, so of eight writers at one record
+    /// under the budget exactly one appends. The lock is held long enough for every writer to
+    /// have opened the store (and, were the count taken before the lock, counted it).
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test holds the lock for a measured time"
+    )]
+    fn writers_at_once_at_the_record_budget_never_pass_it() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        store_of(&dir, MAX_RECEIPTS - 1);
+        let holder = File::open(receipts_path(&dir)).unwrap();
+        rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        append_receipt(&dir, &receipt(Strategy::Hybrid, ReviewOutcome::Accepted))
+                    })
+                })
+                .collect();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(holder);
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let appended = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(appended, 1, "{results:?}");
+        for refused in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert_eq!(
+                store_refusal(refused),
+                Some(StoreRefusal::RecordsFull),
+                "{refused}"
+            );
+        }
+        assert_eq!(load_receipts(&dir).unwrap().len(), MAX_RECEIPTS);
+    }
+
+    /// The size budget under the same lock: eight writers at once, 300 bytes under the budget,
+    /// where one receipt fits and two do not. (0.11.1 checked the size without a lock: two of
+    /// eight appended and the store passed its budget, measured.)
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test holds the lock for a measured time"
+    )]
+    fn writers_at_once_near_the_size_budget_never_pass_it() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        let path = receipts_path(&dir);
+        let size = usize::try_from(MAX_RECEIPTS_BYTES).unwrap();
+        write_private(&path, &blank_padding(size - 300));
+        let holder = File::open(&path).unwrap();
+        rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Rejected))
+                    })
+                })
+                .collect();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(holder);
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert!(fs::metadata(&path).unwrap().len() <= MAX_RECEIPTS_BYTES);
+        assert_eq!(load_receipts(&dir).unwrap().len(), 1);
+    }
+
+    /// Review 1 of lane LEARN, row 2 (the Claude reviewer's R2, measured): a store replaced by a
+    /// rename while a writer waits for the lock (an editor's save) is not the file the writer
+    /// locked. The writer refuses and writes to neither file; before, it appended to the unlinked
+    /// file and said "recorded" for a record that was in no store.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test holds the lock for a measured time"
+    )]
+    fn a_store_replaced_while_a_writer_waits_takes_no_append() {
         let scratch = Scratch::new("learn-store");
         let dir = scratch.join("store");
         append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted)).unwrap();
         let path = receipts_path(&dir);
-        OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(MAX_RECEIPTS_BYTES)
-            .unwrap();
-        let result = append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted))
-            .map_err(|error| error.to_string());
+        let original = fs::read(&path).unwrap();
+        let holder = File::open(&path).unwrap();
+        rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let copy = dir.join("receipts/strategy.jsonl.saved");
+        write_private(&copy, &original);
+        let mut replaced = File::open(&path).unwrap();
+        let result = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                append_receipt(&dir, &receipt(Strategy::Hybrid, ReviewOutcome::Accepted))
+            });
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            fs::rename(&copy, &path).unwrap();
+            drop(holder);
+            writer.join().unwrap()
+        });
+        let refused = result.expect_err("a record was appended to a replaced store");
         assert!(
-            matches!(&result, Err(error) if error.contains("on-disk size budget")),
-            "an append past the size budget was not refused by it: {result:?}"
+            refused
+                .to_string()
+                .contains("replaced or moved while this write waited"),
+            "{refused}"
         );
-        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_RECEIPTS_BYTES);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original,
+            "the store that replaced it changed"
+        );
+        let mut old = Vec::new();
+        replaced.read_to_end(&mut old).unwrap();
+        assert_eq!(
+            old, original,
+            "a record went into the replaced (unlinked) file"
+        );
+        assert_eq!(load_receipts(&dir).unwrap().len(), 1);
+    }
+
+    /// Review 2 of lane LEARN, row 1 (both readers, measured): a write the system cuts short left
+    /// part of a record in the store (20 of 200 bytes: the store unreadable; 199: the record whole
+    /// but for its newline, and a retry duplicated it). The writer sets the file back to its length
+    /// before the append and says so; when that fails too it says the last line may be incomplete.
+    /// (The whole path through the CLI under a file-size limit: the cli test
+    /// `a_write_cut_short_leaves_the_store_as_it_was`.)
+    #[test]
+    fn a_write_cut_short_is_taken_back() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted)).unwrap();
+        let path = receipts_path(&dir);
+        let before = fs::read(&path).unwrap();
+        let mut line = receipt(Strategy::Hybrid, ReviewOutcome::Accepted)
+            .to_json()
+            .unwrap();
+        line.push('\n');
+        for admitted in [0, 20, line.len() - 1] {
+            let file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let refused = write_or_restore(
+                &file,
+                before.len() as u64,
+                line.as_bytes(),
+                |mut file, bytes| {
+                    file.write_all(&bytes[..admitted])?;
+                    Err(std::io::Error::other("File too large"))
+                },
+            )
+            .expect_err("a cut write was reported written");
+            assert_eq!(
+                store_refusal(&refused),
+                Some(StoreRefusal::WriteFailed {
+                    write: "File too large".to_owned(),
+                    restore: None
+                }),
+                "{refused}"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                before,
+                "{admitted} bytes stayed in the store"
+            );
+            assert_eq!(load_receipts(&dir).unwrap().len(), 1);
+        }
+        // the restore fails too (a descriptor that cannot set the length): said, not hidden
+        let read_only = File::open(&path).unwrap();
+        let refused = write_or_restore(&read_only, 0, line.as_bytes(), |_, _| {
+            Err(std::io::Error::other("File too large"))
+        })
+        .expect_err("a cut write was reported written");
+        assert!(
+            matches!(
+                store_refusal(&refused),
+                Some(StoreRefusal::WriteFailed {
+                    restore: Some(_),
+                    ..
+                })
+            ),
+            "{refused}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("its last line may be incomplete"),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    /// A writer that cannot get the lock within [`LOCK_WAIT`] refuses by name and appends
+    /// nothing; the lock is released with the holder's handle.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test holds the lock for a measured time"
+    )]
+    fn a_writer_refuses_when_another_holds_the_lock_past_the_wait() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted)).unwrap();
+        let holder = File::open(receipts_path(&dir)).unwrap();
+        rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let started = std::time::Instant::now();
+        let refused = append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted))
+            .expect_err("an append went past a held lock");
+        assert!(started.elapsed() >= LOCK_WAIT, "{:?}", started.elapsed());
+        assert!(
+            refused
+                .to_string()
+                .contains("held the receipt store's lock"),
+            "{refused}"
+        );
+        assert_eq!(count_receipts(&dir).unwrap(), 1);
+        drop(holder);
+        append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted)).unwrap();
+        assert_eq!(count_receipts(&dir).unwrap(), 2);
+    }
+
+    /// An append that would take a readable store past its on-disk budget is refused by
+    /// [`StoreRefusal::NoRoom`], with the bytes left and the bytes it needs, and the store is left
+    /// as it was. (Its fixture was a sparse file of zero bytes up to the budget until review 1 of
+    /// lane LEARN: a store its readers refuse for the per-record budget; the writer now names the
+    /// readers' first cause for such a store, `an_unreadable_store_is_named_by_its_first_cause`.)
+    #[test]
+    fn append_refuses_to_grow_the_store_past_its_budget() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        let path = receipts_path(&dir);
+        let size = usize::try_from(MAX_RECEIPTS_BYTES).unwrap();
+        write_private(&path, &blank_padding(size - 10));
+        let refused = append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted))
+            .expect_err("an append past the size budget was written");
+        let needed = receipt(Strategy::Patch, ReviewOutcome::Accepted)
+            .to_json()
+            .unwrap()
+            .len() as u64
+            + 1;
+        assert_eq!(
+            store_refusal(&refused),
+            Some(StoreRefusal::NoRoom { free: 10, needed }),
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().contains("on-disk size budget"),
+            "{refused}"
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_RECEIPTS_BYTES - 10);
+        assert_eq!(load_receipts(&dir).unwrap().len(), 0);
+    }
+
+    /// Review 1 of lane LEARN, row 3 (Astra's fixtures): where a store crosses two budgets, the
+    /// readers and the writer name one first cause, typed. Over the size budget by a byte:
+    /// [`StoreRefusal::BytesOver`] on both read paths and on a write. Exactly at the size budget
+    /// with 100,001 records: [`StoreRefusal::RecordsOver`] on both (the writer said the size
+    /// before). Exactly at the size budget with 100,000 records: readable, and a write is refused by
+    /// the record budget. A sparse store of zero bytes, and a line of 1,048,576 spaces with its
+    /// newline: [`StoreRefusal::LineOver`], everywhere (review 2 of lane LEARN, row 2). No refusal
+    /// changes the store.
+    #[test]
+    fn an_unreadable_store_is_named_by_its_first_cause() {
+        let size = usize::try_from(MAX_RECEIPTS_BYTES).unwrap();
+        let mut one = receipt(Strategy::Patch, ReviewOutcome::Accepted)
+            .to_json()
+            .unwrap()
+            .into_bytes();
+        one.push(b'\n');
+        let at_size = |records: usize| {
+            let mut body = one.repeat(records);
+            body.extend(blank_padding(size - body.len()));
+            body
+        };
+        let cases: [(Vec<u8>, Option<StoreRefusal>, Option<StoreRefusal>); 5] = [
+            (
+                blank_padding(size + 1),
+                Some(StoreRefusal::BytesOver),
+                Some(StoreRefusal::BytesOver),
+            ),
+            (
+                at_size(MAX_RECEIPTS + 1),
+                Some(StoreRefusal::RecordsOver),
+                Some(StoreRefusal::RecordsOver),
+            ),
+            (at_size(MAX_RECEIPTS), None, Some(StoreRefusal::RecordsFull)),
+            (
+                vec![0; size],
+                Some(StoreRefusal::LineOver),
+                Some(StoreRefusal::LineOver),
+            ),
+            (
+                [&vec![b' '; MAX_RECEIPT_LINE_BYTES][..], b"\n"].concat(),
+                Some(StoreRefusal::LineOver),
+                Some(StoreRefusal::LineOver),
+            ),
+        ];
+        for (body, read, write) in cases {
+            let scratch = Scratch::new("learn-store");
+            let dir = scratch.join("store");
+            let path = receipts_path(&dir);
+            write_private(&path, &body);
+            let refusals = [
+                count_receipts(&dir).map(drop),
+                load_receipts(&dir).map(drop),
+                append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted)),
+            ];
+            let [count, load, append] =
+                refusals.map(|r| r.map_err(|e| (store_refusal(&e), e.to_string())));
+            if read == Some(StoreRefusal::LineOver) {
+                for refusal in [&count, &load, &append] {
+                    let (_, words) = refusal
+                        .as_ref()
+                        .expect_err("a line over the budget was read");
+                    assert!(words.contains("per-record budget"), "{words}");
+                }
+            }
+            {
+                assert_eq!(
+                    count.as_ref().err().and_then(|e| e.0.clone()),
+                    read,
+                    "{count:?}"
+                );
+                assert_eq!(
+                    load.as_ref().err().and_then(|e| e.0.clone()),
+                    read,
+                    "{load:?}"
+                );
+                assert_eq!(
+                    append.as_ref().err().and_then(|e| e.0.clone()),
+                    write,
+                    "{append:?}"
+                );
+            }
+            assert!(fs::read(&path).unwrap() == body, "the store changed");
+        }
     }
 
     /// One byte over the on-disk budget, in lines each within the per-record budget, is refused

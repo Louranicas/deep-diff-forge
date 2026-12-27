@@ -18,8 +18,11 @@
 //! before its records are made until after its ledger append; `agent policy-accept` takes it for
 //! its compare-and-swap and its append. **Lock order:** a session's own lock (the stop's state),
 //! then the project lock, then the ledger's own lock (taken inside `ledger::append`); never the
-//! reverse. `agent policy-accept` takes the project lock alone. Every wait is bounded, so no
-//! two of them can wait on each other for ever.
+//! reverse. The state directory's write turn (a `flock` on the hooks' state directory, held for
+//! a write of a session's state alone: `hook_run`'s `Session::keep`) is taken last, also while
+//! a stop holds the project lock, and its holder waits for no other lock. `agent policy-accept`
+//! takes the project lock alone. Every wait is bounded, so no two of them can wait on each
+//! other for ever.
 
 use serde_json::{Value, json};
 use std::io::{Read as _, Seek as _, Write as _};
