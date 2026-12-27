@@ -586,10 +586,10 @@ pub(crate) enum StartUnknown {
 /// The extent of the ledger in `own` now, for a resumption that begins: read whole under its lock
 /// ([`whole_bytes`]). `Err` where that is not had: what is read beside a writer is no one moment's
 /// ledger. `Err` too where the policy record cannot be read, or names a history that the ledger does
-/// not begin with, or has lost its binding where the ledger has no first record: a ledger that is
+/// not begin with, or holds no whole binding where the ledger has no first record: a ledger that is
 /// missing or empty then is an unavailable history, and not one with no start in it (register KI-506
-/// and KI-495; Vesper's answers 49, point 2, 50 and 53, B). One that is missing with no
-/// history named is empty. A damaged one keeps its extent, which says so ([`StartUnknown::Hidden`]).
+/// and KI-495; Vesper's answers 49, point 2, 50, 53, B, and 54). One that is missing with no
+/// policy record is empty. A damaged one keeps its extent, which says so ([`StartUnknown::Hidden`]).
 ///
 /// That an extent was had says nothing of the project's history now ([`history`]).
 pub(crate) fn extent(own: &Path) -> Result<Extent, String> {
@@ -603,11 +603,7 @@ fn extent_by(
     mut read: impl FnMut() -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Extent, String> {
     // (the policy record first, as in [`history`])
-    let bound = match crate::policy_record::bound(own)? {
-        // (not text: refused as every policy record that cannot be read is)
-        Bound::Unknown(Some(why)) => return Err(why),
-        bound => bound,
-    };
+    let bound = crate::policy_record::bound(own)?;
     let bytes = read()?;
     let extent = (bytes.as_deref()).map_or_else(Extent::empty, Extent::of);
     let damaged = extent.sound_bytes != extent.bytes;
@@ -618,7 +614,7 @@ fn extent_by(
         .map(|bytes| bytes.get(..sound).unwrap_or(bytes));
     match held(first, bound) {
         History::Usable => Ok(extent),
-        History::NoFirstRecord(_) | History::Unknown if damaged => Ok(extent),
+        History::NoFirstRecord(_) | History::Unknown(_) if damaged => Ok(extent),
         _ => Err("the ledger does not hold the history the policy record names".to_owned()),
     }
 }
@@ -769,14 +765,15 @@ pub(crate) enum History {
     NoFirstRecord(crate::policy_record::Binding),
     /// The ledger is whole and its first record is not the one the policy record names.
     OtherFirstRecord(crate::policy_record::Binding, Baseline),
-    /// There is no ledger, or a whole one with no first record, and the policy record has lost its
-    /// binding ([`crate::policy_record::Bound::Unknown`]): that there was a history is not disproved,
-    /// and which one it was is not known.
-    Unknown,
+    /// There is no ledger, or a whole one with no first record, and the policy record is there and holds
+    /// no whole binding ([`crate::policy_record::Bound::Unknown`]) or cannot be read, for this reason:
+    /// that there was a history is not disproved, and which one it was is not known.
+    Unknown(Option<String>),
     /// The ledger is there and cannot be used as it stands, for this reason; and whether the policy
-    /// record names a history, or lost its binding: this is then not known to hold that history.
+    /// record is there: this is then not known to hold the history that it was made beside.
     Damaged(String, bool),
-    /// The policy record is there and cannot be read whole, for this reason.
+    /// The ledger has its first record, and the policy record is there and cannot be read, for this
+    /// reason: the accepted policy is not known.
     RecordUnread(String),
 }
 
@@ -796,19 +793,19 @@ pub(crate) fn history(own: &Path) -> History {
     let bytes = match sound_bytes(own) {
         Ok(bytes) => bytes,
         Err(why) => {
-            let named = matches!(bound, Ok(Bound::To(_) | Bound::Unknown(_)));
-            return History::Damaged(why, named);
+            return History::Damaged(why, bound != Ok(Bound::Nothing));
         }
     };
     match bound {
         Ok(bound) => held(bytes.as_deref(), bound),
+        Err(why) if bytes.as_deref().and_then(baseline_in).is_none() => History::Unknown(Some(why)),
         Err(why) => History::RecordUnread(why),
     }
 }
 
 /// [`history`] of a whole ledger's `bytes` (`None`: there is none) beside what the policy record
-/// says. A record that lost its binding is bound again beside a first record that is there, and only
-/// there: a first binding that a crash cut is no reason to take no history for one.
+/// says. A record with no whole binding is bound beside a first record that is there, and only there: a
+/// first binding that a crash cut, or kept from being written, is no reason to take no history for one.
 fn held(bytes: Option<&[u8]>, bound: Bound) -> History {
     match (bytes, bound) {
         (_, Bound::Nothing) => History::Usable,
@@ -818,9 +815,9 @@ fn held(bytes: Option<&[u8]>, bound: Bound) -> History {
             Some(now) if !named_by(&binding, &now) => History::OtherFirstRecord(binding, now),
             Some(_) => History::Usable,
         },
-        (bytes, Bound::Unknown(unread)) => match bytes.and_then(baseline_in) {
-            None => History::Unknown,
-            Some(_) => unread.map_or(History::Usable, History::RecordUnread),
+        (bytes, Bound::Unknown) => match bytes.and_then(baseline_in) {
+            None => History::Unknown(None),
+            Some(_) => History::Usable,
         },
     }
 }
@@ -857,13 +854,13 @@ pub(crate) fn absent(own: &Path) -> bool {
 /// and 38, point 1). `bound` was read before the ledger, as in [`history`].
 fn not_begun_anew(bound: &Result<Bound, String>, bytes: Option<&[u8]>) -> Result<(), String> {
     match (bound, bytes.and_then(baseline_in)) {
-        (Ok(Bound::Nothing), _) | (Ok(Bound::Unknown(_)) | Err(_), Some(_)) => Ok(()),
+        (Ok(Bound::Nothing), _) | (Ok(Bound::Unknown) | Err(_), Some(_)) => Ok(()),
         (Ok(Bound::To(binding)), Some(now)) if named_by(binding, &now) => Ok(()),
         (Ok(Bound::To(_)), _) => Err(
             "it does not hold the history this project's policy record names, so nothing was written to it"
                 .to_owned(),
         ),
-        (Ok(Bound::Unknown(_)), None) => Err(
+        (Ok(Bound::Unknown), None) => Err(
             "it has no first record, and this project's policy record holds no whole binding that would say whether there was one, so nothing was written to it"
                 .to_owned(),
         ),
@@ -2093,11 +2090,53 @@ mod tests {
         assert_eq!(first_baseline(&own).unwrap(), Some(first));
     }
 
+    /// The ledger `text` without its first record.
+    fn headless(text: &str) -> String {
+        let headless = (text.lines())
+            .filter(|line| !line.contains("\"kind\":\"baseline\""))
+            .fold(String::new(), |all, line| all + line + "\n");
+        assert!(!headless.is_empty() && headless.len() < text.len());
+        headless
+    }
+
+    /// Beside the policy record in `own` as it stands, with no ledger, an empty one and `text` without its
+    /// first record: no writer takes a record or makes a file, and no extent is given. `text` stands there
+    /// after it.
+    fn nothing_is_written(
+        own: &Path,
+        text: &str,
+        first: &Baseline,
+        held: &crate::policy_record::ProjectLock,
+        what: &str,
+    ) {
+        let (ledger, record) = (own.join(FILE), own.join("policy.jsonl"));
+        let (held, wait) = (Some(held), Duration::from_millis(200));
+        for ledger_is in [None, Some(String::new()), Some(headless(text))] {
+            std::fs::write(&ledger, ledger_is.as_deref().unwrap_or_default()).unwrap();
+            if ledger_is.is_none() {
+                std::fs::remove_file(&ledger).unwrap();
+            }
+            let policy = std::fs::read(&record).unwrap();
+            assert!(
+                append_start(own, "n", "t", Some(ID), Some(first), held, wait).is_err()
+                    && append_baseline(own, first, held, wait).is_err()
+                    && append_check(own, "n", 1, 0, held, wait).is_err()
+                    && append_stop(own, "n", &[], "", held, wait).is_err(),
+                "{what}: A RECORD was taken"
+            );
+            assert!(extent(own).is_err(), "{what}: AN EXTENT was given");
+            let now = std::fs::read_to_string(&ledger).ok();
+            assert_eq!(now, ledger_is, "{what}: THE LEDGER was written");
+            assert_eq!(std::fs::read(&record).unwrap(), policy, "{what}");
+        }
+        std::fs::write(&ledger, text).unwrap();
+    }
+
     /// What is left of a binding, wherever it was cut, does not say that there was no history (KI-495;
-    /// Vesper's answer 53, B). With no ledger, an empty one or one with no first record no writer adds a
-    /// byte or makes a file, and a resumption has nothing to be measured by. Beside its own ledger it can
-    /// be bound again; a part that is not text can be read by nobody, and is refused there as before.
-    /// Controls: the whole binding, no byte at all, no file, and a line of another build.
+    /// Vesper's answers 53, B, and 54), nor does a file with no byte in it. With no ledger, an empty one or
+    /// one with no first record no writer adds a byte or makes a file, and a resumption has nothing to be
+    /// measured by. Beside its own ledger it can be bound again; a part that is not text can be read by
+    /// nobody, and leaves the policy unknown there. Controls: the whole binding, and no file.
     #[test]
     fn a_binding_cut_at_any_byte_is_never_no_history() {
         let (_scratch, own, text) = written("cut-binding");
@@ -2112,57 +2151,30 @@ mod tests {
             policy_sha256: None,
         };
         let line = crate::policy_record::binding_value(&binding).to_string();
-        let headless = (text.lines())
-            .filter(|line| !line.contains("\"kind\":\"baseline\""))
-            .fold(String::new(), |all, line| all + line + "\n");
-        assert!(!headless.is_empty() && headless.len() < text.len());
-        let refused = |what: &str| {
-            for ledger_is in [None, Some(""), Some(headless.as_str())] {
-                match ledger_is {
-                    None => std::fs::remove_file(&ledger).unwrap(),
-                    Some(bytes) => std::fs::write(&ledger, bytes).unwrap(),
-                }
-                let policy = std::fs::read(&record).unwrap();
-                assert!(
-                    append_start(&own, "n", "t", Some(ID), Some(&first), Some(&held), wait)
-                        .is_err()
-                        && append_baseline(&own, &first, Some(&held), wait).is_err()
-                        && append_check(&own, "n", 1, 0, Some(&held), wait).is_err()
-                        && append_stop(&own, "n", &[], "", Some(&held), wait).is_err(),
-                    "{what}: A RECORD was taken"
-                );
-                assert!(extent(&own).is_err(), "{what}: AN EXTENT was given");
-                assert_eq!(
-                    std::fs::read_to_string(&ledger).ok().as_deref(),
-                    ledger_is,
-                    "{what}: THE LEDGER was written"
-                );
-                assert_eq!(std::fs::read(&record).unwrap(), policy, "{what}");
-            }
-            std::fs::write(&ledger, &text).unwrap();
-        };
+        let headless = headless(&text);
         let mut not_text = 0;
-        for kept in 1..line.len() {
+        for kept in 0..line.len() {
             let what = format!("cut after {kept} bytes");
             let part = &line.as_bytes()[..kept];
             std::fs::write(&record, part).unwrap();
             let bound = crate::policy_record::bound(&own);
-            if std::str::from_utf8(part).is_err() {
-                not_text += 1;
-                assert!(matches!(bound, Ok(Bound::Unknown(Some(_)))), "{what}");
-                assert!(matches!(history(&own), History::RecordUnread(_)), "{what}");
-                assert!(extent(&own).is_err(), "{what}");
-            } else {
-                assert_eq!(bound, Ok(Bound::Unknown(None)), "{what}");
+            let text_part = std::str::from_utf8(part).is_ok();
+            if text_part {
+                assert_eq!(bound, Ok(Bound::Unknown), "{what}");
                 assert_eq!(history(&own), History::Usable, "{what}");
                 assert_eq!(extent(&own), Ok(Extent::of(text.as_bytes())), "{what}");
+            } else {
+                not_text += 1;
+                assert!(bound.is_err(), "{what}");
+                assert!(matches!(history(&own), History::RecordUnread(_)), "{what}");
+                assert!(extent(&own).is_err(), "{what}");
             }
             // (damage in the ledger keeps the extent, which says so, answer 50; not beside a record that
             // nobody can read)
             let damaged = format!("{headless}{{\"v\":1,\"ki");
             std::fs::write(&ledger, &damaged).unwrap();
             let kept_extent = extent(&own) == Ok(Extent::of(damaged.as_bytes()));
-            assert_eq!(kept_extent, std::str::from_utf8(part).is_ok(), "{what}");
+            assert_eq!(kept_extent, text_part, "{what}");
             let damaged = format!("{text}{{\"v\":1,\"ki");
             std::fs::write(&ledger, &damaged).unwrap();
             assert!(
@@ -2170,11 +2182,19 @@ mod tests {
                 "{what}: THE DAMAGE does not hold"
             );
             std::fs::write(&ledger, &text).unwrap();
+            // (why it cannot be read is kept, where that is so)
+            let unknown = |what: &str| {
+                let now = history(&own);
+                assert!(
+                    matches!(&now, History::Unknown(why) if why.is_none() == text_part),
+                    "{what}: {now:?}"
+                );
+            };
             std::fs::remove_file(&ledger).unwrap();
-            assert_eq!(history(&own), History::Unknown, "{what}, no ledger");
+            unknown(&format!("{what}, no ledger"));
             std::fs::write(&ledger, &headless).unwrap();
-            assert_eq!(history(&own), History::Unknown, "{what}, no first record");
-            refused(&what);
+            unknown(&format!("{what}, no first record"));
+            nothing_is_written(&own, &text, &first, &held, &what);
         }
         assert_eq!(not_text, 1, "(control) one cut parts a character");
 
@@ -2186,24 +2206,63 @@ mod tests {
         );
         std::fs::remove_file(&ledger).unwrap();
         assert_eq!(history(&own), History::Missing);
-        // one that is not text behind the binding is refused as before, whatever the ledger is
-        std::fs::write(&record, [line.as_bytes(), b"\n\xff"].concat()).unwrap();
-        assert!(matches!(history(&own), History::RecordUnread(_)));
-        // a line of another build is refused as before, also behind a cut one
-        for foreign in ["{\"v\":2}\n", "{\"v\":1,\"ki\n{\"v\":2}\n"] {
-            std::fs::write(&record, foreign).unwrap();
-            assert!(
-                matches!(history(&own), History::RecordUnread(_)),
-                "{foreign}"
-            );
-        }
-        // nothing there: no history
-        std::fs::write(&record, "").unwrap();
-        assert_eq!(history(&own), History::Usable);
+        // no file: no history
         std::fs::remove_file(&record).unwrap();
         assert_eq!(history(&own), History::Usable);
         assert_eq!(extent(&own), Ok(Extent::empty()));
         assert!(append_start(&own, "n", "t", Some(ID), Some(&first), Some(&held), wait).unwrap());
+    }
+
+    /// A policy record that is there and cannot be read (not text behind its binding; a line of a newer
+    /// build, also behind a cut one) says no more than a cut one of the history (KI-495; Vesper's answer
+    /// 54, point 3): beside no ledger, an empty one or one with no first record it is not known, with why,
+    /// and nothing is written. Beside the whole ledger only the accepted policy is not known.
+    #[test]
+    fn a_policy_record_that_cannot_be_read_is_never_no_history() {
+        let (_scratch, own, text) = written("unread-record");
+        let (ledger, record) = (own.join(FILE), own.join("policy.jsonl"));
+        let held = crate::policy_record::lock(&own, Duration::from_secs(5)).unwrap();
+        let first = first_baseline(&own).unwrap().unwrap();
+        let binding = crate::policy_record::Binding {
+            policy: "warden.toml".to_owned(),
+            baseline_head: first.head.clone(),
+            baseline_tips_sha256: tips_sha256(&first.tips),
+            policy_sha256: None,
+        };
+        let line = crate::policy_record::binding_value(&binding).to_string();
+        for (unread, why) in [
+            ([line.as_bytes(), b"\n\xff"].concat(), "is not UTF-8 text"),
+            (
+                format!("{{\"v\":2}}\n{line}\n").into_bytes(),
+                "line 1 is a record of a newer build",
+            ),
+            (
+                b"{\"v\":1,\"ki\n{\"v\":2}\n".to_vec(),
+                "line 2 is a record of a newer build",
+            ),
+        ] {
+            std::fs::write(&record, &unread).unwrap();
+            nothing_is_written(&own, &text, &first, &held, why);
+            assert!(
+                matches!(history(&own), History::RecordUnread(said) if said.contains(why)),
+                "{why}: beside the whole ledger"
+            );
+            std::fs::write(&ledger, format!("{text}{{\"v\":1,\"ki")).unwrap();
+            assert!(
+                matches!(history(&own), History::Damaged(_, true)),
+                "{why}: THE DAMAGE does not hold"
+            );
+            for left in [None, Some(String::new()), Some(headless(&text))] {
+                match &left {
+                    None => std::fs::remove_file(&ledger).unwrap(),
+                    Some(bytes) => std::fs::write(&ledger, bytes).unwrap(),
+                }
+                assert!(
+                    matches!(history(&own), History::Unknown(Some(said)) if said.contains(why)),
+                    "{why}: {left:?}"
+                );
+            }
+        }
     }
 
     /// What a resumption's note is measured by is refused and measured from one reading of the ledger,

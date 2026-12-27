@@ -4764,7 +4764,7 @@ fn beginners_lock(own: &Path, wait: Duration) -> Option<crate::policy_record::Pr
 
 /// Why a session cannot begin beside the project's records in `own`, where it cannot
 /// ([`crate::ledger::history`]): a ledger that is damaged or cannot be read, one that is missing or
-/// has no first record while the policy record names one or has lost its binding, or a policy record
+/// has no first record while the policy record names one or holds no whole binding, or a policy record
 /// that cannot be read. A base taken from `HEAD` then would be the start of another history.
 fn history_lost(own: &Path) -> Option<Why> {
     use crate::ledger::History;
@@ -4776,7 +4776,7 @@ fn history_lost(own: &Path) -> Option<Why> {
     match crate::ledger::history(own) {
         History::Usable => None,
         History::Missing => lost("This project's policy record refers to earlier project history, but the ledger for that history is missing. DDF left the policy record unchanged and recorded neither a replacement project baseline nor a base for this session.".to_owned()),
-        History::Unknown => lost("This project's policy record holds no whole record of the history it was made beside, and the project's ledger has no first record. DDF cannot tell which earlier history the project had. DDF left the policy record unchanged and recorded neither a replacement project baseline nor a base for this session.".to_owned()),
+        History::Unknown(None) => lost("This project's policy record holds no whole binding, and the project's ledger has no first record. DDF cannot tell whether the project has an earlier history, or which one. DDF left the policy record unchanged and recorded neither a replacement project baseline nor a base for this session.".to_owned()),
         History::NoFirstRecord(binding) => {
             Some(disagreement(&binding, &now_words(&binding, None)))
         }
@@ -4787,7 +4787,9 @@ fn history_lost(own: &Path) -> Option<Why> {
             "DDF could not use this project's ledger ({}). It added nothing to the ledger and recorded no new base for this session. DDF does not repair the ledger. Starting a new session will not repair it either.",
             deep_diff_forge_core::display_safe(&cause)
         )),
-        History::RecordUnread(cause) => Some(record_unreadable(&cause)),
+        History::Unknown(Some(cause)) | History::RecordUnread(cause) => {
+            Some(record_unreadable(&cause))
+        }
     }
 }
 
@@ -9119,8 +9121,9 @@ fn accepted_policy(
     derived.bound = binding.map(|b| b.policy.clone());
     let Some(baseline) = &frontier.baseline else {
         return match binding {
-            // (not "no accepted policy": the binding that named it is lost; Vesper's answer 53, B)
-            None if record.is_some_and(crate::policy_record::Record::lost_its_binding) => {
+            // (not "no accepted policy": what the record says of it is not there; Vesper's answers 53, B,
+            // and 54, point 2)
+            None if record.is_some() => {
                 let why = Why::new(
                     ReasonClass::ChainPolicyMissing,
                     "this project's policy record holds no whole binding, and its ledger has no first record, so its accepted policy is not known (`chain.policy_missing`)",
@@ -13511,6 +13514,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     let gone = gone || history_gone(&own);
     if gone {
         decision = held_for_history(
+            &own,
             decision,
             history_cause(session.keeps_base(&work.project.base)),
         );
@@ -13599,7 +13603,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                     decision = StopDecision::Block { reason };
                 }
                 let cause = history_cause(session.keeps_base(&work.project.base));
-                decision = held_for_history(decision, cause);
+                decision = held_for_history(own, decision, cause);
                 session.forget_passes(&judged_before);
                 if let Err(why) = session.keep_in(&turn, write_wait(deadline)) {
                     notes.push(format!(
@@ -13687,8 +13691,9 @@ const HISTORY_GONE_REFUSED: &str =
     "DDF refused to initialize this session and recorded no base for it.";
 
 /// Whether the project's policy record names a history that the ledger in `own` does not hold: the
-/// ledger is missing, is not whole, has no first record or has another one. A policy record that has
-/// lost its binding counts as one that names a history, which a ledger with a first record alone shows.
+/// ledger is missing, is not whole, has no first record or has another one. A policy record that is
+/// there and holds no whole binding, or cannot be read, counts as one that names a history: only a
+/// ledger with a first record shows which.
 /// It is read from the two files at every stop, so what a session remembers cannot release the hold,
 /// and the matching ledger put back does.
 fn history_gone(own: &Path) -> bool {
@@ -13696,7 +13701,7 @@ fn history_gone(own: &Path) -> bool {
     matches!(
         crate::ledger::history(own),
         History::Missing
-            | History::Unknown
+            | History::Unknown(_)
             | History::NoFirstRecord(_)
             | History::OtherFirstRecord(..)
             | History::Damaged(_, true)
@@ -13716,14 +13721,21 @@ fn history_cause(base_kept: bool) -> &'static str {
 
 /// `decision` as a hold for `cause` ([`HISTORY_GONE`]), with what the stop said of its units after it.
 /// Blocked at every stop, one that follows a block among them: what the missing history leaves
-/// unjudged is on no list of this stop's, so nothing else would hold it.
-fn held_for_history(decision: StopDecision, cause: &str) -> StopDecision {
+/// unjudged is on no list of this stop's, so nothing else would hold it. Where the policy record beside
+/// the project's records in `own` cannot be read, why is said, unless the stop said it.
+fn held_for_history(own: &Path, decision: StopDecision, cause: &str) -> StopDecision {
     let said = match decision {
         StopDecision::Block { reason } => reason,
         StopDecision::Allow { message } => message.unwrap_or_default(),
     };
     // (stopping again does not end this hold)
-    let said = (said.replace(hook::AGAIN_FAILED, "")).replace(hook::AGAIN_HELD, "");
+    let mut said = (said.replace(hook::AGAIN_FAILED, "")).replace(hook::AGAIN_HELD, "");
+    if let crate::ledger::History::Unknown(Some(unread)) = crate::ledger::history(own) {
+        let unread = record_unreadable(&unread).text;
+        if !said.contains(&unread) {
+            said = format!("{}\n{said}", hook::unjudged_message(&unread).trim_end());
+        }
+    }
     StopDecision::Block {
         reason: format!("{HOLD_STOP_PREFIX}{cause}\n{said}"),
     }
@@ -13737,7 +13749,11 @@ fn not_judged(own: &Path, base_kept: bool, why: Why) -> Result<Option<String>, W
         return Err(why);
     }
     let message = Some(hook::unjudged_message(&why.text));
-    let decision = held_for_history(StopDecision::Allow { message }, history_cause(base_kept));
+    let decision = held_for_history(
+        own,
+        StopDecision::Allow { message },
+        history_cause(base_kept),
+    );
     Ok(hook::stop_output(&decision))
 }
 
@@ -13758,7 +13774,11 @@ fn refused_stop(own: &Path, why: &Why) -> Option<String> {
     // (a missing ledger has no more to be said of it here: its words are a start's)
     let message = (!matches!(crate::ledger::history(own), History::Missing))
         .then(|| hook::unjudged_message(&why.text));
-    hook::stop_output(&held_for_history(StopDecision::Allow { message }, &cause))
+    hook::stop_output(&held_for_history(
+        own,
+        StopDecision::Allow { message },
+        &cause,
+    ))
 }
 
 /// The most of a working tree's `HEAD` reflog read to name where a commit came from.

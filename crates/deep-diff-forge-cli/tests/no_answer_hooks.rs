@@ -3749,10 +3749,10 @@ fn a_stop_that_can_judge_nothing_is_held_while_the_history_is_missing() {
     row.done();
 }
 
-/// Where the policy record itself cannot be read (real: mode 000) no history is known to be named, and
-/// a stop claims none: it says what it could not read. That is not that no history is named: nothing
-/// is begun anew, a new session gets no base, and nothing is passed. (That such a stop does not block
-/// yet is PART B's.)
+/// Where the policy record itself cannot be read (real: mode 000) and the ledger is whole, no history is
+/// known to be missing, and a stop claims none: it says what it could not read. Nothing is begun anew, a
+/// new session gets no base, and nothing is passed. With the ledger removed as well nothing shows which
+/// history the project had, and the stop is held (Vesper's answer 54, point 3).
 #[test]
 fn a_policy_record_that_cannot_be_read_is_no_missing_history() {
     let mut row = Row::new("A38 binding unread");
@@ -3768,11 +3768,16 @@ fn a_policy_record_that_cannot_be_read_is_no_missing_history() {
         p.start("k2");
         let new = p.stop("k2");
         for said in [&said, &new] {
+            let held = said.text.contains("This Stop is held.");
             row.must(
-                !said.text.contains(history_gone())
-                    && !said.text.contains(words_of("HISTORY_GONE_NO_BASE"))
-                    && (said.blocks || said.unjudged()),
-                &format!("removed {removed}: the stop claims no missing history and is not silent"),
+                if removed {
+                    said.blocks && held
+                } else {
+                    !said.text.contains(history_gone())
+                        && !said.text.contains(words_of("HISTORY_GONE_NO_BASE"))
+                        && (said.blocks || said.unjudged())
+                },
+                &format!("removed {removed}: the stop is held where the history is missing, and only there, and is not silent"),
                 said,
             );
         }
@@ -3802,8 +3807,10 @@ fn a_policy_record_that_cannot_be_read_is_no_missing_history() {
     row.done();
 }
 
-/// Where [`cut_binding`] cuts: after the first byte, inside the commit it names, before its last byte.
-const CUTS: [&str; 3] = [
+/// Where [`cut_binding`] cuts: before the first byte (the file is made before its line is written), after
+/// it, inside the commit it names, before its last byte.
+const CUTS: [&str; 4] = [
+    "every byte",
     "its first byte",
     "inside its commit",
     "all but its last byte",
@@ -3826,6 +3833,7 @@ fn cut_binding(p: &Project, at: &str) -> (String, String) {
         "(fixture) the policy record is that binding alone"
     );
     let (kept, ends) = match at {
+        "every byte" => (0, String::new()),
         "its first byte" => (1, "{".to_owned()),
         "inside its commit" => (line.find(head).unwrap() + 20, head[..20].to_owned()),
         "all but its last byte" => (
@@ -3847,8 +3855,8 @@ fn cut_binding(p: &Project, at: &str) -> (String, String) {
     (line, left)
 }
 
-/// Vesper's answer 53, B (KI-495). What is left of a binding that was cut does not say that the
-/// project has no earlier history. Beside a ledger that is gone, empty, without a first record or
+/// Vesper's answers 53, B, and 54, point 2 (KI-495). What is left of a binding that was cut, a file with
+/// no byte in it among it, does not say that the project has no earlier history. Beside a ledger that is gone, empty, without a first record or
 /// damaged nothing is begun: every stop of an established session, of a new one, of one whose first
 /// hook it is and of a resumed one is held, repeated, active and after a failed save; nobody gets a
 /// base, no verdict is recorded and both files keep their bytes. With the ledger back LEFT is failed.
@@ -3857,7 +3865,7 @@ fn a_cut_binding_beside_a_missing_history_holds() {
     let mut row = Row::new("B53");
     for how in ["removed", "empty", "no first record", "cut at its end"] {
         for at in CUTS {
-            if at == "inside its commit" || how == "removed" {
+            if ["inside its commit", "every byte"].contains(&at) || how == "removed" {
                 held_beside_a_cut_binding(&mut row, how, at);
             }
         }
@@ -3988,23 +3996,28 @@ fn new_sessions_beside_a_cut_binding(row: &mut Row, p: &Project, what: &str) {
 #[test]
 fn a_stop_without_its_state_beside_a_cut_binding_records_nothing() {
     let mut row = Row::new("B53 no state");
-    for how in ["removed", "empty"] {
+    for (how, at) in [
+        ("removed", "inside its commit"),
+        ("empty", "inside its commit"),
+        ("removed", "every byte"),
+        ("empty", "every byte"),
+    ] {
         let (p, left, _, whole) = established("b53s");
         let (path, policy) = (p.own().join("ledger.jsonl"), p.own().join("policy.jsonl"));
-        let (_, part) = cut_binding(&p, "inside its commit");
+        let (_, part) = cut_binding(&p, at);
         lose_history(&p, how, &whole, &left);
         let before = std::fs::read(&path).ok();
         p.spoil_state();
         for said in [p.stop("k1"), p.stop_active("k1")] {
             row.must(
                 said.blocks || said.unjudged(),
-                &format!("{how}: the stop does not let the work go in silence"),
+                &format!("{how}, {at}: the stop does not let the work go in silence"),
                 &said,
             );
             row.must(
                 std::fs::read(&path).ok() == before
                     && std::fs::read_to_string(&policy).unwrap() == part,
-                &format!("{how}: nothing is written to the project's records"),
+                &format!("{how}, {at}: nothing is written to the project's records"),
                 &p.ledger(),
             );
         }
@@ -4039,8 +4052,9 @@ fn a_cut_first_binding_is_bound_again_beside_its_own_ledger() {
                 &said,
             );
             let policy = std::fs::read_to_string(p.own().join("policy.jsonl")).unwrap();
+            let before = if part.is_empty() { part } else { part + "\n" };
             row.must(
-                policy == format!("{part}\n{line}\n"),
+                policy == format!("{before}{line}\n"),
                 &format!("{what}: the same binding stands again behind the part"),
                 &policy,
             );
@@ -4068,21 +4082,199 @@ fn a_cut_first_binding_is_bound_again_beside_its_own_ledger() {
 #[test]
 fn a_pass_beside_a_cut_binding_and_no_first_record_verifies_nothing() {
     let mut row = Row::new("B53 pass");
-    let (p, left, own, _) = established("b53p");
-    p.stop("k1");
-    let range = format!("{own}~1..{own}");
-    row.control(
-        p.outcomes(&own) == ["pass"] && p.verify(&range) == Some(0),
-        "OWN is passed and verified",
-        &p.outcomes(&own),
-    );
-    let whole = std::fs::read(p.own().join("ledger.jsonl")).unwrap();
-    cut_binding(&p, "inside its commit");
-    lose_history(&p, "no first record", &whole, &left);
+    for at in ["inside its commit", "every byte"] {
+        let (p, left, own, _) = established("b53p");
+        p.stop("k1");
+        let range = format!("{own}~1..{own}");
+        row.control(
+            p.outcomes(&own) == ["pass"] && p.verify(&range) == Some(0),
+            "OWN is passed and verified",
+            &p.outcomes(&own),
+        );
+        let whole = std::fs::read(p.own().join("ledger.jsonl")).unwrap();
+        cut_binding(&p, at);
+        lose_history(&p, "no first record", &whole, &left);
+        row.must(
+            p.outcomes(&own) == ["pass"] && p.verify(&range) == Some(7),
+            &format!("{at}: OWN is not verified"),
+            &p.verify(&range),
+        );
+    }
+    row.done();
+}
+
+/// Vesper's answer 54, point 3 (KI-495). A policy record that is there and cannot be read (shut, not
+/// text, of a newer build) does not say that the project has no earlier history. Beside a ledger that is
+/// gone, empty or without a first record every stop is held, with why it cannot be read, and nothing is
+/// begun; read again beside the missing ledger it is held still, and with the ledger back LEFT fails.
+/// Beside the whole ledger the same record leaves the accepted policy unknown and holds nothing: LEFT
+/// fails there by the policy at the session's base, and OWN has no verdict until the record is read.
+#[test]
+fn a_policy_record_that_cannot_be_read_beside_a_missing_history_holds() {
+    let mut row = Row::new("B54 unread");
+    for (unread, cause) in [
+        ("shut", "could not be opened"),
+        ("not text", "is not UTF-8 text"),
+        ("of a newer build", "is a record of a newer build"),
+    ] {
+        for how in ["whole", "removed", "empty", "no first record"] {
+            if unread == "shut" || ["whole", "removed"].contains(&how) {
+                beside_an_unread_record(&mut row, unread, cause, how);
+            }
+        }
+    }
+    row.done();
+}
+
+fn beside_an_unread_record(row: &mut Row, unread: &str, cause: &str, how: &str) {
+    let what = format!("{unread}, ledger {how}");
+    let (p, left, own, whole) = established("b54u");
+    let (path, policy) = (p.own().join("ledger.jsonl"), p.own().join("policy.jsonl"));
+    let bound = std::fs::read(&policy).unwrap();
+    match unread {
+        "shut" => mode(&policy, 0),
+        "not text" => std::fs::write(&policy, [&bound[..], b"\xff\n"].concat()).unwrap(),
+        _ => std::fs::write(&policy, [b"{\"v\":2}\n", &bound[..]].concat()).unwrap(),
+    }
+    let broken = std::fs::read(&policy).ok();
+    assert_eq!(broken.is_none(), unread == "shut", "(fixture) {what}");
+    if how != "whole" {
+        lose_history(&p, how, &whole, &left);
+    }
+    let before = std::fs::read(&path).ok();
+    let mut stops = vec![p.stop("k1"), p.stop_active("k1")];
+    p.start("k2");
+    stops.extend([p.stop("k2"), p.stop_active("k2")]);
+    let states = p.state_file("k1").parent().unwrap().to_owned();
+    mode(&states, 0o500);
+    stops.push(p.stop_active("k1"));
+    mode(&states, 0o700);
+    for (nth, said) in stops.iter().enumerate() {
+        let held = said.text.contains("This Stop is held.");
+        row.must(
+            said.text.contains(cause)
+                && if how == "whole" {
+                    !held && (nth == 0 || !said.blocks)
+                } else {
+                    said.blocks && held
+                },
+            &format!("{what}: stop {nth} says why, and is held only without its history"),
+            said,
+        );
+    }
     row.must(
-        p.outcomes(&own) == ["pass"] && p.verify(&range) == Some(7),
-        "OWN is not verified",
-        &p.verify(&range),
+        p.recorded("k2")["base"].is_null() && std::fs::read(&policy).ok() == broken,
+        &format!("{what}: a new session gets no base, and the policy record is as it was"),
+        &p.recorded("k2"),
+    );
+    let passes = (of_kind(&p.ledger(), "stop").iter()).any(|r| r["outcome"] == "pass");
+    row.must(
+        if how == "whole" {
+            !passes && p.only_failed(&left) && of_kind(&p.ledger(), "baseline").len() == 1
+        } else {
+            std::fs::read(&path).ok() == before
+        },
+        &format!("{what}: no history is begun and nothing passes"),
+        &p.ledger(),
+    );
+    mode(&policy, 0o600);
+    std::fs::write(&policy, &bound).unwrap();
+    if how != "whole" {
+        let said = p.stop("k1");
+        row.must(
+            said.blocks
+                && said.text.contains(history_gone())
+                && std::fs::read(&path).ok() == before,
+            &format!("{what}: read again it is held still, and nothing is begun"),
+            &said,
+        );
+        std::fs::write(&path, &whole).unwrap();
+    }
+    let said = p.stop("k1");
+    // (a failure that has blocked, as LEFT beside the whole ledger, does not block again)
+    row.must(
+        said.blocks == (how != "whole")
+            && !said.text.contains(history_gone())
+            && p.only_failed(&left)
+            && p.outcomes(&own).last().is_some_and(|o| o == "pass")
+            && of_kind(&p.ledger(), "baseline").len() == 1,
+        &format!("{what}: with both back LEFT is failed and OWN is judged"),
+        &(&said, p.outcomes(&left), p.outcomes(&own)),
+    );
+}
+
+/// The same for a stop that can judge nothing, which has another cause to give: both are said after the
+/// hold, for nothing else tells the person which of the two files to put right.
+#[test]
+fn a_stop_that_judges_nothing_says_why_the_policy_record_cannot_be_read() {
+    let mut row = Row::new("B54 nothing judged");
+    for shape in ["no scratch place", "the state in the tree"] {
+        let (p, cwd, cause) = if shape == "no scratch place" {
+            let (p, sub) = no_scratch_place("b54s");
+            (p, sub, "could not all be read")
+        } else {
+            let p = state_in_the_tree("b54i");
+            let root = p.root.clone();
+            (p, root, "lies inside the project's working tree")
+        };
+        let (path, policy) = (p.own().join("ledger.jsonl"), p.own().join("policy.jsonl"));
+        std::fs::remove_file(&path).unwrap();
+        mode(&policy, 0);
+        for said in stops_from(&p, &cwd) {
+            row.must(
+                said.blocks
+                    && said.text.contains("This Stop is held.")
+                    && said.text.contains("could not be opened")
+                    && said.text.contains(cause),
+                &format!("{shape}: the stop is held, and says both causes"),
+                &said,
+            );
+        }
+        row.must(!path.exists(), &format!("{shape}: no ledger is made"), &());
+        mode(&policy, 0o600);
+        if shape == "no scratch place" {
+            mode(&p.root.join(".git/worktrees"), 0o755);
+        }
+    }
+    row.done();
+}
+
+/// What that costs: a policy record with no byte in it that a person made, in a project that was never
+/// recorded, cannot be told from what a crash left. Nothing is begun beside it, no ledger is left behind,
+/// and the hook does not take the file away. With the file gone the project is recorded.
+#[test]
+fn an_empty_policy_record_beside_no_ledger_begins_nothing() {
+    let mut row = Row::new("B54 empty");
+    let p = project("b54e", STRICT);
+    row.control(!p.own().exists(), "nothing is recorded yet", &p.own());
+    let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(p.own());
+    made.unwrap();
+    let policy = p.own().join("policy.jsonl");
+    std::fs::write(&policy, "").unwrap();
+    p.start("k0");
+    for said in [p.stop("k0"), p.stop_active("k0"), p.stop("k1")] {
+        row.must(
+            said.blocks && said.text.contains("This Stop is held."),
+            "the stop is held",
+            &said,
+        );
+    }
+    row.must(
+        p.recorded("k0")["base"].is_null()
+            && !p.own().join("ledger.jsonl").exists()
+            && std::fs::read(&policy).is_ok_and(|now| now.is_empty()),
+        "no base, no ledger, and the file stays as it was",
+        &p.ledger(),
+    );
+    std::fs::remove_file(&policy).unwrap();
+    p.start("k2");
+    row.must(
+        of_kind(&p.ledger(), "baseline").len() == 1
+            && !p.recorded("k2")["base"].is_null()
+            && std::fs::read(&policy).is_ok_and(|now| !now.is_empty()),
+        "with no policy record the project is recorded",
+        &p.ledger(),
     );
     row.done();
 }
@@ -4390,6 +4582,7 @@ fn a_history_that_goes_while_the_judge_runs_holds_the_stop() {
             "removed",
             "cut at its end",
             "removed, its binding cut",
+            "removed, its binding emptied",
         ] {
             history_goes(&mut row, shape, how);
         }
@@ -4409,6 +4602,7 @@ fn taken_by_the_judge(p: &Project, how: &str) {
         "removed, its binding cut" => {
             "rm \"$l\"\nhead -c 40 \"$y\" > \"$y.part\"\ncat \"$y.part\" > \"$y\"\nrm \"$y.part\""
         }
+        "removed, its binding emptied" => "rm \"$l\"\n: > \"$y\"",
         _ => "printf '{\"v\":1,\"kind\":\"sta' >> \"$l\"",
     };
     let script = format!(
@@ -4446,6 +4640,7 @@ fn history_goes(row: &mut Row, shape: &str, how: &str) {
     );
     let whole = std::fs::read(records("whole")).unwrap();
     let policy = std::fs::read(records("policy")).unwrap();
+    let binding = std::fs::read(records("binding")).unwrap();
     let wrote = shape != "established";
     if how == "nothing" {
         row.control(
@@ -4456,17 +4651,16 @@ fn history_goes(row: &mut Row, shape: &str, how: &str) {
         return;
     }
     row.control(
-        String::from_utf8_lossy(&whole).contains("\"kind\":\"baseline\"") && !policy.is_empty(),
+        String::from_utf8_lossy(&whole).contains("\"kind\":\"baseline\"") && !binding.is_empty(),
         &format!("{what}: the history and its binding were there when the judge ran"),
         &whole.len(),
     );
-    let binding = std::fs::read(records("binding")).unwrap();
     row.control(
         serde_json::from_slice::<Value>(&binding).is_ok_and(|b| b["kind"] == "binding")
-            && if how == "removed, its binding cut" {
-                policy == binding[..40]
-            } else {
-                policy == binding
+            && match how {
+                "removed, its binding cut" => policy == binding[..40],
+                "removed, its binding emptied" => policy.is_empty(),
+                _ => policy == binding,
             },
         &format!("{what}: what the judge left of the binding"),
         &(binding.len(), policy.len()),
