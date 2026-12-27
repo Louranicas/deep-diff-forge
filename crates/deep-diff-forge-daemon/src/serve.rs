@@ -561,15 +561,17 @@ pub(crate) mod test_hooks {
     }
 
     /// The methods that hold; one gate each.
-    pub(crate) const HOLDS: [&str; 4] = [
+    pub(crate) const HOLDS: [&str; 6] = [
         "test.hold",
         "test.hold_drain",
         "test.hold_control",
         "test.hold_disconnect",
+        "test.hold_disconnect_clone",
+        "test.hold_end",
     ];
 
     fn gate(method: &str) -> Option<&'static (Mutex<bool>, Condvar)> {
-        static GATES: OnceLock<[(Mutex<bool>, Condvar); 4]> = OnceLock::new();
+        static GATES: OnceLock<[(Mutex<bool>, Condvar); HOLDS.len()]> = OnceLock::new();
         let at = HOLDS.iter().position(|hold| *hold == method)?;
         let gates =
             GATES.get_or_init(|| std::array::from_fn(|_| (Mutex::new(false), Condvar::new())));
@@ -597,6 +599,13 @@ pub(crate) mod test_hooks {
         let (released, turn) = gate(method).expect("a hold method");
         *released.lock().unwrap() = true;
         turn.notify_all();
+    }
+
+    /// Hold the requests of `method` again after a [`release`]: for a test that holds and
+    /// releases in rounds (lane TESTS-1, KI-402).
+    pub(crate) fn rearm(method: &str) {
+        let (released, _) = gate(method).expect("a hold method");
+        *released.lock().unwrap() = false;
     }
 }
 
@@ -5053,7 +5062,7 @@ mod tests {
 #[cfg(test)]
 mod ds_tests {
     use super::*;
-    use crate::test_wait::{BOUND, joined, within};
+    use crate::test_wait::{BOUND, finished, joined, within};
     use deep_diff_forge_testkit::Scratch;
     use serde_json::Value;
     use std::thread;
@@ -5472,54 +5481,238 @@ mod ds_tests {
         assert!(joined(server).is_ok(), "the daemon did not stop");
     }
 
-    /// Stated limit L8a (lane DS, round 2, DS-A6 and DS-CL-M3; KI-093): a disconnect does not
-    /// cancel work. A request whose work has started (it is running, held in a test hook) loses its
-    /// client, fully closed; released, its work finishes: the metrics count it, and its connection
-    /// then ends on the failed write. A client that only closes its writing side still gets its
-    /// answer. It asserts today's behaviour: the sentence and this test change together.
-    #[test]
-    fn stated_limit_l8a_a_disconnect_does_not_cancel_work() {
-        let e = std::sync::Arc::new(Engine::new());
+    /// Rounds of [`stated_limit_l8a_a_disconnect_does_not_cancel_work`]: ten, so that one run is
+    /// a measurement (as `client_reads_the_answer_after_a_connection_reset`'s ten).
+    const L8A_ROUNDS: usize = 10;
+
+    /// What one round of [`l8a_round`] came to: how the connection's worker ended, and what its
+    /// engine says of the one request it was sent.
+    #[derive(Clone, Debug)]
+    struct L8aRound {
+        /// The worker's return value; an error by its kind and its raw code.
+        ended: Result<(), (std::io::ErrorKind, Option<i32>)>,
+        /// The request's work was seen running before the client left.
+        started: bool,
+        /// The requests of no known method counted before the held work was released: none.
+        before: Value,
+        /// The same once the worker had ended: the held request, once, with its own answer.
+        after: Value,
+        /// Requests and lines answered busy, and panics contained.
+        busy: Value,
+        panics: Value,
+        /// The engine was still serving when the worker had ended (a stop is never taken back).
+        running: bool,
+        /// What is still reserved once the worker has ended: bytes in flight, running requests,
+        /// answers not yet sent, bytes of request lines.
+        held: [usize; 4],
+    }
+
+    /// One round on the engine `e`, of a client that sends one short request and nothing else.
+    /// When its work is running (it is held in the test hook `hold`), `leaves` does what the
+    /// client does then, and keeps the client's end or drops it; the work is then released. The
+    /// connection's worker must end within [`BOUND`] (its own panic, if it panicked, is the
+    /// test's). Nothing of the round is judged here: [`L8aEnds::refuse`] does.
+    fn l8a_round(
+        round: usize,
+        hold: &str,
+        e: &std::sync::Arc<Engine>,
+        leaves: impl FnOnce(UnixStream, &Engine) -> Option<UnixStream>,
+    ) -> L8aRound {
+        let metrics = |id: u32| {
+            let line = format!(r#"{{"id":{id},"method":"daemon.metrics"}}"#);
+            answer(&process_line(&line, e))["result"].clone()
+        };
+        test_hooks::rearm(hold);
         let (client, server_end) = UnixStream::pair().expect("socketpair");
         let connection = {
-            let e = std::sync::Arc::clone(&e);
+            let e = std::sync::Arc::clone(e);
             thread::spawn(move || handle_connection(server_end, &e))
         };
-        std::io::Write::write_all(
-            &mut (&client),
-            b"{\"id\":1,\"method\":\"test.hold_disconnect\"}\n",
-        )
-        .unwrap();
+        let request = format!("{{\"id\":1,\"method\":\"{hold}\"}}\n");
+        std::io::Write::write_all(&mut (&client), request.as_bytes()).unwrap();
         let mut started = false;
         for _ in 0..1000 {
             started = e.admission().running() == 1;
-            if started {
+            if started || connection.is_finished() {
                 break;
             }
             thread::park_timeout(Duration::from_millis(10));
         }
-        client.shutdown(std::net::Shutdown::Both).unwrap();
-        drop(client);
-        let before = answer(&process_line(r#"{"id":2,"method":"daemon.metrics"}"#, &e));
-        let counted_before =
-            before["result"]["methods"]["(unknown)"]["errors"]["method_not_found"].clone();
-        test_hooks::release("test.hold_disconnect");
-        let ended = joined(connection).expect("the connection's worker ended");
-        let metrics = answer(&process_line(r#"{"id":3,"method":"daemon.metrics"}"#, &e));
-        assert!(started, "the request never started");
-        assert!(
-            counted_before.is_null(),
-            "counted before its work ended: {counted_before}"
+        let kept = leaves(client, e);
+        let before = metrics(2)["methods"]["(unknown)"]["requests"].clone();
+        test_hooks::release(hold);
+        let ended = finished(
+            connection,
+            BOUND,
+            &format!("the end of the connection's worker (round {round})"),
         );
-        assert_eq!(
-            metrics["result"]["methods"]["(unknown)"]["errors"]["method_not_found"], 1,
-            "the work of a request whose client had gone did not finish: {metrics}"
-        );
-        assert!(
-            ended.is_err(),
-            "the answer's write to a closed client did not fail"
-        );
-        // A half-close: the client closes its writing side after sending, and reads its answer.
+        drop(kept);
+        let after = metrics(3);
+        let unknown = &after["methods"]["(unknown)"];
+        L8aRound {
+            ended: ended.map_err(|e| (e.kind(), e.raw_os_error())),
+            started,
+            before,
+            after: serde_json::json!({"requests": unknown["requests"], "errors": unknown["errors"]}),
+            busy: after["admission"]["busy"].clone(),
+            panics: after["engine"]["panics"].clone(),
+            running: e.is_running(),
+            held: [
+                e.admission().in_flight(),
+                e.admission().running(),
+                e.answering().count(),
+                e.read_budget().held(),
+            ],
+        }
+    }
+
+    /// [`L8A_ROUNDS`] rounds of [`l8a_round`], the last on `e` and each other on an engine of its
+    /// own, whose clients leave as `leaves` says; every round must be one this platform allows
+    /// ([`L8aEnds::HERE`]).
+    ///
+    /// Each round is printed as it ends and their count at the end, before any of it is judged: a
+    /// failing run's log says what every round came to, a passing run's too. The lines go to the
+    /// test's stderr past libtest's capture, one write each: `L8A-MEASURE CLIENT: round 1 of 10:
+    /// BrokenPipe os 32; …` and `L8A-MEASURE CLIENT: rounds 10; [BrokenPipe os 32 x10]` (`Ok` for a
+    /// clean return).
+    fn l8a_rounds(
+        client: &str,
+        hold: &str,
+        e: &std::sync::Arc<Engine>,
+        leaves: impl Fn(UnixStream) -> Option<UnixStream>,
+    ) {
+        let say = |line: &str| {
+            let line = format!("L8A-MEASURE {client}: {line}\n");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        };
+        let mut counted = std::collections::BTreeMap::new();
+        let mut rounds = Vec::new();
+        for round in 1..=L8A_ROUNDS {
+            let own = std::sync::Arc::new(Engine::new());
+            let engine = if round == L8A_ROUNDS { e } else { &own };
+            let came = l8a_round(round, hold, engine, |client, _| leaves(client));
+            let how = match came.ended {
+                Ok(()) => "Ok".to_owned(),
+                Err((kind, None)) => format!("{kind:?} os none"),
+                Err((kind, Some(os))) => format!("{kind:?} os {os}"),
+            };
+            say(&format!("round {round} of {L8A_ROUNDS}: {how}; {came:?}"));
+            *counted.entry(how).or_insert(0) += 1;
+            rounds.push(came);
+        }
+        let measured = counted
+            .iter()
+            .map(|(how, n)| format!("{how} x{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        say(&format!("rounds {L8A_ROUNDS}; [{measured}]"));
+        for (round, came) in (1..).zip(&rounds) {
+            if let Err(why) = L8aEnds::HERE.refuse(came) {
+                panic!("round {round}: {why}; all rounds: [{measured}]");
+            }
+        }
+    }
+
+    /// How the worker of a request whose client had gone may end on a platform (KI-402): on one
+    /// of these errors, which say that the connection was closed, or by a clean return at the end
+    /// of file, where that is allowed.
+    struct L8aEnds {
+        closed: &'static [std::io::ErrorKind],
+        end_of_file: bool,
+    }
+
+    impl L8aEnds {
+        /// Linux, and every platform but macOS: an error of a closed connection.
+        const LINUX: Self = Self {
+            closed: &[
+                std::io::ErrorKind::BrokenPipe,
+                std::io::ErrorKind::ConnectionReset,
+                std::io::ErrorKind::NotConnected,
+            ],
+            end_of_file: false,
+        };
+        /// macOS: the same errors, or the end of file, where the worker's write was taken and its
+        /// next read had nothing.
+        const MACOS: Self = Self {
+            end_of_file: true,
+            ..Self::LINUX
+        };
+        const HERE: Self = if cfg!(target_os = "macos") {
+            Self::MACOS
+        } else {
+            Self::LINUX
+        };
+
+        /// Why `round` does not show that the work of a request whose client had gone was finished
+        /// and its worker then ended as this platform allows.
+        ///
+        /// A clean return alone is no such witness: `handle_connection` also returns cleanly after
+        /// a refusal (of a line over a limit, or during a stop) and after the answer it sent when
+        /// the engine stopped meanwhile. Each is excluded by a fact of the round, whatever the
+        /// worker's end: the request's work was running before the client left; the engine counted
+        /// one request of no known method, answered as such, and a refusal counts one more or
+        /// another; nothing was answered busy; no panic was contained; and the engine was serving
+        /// when the worker had ended. What is left is the end of file: the answer's write was
+        /// taken, and the next read had nothing.
+        fn refuse(&self, round: &L8aRound) -> Result<(), String> {
+            let once = serde_json::json!({"requests": 1, "errors": {"method_not_found": 1}});
+            for (holds, wrong) in [
+                (round.started, "the request never started"),
+                (round.before.is_null(), "counted before its work ended"),
+                (
+                    round.after == once,
+                    "the work of a request whose client had gone did not finish, once",
+                ),
+                (round.busy == 0, "a request or a line was answered busy"),
+                (round.panics == 0, "a panic was contained"),
+                (
+                    round.running,
+                    "the engine was stopping: its worker's end is the stop's",
+                ),
+                (round.held == [0; 4], "work or an answer is still reserved"),
+            ] {
+                if !holds {
+                    return Err(format!("{wrong}: {round:?}"));
+                }
+            }
+            match round.ended {
+                Ok(()) if self.end_of_file => Ok(()),
+                Ok(()) => Err(format!(
+                    "the worker returned cleanly after the close: {round:?}"
+                )),
+                Err((kind, _)) if self.closed.contains(&kind) => Ok(()),
+                Err(_) => Err(format!(
+                    "the worker ended on an error that is not the closed connection's: {round:?}"
+                )),
+            }
+        }
+    }
+
+    /// Stated limit L8a (lane DS, round 2, DS-A6 and DS-CL-M3; KI-093): a disconnect does not
+    /// cancel work. In each of [`L8A_ROUNDS`] rounds ([`l8a_round`]) a request whose work has
+    /// started (it is running, held in a test hook) loses its client, shut down both ways and
+    /// closed; released, its work finishes: the metrics count it once, and not before. The
+    /// connection's worker then ends and holds nothing, as `docs/OPERATIONS_AND_DAEMON.md` says
+    /// ("the worker then finds the connection closed, ends and frees its slot"). Each round but the
+    /// last has an engine of its own; on the last round's, a client that only closes its writing
+    /// side still gets its answer. It asserts today's behaviour: the sentence and this test change
+    /// together.
+    ///
+    /// How the worker finds the connection closed is the platform's (KI-402; [`L8aEnds`]): on
+    /// Linux it ends on an error of a closed connection; on macOS on one of those, or cleanly at
+    /// the end of file. Why it ends one way or the other there is not known.
+    #[test]
+    fn stated_limit_l8a_a_disconnect_does_not_cancel_work() {
+        // The last round's engine serves the half-close below too.
+        let e = std::sync::Arc::new(Engine::new());
+        l8a_rounds("closed", "test.hold_disconnect", &e, |client| {
+            client
+                .shutdown(std::net::Shutdown::Both)
+                .expect("the client shut its end down");
+            None
+        });
+        // A half-close, on the last round's engine: the client closes its writing side after
+        // sending, and reads its answer.
         let (client, server_end) = UnixStream::pair().expect("socketpair");
         crate::test_wait::bound_reads(&client);
         let connection = {
@@ -5536,6 +5729,140 @@ mod ds_tests {
         ));
         assert_eq!(health["result"]["status"], "ok", "{health}");
         assert!(joined(connection).is_ok_and(|served| served.is_ok()));
+    }
+
+    /// The counterpart on macOS of [`stated_limit_l8a_a_disconnect_does_not_cancel_work`] whose
+    /// client keeps a clone of its end, made before it shut down both ways, until the worker has
+    /// ended: the socket is shut down, and its last descriptor is not closed. The same rounds are
+    /// held to the same facts and the same ends. Which end a round comes to is recorded and not
+    /// required: a clean return is one of those allowed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disconnect_does_not_cancel_work_while_a_clone_of_the_client_is_held() {
+        let e = std::sync::Arc::new(Engine::new());
+        l8a_rounds("clone held", "test.hold_disconnect_clone", &e, |client| {
+            let clone = client.try_clone().expect("a clone of the client's end");
+            client
+                .shutdown(std::net::Shutdown::Both)
+                .expect("the client shut its end down");
+            Some(clone)
+        });
+    }
+
+    /// What [`stated_limit_l8a_a_disconnect_does_not_cancel_work`] takes for the end of a worker
+    /// whose client had gone, and what it does not (KI-402), by both platforms' rules on any: the
+    /// clean returns here are real ones of `handle_connection`.
+    #[test]
+    fn a_workers_end_after_a_disconnect_is_taken_only_with_its_facts() {
+        /// The first words said of a round after one fact of it was changed, and the change.
+        type Change<'a> = (&'a str, &'a dyn Fn(&mut L8aRound));
+        const HOLD: &str = "test.hold_end";
+        let says = |rule: &L8aEnds, round: &L8aRound| rule.refuse(round).err().unwrap_or_default();
+        let both = [("Linux", L8aEnds::LINUX), ("macOS", L8aEnds::MACOS)];
+        let ended_on = |round: &L8aRound, kind| L8aRound {
+            ended: Err((kind, None)),
+            ..round.clone()
+        };
+
+        // A clean return at the end of file, its client gone from its writing side alone: with
+        // every fact, taken where a clean return may be, and nowhere else.
+        let e = std::sync::Arc::new(Engine::new());
+        let clean = l8a_round(1, HOLD, &e, |client, _| {
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            Some(client)
+        });
+        assert_eq!(clean.ended, Ok(()), "{clean:?}");
+        assert_eq!(says(&L8aEnds::MACOS, &clean), "", "A CLEAN END OF FILE");
+        let said = says(&L8aEnds::LINUX, &clean);
+        assert!(
+            said.starts_with("the worker returned cleanly"),
+            "ON LINUX: {said}"
+        );
+
+        // A clean return that a stop brought about: the client is there, and gets its answer.
+        let e = std::sync::Arc::new(Engine::new());
+        let stopped = l8a_round(2, HOLD, &e, |client, e| {
+            e.stop();
+            Some(client)
+        });
+        assert_eq!(stopped.ended, Ok(()), "{stopped:?}");
+        // A clean return after a refusal: the daemon's read budget has no room for the line.
+        let e = std::sync::Arc::new(Engine::new().with_read_budget(8));
+        let refused = l8a_round(3, HOLD, &e, |client, _| Some(client));
+        assert_eq!(refused.ended, Ok(()), "{refused:?}");
+        for (on, rule) in &both {
+            let said = says(rule, &stopped);
+            assert!(
+                said.starts_with("the engine was stopping"),
+                "A STOP, {on}: {said}"
+            );
+            let said = says(rule, &refused);
+            assert!(
+                said.starts_with("the request never started"),
+                "A REFUSAL, {on}: {said}"
+            );
+        }
+
+        // The errors of a closed connection, made here and not the system's: taken with every
+        // fact, on both.
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::NotConnected,
+        ] {
+            for (on, rule) in &both {
+                let said = says(rule, &ended_on(&clean, kind));
+                assert_eq!(said, "", "A CLOSED CONNECTION, {kind:?}, {on}");
+            }
+        }
+
+        // One fact changed at a time, for a clean return and for a broken pipe alike.
+        let broken = ended_on(&clean, std::io::ErrorKind::BrokenPipe);
+        let twice = serde_json::json!({"requests": 2, "errors": {"method_not_found": 1, "resource_exhausted": 1}});
+        let changes: [Change; 11] = [
+            ("the request never started", &|r| r.started = false),
+            ("counted before", &|r| r.before = 1.into()),
+            ("the work of a request", &|r| r.after = Value::Null),
+            ("the work of a request", &|r| r.after = twice.clone()),
+            ("a request or a line was", &|r| r.busy = 1.into()),
+            ("a panic was contained", &|r| r.panics = 1.into()),
+            ("the engine was stopping", &|r| r.running = false),
+            ("work or an answer is still reserved", &|r| r.held[0] = 1),
+            ("work or an answer is still reserved", &|r| r.held[1] = 1),
+            ("work or an answer is still reserved", &|r| r.held[2] = 1),
+            ("work or an answer is still reserved", &|r| r.held[3] = 1),
+        ];
+        for round in [&clean, &broken] {
+            for (at, (words, change)) in changes.iter().enumerate() {
+                let mut round = round.clone();
+                change(&mut round);
+                for (on, rule) in &both {
+                    let said = says(rule, &round);
+                    assert!(said.starts_with(words), "FACT {at}, {on}: {said}");
+                }
+            }
+        }
+
+        // Errors that are not a closed connection's.
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::QuotaExceeded,
+            std::io::ErrorKind::Other,
+        ] {
+            let unrelated = ended_on(&clean, kind);
+            for (on, rule) in &both {
+                let said = says(rule, &unrelated);
+                assert!(
+                    said.starts_with("the worker ended on an error that is not"),
+                    "AN UNRELATED ERROR, {kind:?}, {on}: {said}"
+                );
+            }
+        }
     }
 
     /// DS-V-M1, DS-A1 (lane DS, round 2): `retained_bytes` is the parsed patch payload a session
