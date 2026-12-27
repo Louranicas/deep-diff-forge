@@ -24,6 +24,14 @@ pub(crate) fn joined<T>(handle: thread::JoinHandle<T>) -> thread::Result<T> {
     Err(Box::new("the thread did not finish within 10 s"))
 }
 
+/// The value of the thread `handle`, or its panic; `None` when it is still running after `bound`.
+pub(crate) fn joined_within<T>(
+    handle: thread::JoinHandle<T>,
+    bound: Duration,
+) -> Option<thread::Result<T>> {
+    wait_until(|| handle.is_finished(), bound).then(|| handle.join())
+}
+
 /// The value of the thread `handle`; the test fails with "`what` did not happen within `bound`"
 /// when the thread is still running then, and with the thread's own panic when it panicked.
 pub(crate) fn finished<T>(handle: thread::JoinHandle<T>, bound: Duration, what: &str) -> T {

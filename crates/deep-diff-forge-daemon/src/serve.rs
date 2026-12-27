@@ -561,13 +561,14 @@ pub(crate) mod test_hooks {
     }
 
     /// The methods that hold; one gate each.
-    pub(crate) const HOLDS: [&str; 6] = [
+    pub(crate) const HOLDS: [&str; 7] = [
         "test.hold",
         "test.hold_drain",
         "test.hold_control",
         "test.hold_disconnect",
         "test.hold_disconnect_clone",
         "test.hold_end",
+        "test.hold_failed",
     ];
 
     fn gate(method: &str) -> Option<&'static (Mutex<bool>, Condvar)> {
@@ -5062,8 +5063,8 @@ mod tests {
 #[cfg(test)]
 mod ds_tests {
     use super::*;
-    use crate::test_wait::{BOUND, finished, joined, within};
-    use deep_diff_forge_testkit::Scratch;
+    use crate::test_wait::{BOUND, joined, joined_within, within};
+    use deep_diff_forge_testkit::{Scratch, rerun};
     use serde_json::Value;
     use std::thread;
     use std::time::Duration;
@@ -5507,29 +5508,79 @@ mod ds_tests {
         held: [usize; 4],
     }
 
+    /// A round of [`l8a_round`] that failed before its worker had ended: what failed and how, and
+    /// what was seen until then. It has no end and no metrics after one.
+    #[derive(Debug)]
+    struct L8aFailed {
+        /// `the client's socket pair`, `the client's request`, `the client's leaving`, `the
+        /// worker's panic` or `the worker's end within the bound`.
+        stage: &'static str,
+        /// The error by its kind and raw code, the panic's words, or the bound.
+        how: String,
+        /// The request's work was seen running; `None`: not looked at.
+        started: Option<bool>,
+        /// The requests of no known method counted then; `None`: not looked at.
+        before: Option<Value>,
+        /// The worker's thread had ended when this was seen.
+        worker_ended: bool,
+    }
+
+    impl L8aFailed {
+        /// Where it failed and on what.
+        fn why(&self) -> String {
+            format!("FAILED at {}: {}", self.stage, self.how)
+        }
+
+        /// What was seen until then.
+        fn facts(&self) -> String {
+            format!(
+                "{{ started: {:?}, before: {:?}, worker_ended: {} }}",
+                self.started, self.before, self.worker_ended
+            )
+        }
+    }
+
+    /// An error by its kind and its raw code.
+    fn os_error(kind: std::io::ErrorKind, raw: Option<i32>) -> String {
+        let raw = raw.map_or_else(|| "none".to_owned(), |raw| raw.to_string());
+        format!("{kind:?} os {raw}")
+    }
+
     /// One round on the engine `e`, of a client that sends one short request and nothing else.
     /// When its work is running (it is held in the test hook `hold`), `leaves` does what the
     /// client does then, and keeps the client's end or drops it; the work is then released. The
-    /// connection's worker must end within [`BOUND`] (its own panic, if it panicked, is the
-    /// test's). Nothing of the round is judged here: [`L8aEnds::refuse`] does.
+    /// connection's `worker` must end within [`BOUND`]. `Err`: a step of the client failed, or the
+    /// worker panicked or did not end in time; the work is released then too. Nothing of a round
+    /// that came to its end is judged here: [`L8aEnds::refuse`] does.
     fn l8a_round(
-        round: usize,
         hold: &str,
         e: &std::sync::Arc<Engine>,
-        leaves: impl FnOnce(UnixStream, &Engine) -> Option<UnixStream>,
-    ) -> L8aRound {
+        worker: fn(UnixStream, &Engine) -> std::io::Result<()>,
+        leaves: impl FnOnce(UnixStream, &Engine) -> std::io::Result<Option<UnixStream>>,
+    ) -> Result<L8aRound, L8aFailed> {
         let metrics = |id: u32| {
             let line = format!(r#"{{"id":{id},"method":"daemon.metrics"}}"#);
             answer(&process_line(&line, e))["result"].clone()
         };
         test_hooks::rearm(hold);
-        let (client, server_end) = UnixStream::pair().expect("socketpair");
+        let client_failed = |stage, error: &std::io::Error, started, worker_ended| L8aFailed {
+            stage,
+            how: os_error(error.kind(), error.raw_os_error()),
+            started,
+            before: None,
+            worker_ended,
+        };
+        let (client, server_end) = UnixStream::pair()
+            .map_err(|error| client_failed("the client's socket pair", &error, None, false))?;
         let connection = {
             let e = std::sync::Arc::clone(e);
-            thread::spawn(move || handle_connection(server_end, &e))
+            thread::spawn(move || worker(server_end, &e))
         };
         let request = format!("{{\"id\":1,\"method\":\"{hold}\"}}\n");
-        std::io::Write::write_all(&mut (&client), request.as_bytes()).unwrap();
+        std::io::Write::write_all(&mut (&client), request.as_bytes()).map_err(|error| {
+            let ended = connection.is_finished();
+            client_failed("the client's request", &error, None, ended)
+        })?;
         let mut started = false;
         for _ in 0..1000 {
             started = e.admission().running() == 1;
@@ -5538,18 +5589,37 @@ mod ds_tests {
             }
             thread::park_timeout(Duration::from_millis(10));
         }
-        let kept = leaves(client, e);
+        let kept = leaves(client, e).map_err(|error| {
+            let ended = connection.is_finished();
+            test_hooks::release(hold);
+            client_failed("the client's leaving", &error, Some(started), ended)
+        })?;
         let before = metrics(2)["methods"]["(unknown)"]["requests"].clone();
         test_hooks::release(hold);
-        let ended = finished(
-            connection,
-            BOUND,
-            &format!("the end of the connection's worker (round {round})"),
-        );
+        let failed = |stage, how, worker_ended| L8aFailed {
+            stage,
+            how,
+            started: Some(started),
+            before: Some(before.clone()),
+            worker_ended,
+        };
+        let ended = match joined_within(connection, BOUND) {
+            Some(Ok(ended)) => ended,
+            Some(Err(panic)) => {
+                let words = panic.downcast_ref::<String>().map(String::as_str);
+                let words = words.or_else(|| panic.downcast_ref::<&str>().copied());
+                let words = words.unwrap_or("a panic without words").to_owned();
+                return Err(failed("the worker's panic", words, true));
+            }
+            None => {
+                let how = format!("it did not happen within {BOUND:?}");
+                return Err(failed("the worker's end within the bound", how, false));
+            }
+        };
         drop(kept);
         let after = metrics(3);
         let unknown = &after["methods"]["(unknown)"];
-        L8aRound {
+        Ok(L8aRound {
             ended: ended.map_err(|e| (e.kind(), e.raw_os_error())),
             started,
             before,
@@ -5563,54 +5633,88 @@ mod ds_tests {
                 e.answering().count(),
                 e.read_budget().held(),
             ],
-        }
+        })
     }
 
     /// [`L8A_ROUNDS`] rounds of [`l8a_round`], the last on `e` and each other on an engine of its
     /// own, whose clients leave as `leaves` says; every round must be one this platform allows
-    /// ([`L8aEnds::HERE`]).
-    ///
-    /// Each round is printed as it ends and their count at the end, before any of it is judged: a
-    /// failing run's log says what every round came to, a passing run's too. The lines go to the
-    /// test's stderr past libtest's capture, one write each: `L8A-MEASURE CLIENT: round 1 of 10:
-    /// BrokenPipe os 32; …` and `L8A-MEASURE CLIENT: rounds 10; [BrokenPipe os 32 x10]` (`Ok` for a
-    /// clean return).
+    /// ([`L8aEnds::HERE`]). What they came to is said as [`l8a_measured`] has it, each line one
+    /// record past libtest's capture ([`rerun::record`]), of a run that passes and of one that fails.
     fn l8a_rounds(
         client: &str,
         hold: &str,
         e: &std::sync::Arc<Engine>,
-        leaves: impl Fn(UnixStream) -> Option<UnixStream>,
+        leaves: impl Fn(UnixStream) -> std::io::Result<Option<UnixStream>>,
     ) {
-        let say = |line: &str| {
-            let line = format!("L8A-MEASURE {client}: {line}\n");
-            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-        };
+        let say = |line: &str| rerun::record(&format!("L8A-MEASURE {client}: {line}"));
+        if let Err(why) = l8a_measured(say, hold, e, handle_connection, leaves) {
+            panic!("{why}");
+        }
+    }
+
+    /// The rounds of [`l8a_rounds`], or why they are not what this platform allows. Each line is
+    /// given to `say` before anything it tells of is judged: `round 1 of 10: BrokenPipe os 32; …`
+    /// (`Ok` for a clean return), with the round's facts, as each worker ends; `rounds 10;
+    /// [BrokenPipe os 32 x10]` when all ten did.
+    ///
+    /// A round that fails before its worker ended (a client's step, the worker's panic, or its end
+    /// that does not come within the bound) is the last: `round 3 of 10: FAILED at …` says where, on
+    /// what and what was seen until then, and `PARTIAL rounds: …` counts the rounds planned,
+    /// attempted, completed, failed and not run. A test process that is killed in a round says
+    /// nothing of it.
+    fn l8a_measured(
+        mut say: impl FnMut(&str),
+        hold: &str,
+        e: &std::sync::Arc<Engine>,
+        worker: fn(UnixStream, &Engine) -> std::io::Result<()>,
+        leaves: impl Fn(UnixStream) -> std::io::Result<Option<UnixStream>>,
+    ) -> Result<(), String> {
         let mut counted = std::collections::BTreeMap::new();
         let mut rounds = Vec::new();
+        let mut failed = None;
         for round in 1..=L8A_ROUNDS {
             let own = std::sync::Arc::new(Engine::new());
             let engine = if round == L8A_ROUNDS { e } else { &own };
-            let came = l8a_round(round, hold, engine, |client, _| leaves(client));
-            let how = match came.ended {
-                Ok(()) => "Ok".to_owned(),
-                Err((kind, None)) => format!("{kind:?} os none"),
-                Err((kind, Some(os))) => format!("{kind:?} os {os}"),
-            };
-            say(&format!("round {round} of {L8A_ROUNDS}: {how}; {came:?}"));
-            *counted.entry(how).or_insert(0) += 1;
-            rounds.push(came);
+            match l8a_round(hold, engine, worker, |client, _| leaves(client)) {
+                Ok(came) => {
+                    let how = match came.ended {
+                        Ok(()) => "Ok".to_owned(),
+                        Err((kind, raw)) => os_error(kind, raw),
+                    };
+                    say(&format!("round {round} of {L8A_ROUNDS}: {how}; {came:?}"));
+                    *counted.entry(how).or_insert(0) += 1;
+                    rounds.push(came);
+                }
+                Err(came) => {
+                    let (why, facts) = (came.why(), came.facts());
+                    say(&format!("round {round} of {L8A_ROUNDS}: {why}; {facts}"));
+                    failed = Some(format!("round {round}: {why}"));
+                    break;
+                }
+            }
         }
         let measured = counted
             .iter()
             .map(|(how, n)| format!("{how} x{n}"))
             .collect::<Vec<_>>()
             .join(", ");
+        if let Some(why) = failed {
+            let completed = rounds.len();
+            let summary = format!(
+                "PARTIAL rounds: planned {L8A_ROUNDS}, attempted {}, completed {completed}, failed 1, not run {}; [{measured}]",
+                completed + 1,
+                L8A_ROUNDS - completed - 1
+            );
+            say(&summary);
+            return Err(format!("{why}; {summary}"));
+        }
         say(&format!("rounds {L8A_ROUNDS}; [{measured}]"));
         for (round, came) in (1..).zip(&rounds) {
-            if let Err(why) = L8aEnds::HERE.refuse(came) {
-                panic!("round {round}: {why}; all rounds: [{measured}]");
-            }
+            L8aEnds::HERE
+                .refuse(came)
+                .map_err(|why| format!("round {round}: {why}; all rounds: [{measured}]"))?;
         }
+        Ok(())
     }
 
     /// How the worker of a request whose client had gone may end on a platform (KI-402): on one
@@ -5706,10 +5810,7 @@ mod ds_tests {
         // The last round's engine serves the half-close below too.
         let e = std::sync::Arc::new(Engine::new());
         l8a_rounds("closed", "test.hold_disconnect", &e, |client| {
-            client
-                .shutdown(std::net::Shutdown::Both)
-                .expect("the client shut its end down");
-            None
+            client.shutdown(std::net::Shutdown::Both).map(|()| None)
         });
         // A half-close, on the last round's engine: the client closes its writing side after
         // sending, and reads its answer.
@@ -5741,11 +5842,9 @@ mod ds_tests {
     fn a_disconnect_does_not_cancel_work_while_a_clone_of_the_client_is_held() {
         let e = std::sync::Arc::new(Engine::new());
         l8a_rounds("clone held", "test.hold_disconnect_clone", &e, |client| {
-            let clone = client.try_clone().expect("a clone of the client's end");
-            client
-                .shutdown(std::net::Shutdown::Both)
-                .expect("the client shut its end down");
-            Some(clone)
+            let clone = client.try_clone()?;
+            client.shutdown(std::net::Shutdown::Both)?;
+            Ok(Some(clone))
         });
     }
 
@@ -5767,10 +5866,11 @@ mod ds_tests {
         // A clean return at the end of file, its client gone from its writing side alone: with
         // every fact, taken where a clean return may be, and nowhere else.
         let e = std::sync::Arc::new(Engine::new());
-        let clean = l8a_round(1, HOLD, &e, |client, _| {
-            client.shutdown(std::net::Shutdown::Write).unwrap();
-            Some(client)
+        let clean = l8a_round(HOLD, &e, handle_connection, |client, _| {
+            client.shutdown(std::net::Shutdown::Write)?;
+            Ok(Some(client))
         });
+        let clean = clean.expect("the client that closed its writing side");
         assert_eq!(clean.ended, Ok(()), "{clean:?}");
         assert_eq!(says(&L8aEnds::MACOS, &clean), "", "A CLEAN END OF FILE");
         let said = says(&L8aEnds::LINUX, &clean);
@@ -5781,14 +5881,16 @@ mod ds_tests {
 
         // A clean return that a stop brought about: the client is there, and gets its answer.
         let e = std::sync::Arc::new(Engine::new());
-        let stopped = l8a_round(2, HOLD, &e, |client, e| {
+        let stopped = l8a_round(HOLD, &e, handle_connection, |client, e| {
             e.stop();
-            Some(client)
+            Ok(Some(client))
         });
+        let stopped = stopped.expect("the client of a stop");
         assert_eq!(stopped.ended, Ok(()), "{stopped:?}");
         // A clean return after a refusal: the daemon's read budget has no room for the line.
         let e = std::sync::Arc::new(Engine::new().with_read_budget(8));
-        let refused = l8a_round(3, HOLD, &e, |client, _| Some(client));
+        let refused = l8a_round(HOLD, &e, handle_connection, |client, _| Ok(Some(client)));
+        let refused = refused.expect("the client of a refusal");
         assert_eq!(refused.ended, Ok(()), "{refused:?}");
         for (on, rule) in &both {
             let said = says(rule, &stopped);
@@ -5863,6 +5965,69 @@ mod ds_tests {
                 );
             }
         }
+    }
+
+    /// A round of [`l8a_measured`] that fails before its worker ended is told by its own line and an
+    /// honest count, and is never one of the ends that are allowed (Vesper's answer 58, section 2):
+    /// a client whose step fails, on its error's kind and code, and a worker that panics, on its
+    /// words. The kinds are those [`L8aEnds`] takes for a worker's end.
+    #[test]
+    fn a_disconnect_round_that_fails_says_where_and_is_no_end() {
+        const HOLD: &str = "test.hold_failed";
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "test: a worker that panics is what the round is to tell of"
+        )]
+        fn panics(mut stream: UnixStream, _: &Engine) -> std::io::Result<()> {
+            std::io::Read::read_exact(&mut stream, &mut [0])?;
+            panic!("PLANTED: BrokenPipe os 32");
+        }
+        let measured = |worker, fails: usize| {
+            let (mut lines, left) = (Vec::new(), std::cell::Cell::new(0));
+            let e = std::sync::Arc::new(Engine::new());
+            let say = |line: &str| lines.push(line.to_owned());
+            let came = l8a_measured(say, HOLD, &e, worker, |client| {
+                left.set(left.get() + 1);
+                if fails == 0 {
+                    return Ok(Some(client));
+                }
+                if left.get() == fails {
+                    return Err(rustix::io::Errno::NOTCONN.into());
+                }
+                client.shutdown(std::net::Shutdown::Both).map(|()| None)
+            });
+            (lines, came.expect_err("A ROUND THAT FAILED passed"))
+        };
+        let not_connected = rustix::io::Errno::NOTCONN.raw_os_error();
+        let not_connected = format!("NotConnected os {not_connected}");
+
+        let (lines, why) = measured(handle_connection, 3);
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        for (at, line) in (1..=2).zip(&lines) {
+            assert!(line.starts_with(&format!("round {at} of 10: ")), "{line}");
+            assert!(!line.contains("FAILED"), "{line}");
+        }
+        let failed = format!("FAILED at the client's leaving: {not_connected}");
+        assert!(
+            lines[2].starts_with(&format!("round 3 of 10: {failed}; "))
+                && lines[2].ends_with("started: Some(true), before: None, worker_ended: false }"),
+            "{lines:#?}"
+        );
+        let counts = "PARTIAL rounds: planned 10, attempted 3, completed 2, failed 1, not run 7; [";
+        assert!(lines[3].starts_with(counts), "{lines:#?}");
+        assert_eq!(why, format!("round 3: {failed}; {}", lines[3]));
+
+        let (lines, why) = measured(panics, 0);
+        let failed = "FAILED at the worker's panic: PLANTED: BrokenPipe os 32";
+        let counts =
+            "PARTIAL rounds: planned 10, attempted 1, completed 0, failed 1, not run 9; []";
+        assert!(
+            lines.len() == 2
+                && lines[0].starts_with(&format!("round 1 of 10: {failed}; "))
+                && lines[1] == counts,
+            "{lines:#?}"
+        );
+        assert_eq!(why, format!("round 1: {failed}; {counts}"));
     }
 
     /// DS-V-M1, DS-A1 (lane DS, round 2): `retained_bytes` is the parsed patch payload a session
