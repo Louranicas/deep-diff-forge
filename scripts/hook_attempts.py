@@ -8,14 +8,22 @@ attempt they begin and one for how it ended, past the test harness's capture:
 another line, is missing, is there twice as two attempts or in two versions; where a member, a part
 or a position of the plan is missing, a re-run or a member was not closed, or an event was tried
 again without the reason that permits it; where a position was not exercised, a clean start did not
-calibrate its part, or a re-run's exit and the harness's own result line disagree with the records.
-The same line twice (a failing member's message repeats its re-run's output) is one record.
+calibrate its part, or a re-run's exit and the harness's own result line disagree with the records;
+where what a re-run printed is not here whole, with the digests its record has; and where the facts
+beside an outcome contradict it, or one of them could not be read. The same line twice (a failing
+member's message repeats its re-run's output) is one record.
 
-Usage: hook_attempts.py --system "$(uname -s)" LOG     (the members exist on Linux only)
+The harness writes a member's result line in pieces (`test NAME ... `, `ok`), and a record can fall
+between them: each is one write, a line feed before it and one after it. Such a result is put
+together again: after its first piece only whole records of the known forms may stand, each with its
+two line feeds, and then `ok`. Anything else there leaves the member without its result.
+
+Usage: hook_attempts.py --system "$(uname -s)" LOG     (`Linux`, where the members exist, or `Darwin`)
 Its last line is `HOOK-ATTEMPTS PASS: ...`, `HOOK-ATTEMPTS FAIL: ...` or, off Linux,
 `HOOK-ATTEMPTS NOT APPLICABLE: ...`; exit 0, 1 and 0.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -26,18 +34,51 @@ FIELDS = {
     "run": ["pid", "began", "os", "arch"],
     "member": ["test", "parts"],
     "open": ["test", "part", "child"],
+    "output": ["test", "part", "child", "stream", "chunk", "of", "text"],
     "child": ["test", "part", "child", "code", "result", "records", "stdout_sha256", "stderr_sha256"],
     "member-close": ["test", "children"],
     "calibrating": ["test", "part"],
-    "calibrated": ["test", "part", "positions", "parts", "base"],
+    "calibrated": ["test", "part", "positions", "parts", "base", "verify"],
     "begin": ["test", "part", "series", "position", "session", "attempt", "of"],
     "end": ["test", "part", "series", "position", "session", "attempt", "of", "outcome", "why",
-            "barrier", "refused", "unlisted", "starts", "base", "note", "start_records", "witness"],
+            "barrier", "refused", "unlisted", "starts", "marks", "base", "note", "start_records", "witness",
+            "took_us", "limit_us"],
     "position": ["test", "part", "position", "session", "attempt", "recorded"],
     "summary": ["test", "part", "positions"],
 }
-OUTER = ("run", "member", "open", "child", "member-close")
+VERSION = 2  # (1 had no `marks`, `took_us`, `limit_us` and no `output`)
+OUTER = ("run", "member", "open", "output", "child", "member-close")
 PLAIN_RETRY = ("out_of_time", "unlisted")
+# Of a plain tool's end by its outcome: whether a launch was refused, and a listing.
+PLAIN_FACTS = {"completed": (False, False), "out_of_time": (False, False), "unlisted": (False, True)}
+# The facts that a test's helper may have been unable to read: then each is an object that says why.
+READ = ("barrier", "starts", "marks", "base", "note", "start_records")
+# The other records that are written past the harness's capture (the testkit's `rerun::record`), each
+# in the forms it has. A line of no form, and one with another record's name in it, is none.
+NAME = r"[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*"
+TEXT = r"(?:(?!(?:RECORD|OBSERVED|MEASURE|ATTEMPT) ).)+"
+FLAG = "(?:true|false)"
+FOUND = rf"complete={FLAG} inheritable=\d+ passed={FLAG}"
+OTHERS = [re.compile(form) for form in (
+    rf"PDOOR-RECORD clean-rerun test={NAME}",
+    rf"PDOOR-RECORD item=1 commit=\S+ arch=\S+ {TEXT} test-arguments=(?:{TEXT})?",
+    rf"PDOOR-RECORD item=2 proc-self-fd-readable={FLAG} metadata-complete={FLAG}",
+    r"PDOOR-RECORD item=3 above-2=\d+ inheritable=\d+ clean-rerun-of-this-member=yes "
+    r"\(every clean re-run of the suite: lines PDOOR-RECORD clean-rerun\)",
+    r"PDOOR-RECORD item=4 the ordinary run's counts and any refusal: cargo's own lines in this job",
+    rf"PDOOR-RECORD item=5 kind=\S+ entry {FOUND}; body {FOUND}",
+    rf"PDOOR-RECORD item=6 kind=\S+ restarts=\d+ first-controller-started-git={FLAG} exit=\w+(?:\(-?\d+\))?",
+    r"PDOOR-RECORD item=6,7 answers identical to the descriptor-free run: yes",
+    rf"PDOOR-RECORD item=7 kind=\S+ restarts=\d+ descriptor-in-git={FLAG} marker-in-descendants={FLAG} "
+    rf"first-controller-started-git={FLAG}",
+    rf"PDOOR-RECORD item=7 hooks: session-start document-same={FLAG} state-same={FLAG}",
+    rf"PDOOR-RECORD item=8 hidden-procfs control (?:not available: {TEXT}|ran: {TEXT} answered)",
+    rf"PDOOR-OBSERVED \S+: without a restart {TEXT} }}; with one {TEXT} }}",
+    rf"PDOOR-OBSERVED hidden-procfs member NOT RUN: {TEXT}",
+    rf"PDOOR-OBSERVED stale-socket os=\S+: {TEXT} the socket it left reads Stale",
+    rf"L8A-MEASURE (?:closed|clone held): round \d+ of \d+: {TEXT} }}",
+    rf"L8A-MEASURE (?:closed|clone held): (?:PARTIAL )?rounds{TEXT}\]",
+)]
 
 
 def whole(value):
@@ -48,13 +89,14 @@ class Check:
     def __init__(self, plan, text):
         self.plan, self.text, self.wrong = plan, text, []
         self.records, self.copies = {}, 0
+        self.lines, self.whole = text.split("\n"), set()
 
     def bad(self, why):
         self.wrong.append(why)
 
     def read(self):
         """The records by (run, process, number); a line that is not one whole record is wrong."""
-        for number, line in enumerate(self.text.split("\n"), 1):
+        for number, line in enumerate(self.lines, 1):
             if PREFIX not in line:
                 continue
             if not line.startswith(PREFIX):
@@ -71,12 +113,13 @@ class Check:
             kind = record.get("kind")
             need = ["v", "id", "process", "seq"] + FIELDS.get(kind, []) if isinstance(kind, str) else []
             missing = [name for name in need if name not in record]
-            if not need or kind not in FIELDS or missing or record["v"] != 1:
+            if not need or kind not in FIELDS or missing or record["v"] != VERSION:
                 self.bad(f"line {number}: a record of an unknown form ({kind!r}, without {missing})")
                 continue
             if not (whole(record["process"]) and whole(record["seq"])):
                 self.bad(f"line {number}: a record without its number")
                 continue
+            self.whole.add(number - 1)
             key = (str(record["id"]), record["process"], record["seq"])
             if key not in self.records:
                 self.records[key] = (line, record)
@@ -93,9 +136,30 @@ class Check:
             self.bad(f"process {process}: records are missing: numbers {numbers[:40]}")
         return [record for _, record in found]
 
+    def record_at(self, at):
+        """Whether line `at` (from 0) is one whole record: an attempt's, or of `OTHERS`."""
+        line = self.lines[at] if at < len(self.lines) else ""
+        return at in self.whole or any(form.fullmatch(line) for form in OTHERS)
+
     def results(self, member):
-        name = re.escape(f"{self.plan['module']}::{member}")
-        return re.findall(rf"^test {name} \.\.\. (\S+)$", self.text, re.MULTILINE)
+        """What the harness says of `member`, once for each line that begins its result: the rest of
+        that line, or, where nothing is left on it, what follows it after whole framed records only."""
+        begins, said = f"test {self.plan['module']}::{member} ... ", []
+        for at, line in enumerate(self.lines):
+            if not line.startswith(begins):
+                continue
+            rest, end = line[len(begins):], at
+            if not rest and self.record_at(at + 1):
+                # The record's first line feed ended the line. Its last one ends its own, and the next
+                # record's first one is then an empty line.
+                end = at + 1
+                while self.lines[end + 1:end + 2] == [""] and self.record_at(end + 2):
+                    end += 2
+                end += 1
+                rest = self.lines[end] if end < len(self.lines) else ""
+            plain = re.fullmatch(r"\S+", rest) if end == at else rest == "ok"
+            said.append(rest if plain else f"lines {at + 1} to {end + 1}: {rest[:120]!r}")
+        return said
 
     def run(self):
         self.read()
@@ -116,7 +180,8 @@ class Check:
                 if record["child"] in children[kind]:
                     self.bad(f"re-run {record['child']}: two records `{kind}`")
                 children[kind][record["child"]] = record
-        for process in {key[1] for key in self.records} - {0} - set(children["open"]):
+        printed = {record["child"] for record in outer if record["kind"] == "output"}
+        for process in ({key[1] for key in self.records} | printed) - {0} - set(children["open"]):
             self.bad(f"re-run {process}: records, and it was never opened")
         self.outer, self.children, self.seen = outer, children, {}
         for number, opened in sorted(children["open"].items()):
@@ -152,6 +217,28 @@ class Check:
         for record in records:
             if record["kind"] in OUTER or (record["test"], record["part"]) != (opened["test"], opened["part"]):
                 self.bad(f"{name}: a record of another: {record['kind']} {record.get('test')}")
+        self.printed(name, number, opened, closed, records)
+
+    def printed(self, name, number, opened, closed, records):
+        """All that the re-run printed is here, and is what its own record says of it."""
+        text = {}
+        for stream in ("stdout", "stderr"):
+            chunks = [r for r in self.outer if r["kind"] == "output" and (r["child"], r["stream"]) == (number, stream)]
+            if any((r["test"], r["part"]) != (opened["test"], opened["part"]) for r in chunks):
+                self.bad(f"{name}: raw {stream} of another")
+            count = [(r["chunk"], r["of"]) for r in chunks]
+            if not chunks or count != [(n, len(chunks)) for n in range(1, len(chunks) + 1)]:
+                self.bad(f"{name}: its raw {stream} is not whole: {count[:20]}")
+                return
+            text[stream] = "".join(str(r["text"]) for r in chunks)
+            if hashlib.sha256(text[stream].encode("utf-8", "replace")).hexdigest() != closed[f"{stream}_sha256"]:
+                self.bad(f"{name}: its raw {stream} has another digest than its record says")
+        results = [line for line in text["stdout"].split("\n") if line.startswith("test result: ")]
+        if results[:1] != ([] if closed["result"] is None else [f"test result: {closed['result']}"]):
+            self.bad(f"{name}: its raw stdout has another result than its record says: {results}")
+        own = [line for line in text["stderr"].split("\n") if line.startswith(PREFIX)]
+        if own != [self.records[(str(r["id"]), r["process"], r["seq"])][0] for r in records]:
+            self.bad(f"{name}: its raw stderr has other records than were passed on")
 
     def member(self, member):
         parts = self.plan["sweep"]["members"].get(member)
@@ -205,6 +292,15 @@ class Check:
                 self.bad(f"{name}: attempts of {begin['of']}, the plan has {self.plan['attempts']}")
         return out
 
+    def counted(self, name, end):
+        """An outcome that is credited, or permits another attempt, has all its facts, and each start it
+        counted was marked."""
+        lost = [fact for fact in READ if isinstance(end[fact], dict)]
+        if lost:
+            self.bad(f"{name}: {end['outcome']}, and facts were not read: {lost}")
+        elif not whole(end["starts"]) or not whole(end["marks"]) or end["starts"] != end["marks"]:
+            self.bad(f"{name}: {end['outcome']}, with {end['starts']} starts and {end['marks']} marks")
+
     def numbered(self, name, tries):
         numbers = [begin["attempt"] for begin, _ in tries]
         if numbers != list(range(1, len(numbers) + 1)) or len(numbers) > self.plan["attempts"]:
@@ -224,6 +320,11 @@ class Check:
         if (clean["positions"], clean["parts"]) != (plan["positions"], plan["parts"]):
             self.bad(f"{name}: calibrated {clean['positions']} positions in {clean['parts']} parts, "
                      f"the plan has {plan['positions']} in {plan['parts']}")
+        verify = clean["verify"]
+        ordered = isinstance(verify, list) and len(verify) == 3 and all(whole(n) for n in verify)
+        if not ordered or not 0 <= verify[0] < verify[1] < verify[2] < plan["positions"]:
+            self.bad(f"{name}: calibrated without the three starts, in order, that verify the base: {verify}")
+            return
         want = list(range(part, plan["positions"], plan["parts"]))
         tried = {}
         for pair in self.attempts(name, records):
@@ -237,14 +338,20 @@ class Check:
             at = f"{name}, position {position}"
             self.numbered(at, tries)
             for _, end in tries[:-1]:
+                self.counted(at, end)
                 self.retried(at, end, clean["base"])
             begin, last = tries[-1]
             exercised = last["outcome"] == "exercised" and last["refused"] is True
             if not exercised or not (last["barrier"] is True or position == 0):
                 self.bad(f"{at}: NOT EXERCISED: {last['outcome']}: {last['why']}")
+            else:
+                self.counted(at, last)
             held = [(r["session"], r["attempt"]) for r in done if r["position"] == position]
             if held != [(begin["session"], begin["attempt"])]:
                 self.bad(f"{at}: its hold and recovery are not recorded once: {held}")
+            # (the held start itself recorded the base only where all three starts that verify it are done)
+            if any(r["recorded"] is not (position > verify[2]) for r in done if r["position"] == position):
+                self.bad(f"{at}: the held start's own record of the base is not as after start {verify[2]}")
         if [r["position"] for r in done] != want:
             self.bad(f"{name}: positions done {[r['position'] for r in done]}, the plan has {want}")
         ends = [r["positions"] for r in records if r["kind"] == "summary"]
@@ -288,6 +395,34 @@ class Check:
                     self.bad(f"{at}: NOT COMPLETED: {ends}")
             elif ends != plan:
                 self.bad(f"{at}: ends {ends}, the plan has {plan}")
+            for _, end in tries:
+                self.plain_end(f"{at}, attempt {end['attempt']}", end)
+
+    def plain_end(self, at, end):
+        """The facts beside a plain end's outcome are that outcome's. A barrier that was reached is no
+        contradiction here: these ends stand still at theirs on purpose."""
+        outcome, time = end["outcome"], self.plan["plain_time"]
+        if not whole(end["took_us"]) or not whole(end["limit_us"]) or end["limit_us"] != time["limit_us"]:
+            self.bad(f"{at}: {outcome}, took {end['took_us']} us of {end['limit_us']}, the plan has {time['limit_us']}")
+            return
+        if outcome not in PLAIN_FACTS:
+            # (the one that is planned: its event is refused for a start that was not counted)
+            why, noted = str(end["why"]), f"{self.plan['uncounted']}: {end['starts']} starts and {end['marks']} marks; "
+            if noted not in why or end["starts"] == end["marks"]:
+                self.bad(f"{at}: {outcome}, and no start was uncounted: {why[:200]}")
+            return
+        self.counted(at, end)
+        refused, unlisted = PLAIN_FACTS[outcome]
+        if end["refused"] is not refused or end["unlisted"] is not unlisted or not isinstance(end["barrier"], bool):
+            self.bad(f"{at}: {outcome}, and its facts say otherwise: refused {end['refused']}, "
+                     f"unlisted {end['unlisted']}, barrier {end['barrier']}")
+        if outcome == "completed" and not re.fullmatch("[0-9a-f]{40,64}", str(end["base"])):
+            self.bad(f"{at}: completed, and it kept no base: {end['base']}")
+        if outcome == "out_of_time":
+            if end["took_us"] < time["limit_us"]:
+                self.bad(f"{at}: out of time after {end['took_us']} us of {time['limit_us']}")
+            if not any(re.fullmatch(reason, str(end["why"])) for reason in time["reasons"]):
+                self.bad(f"{at}: out of time for another reason: {end['why']}")
 
 
 def check(plan, text):
@@ -315,6 +450,9 @@ def main(args):
             text = f.read()
     except OSError as error:
         print(f"HOOK-ATTEMPTS FAIL: the log cannot be read: {error}")
+        return 1
+    if system not in ("Linux", "Darwin"):
+        print(f"HOOK-ATTEMPTS FAIL: the system {system!r} is neither Linux nor Darwin")
         return 1
     if system != "Linux":
         if PREFIX in text:

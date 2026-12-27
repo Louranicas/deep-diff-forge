@@ -178,10 +178,44 @@ pub fn clean_here_beside(path: &str, beside: Option<&Guard>) -> bool {
 /// standard error: past the harness's capture, so they reach a CI job's log.
 pub const RECORD_PREFIXES: [&str; 2] = ["PDOOR-RECORD ", "PDOOR-OBSERVED "];
 
-/// Write `line` on this process's standard error directly (not through the harness's capture).
+/// The most bytes one record takes with its frame. On Linux a pipe takes that much in one write
+/// whole (`PIPE_BUF`), so no other writer's text gets into it; elsewhere that bound can be smaller
+/// (macOS's is 512 bytes) and a longer record can be cut into there.
+pub const RECORD_BYTES: usize = 4096;
+
+/// Write the record `line` on this process's standard error directly (not through the harness's
+/// capture), in one write: a line feed, the record, a line feed. So it stands on a line of its own
+/// whatever was written before it, and what is written after it begins on a line of its own: a
+/// result line of the harness that it falls into is `test NAME ... `, the record's line, `ok`,
+/// which `scripts/hook_attempts.py` puts together again.
+///
+/// # Panics
+/// Where `line` is no one line, or is too long for [`RECORD_BYTES`], or was not written whole: a
+/// record that is cut or lost fails its test.
 pub fn record(line: &str) {
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "{line}");
+    if let Err(why) = framed(&mut std::io::stderr().lock(), line) {
+        panic!("{why}: {line}");
+    }
+}
+
+/// [`record`] to `to`, or why it is not a whole record there.
+fn framed(to: &mut impl std::io::Write, line: &str) -> Result<(), String> {
+    if line.is_empty() || line.contains(['\n', '\r']) {
+        return Err("a record that is not one line".to_owned());
+    }
+    let text = format!("\n{line}\n");
+    let bytes = text.len();
+    if bytes > RECORD_BYTES {
+        return Err(format!("a record of {bytes} bytes"));
+    }
+    loop {
+        match to.write(text.as_bytes()) {
+            Ok(written) if written == bytes => return Ok(()),
+            Ok(written) => return Err(format!("{written} of a record's {bytes} bytes written")),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("a record was not written ({error})")),
+        }
+    }
 }
 
 /// Pass on the re-run's record lines.
@@ -690,6 +724,61 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         for (found, number) in found.iter().zip(&numbers) {
             assert!(found.starts_with(number), "{found} {number}");
+        }
+    }
+
+    /// A record is one write of the line between two line feeds; one that is not taken whole, is
+    /// too long or is no one line is no record (Vesper's answer 58, section 1).
+    #[test]
+    fn a_record_is_one_framed_write_or_none() {
+        use std::io::{Error, ErrorKind, Write};
+        /// Takes at most `most` bytes of a write, and fails its first with `fails`.
+        struct Pipe {
+            writes: Vec<Vec<u8>>,
+            most: usize,
+            fails: Option<ErrorKind>,
+        }
+        impl Write for Pipe {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(kind) = self.fails.take() {
+                    return Err(Error::from(kind));
+                }
+                let taken = &bytes[..bytes.len().min(self.most)];
+                self.writes.push(taken.to_vec());
+                Ok(taken.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let put = |line: &str, most: usize, fails: Option<ErrorKind>| {
+            let mut pipe = Pipe {
+                writes: Vec::new(),
+                most,
+                fails,
+            };
+            (super::framed(&mut pipe, line), pipe.writes)
+        };
+        let longest = "r".repeat(super::RECORD_BYTES - 2);
+        for (line, fails) in [
+            ("PDOOR-RECORD x", None),
+            (&longest, None),
+            ("PDOOR-RECORD x", Some(ErrorKind::Interrupted)),
+        ] {
+            let whole = vec![format!("\n{line}\n").into_bytes()];
+            assert_eq!(put(line, usize::MAX, fails), (Ok(()), whole));
+        }
+        for (line, most, fails, words) in [
+            ("PDOOR-RECORD x", 5, None, "5 of a record's 16 bytes"),
+            ("x", 9, Some(ErrorKind::BrokenPipe), "was not written"),
+            (&format!("{longest}r"), 9999, None, "a record of 4097 bytes"),
+            ("one\ntwo", 9999, None, "not one line"),
+            ("", 9999, None, "not one line"),
+        ] {
+            let (said, writes) = put(line, most, fails);
+            let said = said.expect_err("A RECORD that is not whole");
+            assert!(said.contains(words), "{said}, not: {words}");
+            assert!(writes.len() <= 1, "THE REST was written apart");
         }
     }
 

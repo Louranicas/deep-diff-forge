@@ -1,7 +1,15 @@
 {
-  "why": "What scripts/hook_attempts.py expects a run of the hook tests on Linux to have done. It is written by hand and is not read by the tests: a sweep that became shorter, or a member that is gone, differs from it. `positions` is the number of Git starts of a clean resumed start; a change of the hooks that alters it changes this file in the same commit.",
+  "why": "What scripts/hook_attempts.py expects a run of the hook tests on Linux to have done. It is written by hand and is not read by the tests: a sweep that became shorter, or a member that is gone, differs from it. `positions` is the number of Git starts of a clean resumed start; a change of the hooks that alters it changes this file in the same commit. `plain_time` is the time a tool's end has for its advice (ADVICE_LIMIT in hook_run.rs) and the two reasons it gives when that ran out.",
   "module": "hook_run::descriptor_hold_tests",
   "attempts": 3,
+  "uncounted": "A START WITHOUT ITS MARK",
+  "plain_time": {
+    "limit_us": 4000000,
+    "reasons": [
+      "the change could not be read from Git: `git [^`]+` did not finish in the time a hook has and was stopped",
+      "advice cut short: the change was not ranked within the advice hook's time, so it was not read for findings"
+    ]
+  },
   "sweep": {
     "positions": 85,
     "parts": 45,

@@ -25313,44 +25313,22 @@ mod descriptor_hold_tests {
     /// when it ended, for a run that passes too (register KI-501; Vesper's answer 55, section 5): one
     /// line each, this and a JSON object, which `scripts/hook_attempts.py` holds against a plan of its
     /// own. The re-run writes its lines on its standard error, and the harness's process passes them
-    /// on past its capture ([`rerun_in`]).
+    /// on past its capture ([`rerun_in`]). Each is one framed write ([`rerun::record`]).
     const ATTEMPT_RECORD: &str = "HOOK-ATTEMPT ";
     /// Where a re-run's records belong: the run's name and the re-run's number.
     const RECORDS_OF: &str = "DDF_TEST_RECORDS_OF";
-
-    /// One line on this process's standard error, in one write: a pipe takes that much whole
-    /// (`PIPE_BUF`), so no other writer's text gets into it. It begins on a line of its own whatever
-    /// was written before. A longer one, or one that is not written, fails the member: a record is
-    /// never cut.
-    fn write_record(line: &str) {
-        use std::io::Write as _;
-        let text = format!("\n{line}\n");
-        assert!(
-            text.len() <= 4096,
-            "a record of {} bytes: {line}",
-            text.len()
-        );
-        let mut stderr = std::io::stderr().lock();
-        let written = loop {
-            match stderr.write(text.as_bytes()) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                written => break written,
-            }
-        };
-        assert_eq!(written.ok(), Some(text.len()), "a record was not written");
-    }
 
     fn put_record(run: &str, process: usize, kind: &str, facts: Value) {
         static WRITTEN: AtomicUsize = AtomicUsize::new(0);
         let number = WRITTEN.fetch_add(1, Ordering::SeqCst) + 1;
         let mut record = json!({
-            "v": 1, "id": run, "process": process, "seq": number, "kind": kind,
+            "v": 2, "id": run, "process": process, "seq": number, "kind": kind,
         });
         let Value::Object(facts) = facts else {
             panic!("no facts: {facts}");
         };
         record.as_object_mut().unwrap().extend(facts);
-        write_record(&format!("{ATTEMPT_RECORD}{record}"));
+        rerun::record(&format!("{ATTEMPT_RECORD}{record}"));
     }
 
     /// A record of the harness's process; its first says which run this is and on what.
@@ -25423,21 +25401,62 @@ mod descriptor_hold_tests {
         /// How it ended: `outcome` and why, with what the case shows and what was seen of the
         /// start's clock (the facts of [`Case::seen`]).
         fn ended(&self, outcome: &str, why: &str, seen: Value) {
-            const SHOWN: usize = 600;
+            const SHOWN: usize = 1400;
             let mut facts = self.facts();
             facts["outcome"] = json!(outcome);
-            let all = why.chars().count();
-            facts["why"] = json!(if all > SHOWN {
-                let shown: String = why.chars().take(SHOWN).collect();
-                format!("{shown} [the first {SHOWN} of {all} characters]")
-            } else {
-                why.to_owned()
-            });
+            facts["why"] = json!(shortened(why, SHOWN));
             let Value::Object(seen) = seen else {
                 panic!("no facts: {seen}");
             };
             facts.as_object_mut().unwrap().extend(seen);
             rerun_record("end", facts);
+        }
+    }
+
+    /// `text`, or as much of it as a record has `bytes` for; the rest is in the re-run's own output,
+    /// which is kept whole ([`keep_output`]).
+    fn shortened(text: &str, bytes: usize) -> String {
+        let shown = in_records(text, bytes).swap_remove(0);
+        if shown.len() == text.len() {
+            return shown;
+        }
+        let (some, all) = (shown.chars().count(), text.chars().count());
+        format!("{shown} [the first {some} of {all} characters]")
+    }
+
+    /// `text` in pieces that take at most `bytes` each in a record's JSON; one piece, empty, of none.
+    fn in_records(text: &str, bytes: usize) -> Vec<String> {
+        let mut pieces = vec![String::new()];
+        let mut taken = 0;
+        for c in text.chars() {
+            let width = match c {
+                '"' | '\\' => 2,
+                c if c.is_ascii_control() => 6,
+                c => c.len_utf8(),
+            };
+            if taken + width > bytes {
+                pieces.push(String::new());
+                taken = 0;
+            }
+            taken += width;
+            pieces.last_mut().unwrap().push(c);
+        }
+        pieces
+    }
+
+    /// What the re-run `known` printed on `stream`, whole, in records: `scripts/hook_attempts.py`
+    /// puts them together and holds them to the digest its `child` record has (Vesper's report 1 on
+    /// package TIDY, R3).
+    fn keep_output(known: &Value, stream: &str, text: &str) {
+        const EACH: usize = 3300;
+        let pieces = in_records(text, EACH);
+        for (n, piece) in pieces.iter().enumerate() {
+            let mut facts = known.clone();
+            facts["stream"] = json!(stream);
+            facts["chunk"] = json!(n + 1);
+            facts["of"] = json!(pieces.len());
+            facts["text"] = json!(piece);
+            harness_record("output", facts);
         }
     }
 
@@ -25526,8 +25545,8 @@ mod descriptor_hold_tests {
 
     /// The re-run of `test` with its place at `base` and `more` in its environment: its exit code
     /// and what it printed. Every re-run of the module is made here: its records are passed on, with
-    /// one of its beginning and one of its own result, before its caller judges it, so for one that
-    /// failed too.
+    /// one of its beginning, all it printed ([`keep_output`]) and one of its own result, before its
+    /// caller judges it: so for one that passed and for one that failed.
     fn rerun_in(test: &str, base: &Path, more: &[(&str, String)]) -> (Option<i32>, String, String) {
         static CHILDREN: AtomicUsize = AtomicUsize::new(0);
         let mut path = base.join("bin").into_os_string();
@@ -25556,7 +25575,9 @@ mod descriptor_hold_tests {
         let records = stderr
             .lines()
             .filter(|line| line.starts_with(ATTEMPT_RECORD));
-        let passed_on = records.map(write_record).count();
+        let passed_on = records.map(rerun::record).count();
+        keep_output(&known, "stdout", &stdout);
+        keep_output(&known, "stderr", &stderr);
         let mut closed = known;
         let result = stdout
             .lines()
@@ -25763,13 +25784,18 @@ cd "$0/repo"
         /// each stand-in's number, which its barrier and its trace go by, was its place in `starts`.
         /// One that was stopped between its two notes left a start without a mark: `Err`.
         fn counted(&self) -> Result<usize, String> {
-            let lines = |name: &str| {
-                let noted = std::fs::read_to_string(self.base.join(name)).unwrap_or_default();
-                noted.matches('\n').count()
-            };
-            let (starts, marks) = (lines("starts"), lines("marks"));
+            let (starts, marks) = self.noted().map_err(|why| format!("{UNCOUNTED}: {why}"))?;
             let why = format!("{UNCOUNTED}: {starts} starts and {marks} marks");
             only(starts == marks, &why).map(|()| starts)
+        }
+
+        /// How many starts were noted, and how many marks.
+        fn noted(&self) -> Result<(usize, usize), String> {
+            let lines = |name: &str| {
+                let noted = text_at(&self.base.join(name))?;
+                Ok::<_, String>(noted.matches('\n').count())
+            };
+            Ok((lines("starts")?, lines("marks")?))
         }
 
         /// How each start noted by [`TRACED`] ended, its real Git's status: `None` where it was cut.
@@ -25908,7 +25934,13 @@ cd "$0/repo"
         /// The hooks' own records: every session's state, and in the repository the project's
         /// ledger and policy record.
         fn records(&self) -> Vec<(PathBuf, Vec<u8>)> {
-            self.files(["state", "repo/.git/deep-diff-forge"])
+            self.records_read().unwrap()
+        }
+
+        /// [`Case::records`], or why they cannot be read.
+        fn records_read(&self) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+            let read = self.files_read(["state", "repo/.git/deep-diff-forge"]);
+            read.map_err(|why| format!("the records could not be read: {why}"))
         }
 
         /// How many Git starts were noted at each run of the judge (`judged`), or how many lines
@@ -25925,22 +25957,26 @@ cd "$0/repo"
         }
 
         fn files(&self, under: [&str; 2]) -> Vec<(PathBuf, Vec<u8>)> {
+            self.files_read(under).unwrap()
+        }
+
+        fn files_read(&self, under: [&str; 2]) -> std::io::Result<Vec<(PathBuf, Vec<u8>)>> {
             let mut dirs = under.map(|dir| self.base.join(dir)).to_vec();
             let mut out = Vec::new();
             while let Some(dir) = dirs.pop() {
-                for entry in std::fs::read_dir(dir).unwrap() {
-                    let path = entry.unwrap().path();
+                for entry in std::fs::read_dir(dir)? {
+                    let path = entry?.path();
                     if path.is_dir() {
                         dirs.push(path.clone());
                         out.push((path, Vec::new()));
                     } else {
-                        let bytes = std::fs::read(&path).unwrap();
+                        let bytes = std::fs::read(&path)?;
                         out.push((path, bytes));
                     }
                 }
             }
             out.sort();
-            out
+            Ok(out)
         }
     }
 
@@ -26262,6 +26298,8 @@ cd "$0/repo"
     const HELD: &str = "DDF_TEST_PDOOR_HELD";
     const LATER: &str = "DDF_TEST_PDOOR_LATER";
     const COMMAND_STARTS: &str = "== the command ==\n";
+    /// What a command's re-run says where the refusal before the command was not brought about.
+    const UNPREPARED: &str = "THE PREPARATION, an earlier refusal";
 
     /// A commit that changes the policy.
     const NEW_POLICY: &str = r#"set -e
@@ -26307,17 +26345,29 @@ echo '# a later policy' >>warden.toml
         }
 
         /// Both records of a refusal, set by an earlier request of this process.
+        ///
+        /// It is a preparation, by a tool's end with nothing refused and the same end with a refusal:
+        /// where the first did not come as far as the command that is to be refused (its own time can
+        /// run out before), the member fails here with what that end said and started, and is not tried
+        /// again (Vesper's report 1 on package TIDY, R2).
         fn refused_before(&self) {
             let event = Event::PostTool;
             self.stand_in(0);
-            let _ = self.event(event, false).unwrap();
+            let said = self.event(event, false);
             let clean = self.starts();
             let command = clean.iter().position(|start| start.contains(" read-tree "));
-            let _ = self.held(event, command.unwrap() + 1, Held::Inheritable);
+            let command = command.filter(|_| said.is_ok()).unwrap_or_else(|| {
+                panic!(
+                    "{UNPREPARED}: the tool's end before it reached no command that can be refused: it said {said:?} and made {} starts: {clean:#?}",
+                    clean.len()
+                )
+            });
+            let said = self.held(event, command + 1, Held::Inheritable);
             assert!(
                 deep_diff_forge_patch::descriptor_refusal_met().is_some()
                     && deep_diff_forge_patch::configuration_refusal_met().is_some(),
-                "(control) no earlier refusal"
+                "(control) {UNPREPARED}: no earlier refusal: the refused tool's end said {said:?} and made these starts: {:#?}",
+                self.starts()
             );
         }
 
@@ -26394,30 +26444,44 @@ echo '# a later policy' >>warden.toml
         records: [String; 2],
     }
 
+    /// What the re-run of a command said on standard output and standard error from where the command
+    /// began. `Err`: it did not begin, so what ended is the preparation before it: its exit code and
+    /// all it said, for the failure's message.
+    fn since_the_command(
+        code: Option<i32>,
+        stdout: &str,
+        stderr: &str,
+    ) -> Result<[String; 2], String> {
+        let began = [stdout, stderr].map(|text| text.split_once(COMMAND_STARTS));
+        let [Some((_, said)), Some((_, error))] = began else {
+            return Err(format!(
+                "THE COMMAND DID NOT BEGIN, its re-run ended in the preparation: exit code {code:?}\nstandard output:\n{stdout}\nstandard error:\n{stderr}"
+            ));
+        };
+        Ok([said.to_owned(), error.to_owned()])
+    }
+
     /// The command in the re-run of `test` with its place at `base`; `refused`: with a start
-    /// failing, by its number and how.
+    /// failing, by its number and how. Its exit code is its caller's to judge. That it began is
+    /// established first: only then does the policy record's note of each start say anything.
     fn ran(test: &str, base: &Path, refused: Option<(usize, Held)>) -> Ran {
         let env =
             refused.map(|(after, held)| [(AFTER, after.to_string()), (HELD, format!("{held:?}"))]);
         let env = env.as_ref().map_or(&[][..], |env| &env[..]);
         let (code, stdout, stderr) = rerun_in(test, base, env);
-        let said = |text: &str| {
-            let at = text.split_once(COMMAND_STARTS);
-            at.unwrap_or_else(|| panic!("{refused:?}: no command: {code:?} {stdout} {stderr}"))
-                .1
-                .to_owned()
-        };
+        let since = since_the_command(code, &stdout, &stderr);
+        let [said, error] = since.unwrap_or_else(|why| panic!("{refused:?}: {why}"));
         let case = left(base);
         let accepted = case.counts("accepted");
         assert_eq!(
             case.counted(),
             Ok(accepted.len()),
-            "(control) the policy record was not read at each start: {refused:?}"
+            "(control) the policy record was not read at each start: {refused:?}: exit code {code:?}\nstandard output:\n{said}\nstandard error:\n{error}"
         );
         Ran {
             code,
-            stdout: said(&stdout),
-            stderr: said(&stderr),
+            stdout: said,
+            stderr: error,
             starts: case.starts(),
             accepted,
             records: [
@@ -26425,6 +26489,29 @@ echo '# a later policy' >>warden.toml
                 case.records_listed(),
             ],
         }
+    }
+
+    /// Vesper's report 1 on package TIDY, R1: a re-run that ended before its command is named so, with
+    /// its exit code and all it said; one whose command began, whatever its exit code, is the command's.
+    #[test]
+    fn a_re_run_that_ended_before_its_command_keeps_its_own_words() {
+        let before = "running 1 test\n";
+        let command = format!("{before}{COMMAND_STARTS}");
+        for (stdout, stderr) in [
+            (before, "panicked at the place"),
+            (&command, "panicked at the place"),
+            (before, &command),
+        ] {
+            let why = since_the_command(Some(101), stdout, stderr);
+            let why = why.expect_err("A PREPARATION was taken for the command");
+            assert!(
+                why.starts_with("THE COMMAND DID NOT BEGIN") && why.contains("Some(101)"),
+                "{why}"
+            );
+            assert!(why.contains(stdout) && why.contains(stderr), "{why}");
+        }
+        let held = since_the_command(Some(3), &command, &format!("{command}error: HOLD\n"));
+        assert_eq!(held, Ok([String::new(), "error: HOLD\n".to_owned()]));
     }
 
     /// The place at `base` as a re-run left it, to read only.
@@ -26810,20 +26897,37 @@ echo '# a later policy' >>warden.toml
 
         /// The base the state of `session` holds.
         fn kept_base(&self, session: &str) -> Option<Base> {
+            self.base_read(session).unwrap()
+        }
+
+        /// [`Case::kept_base`], or why the state cannot be read.
+        fn base_read(&self, session: &str) -> Result<Option<Base>, String> {
             let dir = self.base.join("state/deep-diff-forge/hooks");
-            let state = load(&state_file(&dir, session)).unwrap()?;
-            state.project.map(|project| project.base)
+            let state = load(&state_file(&dir, session))?;
+            Ok(state
+                .and_then(|state| state.project)
+                .map(|project| project.base))
         }
 
         /// The bases of the `start` records of `session`.
         fn start_bases(&self, session: &str) -> Vec<String> {
+            self.start_bases_read(session).unwrap()
+        }
+
+        /// [`Case::start_bases`], or why the ledger cannot be read.
+        fn start_bases_read(&self, session: &str) -> Result<Vec<String>, String> {
             let key = crate::ledger::key_of(session);
-            let text = self.record(crate::ledger::FILE);
-            text.lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .filter(|record| record["kind"] == "start" && record["session"] == key.as_str())
-                .map(|record| record["base"].as_str().unwrap().to_owned())
-                .collect()
+            let own = self.base.join("repo/.git/deep-diff-forge");
+            let mut bases = Vec::new();
+            for line in text_at(&own.join(crate::ledger::FILE))?.lines() {
+                let record: Value =
+                    serde_json::from_str(line).map_err(|why| format!("the ledger: {why}"))?;
+                if record["kind"] == "start" && record["session"] == key.as_str() {
+                    let base = record["base"].as_str();
+                    bases.push(base.ok_or("the ledger: a start with no base")?.to_owned());
+                }
+            }
+            Ok(bases)
         }
 
         /// What `event` of the resumed `session` says with `held` from its start `after` on; at 0
@@ -26832,17 +26936,20 @@ echo '# a later policy' >>warden.toml
         /// It prints what it saw, which a re-run shows where it fails (register KI-501): the hold's
         /// assertion comes after a second hook, and reads an answer that is not JSON as none.
         fn refused(&self, event: Event, session: &str, at: (usize, Held)) -> String {
-            self.refused_by(STAND_IN, event, session, at)
+            let said = self.refused_by(STAND_IN, event, session, at);
+            said.unwrap_or_else(|why| panic!("the hook did not run: {why}"))
         }
 
-        /// [`Case::refused`] with the stand-in of `script`.
+        /// [`Case::refused`] with the stand-in of `script`. `Err`: the event is no answer, in the
+        /// words of [`Case::event_of`], or a Git was started though its first start was refused.
+        /// Nothing of what it prints is read in a way that can fail before that.
         fn refused_by(
             &self,
             script: &str,
             event: Event,
             session: &str,
             (after, held): (usize, Held),
-        ) -> String {
+        ) -> Result<String, String> {
             const CLOCK: Duration = Duration::from_secs(600);
             let clock = Deadline::after(CLOCK);
             self.stand_in_by(script, after);
@@ -26851,8 +26958,9 @@ echo '# a later policy' >>warden.toml
                 let kept = held.hold(&self.base);
                 let said = hook();
                 drop(kept);
-                assert_eq!(self.starts(), Vec::<String>::new(), "a Git was started");
-                said
+                let starts = self.starts();
+                let none = only(starts.is_empty(), &format!("a Git was started: {starts:?}"));
+                said.and_then(|said| none.map(|()| said))
             } else {
                 self.while_held(held, hook)
             };
@@ -26869,17 +26977,25 @@ echo '# a later policy' >>warden.toml
                 starts.get(after),
                 deep_diff_forge_patch::descriptor_refusal_met(),
                 deep_diff_forge_patch::configuration_refusal_met(),
-                self.kept_base(session),
-                self.note(session),
-                self.start_bases(session),
+                self.base_read(session),
+                self.note_read(session),
+                self.start_bases_read(session),
             );
-            said.expect("the hook did not run").unwrap_or_default()
+            Ok(said?.unwrap_or_default())
         }
 
         /// The note of the unresolved start of `session`.
         fn note(&self, session: &str) -> Option<String> {
+            self.note_read(session).unwrap()
+        }
+
+        /// [`Case::note`], or why it cannot be read.
+        fn note_read(&self, session: &str) -> Result<Option<String>, String> {
             let dir = self.base.join("state/deep-diff-forge/hooks");
-            std::fs::read_to_string(resuming_file(&state_file(&dir, session))).ok()
+            match std::fs::read_to_string(resuming_file(&state_file(&dir, session))) {
+                Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                read => read.map(Some).map_err(|why| format!("the note: {why}")),
+            }
         }
 
         /// The hook `first` of the resumed `session` with `held` from its start `after` on (0: from
@@ -26945,8 +27061,9 @@ echo '# a later policy' >>warden.toml
         /// another cause can have the same words. Without it, a barrier that was reached and a
         /// listing that was refused are red at once.
         ///
-        /// Each attempt is written down ([`ATTEMPT_RECORD`]) as it begins and before anything is
-        /// asserted of how it ended.
+        /// Each attempt is written down ([`ATTEMPT_RECORD`]) as it begins and, before anything is
+        /// asserted of it, with how it ended ([`Case::attempted`]): so is one whose event is no answer,
+        /// or whose facts could not all be read. A process that is killed leaves a beginning alone.
         fn exercised(&self, after: usize, clean: &Clean) -> Exercised {
             self.shell(KEEP, &[]);
             let before = self.records();
@@ -26954,7 +27071,6 @@ echo '# a later policy' >>warden.toml
                 let shown = format!("position {after}, attempt {attempt} of {ATTEMPTS}");
                 let session = format!("sweep-{after}-{attempt}");
                 let ledger = self.record(crate::ledger::FILE);
-                let at = (after, Held::Inheritable);
                 let tried = Attempt {
                     series: "sweep",
                     position: Some(after),
@@ -26963,26 +27079,7 @@ echo '# a later policy' >>warden.toml
                     of: ATTEMPTS,
                 };
                 tried.begins();
-                let said = self.refused_by(TRACED, Event::SessionStart, &session, at);
-                let clock = start_clock::taken(&session);
-                let seen = self.seen(&session, &clock_facts(&clock));
-                let (reached, refused, unlisted) = barrier_and_refusals(&seen);
-                eprintln!(
-                    "{shown}: barrier at wrapper {after} reached: {reached}; launch {} refused: {refused}, a listing: {unlisted}; meant: {}",
-                    after + 1,
-                    clean.starts[after]
-                );
-                let end = if refused && (reached || after == 0) {
-                    Ok(None)
-                } else if reached {
-                    Err("REACHED, and no launch was refused".to_owned())
-                } else if refused || unlisted {
-                    Err("NOT REACHED, and not to be tried again: another refusal".to_owned())
-                } else {
-                    self.readiness_limited(&session, &before, &said, (after, clean), &clock)
-                        .map(Some)
-                        .map_err(|why| format!("NOT REACHED, and not to be tried again: {why}"))
-                };
+                let (end, seen, said) = self.attempted(TRACED, &session, &before, (after, clean));
                 match &end {
                     Ok(None) => tried.ended("exercised", "", seen),
                     Ok(Some(cut)) => tried.ended("retry", cut, seen),
@@ -27010,22 +27107,78 @@ echo '# a later policy' >>warden.toml
             );
         }
 
+        /// One attempt of [`Case::exercised`] as `session`, by the stand-in of `script`: how it ended
+        /// (`None`: exercised; `Some`: to be tried again, and what cut it; `Err`: neither, and why),
+        /// its facts ([`Case::seen`]) and what the start said. An event that is no answer
+        /// ([`Case::event_of`]) is that error, whatever else is true of it; and without all its facts no
+        /// attempt is exercised or tried again.
+        fn attempted(
+            &self,
+            script: &str,
+            session: &str,
+            before: &[(PathBuf, Vec<u8>)],
+            (after, clean): (usize, &Clean),
+        ) -> (Result<Option<String>, String>, Value, String) {
+            let at = (after, Held::Inheritable);
+            let said = self.refused_by(script, Event::SessionStart, session, at);
+            let clock = start_clock::taken(session);
+            let seen = self.seen(session, &clock_facts(&clock));
+            let (reached, refused, unlisted) = barrier_and_refusals(&seen);
+            eprintln!(
+                "{session}: barrier at wrapper {after} reached: {reached}; launch {} refused: {refused}, a listing: {unlisted}; meant: {}",
+                after + 1,
+                clean.starts[after]
+            );
+            let said = match (said, unread_facts(&seen)) {
+                (Ok(said), None) => said,
+                (Ok(said), Some(why)) => return (Err(why), seen, said),
+                (Err(why), _) => return (Err(why), seen, String::new()),
+            };
+            let end = if refused && (reached || after == 0) {
+                Ok(None)
+            } else if reached {
+                Err("REACHED, and no launch was refused".to_owned())
+            } else if refused || unlisted {
+                Err("NOT REACHED, and not to be tried again: another refusal".to_owned())
+            } else {
+                self.readiness_limited(session, before, &said, (after, clean), &clock)
+                    .map(Some)
+                    .map_err(|why| format!("NOT REACHED, and not to be tried again: {why}"))
+            };
+            (end, seen, said)
+        }
+
         /// What the case shows of the event just ended, for its record: the barrier, the two
-        /// refusals, and of `session` the base it kept, its note and its `start` records.
+        /// refusals, how many starts and marks were noted, and of `session` the base it kept, its note
+        /// and its `start` records. One that cannot be read is `{"unavailable": why}`: not `false`, no
+        /// base, no note or an empty ledger.
         fn seen(&self, session: &str, witness: &Value) -> Value {
-            let base = self.kept_base(session).map(|base| match base {
-                Base::Commit(id) => id,
-                other => format!("{other:?}"),
+            fn fact<T: Into<Value>>(read: Result<T, String>) -> Value {
+                read.map_or_else(
+                    |why| json!({"unavailable": shortened(&why, 160)}),
+                    Into::into,
+                )
+            }
+            let base = self.base_read(session).map(|base| {
+                base.map(|base| match base {
+                    Base::Commit(id) => id,
+                    other => format!("{other:?}"),
+                })
             });
+            let barrier = self.base.join("reached").try_exists();
+            let noted = self.noted();
             json!({
-                "barrier": self.base.join("reached").exists(),
+                "barrier": fact(barrier.map_err(|why| format!("the barrier: {why}"))),
                 "refused": deep_diff_forge_patch::descriptor_refusal_met().is_some(),
                 "unlisted": deep_diff_forge_patch::configuration_refusal_met().is_some(),
-                "starts": self.starts().len(),
-                "base": base,
-                "note": self.note(session).is_some(),
-                "start_records": self.start_bases(session),
+                "starts": fact(noted.clone().map(|(starts, _)| starts)),
+                "marks": fact(noted.map(|(_, marks)| marks)),
+                "base": fact(base),
+                "note": fact(self.note_read(session).map(|note| note.is_some())),
+                "start_records": fact(self.start_bases_read(session)),
                 "witness": witness,
+                "took_us": null,
+                "limit_us": null,
             })
         }
 
@@ -27080,7 +27233,7 @@ echo '# a later policy' >>warden.toml
             only(whole, "a list of commits that is not whole")?;
             // Beside its own files (no note, nor any other) only its record in the ledger is new.
             let own = |path: &Path| path.file_stem() == file.file_stem();
-            let records = self.records();
+            let records = self.records_read()?;
             let mut names: Vec<_> = records.iter().filter(|(path, _)| own(path)).collect();
             names.retain(|(path, _)| {
                 !["json", "lock", "tips"]
@@ -27135,6 +27288,25 @@ echo '# a later policy' >>warden.toml
         attempt: usize,
         ledger: String,
         said: String,
+    }
+
+    /// The text of the file at `path`, which is empty where there is none; or why it cannot be read.
+    fn text_at(path: &Path) -> Result<String, String> {
+        match std::fs::read_to_string(path) {
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            read => read.map_err(|why| {
+                let name = path.file_name().unwrap_or_default();
+                format!("{}: {why}", name.display())
+            }),
+        }
+    }
+
+    /// The facts of [`Case::seen`] that could not be read, if there are any.
+    fn unread_facts(seen: &Value) -> Option<String> {
+        let facts = seen.as_object().into_iter().flatten();
+        let lost = facts.filter(|(_, fact)| fact.get("unavailable").is_some());
+        let lost: Vec<_> = lost.map(|(name, fact)| format!("{name}: {fact}")).collect();
+        (!lost.is_empty()).then(|| format!("ITS FACTS COULD NOT BE READ: {}", lost.join("; ")))
     }
 
     /// The barrier, the launch's refusal and the listing's, of [`Case::seen`].
@@ -27479,15 +27651,17 @@ echo '# a later policy' >>warden.toml
             std::fs::write(self.base.join("repo").join(NAMED), "# lints\n").unwrap();
         }
 
-        /// What the tool's end of `session` did.
+        /// What the tool's end of `session` did, and how long it took.
         #[expect(
             clippy::disallowed_methods,
             reason = "test: how long the hook took is one of the facts a reason for time is held to"
         )]
-        fn tool_end(&self, session: &str) -> Result<End, String> {
+        fn tool_end(&self, session: &str) -> (Duration, Result<End, String>) {
             let began = std::time::Instant::now();
             let said = self.event_of(Event::PostTool, (session, ""), false);
-            end_of(&said?.unwrap_or_default(), began.elapsed())
+            let took = began.elapsed();
+            let end = said.and_then(|said| end_of(&said.unwrap_or_default(), took));
+            (took, end)
         }
 
         /// A tool's end of a plain session that is proved to have completed its advice read: its
@@ -27512,19 +27686,26 @@ echo '# a later policy' >>warden.toml
                     number: attempt,
                     of: PLAIN_ATTEMPTS,
                 };
+                let head = self.head();
                 tried.begins();
-                let end = self.tool_end(&session);
+                let (took, end) = self.tool_end(&session);
+                let mut seen = self.seen(&session, &Value::Null);
+                let micros = |time: Duration| json!(u64::try_from(time.as_micros()).unwrap());
+                seen["took_us"] = micros(took);
+                seen["limit_us"] = micros(super::ADVICE_LIMIT);
                 let starts = self.starts().len();
                 eprintln!(
                     "{session}, of {PLAIN_ATTEMPTS} attempts: {end:?}, {starts} starts noted"
                 );
-                let base = self.kept_base(&session);
-                let end = match end {
-                    Err(why) => Err(format!("NOT TRIED AGAIN: {session}: {why}")),
-                    Ok(End::Completed) if base != Some(self.head()) => {
+                let base = self.base_read(&session);
+                let end = match (end, unread_facts(&seen)) {
+                    (Err(why), _) | (Ok(_), Some(why)) => {
+                        Err(format!("NOT TRIED AGAIN: {session}: {why}"))
+                    }
+                    (Ok(End::Completed), None) if base != Ok(Some(head)) => {
                         Err(format!("ANOTHER BASE: {session}: {base:?}"))
                     }
-                    Ok(end) => Ok(end),
+                    (Ok(end), None) => Ok(end),
                 };
                 let (outcome, why) = match &end {
                     Ok(End::Completed) => ("completed", ""),
@@ -27532,7 +27713,7 @@ echo '# a later policy' >>warden.toml
                     Ok(End::OutOfTime(reason)) => ("out_of_time", reason.as_str()),
                     Err(why) => ("refused", why.as_str()),
                 };
-                tried.ended(outcome, why, self.seen(&session, &Value::Null));
+                tried.ended(outcome, why, seen);
                 match end? {
                     End::Completed => return Ok((session, ends)),
                     end => ends.push(end),
@@ -27716,7 +27897,7 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
         // be a new one, and is the same at the end after it)
         let again = [(); 2].map(|()| {
             case.stand_in(plain);
-            case.tool_end("never-3")
+            case.tool_end("never-3").1
         });
         eprintln!("never-3, again: {again:?}");
         assert_eq!(
@@ -27734,7 +27915,7 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
         assert!(quick.is_err(), "A QUICK END was taken: {quick:?}");
         case.stand_in(listing);
         case.plain_session("held");
-        let held = case.tool_end("held");
+        let (_, held) = case.tool_end("held");
         assert_eq!(held, Ok(End::Unlisted), "(control)");
         let other = end_of(&held_says(FOUND, "").to_string(), limit);
         assert!(other.is_err(), "ANOTHER HOLD was taken: {other:?}");
@@ -27797,11 +27978,12 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
     /// session's, of a start that returned early, or one that differs in one fact, permits it. The
     /// second: a listing that fails with status 128, and the same beside another that did run out of
     /// the time, with those files' times 20 s apart. The third: a reading with a shorter limit of its
-    /// own, while the start has time and where that runs out only afterwards.
+    /// own, while the start has time and where that runs out only afterwards. The fourth:
+    /// [`an_attempt_that_is_no_answer`].
     #[test]
     fn a_start_is_tried_again_only_where_its_own_time_ran_out() {
         let name = "::a_start_is_tried_again_only_where_its_own_time_ran_out";
-        let Some(part) = in_part(&format!("{}{name}", module_path!()), 0..3) else {
+        let Some(part) = in_part(&format!("{}{name}", module_path!()), 0..4) else {
             return;
         };
         let (case, clean) = resumed_place_by(TRACED);
@@ -27811,8 +27993,72 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
         match part {
             0 => a_genuine_timeout(&case, &clean),
             1 => a_failure_that_is_no_timeout(&case, &clean),
-            _ => a_shorter_limit(&case),
+            2 => a_shorter_limit(&case),
+            _ => an_attempt_that_is_no_answer(&case, &clean),
         }
+    }
+
+    /// Vesper's answer 58, section 2: an attempt whose event is refused as uncounted, and one of whose
+    /// facts one cannot be read, end with that, though the launch was refused at the barrier; every
+    /// other fact is there, and one that is not is said to be unavailable.
+    fn an_attempt_that_is_no_answer(case: &Case, clean: &Clean) {
+        const AT: usize = 4;
+        let before = case.records();
+        let (end, seen, _) = case.attempted(TRACED, "whole", &before, (AT, clean));
+        assert_eq!(end, Ok(None), "(control) {seen}");
+        assert_eq!((&seen["starts"], &seen["marks"]), (&json!(AT), &json!(AT)));
+
+        // the first start of this one loses its mark, so its barrier is at the start after
+        let mark = "echo >>'$0/marks'";
+        let lost = format!("if [ -e '$0/lost' ]; then {mark}; else : >'$0/lost'; fi");
+        assert_eq!(TRACED.matches(mark).count(), 1, "(control)");
+        let lost = TRACED.replace(mark, &lost);
+        let (end, seen, _) = case.attempted(&lost, "uncounted", &before, (AT, clean));
+        let why = end.expect_err("AN UNCOUNTED EVENT is an attempt's end");
+        let uncounted = format!("{UNCOUNTED}: {} starts and {AT} marks; the hook: ", AT + 1);
+        assert!(why.starts_with(&uncounted) && why.contains("HOLD"), "{why}");
+        let refusals = barrier_and_refusals(&seen);
+        assert_eq!(refusals, (true, true, false), "{seen}");
+        assert_eq!(
+            (&seen["starts"], &seen["marks"], &seen["note"]),
+            (&json!(AT + 1), &json!(AT), &json!(true)),
+            "{seen}"
+        );
+
+        // the state of this one is spoilt at the barrier, and its start is refused as the whole one's was
+        let state = state_file(&case.base.join("state/deep-diff-forge/hooks"), "unread");
+        let barrier = ": >'$0/reached'";
+        assert_eq!(TRACED.matches(barrier).count(), 1, "(control)");
+        let spoilt = format!("echo '{{' >'{}'; {barrier}", state.display());
+        let spoilt = TRACED.replace(barrier, &spoilt);
+        let (end, seen, _) = case.attempted(&spoilt, "unread", &before, (AT, clean));
+        let why = end.expect_err("AN ATTEMPT with a fact that was not read is an answer");
+        assert!(
+            why.starts_with("ITS FACTS COULD NOT BE READ: base: "),
+            "{why}"
+        );
+        let said = seen["base"]["unavailable"].as_str().unwrap_or_default();
+        assert!(!said.is_empty(), "NOT SAID TO BE UNAVAILABLE: {seen}");
+        assert_eq!(barrier_and_refusals(&seen), (true, true, false), "{seen}");
+        let ledger = case.base.join("repo/.git/deep-diff-forge");
+        let ledger = ledger.join(crate::ledger::FILE);
+        std::fs::write(&ledger, "{\n").unwrap();
+        for name in ["starts", "reached"] {
+            let _ = std::fs::remove_file(case.base.join(name));
+        }
+        std::fs::create_dir(case.base.join("starts")).unwrap();
+        let seen = case.seen("whole", &Value::Null);
+        for name in ["starts", "marks", "start_records"] {
+            let said = seen[name]["unavailable"].as_str().unwrap_or_default();
+            assert!(
+                !said.is_empty(),
+                "NOT SAID TO BE UNAVAILABLE, {name}: {seen}"
+            );
+        }
+        let why = case
+            .counted()
+            .expect_err("NOTES THAT CANNOT BE READ are a count");
+        assert!(why.starts_with(UNCOUNTED), "{why}");
     }
 
     /// The number, from 1, of the last start in `starts` that lists the refs: the commits' link.
