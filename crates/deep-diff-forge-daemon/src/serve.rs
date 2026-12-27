@@ -598,6 +598,13 @@ pub(crate) mod test_hooks {
         *released.lock().unwrap() = true;
         turn.notify_all();
     }
+
+    /// Hold the requests of `method` again after a [`release`]: for a test that holds and
+    /// releases in rounds (lane TESTS-1, KI-402).
+    pub(crate) fn rearm(method: &str) {
+        let (released, _) = gate(method).expect("a hold method");
+        *released.lock().unwrap() = false;
+    }
 }
 
 /// Read one newline-terminated line into `buf`, reading at most `cap + 1` bytes.

@@ -34,6 +34,8 @@ pub mod exposition;
 mod handler;
 mod inspect;
 pub mod json_bound;
+#[cfg(test)]
+mod ki402_diag;
 pub mod log;
 pub mod metrics;
 pub mod pages;
