@@ -25,6 +25,13 @@
 # descriptors (scripts/ci_local.sh hands one to this step too, so the gate meets the same case):
 # before any cargo run, scripts/clean_child_boundary.sh closes every one this shell holds, so no
 # test binary inherits one; the members that need a descriptor make their own.
+# DDF_TEST_EVIDENCE names a directory, not there yet, that keeps what the step judged (register
+# KI-498; scripts/ci_local.sh names one outside the scratch directory it removes): `pass-1.log`, the
+# first pass's whole output with each attempt's record and all that each re-run of a hook test printed
+# (written as it comes, and read there by the checker), `pass-2.log`, `checker.txt`, and at the end
+# `evidence.json`: the commit, when, how each part ended, and each file's size and SHA-256. The step
+# fails where one of them could not be written whole; a directory without `evidence.json` is of a run
+# that did not come to its end. Without the variable the first pass's log is a temporary file.
 # Usage: scripts/test_step.sh   (in the checkout; runs on bash 3.2)
 set -u
 # shellcheck source=scripts/clean_child_boundary.sh
@@ -45,8 +52,21 @@ else
   echo "test step: the generated differential runs its 8 fixed seeds (DDF_GATE_FULL=1 runs seeds 1 to 64)"
   reduced="56 of the generated differential's 64 seeds (its 8 fixed seeds ran; DDF_GATE_FULL=1 runs all 64)"
 fi
-log=$(mktemp "${TMPDIR:-/var/tmp}/test-step.XXXXXX") || exit 1
-trap 'rm -f -- "$log"' EXIT
+# (not the tests' to see: some of them run this script)
+evidence=${DDF_TEST_EVIDENCE:-}
+unset DDF_TEST_EVIDENCE
+started=$(date -u +%FT%TZ)
+if [ -n "$evidence" ]; then
+  { mkdir -p "$(dirname "$evidence")" && mkdir "$evidence" && evidence=$(cd "$evidence" && pwd -P) &&
+    log=$evidence/pass-1.log && : >"$log"; } || {
+    echo "test step: EVIDENCE NOT COLLECTED: no new directory could be made and written at $evidence"
+    exit 1
+  }
+  echo "test step: its evidence is kept in $evidence"
+else
+  log=$(mktemp "${TMPDIR:-/var/tmp}/test-step.XXXXXX") || exit 1
+  trap 'rm -f -- "$log"' EXIT
+fi
 list=crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE
 [ -f "$list" ] || { echo "test_step.sh: no $list here"; exit 1; }
 names=()
@@ -64,12 +84,16 @@ for name in "${names[@]}"; do skips+=(--skip "$name"); done
 
 echo "test step, pass 1: the workspace's tests less the ${#names[@]} listed in $list"
 cargo test --workspace --locked --no-fail-fast -- --exact "${skips[@]}" 2>&1 | tee "$log"
-first=${PIPESTATUS[0]}
+ends=("${PIPESTATUS[@]}")
+first=${ends[0]}
+lost=
+[ "${ends[1]}" -eq 0 ] || lost=" pass-1.log"
 
 echo "test step, pass 2: the ${#names[@]} tests listed in $list, one at a time"
 out=$(cargo test --workspace --locked --no-fail-fast --tests -- --exact --test-threads=1 "${names[@]}" 2>&1)
 second=$?
 printf '%s\n' "$out"
+if [ -n "$evidence" ]; then printf '%s\n' "$out" >"$evidence/pass-2.log" || lost="$lost pass-2.log"; fi
 missing=
 for name in "${names[@]}"; do
   ran=$(printf '%s\n' "$out" | grep -c -E "^test $name \.\.\. (ok|FAILED)$")
@@ -79,13 +103,52 @@ if [ -n "$missing" ]; then
   echo "test step: pass 2 did not run each listed test once:$missing"
   second=1
 fi
-python3 -I "$(dirname "$0")/hook_attempts.py" --system "$(uname -s)" "$log"
+said=$(python3 -I "$(dirname "$0")/hook_attempts.py" --system "$(uname -s)" "$log" 2>&1)
 attempts=$?
+printf '%s\n' "$said"
 echo "test step: pass 1 rc=$first, pass 2 rc=$second, attempt records rc=$attempts"
+if [ -n "$evidence" ]; then
+  printf '%s\n' "$said" >"$evidence/checker.txt" || lost="$lost checker.txt"
+  python3 -I - "$evidence" "$started" "$first" "$second" "$attempts" "$lost" <<'PY' || lost="$lost evidence.json"
+import datetime, hashlib, json, os, platform, subprocess, sys
+where, started, first, second, attempts, lost = sys.argv[1:]
+
+
+def git(*args):
+    done = subprocess.run(["git", *args], capture_output=True, text=True)
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+files = {}
+for name in ("pass-1.log", "pass-2.log", "checker.txt"):
+    with open(os.path.join(where, name), "rb") as f:
+        data = f.read()
+    files[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+changes = git("status", "--porcelain")
+said = {
+    "run": os.path.basename(where),
+    "commit": git("rev-parse", "HEAD") or "unknown",
+    "uncommitted_changes": None if changes is None else changes != "",
+    "system": platform.system(),
+    "started": started,
+    "ended": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "pass_1_exit": int(first),
+    "pass_2_exit": int(second),
+    "attempt_records_exit": int(attempts),
+    "not_written_whole": lost.split(),
+    "complete": not lost.split(),
+    "files": files,
+}
+with open(os.path.join(where, "evidence.json"), "x", encoding="utf-8") as f:
+    json.dump(said, f, indent=1)
+    f.write("\n")
+PY
+fi
+[ -z "$lost" ] || echo "test step: EVIDENCE NOT COMPLETE: not written whole:$lost"
 if [ -n "$reduced" ]; then
   ignored=$({ cat "$log"; printf '%s\n' "$out"; } | sed -n 's/^test result: .* \([0-9][0-9]*\) ignored;.*/\1/p' |
     awk '{ n += $1 } END { print n + 0 }')
   if [ "$ignored" -gt 0 ]; then reduced="$ignored tests ignored; $reduced"; fi
   echo "skipped: $reduced"
 fi
-[ "$first" -eq 0 ] && [ "$second" -eq 0 ] && [ "$attempts" -eq 0 ]
+[ "$first" -eq 0 ] && [ "$second" -eq 0 ] && [ "$attempts" -eq 0 ] && [ -z "$lost" ]

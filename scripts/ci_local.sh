@@ -6,7 +6,11 @@
 # label names no CI step. Prints PASS/FAIL per step with its time, and what it skipped
 # (scripts/gate_steps.sh, which runs the steps), and writes a JSON receipt of the gate: the
 # commit, each step's name, status, seconds and skip reason. Its path is printed (`receipt: `);
-# DDF_GATE_RECEIPT names another; by default it is beside the gate's scratch directory.
+# DDF_GATE_RECEIPT names another; by default it is beside the gate's scratch directory. What the test
+# step judged (its two passes' whole output with the hook tests' attempt records, and the checker's
+# answer; scripts/test_step.sh) is kept too, of a gate that passes and of one that fails: in
+# `<scratch's name>.test-evidence` in $DDF_GATE_KEEP, by default beside the scratch directory. The
+# receipt names it with its digest, and a gate whose evidence is not whole fails.
 # Steps only this machine's gate runs (GitHub is a mirror; its workflow is not changed for them)
 # are listed in LOCAL_ONLY in ci_replica.rs. A step that skips work says so in one form, a line
 # `skipped: <why>` of its output, which its PASS line carries. check_glibc_floor.sh is not a step
@@ -296,12 +300,18 @@ echo "the test step's TMPDIR: $long_tmp -> $(cd "$long_tmp" && pwd -P)"
 # and a test binary that inherits one meets the libraries' refusal. The gate hands the test step
 # one too (descriptor 7, open across `exec`, on /dev/null), so a test step without its clean start
 # (scripts/clean_child_boundary.sh) is red here as it is red hosted. Closed again after the step.
+keep=${DDF_GATE_KEEP:-${scratch%/*}}
+evidence="$keep/${scratch##*/}.test-evidence"
+case $evidence in /*) ;; *) evidence="$PWD/$evidence" ;; esac
+echo "the test step's evidence: $evidence"
+export DDF_TEST_EVIDENCE="$evidence"
 exec 7</dev/null
 if [ "${TMPDIR+set}" = set ]; then gate_tmpdir=$TMPDIR; else gate_tmpdir=; fi
 export TMPDIR="$long_tmp"
 step "test" scripts/test_step.sh
 if [ -n "$gate_tmpdir" ]; then export TMPDIR="$gate_tmpdir"; else unset TMPDIR; fi
 exec 7<&-
+unset DDF_TEST_EVIDENCE
 council_sandbox_step
 step "docs" env RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --workspace --no-deps --locked
 for c in --self-test doctor claude-code-contract chain-contract cluster-contract loom-contract; do
@@ -358,10 +368,11 @@ echo "agent doctor: diagnostics_parity true; 2 tests by name"' "$scratch"
 # (--require-real: a missing one is red).
 step "contract matrix" bash -c 'cargo build -q --locked -p deep-diff-forge-cli && scripts/contract_matrix.sh ${FW_BIN:+--require-real} target/debug/deep-diff-forge'
 receipt="${DDF_GATE_RECEIPT:-$scratch.receipt.json}"
-if gate_receipt "$receipt" "$(git rev-parse HEAD 2>/dev/null || echo unknown)"; then
+if gate_receipt "$receipt" "$(git rev-parse HEAD 2>/dev/null || echo unknown)" "$evidence" 2>&1; then
   echo "receipt: $receipt"
 else
-  echo "receipt: not written ($receipt)"
+  failed=$((failed + 1))
+  echo "receipt: not written, or without whole test evidence ($receipt)"
 fi
 awk -F'\t' '{ n[$2]++; if ($2 == "SKIP") s = s (s == "" ? "" : ", ") $1 }
   END { printf "steps passed: %d, skipped: %d%s, failed: %d\n", n["PASS"], n["SKIP"], s == "" ? "" : " (" s ")", n["FAIL"] }' "$gate_steps"

@@ -20,9 +20,13 @@
 # carried as it is. Every step is recorded in the file $gate_steps (one line each: name, status,
 # seconds, what it skipped; tab-separated) for gate_receipt. $failed counts the failed steps.
 #
-# gate_receipt <file> <commit>: writes the gate's receipt, JSON: the commit, whether the checkout
-# had uncommitted changes, when the gate began, each step (name, status, seconds, and
-# `skipped` where it said so) and the number failed. Needs python3, as the gate does.
+# gate_receipt <file> <commit> [<evidence>]: writes the gate's receipt, JSON: the commit, whether the
+# checkout had uncommitted changes, when the gate began, each step (name, status, seconds, and
+# `skipped` where it said so) and the number failed; and, of the directory in which the test step kept
+# its evidence (scripts/test_step.sh), the path, the SHA-256 of its `evidence.json`, whether it is
+# `complete` (each file there is the one `evidence.json` names, of this commit) and if not, why. The
+# receipt is then kept there too, as `gate-receipt.json`. Prints one line on the evidence, and fails
+# where it is not complete or the receipt was not written. Needs python3, as the gate does.
 failed=0
 gate_started=$(date -u +%FT%TZ)
 
@@ -88,9 +92,36 @@ step() {
 gate_receipt() {
   local dirty=no
   [ -n "$(git status --porcelain 2>/dev/null)" ] && dirty=yes
-  python3 -P -E - "$1" "$2" "$dirty" "$gate_started" "$gate_steps" <<'PY'
-import json, sys
-path, commit, dirty, started, steps = sys.argv[1:6]
+  python3 -P -E - "$1" "$2" "$dirty" "$gate_started" "$gate_steps" "${3:-}" <<'PY'
+import hashlib, json, os, sys
+path, commit, dirty, started, steps, evidence = sys.argv[1:7]
+
+
+def digest(name):
+    with open(os.path.join(evidence, name), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def kept():
+    said = {"path": evidence, "sha256": None, "complete": False}
+    try:
+        said["sha256"] = digest("evidence.json")
+        with open(os.path.join(evidence, "evidence.json"), encoding="utf-8") as f:
+            own = json.load(f)
+        other = [name for name, file in own["files"].items() if digest(name) != file["sha256"]]
+        if own["complete"] is not True:
+            said["why"] = f"not written whole: {own['not_written_whole']}"
+        elif own["commit"] != commit:
+            said["why"] = f"of another commit: {own['commit']}"
+        elif other or set(own["files"]) != {"pass-1.log", "pass-2.log", "checker.txt"}:
+            said["why"] = f"files that are not as they were written: {other or sorted(own['files'])}"
+        else:
+            said["complete"] = True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        said["why"] = f"{type(error).__name__}: {error}"
+    return said
+
+
 rows = []
 with open(steps, encoding="utf-8", errors="replace") as lines:
     for line in lines:
@@ -106,8 +137,21 @@ receipt = {
     "steps": rows,
     "failed": sum(row["status"] == "FAIL" for row in rows),
 }
+if evidence:
+    receipt["test_evidence"] = kept()
 with open(path, "w", encoding="utf-8") as out:
     json.dump(receipt, out, indent=1)
     out.write("\n")
+if evidence:
+    said = receipt["test_evidence"]
+    if said["complete"]:
+        try:
+            with open(path, "rb") as own, open(os.path.join(evidence, "gate-receipt.json"), "xb") as copy:
+                copy.write(own.read())
+        except OSError as error:
+            sys.exit(f"test evidence: NOT COMPLETE in {evidence}: the receipt's copy: {error}")
+        print(f"test evidence: {evidence} (evidence.json {said['sha256']})")
+    else:
+        sys.exit(f"test evidence: NOT COMPLETE in {evidence}: {said['why']}")
 PY
 }

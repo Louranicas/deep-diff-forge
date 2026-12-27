@@ -1557,8 +1557,10 @@ fn listed(list: &str) -> Vec<String> {
 /// exits with `$PASS1` on any other call.
 ///
 /// On any other call it shows the log `$RECORDS` first: the attempt records of a whole run of the
-/// hook tests, which the step requires of its first pass on Linux.
+/// hook tests, which the step requires of its first pass on Linux. `$SPOIL` is a directory it makes.
+/// The step's own `DDF_TEST_EVIDENCE` must not reach it: a test that runs the step would find it.
 const CARGO: &str = r#"printf '%s\n' "$*" >>"$CALLS"
+[ -z "${DDF_TEST_EVIDENCE:-}" ] || { echo "DDF_TEST_EVIDENCE reached the tests"; exit 99; }
 case " $* " in
 *" --test-threads=1 "*)
   after=
@@ -1571,6 +1573,7 @@ case " $* " in
   exit 0 ;;
 esac
 [ -z "${RECORDS:-}" ] || cat "$RECORDS"
+[ -z "${SPOIL:-}" ] || mkdir "$SPOIL"
 exit "${PASS1:-0}"
 "#;
 
@@ -1593,6 +1596,17 @@ fn attempt_records(dir: &Path) -> PathBuf {
 /// Runs `scripts/test_step.sh` in `checkout` with the stand-in `cargo`: (its output, the
 /// calls, each split into words).
 fn test_step(s: &Scratch, checkout: &Path, pass1: u8, drop: &str) -> (Output, Vec<Vec<String>>) {
+    test_step_with(s, checkout, pass1, drop, &[])
+}
+
+/// [`test_step`] with `env` too.
+fn test_step_with(
+    s: &Scratch,
+    checkout: &Path,
+    pass1: u8,
+    drop: &str,
+    env: &[(&str, &Path)],
+) -> (Output, Vec<Vec<String>>) {
     let bin = s.0.join("bin");
     tool(&bin.join("cargo"), CARGO);
     let calls = s.0.join("calls");
@@ -1608,7 +1622,9 @@ fn test_step(s: &Scratch, checkout: &Path, pass1: u8, drop: &str) -> (Output, Ve
         .env("PATH", path_with(&bin))
         .env("CALLS", &calls)
         .env("PASS1", pass1.to_string())
-        .env("DROP", drop));
+        .env("DROP", drop)
+        .env_remove("DDF_TEST_EVIDENCE")
+        .envs(env.iter().copied()));
     let calls = std::fs::read_to_string(&calls)
         .unwrap_or_default()
         .lines()
@@ -1830,6 +1846,231 @@ fn every_whole_run_requires_the_hook_tests_attempt_records() {
     assert!(none.status.success(), "{}", said(&none));
     assert!(said(&none).contains("no baseline ran"), "{}", said(&none));
     assert!(s.0.join("out/mutants.out.old/log/baseline.log").exists());
+}
+
+fn json(path: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Whether the evidence in `kept` names each of its files as it is there.
+fn names_its_files(kept: &Path) -> bool {
+    let said = json(&kept.join("evidence.json"));
+    let files = said["files"].as_object().unwrap();
+    assert_eq!(files.len(), 3, "{said}");
+    files.iter().all(|(name, file)| {
+        let bytes = std::fs::read(kept.join(name)).unwrap();
+        file["bytes"] == bytes.len()
+            && file["sha256"] == deep_diff_forge_core::sha256_hex(&bytes).as_str()
+    })
+}
+
+/// Vesper's report 1 on package TIDY, R4: the test step keeps what it judged where
+/// `DDF_TEST_EVIDENCE` says, of a run that passed and of one that failed, with the commit, how each
+/// part ended and each file's digest; what it could not collect or write whole is said and fails it.
+#[test]
+fn the_test_step_keeps_what_it_judged_and_says_what_it_could_not() {
+    let s = scratch("test-evidence");
+    let root = Path::new(ROOT);
+    let records = std::fs::read_to_string(attempt_records(&s.0)).unwrap();
+    let list =
+        std::fs::read_to_string(root.join("crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE"));
+    let names = listed(&list.unwrap());
+    let head = run(Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "HEAD"]));
+    let head = String::from_utf8(head.stdout).unwrap();
+    let said = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    let kept = |name: &str| s.0.join("kept").join(name);
+
+    for (name, pass1, drop, ends) in [
+        ("passed", 0, "", [0, 0, 0]),
+        ("failed", 101, "", [101, 0, 0]),
+        ("not-run", 0, names[0].as_str(), [0, 1, 0]),
+    ] {
+        let kept = kept(name);
+        let env = [("DDF_TEST_EVIDENCE", kept.as_path())];
+        let (out, calls) = test_step_with(&s, root, pass1, drop, &env);
+        assert_eq!(out.status.success(), name == "passed", "{name}: {out:?}");
+        assert_eq!(calls.len(), 2, "{name}: {calls:?}");
+        let evidence = json(&kept.join("evidence.json"));
+        assert_eq!(evidence["complete"], true, "{name}: {evidence}");
+        assert_eq!(evidence["run"], name);
+        assert_eq!(evidence["commit"], head.trim(), "{evidence}");
+        let parts = ["pass_1_exit", "pass_2_exit", "attempt_records_exit"];
+        assert_eq!(parts.map(|part| evidence[part].clone()), ends, "{evidence}");
+        assert!(names_its_files(&kept), "{name}: {evidence}");
+        let log = std::fs::read_to_string(kept.join("pass-1.log")).unwrap();
+        assert_eq!(
+            log, records,
+            "{name}: the first pass's output is not kept as it was"
+        );
+        let second = std::fs::read_to_string(kept.join("pass-2.log")).unwrap();
+        assert!(
+            second.contains(&format!("test {} ... ok\n", names[1])),
+            "{second}"
+        );
+        let checker = std::fs::read_to_string(kept.join("checker.txt")).unwrap();
+        assert!(
+            checker.starts_with("HOOK-ATTEMPTS ") && said(&out).contains(&checker),
+            "{checker}"
+        );
+    }
+
+    // a directory that is there already is another run's: nothing is run, and it is left as it was
+    let there = kept("passed");
+    let (out, calls) = test_step_with(&s, root, 0, "", &[("DDF_TEST_EVIDENCE", &there)]);
+    assert!(
+        !out.status.success() && calls.is_empty(),
+        "{out:?} {calls:?}"
+    );
+    assert!(
+        said(&out).contains("EVIDENCE NOT COLLECTED"),
+        "{}",
+        said(&out)
+    );
+    assert!(names_its_files(&there));
+
+    // a file that cannot be written: every test passed, and the step fails and names it
+    let spoilt = kept("spoilt");
+    let env = [
+        ("DDF_TEST_EVIDENCE", spoilt.as_path()),
+        ("SPOIL", &spoilt.join("pass-2.log")),
+    ];
+    let (out, _) = test_step_with(&s, root, 0, "", &env);
+    assert!(!out.status.success(), "{out:?}");
+    let words = "EVIDENCE NOT COMPLETE: not written whole: pass-2.log evidence.json";
+    assert!(said(&out).contains(words), "{}", said(&out));
+    // a first pass whose copy was not written whole, as `tee` says of a full disk
+    tool(&s.0.join("bin/tee"), "cat >\"$1\"; cat \"$1\"; exit 1\n");
+    let short = kept("short");
+    let (out, _) = test_step_with(&s, root, 0, "", &[("DDF_TEST_EVIDENCE", &short)]);
+    assert!(!out.status.success(), "{out:?}");
+    let words = "EVIDENCE NOT COMPLETE: not written whole: pass-1.log";
+    assert!(said(&out).contains(words), "{}", said(&out));
+    let evidence = json(&short.join("evidence.json"));
+    assert_eq!(evidence["complete"], false, "{evidence}");
+    assert_eq!(
+        evidence["not_written_whole"],
+        serde_json::json!(["pass-1.log"])
+    );
+}
+
+/// The gate's own lines around its test step and at its receipt, in a scratch directory under `$1`;
+/// `$2` is run in the evidence's directory between them.
+const GATE_AROUND_THE_TEST_STEP: &str = r#"scratch=$(mktemp -d "$1/ci-local.XXXXXX") || exit 2
+trap 'rm -rf -- "$scratch"' EXIT
+gate_steps="$scratch/steps.tsv"; long_tmp=$scratch
+. scripts/gate_steps.sh
+sed -n '/^keep=/,/^unset DDF_TEST_EVIDENCE/p' scripts/ci_local.sh >"$scratch/around.sh"
+sed -n '/^receipt=/,/^fi$/p' scripts/ci_local.sh >"$scratch/receipt.sh"
+. "$scratch/around.sh"
+(cd "$evidence" && eval "$2")
+. "$scratch/receipt.sh"
+echo "steps failed: $failed"
+[ "$failed" -eq 0 ]"#;
+
+/// R4 in the gate: its own lines around the test step and at its receipt, run with the step's stand-in
+/// `cargo`. When the scratch directory is gone the evidence is there, the receipt names it with its
+/// digest, and a copy of the receipt is beside it, of a gate that passed and of one whose tests failed.
+/// Evidence that is not there, not as written, or of another commit fails the gate.
+#[test]
+fn the_gate_keeps_the_test_step_s_evidence_past_its_scratch_directory() {
+    let s = scratch("gate-evidence");
+    let records = attempt_records(&s.0);
+    tool(&s.0.join("bin/cargo"), CARGO);
+    let keep = s.0.join("keep");
+    // `spoil`: run between the test step and the receipt, in the evidence's directory
+    let gate = |pass1: &str, spoil: &str| {
+        let _ = std::fs::remove_dir_all(&keep);
+        let _ = std::fs::remove_file(s.0.join("receipt.json"));
+        run(Command::new("bash")
+            .current_dir(ROOT)
+            .env("DDF_GATE_KEEP", &keep)
+            .env("DDF_GATE_RECEIPT", s.0.join("receipt.json"))
+            .env("PATH", path_with(&s.0.join("bin")))
+            .env("CALLS", s.0.join("calls"))
+            .env("RECORDS", &records)
+            .env("PASS1", pass1)
+            .args(["-c", GATE_AROUND_THE_TEST_STEP, "bash"])
+            .arg(&s.0)
+            .arg(spoil))
+    };
+    let said = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    let evidence = |out: &Output| {
+        let line = said(out);
+        let line = line
+            .lines()
+            .find_map(|line| line.strip_prefix("the test step's evidence: "));
+        PathBuf::from(line.unwrap_or_else(|| panic!("no evidence is named: {out:?}")))
+    };
+
+    for (pass1, status) in [("0", "PASS"), ("101", "FAIL")] {
+        let out = gate(pass1, ":");
+        assert_eq!(out.status.success(), pass1 == "0", "{out:?}");
+        assert!(
+            said(&out).contains(&format!("{status} test (")),
+            "{}",
+            said(&out)
+        );
+        let kept = evidence(&out);
+        assert!(kept.starts_with(&keep), "{}", kept.display());
+        let scratch_dir = kept.file_name().unwrap().to_str().unwrap().to_owned();
+        let scratch_dir =
+            s.0.join(scratch_dir.strip_suffix(".test-evidence").unwrap());
+        assert!(
+            !scratch_dir.exists(),
+            "(control) the scratch directory is gone"
+        );
+        assert!(names_its_files(&kept));
+        let receipt = json(&s.0.join("receipt.json"));
+        let named = &receipt["test_evidence"];
+        assert_eq!(named["complete"], true, "{receipt}");
+        assert_eq!(named["path"], kept.to_str().unwrap());
+        let own = std::fs::read(kept.join("evidence.json")).unwrap();
+        assert_eq!(
+            named["sha256"],
+            deep_diff_forge_core::sha256_hex(&own).as_str()
+        );
+        let commit = &json(&kept.join("evidence.json"))["commit"];
+        assert_eq!(
+            (commit, &receipt["steps"][0]["status"]),
+            (&receipt["commit"], &status.into())
+        );
+        assert_eq!(json(&kept.join("gate-receipt.json")), receipt);
+    }
+    for (spoil, why) in [
+        ("rm evidence.json", "FileNotFoundError"),
+        ("rm pass-1.log", "FileNotFoundError"),
+        (
+            "echo more >>pass-1.log",
+            "files that are not as they were written: ['pass-1.log']",
+        ),
+        (
+            "sed -i.old 's/\"commit\": \"./\"commit\": \"x/' evidence.json",
+            "of another commit: x",
+        ),
+        (
+            "sed -i.old 's/\"complete\": true/\"complete\": false/' evidence.json",
+            "not written whole",
+        ),
+        ("mkdir gate-receipt.json", "the receipt's copy"),
+    ] {
+        let out = gate("0", spoil);
+        let said = said(&out);
+        assert!(
+            said.contains("PASS test (") && !out.status.success(),
+            "{spoil}: {said}"
+        );
+        let told = said
+            .lines()
+            .find(|line| line.starts_with("test evidence: NOT COMPLETE in "));
+        assert!(
+            told.is_some_and(|line| line.contains(why)),
+            "{spoil}: {said}"
+        );
+        assert!(said.ends_with("steps failed: 1\n"), "{spoil}: {said}");
+    }
 }
 
 // --- release.yml's own checks, run for real (lane T3e of 0.11.1) ----------------------------
