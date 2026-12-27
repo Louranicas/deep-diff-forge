@@ -21,14 +21,19 @@ impl AnnotationStore {
         Self::default()
     }
 
-    /// Add an annotation produced by trusted internal engine code.
-    ///
-    /// Callers must be internal (engine, TUI) — never an external wire source.
+    /// Add an annotation. Since 0.11.2 (register KI-253) no note in a store is the engine's: a
+    /// note that claims the engine's reserved id ([`SYSTEM_AGENT_ID`]) has it cleared, as
+    /// [`add_untrusted`][Self::add_untrusted] does, because [`crate::grounding_of`] classifies a
+    /// note by its recorded source and nothing in the value proves who built it (no product code
+    /// stored the engine's notes here). The body and the `grounded` flag are kept as given;
+    /// [`add_untrusted`][Self::add_untrusted] also cleans the body and clears the flag.
     /// Returns false for an empty or duplicate ID; existing resolution is preserved.
-    /// For untrusted external input use [`add_untrusted`][Self::add_untrusted].
-    pub fn add(&mut self, annotation: AgentAnnotation) -> bool {
+    pub fn add(&mut self, mut annotation: AgentAnnotation) -> bool {
         if annotation.id.is_empty() || self.annotations.iter().any(|a| a.id == annotation.id) {
             return false;
+        }
+        if annotation.provenance.agent == SYSTEM_AGENT_ID {
+            annotation.provenance.agent = String::new();
         }
         self.annotations.push(annotation);
         true
@@ -206,14 +211,24 @@ mod tests {
         assert_eq!(s.unresolved().len(), 1);
     }
 
+    /// Rule 4 (lane TUI, TUI-01): before 0.11.2 an agent's note with evidence was the one
+    /// `PartiallyGrounded` here; no note is `PartiallyGrounded` now. KI-253: a note that claims
+    /// the engine's id is not the engine's once stored, so no stored note is `Grounded` either
+    /// (on the tip before this, a forged note was counted grounded).
     #[test]
     fn by_grounding_filters_grounded() {
         let mut s = AnnotationStore::new();
         s.add(ann("a", "claude", &["e"], true));
         s.add(ann("b", "claude", &[], true));
-        let grounded = s.by_grounding(GroundingLevel::PartiallyGrounded);
-        assert_eq!(grounded.len(), 1);
-        assert_eq!(grounded[0].id, "a");
+        s.add(ann(
+            "c",
+            crate::SYSTEM_AGENT_ID,
+            &["public_api_surface"],
+            true,
+        ));
+        assert_eq!(s.by_grounding(GroundingLevel::Grounded).len(), 0);
+        assert_eq!(s.by_grounding(GroundingLevel::PartiallyGrounded).len(), 0);
+        assert_eq!(s.by_grounding(GroundingLevel::Ungrounded).len(), 3);
     }
 
     #[test]
@@ -221,17 +236,56 @@ mod tests {
         let mut s = AnnotationStore::new();
         s.add(ann("a", "claude", &["e"], true));
         s.add(ann("b", "claude", &[], true));
-        assert_eq!(s.by_grounding(GroundingLevel::Ungrounded).len(), 1);
+        s.add(ann(
+            "c",
+            crate::SYSTEM_AGENT_ID,
+            &["public_api_surface"],
+            true,
+        ));
+        let ungrounded: Vec<&str> = s
+            .by_grounding(GroundingLevel::Ungrounded)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(ungrounded, ["a", "b", "c"]);
     }
 
+    /// An outside note that claims the engine's id, with evidence, is ungrounded once stored.
     #[test]
-    fn by_source_filters_system_by_exact_reserved_id() {
+    fn an_untrusted_note_claiming_the_engine_is_ungrounded() {
         let mut s = AnnotationStore::new();
-        s.add(ann("a", crate::SYSTEM_AGENT_ID, &[], false));
-        s.add(ann("b", "claude", &[], false));
-        let system = s.by_source(AnnotationSource::System);
-        assert_eq!(system.len(), 1);
-        assert_eq!(system[0].id, "a");
+        s.add_untrusted(ann(
+            "a",
+            crate::SYSTEM_AGENT_ID,
+            &["public_api_surface"],
+            true,
+        ));
+        assert_eq!(s.by_grounding(GroundingLevel::Ungrounded).len(), 1);
+        assert_eq!(s.by_grounding(GroundingLevel::Grounded).len(), 0);
+    }
+
+    /// KI-253: `add` clears a claimed engine id as `add_untrusted` does: no stored note is the
+    /// engine's, whichever door it came through.
+    #[test]
+    fn no_door_of_the_store_keeps_the_engines_id() {
+        let mut s = AnnotationStore::new();
+        s.add(ann(
+            "a",
+            crate::SYSTEM_AGENT_ID,
+            &["public_api_surface"],
+            true,
+        ));
+        s.add_untrusted(ann(
+            "b",
+            crate::SYSTEM_AGENT_ID,
+            &["public_api_surface"],
+            true,
+        ));
+        s.add(ann("c", "claude", &[], false));
+        assert_eq!(s.by_source(AnnotationSource::System).len(), 0);
+        assert_eq!(s.by_source(AnnotationSource::Agent).len(), 3);
+        assert_eq!(s.by_grounding(GroundingLevel::Grounded).len(), 0);
+        assert_eq!(s.list()[0].provenance.agent, "");
     }
 
     #[test]

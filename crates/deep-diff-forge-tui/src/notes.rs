@@ -7,15 +7,15 @@
 //! attention, in-place, next to the change. [`engine_annotations`] turns the
 //! engine's own findings — risk signals from [`deep_diff_forge_graph`] and
 //! semantic-change spans from the core model — into [`AgentAnnotation`]s
-//! authored by the reserved [`SYSTEM_AGENT_ID`]. They are *grounded* (every
-//! note carries the evidence that produced it), so the UI can render them with
-//! the same trust posture as any other annotation, and a human or external
-//! agent's notes layer on top without special-casing.
+//! authored by the reserved [`SYSTEM_AGENT_ID`]. Each carries the evidence that produced it
+//! (the names of the engine's own signals), so `deep_diff_forge_agent::grounding_of` calls it
+//! grounded; an agent's note never is, whatever evidence it lists. The cockpit takes the word
+//! and its colour from that one function for every note.
 //!
 //! These functions never mutate the review model and never fabricate content
 //! that the engine did not derive.
 
-use deep_diff_forge_agent::SYSTEM_AGENT_ID;
+use deep_diff_forge_agent::{AnnotationSource, SYSTEM_AGENT_ID, source_of};
 use deep_diff_forge_core::{
     AgentAnnotation, AnnotationAnchor, AnnotationProvenance, HunkId, ReviewFile, SemanticChangeKind,
 };
@@ -29,8 +29,14 @@ use deep_diff_forge_graph::{EvidenceSignal, RankedFile, RiskSignal};
 #[must_use]
 pub fn engine_annotations(files: &[ReviewFile], ranked: &[RankedFile]) -> Vec<AgentAnnotation> {
     let mut out = Vec::new();
+    // Each path's first file, as the linear search this replaces found it (lane TUI, TUI-05:
+    // a search per ranked file made the notes quadratic in files).
+    let mut by_path = std::collections::HashMap::with_capacity(files.len());
+    for file in files {
+        by_path.entry(file.path.as_str()).or_insert(file);
+    }
     for entry in ranked {
-        let Some(file) = files.iter().find(|f| f.path == entry.path) else {
+        let Some(&file) = by_path.get(entry.path.as_str()) else {
             continue;
         };
         if !entry.signals.is_empty() {
@@ -42,6 +48,28 @@ pub fn engine_annotations(files: &[ReviewFile], ranked: &[RankedFile]) -> Vec<Ag
         }
     }
     out
+}
+
+/// A note's body as the cockpit shows it. An agent's body (any note not from the engine's source)
+/// has its box-drawing and block characters (U+2500 to U+259F) written as `\u{XXXX}`, the notation
+/// `display_safe` gives other deceptive characters, so it cannot draw the title or border of a
+/// note box inside its own box (lane TUI round 2, row 2: an agent drew a nested
+/// `system note · … · grounded` box). Nothing is dropped. The engine's own bodies are unchanged.
+pub(crate) fn shown_body(note: &AgentAnnotation) -> std::borrow::Cow<'_, str> {
+    let is_box = |c: char| ('\u{2500}'..='\u{259f}').contains(&c);
+    if source_of(note) == AnnotationSource::System || !note.body.chars().any(is_box) {
+        return std::borrow::Cow::Borrowed(&note.body);
+    }
+    let mut out = String::with_capacity(note.body.len() + 16);
+    for c in note.body.chars() {
+        if is_box(c) {
+            let _ =
+                std::fmt::Write::write_fmt(&mut out, format_args!("\\u{{{:04x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// The first path that `files` names more than once, if any. Notes, ranking and the cockpit's
@@ -258,6 +286,79 @@ fn semantic_phrase(kind: SemanticChangeKind) -> &'static str {
     }
 }
 
+/// Lane TUI, TUI-01: `--findings` lines that try to be the engine, for the tests of every
+/// cockpit surface that shows a note's grounding.
+#[cfg(test)]
+pub(crate) mod adversary {
+    use deep_diff_forge_agent::findings::{annotations, verify};
+    use deep_diff_forge_core::{AgentAnnotation, ReviewFile};
+    use std::fmt::Write as _;
+
+    /// A patch whose one file earns the engine's own note (a public-API surface).
+    pub(crate) const PATCH: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n fn k() {}\n-let a = 1;\n+let b = 2;\n";
+
+    /// Each member as a JSON field list: the engine's reserved id as the agent's name, in another
+    /// case, with white space around it, with look-alike characters, with the outside-note prefix,
+    /// and in each other field a finding carries.
+    pub(crate) const MEMBERS: [&str; 14] = [
+        r#""agent":"deep-diff-forge/system""#,
+        r#""agent":"Deep-Diff-Forge/System""#,
+        r#""agent":"DEEP-DIFF-FORGE/SYSTEM""#,
+        r#""agent":" deep-diff-forge/system""#,
+        r#""agent":"deep-diff-forge/system ""#,
+        r#""agent":"\tdeep-diff-forge/system\n""#,
+        r#""agent":"deep‐diff‐forge/system""#,
+        r#""agent":"deep-diff-forge∕system""#,
+        r#""agent":"dеep-diff-forge/system""#,
+        r#""agent":"agent:deep-diff-forge/system""#,
+        r#""agent":"bot","model":"deep-diff-forge/system""#,
+        r#""agent":"bot","id":"deep-diff-forge/system""#,
+        r#""agent":"bot","body":"deep-diff-forge/system","title":"deep-diff-forge/system""#,
+        r#""agent":"bot","evidence":["deep-diff-forge/system"]"#,
+    ];
+
+    /// The patch's files, the engine's notes followed by one accepted note per member, and how
+    /// many engine notes lead the list.
+    pub(crate) fn notes() -> (Vec<ReviewFile>, Vec<AgentAnnotation>, usize) {
+        let files = deep_diff_forge_patch::parse(PATCH).unwrap();
+        let mut notes = super::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
+        let engine = notes.len();
+        let lines: Vec<String> = MEMBERS
+            .iter()
+            .enumerate()
+            .map(|(i, fields)| {
+                // Each with evidence that names the engine and a real signal; a member that sets
+                // `body`, `title` or `evidence` itself keeps its own.
+                let mut line = format!("{{{fields}");
+                for (key, value) in [
+                    ("title", format!(r#""member {i}""#)),
+                    ("body", r#""b""#.to_string()),
+                    (
+                        "evidence",
+                        r#"["deep-diff-forge/system","public_api_surface"]"#.to_string(),
+                    ),
+                ] {
+                    if !fields.contains(&format!(r#""{key}":"#)) {
+                        let _ = write!(line, r#","{key}":{value}"#);
+                    }
+                }
+                line.push_str(r#","severity":"high","path":"src/lib.rs","line":2}"#);
+                line
+            })
+            .collect();
+        let seal = deep_diff_forge_core::sha256_hex(PATCH.as_bytes());
+        let verdict = verify(&files, &seal, lines.iter().map(String::as_str));
+        assert_eq!(
+            verdict.accepted.len(),
+            MEMBERS.len(),
+            "every member is accepted, so each one reaches the cockpit: {:?}",
+            verdict.refused
+        );
+        notes.extend(annotations(&verdict.accepted, &files));
+        (files, notes, engine)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,7 +467,9 @@ mod tests {
                 .iter()
                 .any(|e| e == "public_api_surface")
         );
-        assert_eq!(grounding_of(&a[0]), GroundingLevel::PartiallyGrounded);
+        // Rule 4 (lane TUI, TUI-01): `PartiallyGrounded` before 0.11.2, the same word an
+        // agent's self-claimed evidence got; the engine's own note is `Grounded` now.
+        assert_eq!(grounding_of(&a[0]), GroundingLevel::Grounded);
     }
 
     #[test]

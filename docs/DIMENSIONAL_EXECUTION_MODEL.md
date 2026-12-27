@@ -139,7 +139,7 @@ flowchart LR
 
 | Crate | `v0.11.0` Responsibility |
 | --- | --- |
-| `deep-diff-forge-core` | Pure vocabulary (`ExecutionDimension`, `Parallelism`, `JoinPolicy`, `ReviewFile`, `InputSeal`, SHA-256/HMAC, exit registry). |
+| `deep-diff-forge-core` | Vocabulary (`ExecutionDimension`, `Parallelism`, `JoinPolicy`, `ReviewFile`, `InputSeal`, SHA-256/HMAC, exit registry). |
 | `deep-diff-forge-pipeline` | `ChainStage`, `IngestStage`, `RenderStage` (`--jsonl`), source-pair `analyze`. |
 | `deep-diff-forge-cluster` | `std::thread::scope` contiguous sharding, parallel `patch` + `risk` scoring with pre-computed `CarriedShares`, deterministic join & `ClusterReceipt`. |
 | `deep-diff-forge-daemon` | Protocol 3 Unix-socket server (17 methods, `128 MiB` FCFS admission, lock-free metrics, byte-exact paging; `cache_entries: 0`, no lane subscriptions). |

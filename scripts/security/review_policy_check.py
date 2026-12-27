@@ -12,7 +12,13 @@ every first-party workspace crate "and the separate fuzz package". The fuzz pack
 from the workspace and cannot inherit its lints, so `fuzz/Cargo.toml` must forbid `unsafe_code`
 in its own `[lints.rust]` (0.11.1, lane T2: before, `unsafe_code = "allow"` there passed).
 `--selftest` runs the pinned checker's controls and this check's (`FuzzManifestControls`).
+
+Lane PDOOR (KI-460), ruling 5, reviewer M1 layer 2: the process-start inventory of
+`process_starts.py` beside this file (every process-start candidate of the production Rust is a
+row of `process-starts.toml`, with its class) runs here too; `--selftest` adds its planted
+controls (`ProcessStartControls`).
 """
+import importlib.util
 import json
 import os
 import pathlib
@@ -25,6 +31,9 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PINNED = ROOT / "crates/deep-diff-forge-review/policy/review_policy_check.py"
 FUZZ_MANIFEST = "fuzz/Cargo.toml"
+_SPEC = importlib.util.spec_from_file_location("process_starts", pathlib.Path(__file__).resolve().parent / "process_starts.py")
+process_starts = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(process_starts)
 
 
 def fuzz_lint_errors(root):
@@ -101,11 +110,15 @@ def main():
     failed = run_pinned()
     if sys.argv[1:] == ["--selftest"]:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(FuzzManifestControls)
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(process_starts.ProcessStartControls))
         failed |= not unittest.TextTestRunner().run(suite).wasSuccessful()
     elif not sys.argv[1:]:
         errors = fuzz_lint_errors(ROOT)
         print(json.dumps({"schema": "deep-diff-forge.fuzz-manifest-lints.v1", "manifest": FUZZ_MANIFEST, "state": "failed" if errors else "passed", "errors": errors}, sort_keys=True))
         failed |= bool(errors)
+        starts = process_starts.check(ROOT)
+        print(json.dumps({"schema": "deep-diff-forge.process-starts.v1", "manifest": process_starts.MANIFEST, "state": "failed" if starts else "passed", "errors": starts}, sort_keys=True))
+        failed |= bool(starts)
     return 1 if failed else 0
 
 
