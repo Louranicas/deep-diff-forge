@@ -27978,12 +27978,12 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
     /// session's, of a start that returned early, or one that differs in one fact, permits it. The
     /// second: a listing that fails with status 128, and the same beside another that did run out of
     /// the time, with those files' times 20 s apart. The third: a reading with a shorter limit of its
-    /// own, while the start has time and where that runs out only afterwards. The fourth:
+    /// own, while the start has time and where that runs out only afterwards; and
     /// [`an_attempt_that_is_no_answer`].
     #[test]
     fn a_start_is_tried_again_only_where_its_own_time_ran_out() {
         let name = "::a_start_is_tried_again_only_where_its_own_time_ran_out";
-        let Some(part) = in_part(&format!("{}{name}", module_path!()), 0..4) else {
+        let Some(part) = in_part(&format!("{}{name}", module_path!()), 0..3) else {
             return;
         };
         let (case, clean) = resumed_place_by(TRACED);
@@ -27993,8 +27993,11 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
         match part {
             0 => a_genuine_timeout(&case, &clean),
             1 => a_failure_that_is_no_timeout(&case, &clean),
-            2 => a_shorter_limit(&case),
-            _ => an_attempt_that_is_no_answer(&case, &clean),
+            _ => {
+                a_shorter_limit(&case);
+                // (in this part, so that no fourth clean start has to come through in its time)
+                an_attempt_that_is_no_answer(&case, &clean);
+            }
         }
     }
 
@@ -28002,7 +28005,7 @@ while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit
     /// facts one cannot be read, end with that, though the launch was refused at the barrier; every
     /// other fact is there, and one that is not is said to be unavailable.
     fn an_attempt_that_is_no_answer(case: &Case, clean: &Clean) {
-        const AT: usize = 4;
+        const AT: usize = 1;
         let before = case.records();
         let (end, seen, _) = case.attempted(TRACED, "whole", &before, (AT, clean));
         assert_eq!(end, Ok(None), "(control) {seen}");
