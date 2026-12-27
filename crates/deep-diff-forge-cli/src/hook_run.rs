@@ -25237,7 +25237,7 @@ sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"; else shas
 p="$(sum "$policy")"; f="$(sum "$patch")"; r="$(sum "$ranker")"
 set -- pass 0 pass proceed 1 0 ''
 if grep -q '^+++ .*warden.toml' "$patch"; then set -- fail 7 policy_fail change_input 0 1 '{"signal":"check_suppressed","path":"warden.toml","message":"m"}'; fi
-at="${0%/*}/.."; n=0; if [ -e "$at/starts" ]; then while read -r _; do n=$((n+1)); done <"$at/starts"; fi
+at="${0%/*}/.."; n=0; if [ -e "$at/marks" ]; then while read -r _; do n=$((n+1)); done <"$at/marks"; fi
 echo "$n" >>"$at/judged"
 printf '{"schema":"forge-warden.verdict.v2","tool":{"name":"forge-warden","version":"0.2.0"},"evaluated_on":"2026-11-14","seals":{"policy_sha256":"%s","rank_sha256":"%s","patch_sha256":"%s","patch_facts_sha256":null,"provenance":"produced","ranked_by":{"version":"stand-in","sha256":"%s"},"git":{"path":"/usr/bin/git","version":"git version 2.56.0","sha256":"%s","admission":"approved","allowlist_sha256":"%s"}},"verdict":"%s","exit":{"code":%s,"name":"%s","action":"%s"},"summary":{"files":1,"rules":1,"passed":%s,"waived":0,"held":0,"failed":%s},"rules":[{"id":"quiet","kind":"forbid_signal","severity":"fail","outcome":"%s","why":"w","violations":[%s]}],"expired_waivers":[],"unused_waivers":[],"notes":[]}\n' "$p" "$f" "$f" "$r" "$p" "$f" "$1" "$2" "$3" "$4" "$5" "$6" "$1" "$7"
 exit "$2"
@@ -25247,16 +25247,28 @@ chmod 755 "$0/bin/judge" "$0/bin/ranker"
 printf '#!/bin/sh\necho '\''[{"path":"%s","sha256":"%s"}]'\''\n' "$0/bin/ranker" "$(sum "$0/bin/ranker")" >"$0/bin/seal"
 chmod 755 "$0/bin/seal"
 "#;
+    /// A `git` that notes its start and is the real Git `$1`. It notes its words in `starts` and an
+    /// empty line in `marks`, and its number is how many marks there are: to count the lines of
+    /// `starts` it read all their bytes, some 2,300 a line, at every start, so each start of a long
+    /// event took longer than the one before it (register KI-498). At the start `$2` it waits. With
+    /// `$3` as `accepted` (the commands' runs, [`Ran::accepted`]) it notes too how many lines the
+    /// policy record has.
+    ///
+    /// The two notes are two writes. A stand-in stopped between them leaves a start with no mark, and
+    /// each start after it has the number of the one before: [`Case::counted`] refuses that.
     const STAND_IN: &str = r#"set -e
-rm -f "$0/starts" "$0/reached" "$0/held" "$0/judged" "$0/accepted" "$0/bin/git"
+rm -f "$0/starts" "$0/marks" "$0/reached" "$0/held" "$0/judged" "$0/accepted" "$0/bin/git"
 cat >"$0/bin/git" <<END
 #!/bin/sh
 echo "\$*" >>'$0/starts'
-n=0; r='$0/repo/.git/deep-diff-forge/policy.jsonl'
-if [ -e "\$r" ]; then while read -r _; do n=\$((n+1)); done <"\$r"; fi
-echo \$n >>'$0/accepted'
+echo >>'$0/marks'
+if [ '$3' = accepted ]; then
+  n=0; r='$0/repo/.git/deep-diff-forge/policy.jsonl'
+  if [ -e "\$r" ]; then while read -r _; do n=\$((n+1)); done <"\$r"; fi
+  echo \$n >>'$0/accepted'
+fi
 n=0
-while read -r _; do n=\$((n+1)); done <'$0/starts'
+while read -r _; do n=\$((n+1)); done <'$0/marks'
 if [ \$n -eq $2 ]; then
   : >'$0/reached'; i=0
   while [ ! -e '$0/held' ] && [ \$i -lt 2000 ]; do sleep 0.01; i=\$((i+1)); done
@@ -25268,13 +25280,14 @@ chmod 755 "$0/bin/git"
     /// [`STAND_IN`] for the sweep: it notes too, in a file of its own for each start, when it was
     /// called, when the real Git began, and with which status that ended.
     const TRACED: &str = r#"set -e
-rm -rf "$0/starts" "$0/reached" "$0/held" "$0/judged" "$0/accepted" "$0/over" "$0/trace" "$0/bin/git"
+rm -rf "$0/starts" "$0/marks" "$0/reached" "$0/held" "$0/judged" "$0/accepted" "$0/over" "$0/trace" "$0/bin/git"
 mkdir "$0/trace"
 cat >"$0/bin/git" <<END
 #!/bin/sh
 echo "\$*" >>'$0/starts'
+echo >>'$0/marks'
 n=0
-while read -r _; do n=\$((n+1)); done <'$0/starts'
+while read -r _; do n=\$((n+1)); done <'$0/marks'
 : >'$0/trace/'\$n.called
 if [ \$n -eq $2 ]; then
   : >'$0/reached'; i=0
@@ -25288,6 +25301,9 @@ exit \$rc
 END
 chmod 755 "$0/bin/git"
 "#;
+
+    /// Why an event with a start that was not counted is refused ([`Case::counted`]).
+    const UNCOUNTED: &str = "A START WITHOUT ITS MARK";
 
     /// The hooks' records as they stand, copied, and put back from that copy.
     const KEEP: &str = r#"set -e
@@ -25354,7 +25370,8 @@ cd "$0/repo"
         /// state, a judge that passes what it is given, a ranker and the helper that names it.
         fn fresh(&self) {
             for old in [
-                "home", "state", "repo", "bin", "reached", "held", "starts", "judged", "accepted",
+                "home", "state", "repo", "bin", "reached", "held", "starts", "marks", "judged",
+                "accepted",
             ] {
                 let old = self.base.join(old);
                 let gone = match std::fs::symlink_metadata(&old) {
@@ -25379,6 +25396,26 @@ cd "$0/repo"
         fn stand_in_by(&self, script: &str, after: usize) {
             let after = after.to_string();
             self.shell(script, &[self.git.to_str().unwrap(), &after]);
+        }
+
+        /// [`Case::stand_in`] for a command's run, which notes the policy record at each start too.
+        fn stand_in_for_a_command(&self, after: usize) {
+            let after = after.to_string();
+            let args = [self.git.to_str().unwrap(), &after, "accepted"];
+            self.shell(STAND_IN, &args);
+        }
+
+        /// How many starts were noted since the stand-in was put there, if each has its mark: then
+        /// each stand-in's number, which its barrier and its trace go by, was its place in `starts`.
+        /// One that was stopped between its two notes left a start without a mark: `Err`.
+        fn counted(&self) -> Result<usize, String> {
+            let lines = |name: &str| {
+                let noted = std::fs::read_to_string(self.base.join(name)).unwrap_or_default();
+                noted.matches('\n').count()
+            };
+            let (starts, marks) = (lines("starts"), lines("marks"));
+            let why = format!("{UNCOUNTED}: {starts} starts and {marks} marks");
+            only(starts == marks, &why).map(|()| starts)
         }
 
         /// How each start noted by [`TRACED`] ended, its real Git's status: `None` where it was cut.
@@ -25419,7 +25456,9 @@ cd "$0/repo"
         }
 
         /// What the hook of `event` says, in this process: with no version admitted and no
-        /// refusal of a listing kept before it, as in a process of its own.
+        /// refusal of a listing kept before it, as in a process of its own. `Err` too where not each of
+        /// its starts was counted ([`Case::counted`]): such an event is no answer, and no reason to try
+        /// again.
         fn event(&self, event: Event, active: bool) -> Result<Option<String>, String> {
             self.event_of(event, ("pdoor-session", "startup"), active)
         }
@@ -25443,7 +25482,11 @@ cd "$0/repo"
             });
             let judge = self.base.join("bin/judge").display().to_string();
             let args = ["--client", "claude", "--judge", &judge].map(str::to_owned);
-            said(event, "claude", &input.to_string(), &args).map_err(|why| why.text)
+            let said = said(event, "claude", &input.to_string(), &args).map_err(|why| why.text);
+            match self.counted() {
+                Ok(_) => said,
+                Err(why) => Err(format!("{why}; the hook: {said:?}")),
+            }
         }
 
         /// The starts noted, each without the names of a scratch directory.
@@ -25953,7 +25996,7 @@ echo '# a later policy' >>warden.toml
             let policies = self.record(crate::policy_record::FILE);
             std::fs::write(self.base.join("policies"), policies).unwrap();
             std::fs::write(self.base.join("before"), self.records_listed()).unwrap();
-            self.stand_in(after.unwrap_or_default());
+            self.stand_in_for_a_command(after.unwrap_or_default());
             deep_diff_forge_core::git_admission::begin_request();
             crate::emit(COMMAND_STARTS);
             eprint!("{COMMAND_STARTS}");
@@ -26010,12 +26053,18 @@ echo '# a later policy' >>warden.toml
                 .to_owned()
         };
         let case = left(base);
+        let accepted = case.counts("accepted");
+        assert_eq!(
+            case.counted(),
+            Ok(accepted.len()),
+            "(control) the policy record was not read at each start: {refused:?}"
+        );
         Ran {
             code,
             stdout: said(&stdout),
             stderr: said(&stderr),
             starts: case.starts(),
-            accepted: case.counts("accepted"),
+            accepted,
             records: [
                 std::fs::read_to_string(base.join("before")).unwrap(),
                 case.records_listed(),
@@ -27043,6 +27092,113 @@ echo '# a later policy' >>warden.toml
                 .unwrap_or_else(|| panic!("no other start: {starts:#?}"));
             (plain + 1, able_at + 2)
         }
+    }
+
+    /// `$1` starts of the stand-in, each with words as long as a hook's, and one run of the judge.
+    const STARTS: &str = r#"i=0; long=$(printf '%02200d' 0)
+while [ $i -lt "$1" ]; do "$0/bin/git" -c "a.b=$long" version >/dev/null || exit 1; i=$((i+1)); done"#;
+    const JUDGE: &str = r#""$0/bin/judge" check --policy "$0/repo/warden.toml" --patch "$0/repo/warden.toml" --ranker "$0/bin/ranker" >/dev/null"#;
+
+    /// Vesper's answer 55 on KI-498, section 1: what the number of a stand-in is worth. Of both
+    /// scripts the barrier stands at the start it names and at no other, at the first, at an early one
+    /// and at one later than a clean tool's end has; each trace and the judge's note have the number of
+    /// the starts noted; and with a new stand-in, or a fresh place, the count begins anew.
+    #[test]
+    fn a_stand_in_s_number_is_its_place_among_the_starts() {
+        const LATE: usize = 138;
+        let name = "::a_stand_in_s_number_is_its_place_among_the_starts";
+        if !in_rerun(&format!("{}{name}", module_path!())) {
+            return;
+        }
+        let case = Case::new();
+        case.fresh();
+        let start = |n: usize| case.shell(STARTS, &[&n.to_string()]);
+        let reached = || case.base.join("reached");
+        for script in [STAND_IN, TRACED] {
+            for named in [1, 3, LATE] {
+                case.stand_in_by(script, named);
+                assert_eq!(case.counted(), Ok(0), "NOT BEGUN ANEW");
+                std::fs::write(case.base.join("held"), "").unwrap();
+                start(named - 1);
+                assert!(!reached().exists(), "THE BARRIER at {named} stood before");
+                start(1);
+                assert!(reached().exists(), "THE BARRIER did not stand at {named}");
+                std::fs::remove_file(reached()).unwrap();
+                start(1);
+                assert!(!reached().exists(), "THE BARRIER at {named} stood again");
+                assert_eq!(case.counted(), Ok(named + 1), "THE COUNT");
+                assert_eq!(case.starts().len(), named + 1, "THE COUNT");
+                case.shell(JUDGE, &[]);
+                assert_eq!(case.counts("judged"), [named + 1], "THE JUDGE'S COUNT");
+                if script == TRACED {
+                    assert_eq!(case.ended(), vec![Some(0); named + 1], "THE TRACE");
+                    let trace = std::fs::read_dir(case.base.join("trace")).unwrap();
+                    assert_eq!(trace.count(), 3 * (named + 1), "THE TRACE");
+                }
+            }
+        }
+        case.fresh();
+        assert_eq!(case.counted(), Ok(0), "NOT BEGUN ANEW");
+    }
+
+    /// The same section's counterpart. A stand-in stopped between its two notes, as a hook stops one
+    /// whose time ran out, leaves the numbers after it one short, and the barrier at the start after
+    /// the one it names. No event is answered by that, and a plain session's end is not tried again
+    /// for it: the count and the notes stay as they were found.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the stand-in that is stopped between its two notes"
+    )]
+    fn an_event_with_a_start_that_was_not_counted_is_refused() {
+        let name = "::an_event_with_a_start_that_was_not_counted_is_refused";
+        if !in_rerun(&format!("{}{name}", module_path!())) {
+            return;
+        }
+        let case = Case::new();
+        case.fresh();
+        let start = |n: usize| case.shell(STARTS, &[&n.to_string()]);
+        case.stand_in(4);
+        std::fs::write(case.base.join("held"), "").unwrap();
+        start(2);
+        // (opened for writing, a pipe with no reader keeps the stand-in at its second note)
+        case.shell(r#"mv "$0/marks" "$0/marked" && mkfifo "$0/marks""#, &[]);
+        let mut cut = std::process::Command::new(case.base.join("bin/git"))
+            .arg("version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..1000 {
+            if case.starts().len() == 3 {
+                break;
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        let between = (case.starts().len(), cut.try_wait().unwrap());
+        cut.kill().unwrap();
+        cut.wait().unwrap();
+        assert_eq!(between, (3, None), "(control) not stopped between the two");
+        case.shell(r#"rm "$0/marks" && mv "$0/marked" "$0/marks""#, &[]);
+        let uncounted =
+            |starts: usize| format!("{UNCOUNTED}: {starts} starts and {} marks", starts - 1);
+        assert_eq!(case.counted(), Err(uncounted(3)), "NOT SEEN");
+        start(1);
+        let reached = case.base.join("reached").exists();
+        assert!(!reached, "(control) the number after it is not one short");
+        assert_eq!(case.counted(), Err(uncounted(4)), "NOT SEEN");
+
+        let said = case.event(Event::PostTool, false);
+        let noted = case.starts().len();
+        assert!(noted > 4, "(control) the hook started nothing");
+        let why = said.expect_err("AN EVENT that was not counted is an answer");
+        assert!(why.starts_with(&uncounted(noted)), "{why}");
+        let end = case.plain_end("cut", |_| {});
+        let end = end.expect_err("AN END that was not counted is an answer");
+        let noted = case.starts().len();
+        let refused = format!("NOT TRIED AGAIN: cut-1: {}", uncounted(noted));
+        assert!(end.starts_with(&refused), "{end}");
+        assert_eq!(case.counted(), Err(uncounted(noted)), "THE NOTES");
     }
 
     /// Vesper's answer 45 on KI-498, the control's own cases: a tool's end out of its time and one
