@@ -4764,8 +4764,8 @@ fn beginners_lock(own: &Path, wait: Duration) -> Option<crate::policy_record::Pr
 
 /// Why a session cannot begin beside the project's records in `own`, where it cannot
 /// ([`crate::ledger::history`]): a ledger that is damaged or cannot be read, one that is missing or
-/// has no first record while the policy record names one, or a policy record that cannot be read. A
-/// base taken from `HEAD` then would be the start of another history.
+/// has no first record while the policy record names one or has lost its binding, or a policy record
+/// that cannot be read. A base taken from `HEAD` then would be the start of another history.
 fn history_lost(own: &Path) -> Option<Why> {
     use crate::ledger::History;
     // (what says a cause ends the sentence)
@@ -4776,6 +4776,7 @@ fn history_lost(own: &Path) -> Option<Why> {
     match crate::ledger::history(own) {
         History::Usable => None,
         History::Missing => lost("This project's policy record refers to earlier project history, but the ledger for that history is missing. DDF left the policy record unchanged and recorded neither a replacement project baseline nor a base for this session.".to_owned()),
+        History::Unknown => lost("This project's policy record holds no whole record of the history it was made beside, and the project's ledger has no first record. DDF cannot tell which earlier history the project had. DDF left the policy record unchanged and recorded neither a replacement project baseline nor a base for this session.".to_owned()),
         History::NoFirstRecord(binding) => {
             Some(disagreement(&binding, &now_words(&binding, None)))
         }
@@ -9118,6 +9119,14 @@ fn accepted_policy(
     derived.bound = binding.map(|b| b.policy.clone());
     let Some(baseline) = &frontier.baseline else {
         return match binding {
+            // (not "no accepted policy": the binding that named it is lost; Vesper's answer 53, B)
+            None if record.is_some_and(crate::policy_record::Record::lost_its_binding) => {
+                let why = Why::new(
+                    ReasonClass::ChainPolicyMissing,
+                    "this project's policy record holds no whole binding, and its ledger has no first record, so its accepted policy is not known (`chain.policy_missing`)",
+                );
+                (Accepted::Unreadable(why), derived)
+            }
             None => (Accepted::None(NoAccepted::NoRecord), derived),
             Some(b) => (
                 Accepted::Unreadable(disagreement(b, &now_words(b, None))),
@@ -13666,13 +13675,16 @@ const HISTORY_GONE_REFUSED: &str =
     "DDF refused to initialize this session and recorded no base for it.";
 
 /// Whether the project's policy record names a history that the ledger in `own` does not hold: the
-/// ledger is missing, is not whole, has no first record or has another one. It is read from the two files at every
-/// stop, so what a session remembers cannot release the hold, and the matching ledger put back does.
+/// ledger is missing, is not whole, has no first record or has another one. A policy record that has
+/// lost its binding counts as one that names a history, which a ledger with a first record alone shows.
+/// It is read from the two files at every stop, so what a session remembers cannot release the hold,
+/// and the matching ledger put back does.
 fn history_gone(own: &Path) -> bool {
     use crate::ledger::History;
     matches!(
         crate::ledger::history(own),
         History::Missing
+            | History::Unknown
             | History::NoFirstRecord(_)
             | History::OtherFirstRecord(..)
             | History::Damaged(_, true)

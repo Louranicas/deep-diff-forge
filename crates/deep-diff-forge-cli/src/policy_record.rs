@@ -74,6 +74,29 @@ pub(crate) struct Record {
     pub(crate) passed_over: Vec<(usize, &'static str)>,
     /// The SHA-256 of the bytes read.
     pub(crate) sha256: String,
+    /// There is not one byte in the file.
+    pub(crate) empty: bool,
+}
+
+impl Record {
+    /// Something stands in the file and no whole binding does ([`Bound::Unknown`]).
+    pub(crate) fn lost_its_binding(&self) -> bool {
+        self.binding.is_none() && !self.empty
+    }
+}
+
+/// What the policy record says of the project's history ([`bound`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// There is no policy record, or not one byte in it: it names no history.
+    Nothing,
+    /// The history that its first whole binding was made beside.
+    To(Binding),
+    /// Something stands in it, and no whole binding does (a write that did not finish, or a part that
+    /// went later). The first record of the file is the binding, so this is no proof that the project
+    /// has no earlier history, and it does not say which one it had (KI-495; Vesper's answer 53, B).
+    /// With why the file cannot be read whole, where it cannot because it is not text.
+    Unknown(Option<String>),
 }
 
 /// A commit id as Git writes one: 40 or 64 lowercase hex digits.
@@ -195,20 +218,24 @@ pub(crate) fn shown(own: &Path) -> String {
 }
 
 /// The binding of the policy record in `own`: which history of the project it was made beside.
-/// `Err` where it cannot be told. A line after the binding that is no record of this build does not
-/// matter here: it leaves the accepted policy unknown ([`read`]), not the history.
-pub(crate) fn bound(own: &Path) -> Result<Option<Binding>, String> {
-    let Some(text) = text(own)? else {
-        return Ok(None);
+/// `Err` where the file cannot be read, or a line up to the binding is of another build. A line after
+/// the binding that is no record of this build does not matter here: it leaves the accepted policy
+/// unknown ([`read`]), not the history.
+pub(crate) fn bound(own: &Path) -> Result<Bound, String> {
+    let bytes = match bytes(own)? {
+        Some(bytes) if !bytes.is_empty() => bytes,
+        _ => return Ok(Bound::Nothing),
     };
+    let unread = std::str::from_utf8(&bytes).is_err().then(|| not_text(own));
+    let text = String::from_utf8_lossy(&bytes);
     for (at, line) in (text.split('\n').enumerate()).filter(|(_, line)| !line.is_empty()) {
         let line = line_of(line, at + 1);
         match line.map_err(|why| format!("the policy record {}: {why}", shown(own)))? {
-            Some(Line::Binding(binding)) => return Ok(Some(binding)),
+            Some(Line::Binding(binding)) => return unread.map_or(Ok(Bound::To(binding)), Err),
             Some(Line::Acceptance(_)) | None => {}
         }
     }
-    Ok(None)
+    Ok(Bound::Unknown(unread))
 }
 
 /// The policy record in `own`, read whole; `Ok(None)` when there is none. `Err` when it cannot
@@ -221,6 +248,7 @@ pub(crate) fn read(own: &Path) -> Result<Option<Record>, String> {
     let shown = shown(own);
     let mut record = Record {
         sha256: deep_diff_forge_core::sha256_hex(text.as_bytes()),
+        empty: text.is_empty(),
         ..Record::default()
     };
     for (at, line) in text
@@ -256,9 +284,22 @@ pub(crate) fn read(own: &Path) -> Result<Option<Record>, String> {
     Ok(Some(record))
 }
 
-/// The text of the policy record in `own`; `Ok(None)` when there is none. `Err`: anything but a
-/// regular file at its name (a link is not followed), larger than [`WHOLE`], unreadable or not UTF-8.
+/// The text of the policy record in `own`; `Ok(None)` when there is none. `Err`: it cannot be read
+/// ([`bytes`]) or is not UTF-8.
 fn text(own: &Path) -> Result<Option<String>, String> {
+    bytes(own)?
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| not_text(own)))
+        .transpose()
+}
+
+/// Why a policy record that is not UTF-8 cannot be read.
+fn not_text(own: &Path) -> String {
+    format!("the policy record {} is not UTF-8 text", shown(own))
+}
+
+/// The bytes of the policy record in `own`; `Ok(None)` when there is none. `Err`: anything but a
+/// regular file at its name (a link is not followed), larger than [`WHOLE`], or unreadable.
+fn bytes(own: &Path) -> Result<Option<Vec<u8>>, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let shown = shown(own);
     let file = match std::fs::OpenOptions::new()
@@ -287,9 +328,7 @@ fn text(own: &Path) -> Result<Option<String>, String> {
     file.take(WHOLE + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("the policy record {shown} could not be read: {e}"))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("the policy record {shown} is not UTF-8 text"))?;
-    Ok(Some(text))
+    Ok(Some(bytes))
 }
 
 /// The project lock ([`lock`]): held while the value lives.
