@@ -5700,8 +5700,8 @@ fn post_tool(input: &Input, args: &[String]) -> Result<Option<String>, Hold> {
 /// cannot be read whole or has a binding, when the ledger has no baseline yet, or when the lock
 /// is not had in the advice hook's wait.
 fn bind_on_first_use(place: &Place, name: &str, deadline: Deadline) {
-    // (the common case first, with no lock: a record that has its binding)
-    if !matches!(crate::policy_record::read(&place.own), Ok(found) if found.as_ref().is_none_or(|r| r.binding.is_none()))
+    // (the common case first, with no lock: a record that has its binding, or has lost it)
+    if !matches!(crate::policy_record::read(&place.own), Ok(found) if found.as_ref().is_none_or(crate::policy_record::Record::to_be_bound))
     {
         return;
     }
@@ -9142,6 +9142,17 @@ fn accepted_policy(
             derived,
         );
     }
+    // (an acceptance whose binding is lost: which policy the binding and what followed it accepted is
+    // not known, and a binding made after it does not say; Vesper's answer 54, point 1)
+    if let Some(line) = record.and_then(|r| r.orphaned) {
+        let why = Why::new(
+            ReasonClass::ChainPolicyMissing,
+            format!(
+                "this project's policy record has an acceptance on line {line} and no whole binding before it, so its accepted policy is not known (`chain.policy_missing`)"
+            ),
+        );
+        return (Accepted::Unreadable(why), derived);
+    }
     let git = deadline.git();
     let failed = |error: &GitAcquireError| {
         Accepted::Unreadable(Why::new(
@@ -9493,8 +9504,9 @@ fn snapshot_from(
 }
 
 /// Bind the policy name `name` to the project on first use (release 0.11.1, R3, ruling 2 Q4):
-/// under the project lock `held`, when the policy record still has no binding and can be read
-/// whole, beside the ledger's first record `baseline`. `Ok(true)` when the binding was written.
+/// under the project lock `held`, when the policy record still has no binding, has no acceptance
+/// that was made behind one, and can be read whole, beside the ledger's first record `baseline`.
+/// `Ok(true)` when the binding was written.
 /// A name the record's reader would refuse, and a baseline head whose policy file Git cannot
 /// read, bind nothing.
 fn bind(
@@ -9504,7 +9516,7 @@ fn bind(
     deadline: Deadline,
     held: &crate::policy_record::ProjectLock,
 ) -> Result<bool, String> {
-    if crate::policy_record::read(&place.own)?.is_some_and(|r| r.binding.is_some())
+    if crate::policy_record::read(&place.own)?.is_some_and(|r| !r.to_be_bound())
         || !crate::policy_record::is_name(name)
     {
         return Ok(false);
@@ -14873,7 +14885,12 @@ fn accept_state(
     }
     match crate::policy_record::read(&place.own) {
         Err(why) => return Err((INVALID_INPUT, why)),
-        Ok(found) if found.as_ref().is_none_or(|r| r.binding.is_none()) => {
+        // (one that lost its binding is said below: no hook binds it)
+        Ok(found)
+            if found
+                .as_ref()
+                .is_none_or(crate::policy_record::Record::to_be_bound) =>
+        {
             return Err((
                 INVALID_INPUT,
                 format!(

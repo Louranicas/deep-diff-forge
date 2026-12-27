@@ -639,14 +639,13 @@ struct Said {
     fired: usize,
 }
 
-/// The beginning of the text is enough to know what was said.
+/// Whole: the cause of a red under load can stand at the end of what was said.
 impl std::fmt::Debug for Said {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text: String = self.text.chars().take(420).collect();
         write!(
             f,
-            "blocks {}, met {}, said {text:?}",
-            self.blocks, self.fired
+            "blocks {}, met {}, said {:?}",
+            self.blocks, self.fired, self.text
         )
     }
 }
@@ -4133,6 +4132,246 @@ fn a_whole_binding_before_a_cut_acceptance_still_names_its_history() {
         "a project that was never recorded is recorded",
         &ledger.len(),
     );
+    row.done();
+}
+
+/// What a stop says where an acceptance has lost the binding it was made behind.
+const BINDING_LOST: &str = "and no whole binding before it, so its accepted policy is not known";
+
+/// Cut the first of the two lines of the policy record of `p`, its binding, inside the commit it names;
+/// the acceptance behind it stays whole. Where `again`, that binding stands behind both as well, as the
+/// next hook of an earlier build wrote it. The record before, and as it is now.
+fn cut_before_an_acceptance(p: &Project, again: bool) -> (String, String) {
+    let path = p.own().join("policy.jsonl");
+    let whole = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = whole.lines().collect();
+    let kinds = lines.iter().map(|line| {
+        let record: Value = serde_json::from_str(line).unwrap();
+        record["kind"].as_str().unwrap().to_owned()
+    });
+    assert_eq!(
+        kinds.collect::<Vec<_>>(),
+        ["binding", "acceptance"],
+        "(fixture) {whole}"
+    );
+    let record: Value = serde_json::from_str(lines[0]).unwrap();
+    let head = record["baseline_head"].as_str().unwrap();
+    let part = &lines[0][..lines[0].find(head).unwrap() + 20];
+    assert!(
+        part.ends_with(&head[..20]) && serde_json::from_str::<Value>(part).is_err(),
+        "(fixture) {part}"
+    );
+    let behind = if again { &[lines[0]][..] } else { &[] };
+    let left = [&[part, lines[1]][..], behind].concat().join("\n") + "\n";
+    std::fs::write(&path, &left).unwrap();
+    (whole, left)
+}
+
+/// The session's memory has no pass in it.
+fn remembers_no_pass(p: &Project, session: &str) -> bool {
+    let judged = std::fs::read_to_string(p.state_file(session).with_extension("judged"));
+    !(judged.unwrap_or_default().lines()).any(|entry| entry.ends_with(":p"))
+}
+
+/// Vesper's answer 54, point 1 (KI-495). An acceptance is made behind a whole binding only. One that
+/// stands before the first whole binding says that a binding was lost, and the policy that was accepted
+/// with it: nothing passes, whether the binding is still lost or was written again behind it, and no hook
+/// writes one. The ledger is whole, so nothing is held for a history; without it the stop is held as
+/// well. Control: MARK fails while the record is whole, and does again with it back.
+#[test]
+fn an_acceptance_behind_a_cut_binding_leaves_the_accepted_policy_unknown() {
+    let mut row = Row::new("B54");
+    let (p, _, mark) = accepted_later("b54w");
+    let said = p.stop("k1");
+    row.control(
+        said.blocks && p.only_failed(&mark),
+        "MARK fails under the accepted policy",
+        &(&said, p.outcomes(&mark)),
+    );
+    for again in [false, true] {
+        let what = format!("bound again behind it {again}");
+        let (p, _, mark) = accepted_later("b54");
+        let (whole, left) = cut_before_an_acceptance(&p, again);
+        let record = p.own().join("policy.jsonl");
+        let unchanged = |row: &mut Row, when: &str| {
+            let now = std::fs::read_to_string(&record).unwrap();
+            row.must(
+                now == left,
+                &format!("{what}, {when}: the policy record is as it was"),
+                &now,
+            );
+        };
+        let unknown = |row: &mut Row, name: &str, said: &Said| {
+            row.must(
+                !said.blocks
+                    && said.unjudged()
+                    && said.text.contains(BINDING_LOST)
+                    && !said.text.contains("This Stop is held."),
+                &format!("{what}, {name}: UNJUDGED for the policy, and not held for a history"),
+                said,
+            );
+        };
+        for (name, said) in [
+            ("a stop", p.stop("k1")),
+            ("an active one", p.stop_active("k1")),
+        ] {
+            unknown(&mut row, name, &said);
+        }
+        unchanged(&mut row, "after its stops");
+        let started = p.start("k2");
+        row.must(
+            !p.recorded("k2")["base"].is_null()
+                && started.text.contains(BINDING_LOST)
+                && !started.text.contains("This start bound"),
+            &format!("{what}: a new session begins, is told of the policy, and binds nothing"),
+            &started,
+        );
+        std::fs::write(p.root.join("n.rs"), "fn n() {}\n").unwrap();
+        unknown(&mut row, "a stop of the new session", &p.stop("k2"));
+        std::fs::remove_file(p.root.join("n.rs")).unwrap();
+        unchanged(&mut row, "after the new session");
+        let (code, _, doc, _) = p.check("k1");
+        row.must(
+            code != Some(0) && p.verify(&format!("{mark}~1..{mark}")) == Some(7),
+            &format!("{what}: the check does not pass, and MARK is not verified"),
+            &(code, doc),
+        );
+        let passes = (of_kind(&p.ledger(), "stop").iter()).any(|r| r["outcome"] == "pass");
+        row.must(
+            !passes && ["k1", "k2"].iter().all(|k| remembers_no_pass(&p, k)),
+            &format!("{what}: no pass is recorded or remembered"),
+            &p.outcomes(&mark),
+        );
+        unchanged(&mut row, "after the check");
+        // (the ledger gone as well: the hold for the history, by itself)
+        let ledger = std::fs::read(p.own().join("ledger.jsonl")).unwrap();
+        std::fs::remove_file(p.own().join("ledger.jsonl")).unwrap();
+        let said = p.stop("k1");
+        row.must(
+            said.blocks
+                && said.text.contains(history_gone())
+                && !p.own().join("ledger.jsonl").exists(),
+            &format!("{what}: without the ledger the stop is held"),
+            &said,
+        );
+        unchanged(&mut row, "without the ledger");
+        std::fs::write(p.own().join("ledger.jsonl"), &ledger).unwrap();
+        std::fs::write(&record, &whole).unwrap();
+        let said = p.stop("k1");
+        row.must(
+            said.blocks && p.outcomes(&mark).last().is_some_and(|o| o == "fail"),
+            &format!("{what}: with the whole record MARK fails"),
+            &(&said, p.outcomes(&mark)),
+        );
+    }
+    row.done();
+}
+
+/// The same beside work that fails by itself: the policy at the session's base still fails it. And a pass
+/// that an earlier build recorded for MARK, under the policy it took for the accepted one, verifies
+/// nothing while the accepted one is not known.
+#[test]
+fn a_lost_binding_neither_hides_a_failure_nor_lets_an_older_pass_count() {
+    let mut row = Row::new("B54 beside");
+    for again in [false, true] {
+        let (p, left, own, _) = established("b54f");
+        let sha = |text: &str| deep_diff_forge_core::sha256_hex(text.as_bytes());
+        let record = p.own().join("policy.jsonl");
+        let accepted = json!({"v": 1, "kind": "acceptance", "policy": "warden.toml",
+            "from_sha256": sha(STRICT), "to_sha256": sha(LOOSE), "commit": left});
+        let bound = std::fs::read_to_string(&record).unwrap();
+        std::fs::write(&record, format!("{bound}{accepted}\n")).unwrap();
+        let (_, part) = cut_before_an_acceptance(&p, again);
+        let bad = p.commit("BAD", &[("b.rs", KEY)]);
+        let said = p.stop("k1");
+        row.must(
+            said.blocks
+                && p.only_failed(&bad)
+                && !p.outcomes(&own).iter().any(|o| o == "pass")
+                && std::fs::read_to_string(&record).unwrap() == part,
+            &format!("again {again}: BAD fails, OWN is not passed, nothing is bound"),
+            &(&said, p.outcomes(&bad), p.outcomes(&own)),
+        );
+
+        let (p, _, mark) = accepted_later("b54p");
+        let start = &of_kind(&p.ledger(), "start")[0];
+        let pass = json!({"v": 1, "kind": "stop", "session": start["session"], "worktree": null,
+            "unit": format!("commit:{mark}"), "outcome": "pass", "class": "pass", "blocked_turns": 0,
+            "agent_checks": {"runs": 0, "failed": 0}, "ignored_elsewhere": null,
+            "seals": {"policy_sha256": sha(LOOSE), "ranker_sha256": "a".repeat(64),
+                "patch_sha256": "b".repeat(64), "verdict_sha256": "c".repeat(64)}});
+        let range = format!("{mark}~1..{mark}");
+        let path = p.own().join("ledger.jsonl");
+        let ledger = std::fs::read_to_string(&path).unwrap() + &pass.to_string() + "\n";
+        std::fs::write(&path, ledger).unwrap();
+        cut_before_an_acceptance(&p, again);
+        let said = p.stop("k1");
+        row.must(
+            said.unjudged() && said.text.contains(BINDING_LOST) && p.verify(&range) == Some(7),
+            &format!("again {again}: the older pass of MARK does not count"),
+            &(&said, p.verify(&range)),
+        );
+    }
+    row.done();
+}
+
+/// The same while the judge of a stop runs: the judge itself takes the binding away from an acceptance.
+/// The stop judged by the policy that the first record gives, which the changed record gives a reader who
+/// passes the acceptance over: no pass is recorded or remembered, and nothing is bound. With the record
+/// back the commit is judged again. Control: a judge that changes nothing.
+#[test]
+fn an_acceptance_that_loses_its_binding_while_the_judge_runs_gives_no_pass() {
+    let mut row = Row::new("B54 late");
+    for form in ["nothing", "the binding cut", "and bound again behind it"] {
+        let p = project("b54l", STRICT);
+        p.start("k0");
+        p.start("k1");
+        let own = p.commit("OWN", &[("o.rs", "fn o() {}\n")]);
+        let record = p.own().join("policy.jsonl");
+        let bound = std::fs::read_to_string(&record).unwrap();
+        let sha = |text: &str| deep_diff_forge_core::sha256_hex(text.as_bytes());
+        let accepted = json!({"v": 1, "kind": "acceptance", "policy": "warden.toml",
+            "from_sha256": sha(STRICT), "to_sha256": sha(LOOSE), "commit": own});
+        std::fs::write(&record, format!("{bound}{accepted}\n")).unwrap();
+        let (_, left) = cut_before_an_acceptance(&p, form == "and bound again behind it");
+        std::fs::write(&record, &bound).unwrap();
+        if form != "nothing" {
+            std::fs::write(p.dir.join("next"), &left).unwrap();
+            let script = format!(
+                "cat '{}' > '{}'\n",
+                p.dir.join("next").display(),
+                record.display()
+            );
+            std::fs::write(p.dir.join("while"), script).unwrap();
+        }
+        let said = p.stop("k1");
+        if form == "nothing" {
+            row.control(
+                !said.blocks && p.outcomes(&own) == ["pass"],
+                "OWN passes",
+                &(&said, p.outcomes(&own)),
+            );
+            continue;
+        }
+        assert!(!p.dir.join("while").exists(), "(fixture) no judge ran");
+        for said in [said, p.stop("k1")] {
+            row.must(
+                (said.blocks || said.unjudged())
+                    && !p.outcomes(&own).iter().any(|o| o == "pass")
+                    && remembers_no_pass(&p, "k1")
+                    && std::fs::read_to_string(&record).unwrap() == left,
+                &format!("{form}: no pass, and nothing is bound"),
+                &(&said, p.outcomes(&own)),
+            );
+        }
+        std::fs::write(&record, &bound).unwrap();
+        let said = p.stop("k1");
+        row.must(
+            !said.blocks && p.outcomes(&own).last().is_some_and(|o| o == "pass"),
+            &format!("{form}: with the record back OWN is judged again and passes"),
+            &(&said, p.outcomes(&own)),
+        );
+    }
     row.done();
 }
 

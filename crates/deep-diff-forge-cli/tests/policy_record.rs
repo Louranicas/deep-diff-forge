@@ -1011,6 +1011,43 @@ fn two_stops_and_a_command_at_once_all_end() {
     );
 }
 
+/// An acceptance whose binding was cut away before it (register KI-495; Vesper's answer 54): the doctor
+/// says that the accepted policy is not known, and the command accepts nothing over it, with the binding
+/// lost and with one written again behind the acceptance. Control: the same commands with the record whole.
+#[test]
+fn an_acceptance_that_lost_its_binding_is_not_accepted_over() {
+    let (p, tight, strict) = tightenable("lost-binding");
+    let (code, out, err) = p.accept(&tight, &[], &format!("{}\n", sha(TIGHT)));
+    assert_eq!(code, 0, "{out}{err}");
+    let whole = p.record_text();
+    let (binding, acceptance) = whole.split_once('\n').unwrap();
+    assert!(p.accepted_link().0, "(control) {}", p.accepted_link().1);
+    let part = &binding[..binding.len() / 2];
+    for left in [
+        format!("{part}\n{acceptance}"),
+        format!("{part}\n{acceptance}{binding}\n"),
+    ] {
+        std::fs::write(p.own().join("policy.jsonl"), &left).unwrap();
+        let why = "this project's policy record has an acceptance on line 2 and no whole binding before it, so its accepted policy is not known";
+        let (ok, detail) = p.accepted_link();
+        assert!(
+            !ok && detail.contains(why)
+                && detail
+                    .contains("its line 2 is passed over: it is an acceptance before the binding"),
+            "{detail}"
+        );
+        let (code, out, err) = p.accept(&strict, &[], &format!("{}\n", sha(STRICT)));
+        assert!(
+            code != 0 && format!("{out}{err}").contains(why),
+            "{code} {out}{err}"
+        );
+        assert_eq!(p.record_text(), left);
+    }
+    std::fs::write(p.own().join("policy.jsonl"), &whole).unwrap();
+    let (code, out, err) = p.accept(&strict, &[], &format!("{}\n", sha(STRICT)));
+    assert_eq!(code, 0, "(control) {out}{err}");
+}
+
 /// The record's file under deliberate acts of the same user, stated as what they are: removed
 /// (the ledger's first record's policy is accepted again, and a key still fails under half 1 and
 /// half 2); a record cut in its middle (passed over as not whole, named by the doctor; stops still

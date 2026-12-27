@@ -72,6 +72,10 @@ pub(crate) struct Record {
     /// Lines that are no record that counts, each with why: a line that is not whole (a write
     /// that did not finish), a second binding, an acceptance before the binding.
     pub(crate) passed_over: Vec<(usize, &'static str)>,
+    /// The line of the first whole acceptance that no whole binding stands before. An acceptance is
+    /// only made behind one, so a binding was lost, and with it which policy was accepted: also where
+    /// another binding stands behind it (KI-495; Vesper's answer 54, point 1).
+    pub(crate) orphaned: Option<usize>,
     /// The SHA-256 of the bytes read.
     pub(crate) sha256: String,
     /// There is not one byte in the file.
@@ -82,6 +86,12 @@ impl Record {
     /// Something stands in the file and no whole binding does ([`Bound::Unknown`]).
     pub(crate) fn lost_its_binding(&self) -> bool {
         self.binding.is_none() && !self.empty
+    }
+
+    /// A hook may bind its policy name here on first use: there is no whole binding, and nothing that
+    /// was made behind one.
+    pub(crate) fn to_be_bound(&self) -> bool {
+        self.binding.is_none() && self.orphaned.is_none()
     }
 }
 
@@ -274,6 +284,7 @@ pub(crate) fn read(own: &Path) -> Result<Option<Record>, String> {
                 if record.binding.is_some() {
                     record.acceptances.push(acceptance);
                 } else {
+                    record.orphaned.get_or_insert(at);
                     record
                         .passed_over
                         .push((at, "it is an acceptance before the binding"));
@@ -514,6 +525,62 @@ mod tests {
                 .unwrap()
                 .ends_with("}\n")
         );
+    }
+
+    /// An acceptance with no whole binding before it is found by what the line is and where it stands,
+    /// not by a word in it (KI-495; Vesper's answer 54, point 1): a cut one says nothing, a whole one is
+    /// kept in mind also where a binding follows, and a line given twice a member or of another build
+    /// refuses the file as before.
+    #[test]
+    fn an_acceptance_with_no_whole_binding_before_it_is_kept_in_mind() {
+        let scratch = Scratch::new("policy-record-orphaned");
+        let own = scratch.path().to_path_buf();
+        let bound = binding_value(&binding()).to_string();
+        let taken = acceptance_value(&acceptance(Some(&"2".repeat(64)), &"3".repeat(64)));
+        let taken = taken.to_string();
+        let cut = |line: &str| line[..line.len() / 2].to_owned();
+        assert!(cut(&taken[..]).len() > 20 && taken.contains("\"acceptance\""));
+        let short = taken[..taken.len() - 1].to_owned();
+        for (lines, orphaned, to_be_bound) in [
+            (vec![], None, true),
+            (vec![cut(&bound)], None, true),
+            (vec![short.clone()], None, true),
+            (vec![bound.clone(), taken.clone()], None, false),
+            (
+                vec![bound.clone(), taken.clone(), short.clone()],
+                None,
+                false,
+            ),
+            (vec![taken.clone()], Some(1), false),
+            (vec![cut(&bound), taken.clone()], Some(2), false),
+            (
+                vec![cut(&bound), taken.clone(), bound.clone()],
+                Some(2),
+                false,
+            ),
+            (
+                vec![cut(&bound), taken.clone(), taken.clone()],
+                Some(2),
+                false,
+            ),
+            (vec![cut(&bound), short.clone(), bound.clone()], None, false),
+        ] {
+            std::fs::write(own.join(FILE), lines.join("\n")).unwrap();
+            let read = read(&own).unwrap().unwrap();
+            assert_eq!(read.orphaned, orphaned, "{lines:?}");
+            assert_eq!(read.to_be_bound(), to_be_bound, "{lines:?}");
+        }
+        let twice = taken.replacen('{', "{\"kind\":\"acceptance\",", 1);
+        let newer = taken.replace("\"v\":1", "\"v\":2");
+        assert_ne!(newer, taken);
+        for line in [twice, newer] {
+            std::fs::write(
+                own.join(FILE),
+                format!("{}\n{line}\n{bound}\n", cut(&bound)),
+            )
+            .unwrap();
+            assert!(read(&own).is_err(), "{line}");
+        }
     }
 
     /// A JSON line that is not a whole record of this build makes the file one that cannot be
