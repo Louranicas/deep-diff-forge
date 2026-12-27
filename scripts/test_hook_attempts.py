@@ -53,6 +53,8 @@ OTHERS = [
     "L8A-MEASURE clone held: rounds 10; [Ok x10]",
     "L8A-MEASURE closed: PARTIAL rounds: planned 10, attempted 1, completed 0, failed 1, not run 9; []",
 ]
+# (its end is free text, in which another record could be glued)
+FREE = "PDOOR-OBSERVED hidden-procfs member NOT RUN: bwrap could not be started"
 TIMED = [{"link": "commits", "command": "git for-each-ref", "timed_out": True, "limit_ms": 900,
           "limit_us": 900100, "left_at_call_us": 900090, "left_at_result_us": 0}]
 
@@ -314,6 +316,7 @@ class SplitResult(unittest.TestCase):
     def test_a_record_that_is_no_whole_one(self):
         first, second = OTHERS[0], OTHERS[-1]
         attempt_line = lines(self.records)[-1]
+        self.passes(self.log(framed(FREE)))
         for between in (
                 first + "\n",  # the old form: no line feed before it, and its text runs into the result
                 "PDOOR-RECORD clean-rerun test=…starter",
@@ -325,6 +328,7 @@ class SplitResult(unittest.TestCase):
                 framed("PDOOR-L-RECORD case=all exit=not-run"), framed("GDOOR-RECORD: x"), framed("L8A-MEASURE closed: "),
                 framed(OTHERS[-3][:-1]), framed(OTHERS[-2][:-1]), framed(OTHERS[-1] + "x"),
                 framed("PDOOR-OBSERVED s1-hook: without a restart Left { by: Some(9) }"),
+                framed(FREE + first), framed(FREE + " " + attempt_line), framed(FREE + OTHERS[-3]),
                 framed(attempt_line[:-9]), framed(attempt_line + first), framed(first + attempt_line)):
             with self.subTest(between):
                 self.refused(self.log(between), "lines ")
