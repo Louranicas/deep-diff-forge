@@ -1623,6 +1623,7 @@ fn test_step_with(
         .env("CALLS", &calls)
         .env("PASS1", pass1.to_string())
         .env("DROP", drop)
+        .env("GIT_CEILING_DIRECTORIES", &s.0)
         .env_remove("DDF_TEST_EVIDENCE")
         .envs(env.iter().copied()));
     let calls = std::fs::read_to_string(&calls)
@@ -1865,6 +1866,98 @@ fn names_its_files(kept: &Path) -> bool {
     })
 }
 
+/// A tree with what the test step and the gate's lines around it read, in `s`, with no repository; Git
+/// that is run there with `GIT_CEILING_DIRECTORIES` at `s` finds none above it either.
+fn step_tree(s: &Scratch, name: &str) -> PathBuf {
+    let tree = s.0.join("trees").join(name);
+    for file in [
+        "crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE",
+        "scripts/ci_local.sh",
+        "scripts/clean_child_boundary.sh",
+        "scripts/gate_steps.sh",
+        "scripts/hook_attempts.json",
+        "scripts/hook_attempts.py",
+        "scripts/test_step.sh",
+    ] {
+        let to = tree.join(file);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(Path::new(ROOT).join(file), to).unwrap();
+    }
+    tree
+}
+
+/// [`step_tree`] in a repository of its own, all of it in one commit.
+fn step_repository(s: &Scratch, name: &str) -> PathBuf {
+    let tree = step_tree(s, name);
+    git(&tree, &["init", "-q"]);
+    commit(&tree, "a-file", "one\n");
+    tree
+}
+
+/// Whether `text` is a full object id.
+fn full_id(text: &str) -> bool {
+    [40, 64].contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What evidence of a run in `dir` must say of it: the commit and whether something is uncommitted.
+/// Each lookup is judged by its own status, and what a failed one printed is not read: without a commit
+/// to look up it is exactly `unknown`, and without a status null.
+fn git_says(s: &Scratch, dir: &Path) -> (serde_json::Value, serde_json::Value) {
+    let ask = |args: &[&str]| {
+        let out = run(Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CEILING_DIRECTORIES", &s.0)
+            .args(args));
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
+    };
+    let commit = ask(&["rev-parse", "HEAD"]);
+    assert!(commit.as_deref().is_none_or(full_id), "{commit:?}");
+    let changes = ask(&["status", "--porcelain"]).map(|changes| !changes.is_empty());
+    (
+        commit.unwrap_or_else(|| "unknown".to_owned()).into(),
+        changes.into(),
+    )
+}
+
+/// Vesper's report 2, D1: what the evidence says of the tree is what Git says there, lookup by lookup,
+/// in a repository with a commit, with a change beside it, with no commit yet, and where there is none.
+#[test]
+fn the_test_step_s_evidence_says_of_the_tree_what_git_says() {
+    let s = scratch("evidence-tree");
+    let clean = step_repository(&s, "clean");
+    let changed = step_repository(&s, "changed");
+    std::fs::write(changed.join("a-file"), "two\n").unwrap();
+    let unborn = step_tree(&s, "unborn");
+    git(&unborn, &["init", "-q"]);
+    let none = step_tree(&s, "none");
+    for (name, tree, commit, changes) in [
+        ("clean", &clean, true, Some(false)),
+        ("changed", &changed, true, Some(true)),
+        ("unborn", &unborn, false, Some(true)),
+        ("none", &none, false, None),
+    ] {
+        let said = git_says(&s, tree);
+        assert_eq!(
+            (said.0 != "unknown", &said.1),
+            (commit, &changes.into()),
+            "(control) {name}: {said:?}"
+        );
+        let kept = s.0.join("kept").join(name);
+        let (out, _) = test_step_with(&s, tree, 0, "", &[("DDF_TEST_EVIDENCE", &kept)]);
+        assert!(out.status.success(), "{name}: {out:?}");
+        let evidence = json(&kept.join("evidence.json"));
+        assert_eq!(evidence["commit"], said.0, "{name}: {evidence}");
+        assert_eq!(
+            evidence["uncommitted_changes"], said.1,
+            "{name}: {evidence}"
+        );
+        assert_eq!(evidence["complete"], true, "{name}: {evidence}");
+        assert!(names_its_files(&kept), "{name}: {evidence}");
+    }
+}
+
 /// Vesper's report 1 on package TIDY, R4: the test step keeps what it judged where
 /// `DDF_TEST_EVIDENCE` says, of a run that passed and of one that failed, with the commit, how each
 /// part ended and each file's digest; what it could not collect or write whole is said and fails it.
@@ -1876,10 +1969,8 @@ fn the_test_step_keeps_what_it_judged_and_says_what_it_could_not() {
     let list =
         std::fs::read_to_string(root.join("crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE"));
     let names = listed(&list.unwrap());
-    let head = run(Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "HEAD"]));
-    let head = String::from_utf8(head.stdout).unwrap();
+    // (the workspace may be a tree without a repository: a copy that cargo mutants made, an archive)
+    let (commit, changes) = git_says(&s, root);
     let said = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
     let kept = |name: &str| s.0.join("kept").join(name);
 
@@ -1896,7 +1987,8 @@ fn the_test_step_keeps_what_it_judged_and_says_what_it_could_not() {
         let evidence = json(&kept.join("evidence.json"));
         assert_eq!(evidence["complete"], true, "{name}: {evidence}");
         assert_eq!(evidence["run"], name);
-        assert_eq!(evidence["commit"], head.trim(), "{evidence}");
+        assert_eq!(evidence["commit"], commit, "{evidence}");
+        assert_eq!(evidence["uncommitted_changes"], changes, "{evidence}");
         let parts = ["pass_1_exit", "pass_2_exit", "attempt_records_exit"];
         assert_eq!(parts.map(|part| evidence[part].clone()), ends, "{evidence}");
         assert!(names_its_files(&kept), "{name}: {evidence}");
