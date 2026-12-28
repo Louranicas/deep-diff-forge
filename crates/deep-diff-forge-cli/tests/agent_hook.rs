@@ -1572,7 +1572,8 @@ fn doctor_gate_checks_every_link_of_a_judged_stop() {
     let (code, doc, _) = doctor_gate(&root, &home, &judge_arg);
     assert_eq!((code, gate_checks(&doc)), (0, gate_but(&[])));
 
-    // without --gate the document has none of these checks and the exit is as before
+    // without --gate the document has, of these checks, the Git admission alone (row D62-DIAG,
+    // KI-516), and the exit is 0 where that Git is admitted
     let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .current_dir(&root)
         .args(["agent", "doctor", "--json"])
@@ -1580,7 +1581,7 @@ fn doctor_gate_checks_every_link_of_a_judged_stop() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(gate_checks(&doc), []);
+    assert_eq!(gate_checks(&doc), [("git".to_owned(), true)]);
 }
 
 /// Lane D1's finding: `agent doctor --gate --ranker-dir DIR` compared DIR as text with the
