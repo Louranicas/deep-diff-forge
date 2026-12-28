@@ -3006,16 +3006,18 @@ fn lane_postl_ki468_texts_stand_and_what_they_replaced_is_gone() {
 }
 
 // Lane POSTL of 0.11.2, brief 4: what the two documents say of a hook's time, each paragraph
-// verbatim from Astra's report 4 (`postl-review/ruling-texts/merge-5/`).
-/// `docs/reference/agent-hooks.md`, "One deadline for each hook."
+// verbatim from Astra's report 4 (`postl-review/ruling-texts/merge-5/`). The first two of the hooks',
+// the first of the stop's and the notes' are since KI-504 those of her report 2 on the words
+// (`words-a/ruling-texts/astra-report-2/`, texts 1b, 1c and 1d).
+/// `docs/reference/agent-hooks.md`, "Hook work budgets."
 const POSTL_TIME_HOOKS: [&str; 3] = [
-    "A stop has a shared work budget of 45 seconds for Git, hashing the rankers and every run of the judge across all trees and commits. Advice has 4 seconds and a session start has 8. The client is configured to wait 60, 5 and 10 seconds respectively. Its clock may already be running during the Linux startup check and any restart, before the hook's budget begins.",
-    "Each step normally gets only the time left. During patch acquisition, DDF must list the Git configuration after a command that can run a hook. If the command times out or less than one second remains when DDF prepares the listing, the listing gets up to one second from its own start. All helper reads in a top-level acquisition look share one extension. Only a listing that finishes at or after the look's ordinary deadline uses it. In a stop, time spent on the listing counts against the time left for other trees.",
+    "A stop budgets 45 seconds for Git, hashing the rankers and all runs of the judge across all trees and commits. Advice has 4 seconds and a session start has 8. Before any of these budgets starts, DDF can check up to two directories. In each, Git discovery (including the version check) and the configuration listing have separate limits, each starting afresh with a nominal 20 seconds. The client is configured to wait 60 seconds for a stop, 5 for advice and 10 for a session start. Its wait can already be running during the Linux startup check, a restart and the initial Git checks.",
+    "Most steps draw on the time left. When checking for uncommitted work, DDF gives `git status` a time limit. If the status is clean, the submodule walk starts a new deadline with the full time originally given to the status. During patch acquisition, DDF must list the Git configuration after a Git command that can run a hook. If the command times out or less than one second remains when DDF prepares the listing, the listing gets up to one second from its own start. All helper reads in one top-level acquisition look, including the status and the walk, share one extension. A listing that finishes before its phase's ordinary deadline leaves the extension available. One that finishes at or after that deadline uses it, and that look starts no further Git command that can run a hook. Time spent on the walk and the listing leaves less time for other trees and can eat into the stop's reserve.",
     "Process startup, waiting, termination, cleanup and scheduling can add elapsed time. The client can time out and drop the response, even with the configured five-second wait for advice.",
 ];
-/// `SECURITY.md`, "A stop has one deadline."
+/// `SECURITY.md`, "A stop's work budget."
 const POSTL_TIME_STOP: [&str; 2] = [
-    "Git, the helper that hashes the rankers and every run of the judge across all working trees share a 45-second work budget. Each step normally gets only the time left. If a Git command that can run a hook times out or less than one second remains when DDF prepares the required post-command configuration listing, the listing gets up to one second from its own start. Only one listing per top-level acquisition look may finish at or after that look's ordinary deadline. Time spent on the listing counts against the time left for other trees.",
+    "Git, the helper that hashes the rankers and every judge run across all working trees share an ordinary 45-second budget. Before it starts, DDF can check up to two directories. In each, Git discovery (including the version check) and the configuration listing have separate limits, each starting afresh with a nominal 20 seconds. Most later steps draw on the time left. In a check for uncommitted work, a clean `git status` can be followed by a submodule walk with a fresh deadline for the full time originally given to the status. During patch acquisition, a Git command that can run a hook requires a configuration listing afterwards. If the command times out or less than one second remains when DDF prepares the listing, the listing gets up to one second from its own start. All helper reads in a top-level acquisition look, including the status and the walk, share one extension. A listing that finishes before its phase's ordinary deadline leaves the extension available. One that finishes at or after that deadline uses it, and that look starts no further Git command that can run a hook. The walk and the listing can leave less time for other trees and use up the stop's reserve.",
     "The client is configured to wait 60 seconds. `agent doctor --gate` rejects a registered stop timeout below 50 seconds. Startup checks, a restart, process overhead, cleanup and scheduling can add elapsed time, so the client can still time out and drop the response.",
 ];
 // Brief 5: four sentences verbatim from Vesper's report 6 (the same directory).
@@ -3028,11 +3030,11 @@ const POSTL_TIME_HOOKS_POINTER: &str =
 const POSTL_TIME_STOP_POINTER: &str =
     "See the detailed acquisition-listing rule under “Residual risks and non-goals” below.";
 /// `docs/release-notes/0.11.2.md`, before the exclude file's limits.
-const POSTL_TIME_NOTES: &str = "Ordinary subprocess time limits derive from the hook's remaining work budget; required post-command configuration listings have the shared extension described after R78 and in K16.";
+const POSTL_TIME_NOTES: &str = "Before a hook's ordinary work budget starts, DDF can check up to two directories, with separately started limits for Git discovery (including the version check) and the configuration listing in each. Most later subprocess limits derive from the time left. After a clean `git status`, the submodule walk starts a fresh deadline with the full time originally given to the status. The two phases share the top-level acquisition look's one extension for required post-command configuration listings, described after R78 and in K16. These budgets do not bound elapsed time.";
 
 /// Lane POSTL of 0.11.2, briefs 4 and 5: the texts byte for byte between the words before them and
 /// the sentence they stand before, and in none of the files, however its lines are broken, an
-/// absolute sentence they replaced.
+/// absolute sentence they replaced, nor since KI-504 an absolute phrase its texts displaced.
 #[test]
 fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
     let hooks = repo_text("docs/reference/agent-hooks.md");
@@ -3043,7 +3045,7 @@ fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
             "agent-hooks.md",
             &hooks,
             format!(
-                "\n- **One deadline for each hook.** {} {POSTL_TIME_WRITE_TURN} {POSTL_TIME_HOOKS_POINTER}\n  The exclude-file read rejects",
+                "\n- **Hook work budgets.** {} {POSTL_TIME_WRITE_TURN} {POSTL_TIME_HOOKS_POINTER}\n  The exclude-file read rejects",
                 POSTL_TIME_HOOKS.join("\n  ")
             ),
         ),
@@ -3051,7 +3053,7 @@ fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
             "SECURITY.md",
             &security,
             format!(
-                "\n- **A stop has one deadline.** {} {POSTL_TIME_WRITE_TURN} {POSTL_TIME_STOP_POINTER}\n  Before, the steps' own limits",
+                "\n- **A stop's work budget.** {} {POSTL_TIME_WRITE_TURN} {POSTL_TIME_STOP_POINTER}\n  Before, the steps' own limits",
                 POSTL_TIME_STOP.join("\n  ")
             ),
         ),
@@ -3072,6 +3074,17 @@ fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
             "advice has 4 of 5 and a start 8 of 10",
             "Each step is given the time that is left.",
             "The subprocess steps share the hook's deadline.",
+            // (KI-504)
+            "**One deadline for each hook.**",
+            "**A stop has one deadline.**",
+            "Each step normally gets only the time left.",
+            "a stop's time (45 seconds in all",
+            "each within the stop's 45 seconds",
+            "all within the stop's time (45 seconds less four",
+            "One limit: 45 seconds for everything",
+            "6 seconds together; one `git status` may take half of what is left of them",
+            "no stop takes longer than the 45",
+            "subprocess time limits derive from the hook's remaining work budget",
         ] {
             assert!(
                 !joined.contains(stale),

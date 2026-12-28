@@ -140,8 +140,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   apart. Measured with forge-warden (`db4c580e`, its starter policy) on a desktop: 300 small
   commits left after the baseline and one commit of the session's own: the first stop took
   39 seconds and judged the own commit and 297 of the others (about 0.13 seconds a commit);
-  the second took 1 second and judged the last 3. A judge that takes longer a commit drains
-  over more stops, each within the stop's 45 seconds. A session's start that writes the baseline says so: "This start is the first record
+  the second took 1 second and judged the last 3. A slower judge can spread the work over more stops. Each stop has its own ordinary 45-second budget. A session's start that writes the baseline says so: "This start is the first record
   of this project in its ledger: the project is recorded from commit <id>, and commits that
   were in the repository before it are not judged by these hooks." (so a ledger removed between
   sessions is visible at the next start). A commit the session finds in its own
@@ -314,8 +313,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
 - **How much one stop judges, and a commit that gets no verdict.** The uncommitted and
   staged changes first; then two commits whose turn it is (below); then the commits never
   asked about, the oldest first; then the other commits that had no verdict before, the
-  one asked about least recently first; all within the stop's time
-  (45 seconds less four, and no new commit with less than three left). Commits that are not
+  one asked about least recently first; all in the time left from the ordinary 45-second budget after the stop's reserves (4 seconds to finish and another 6 when there are submodules or other working trees to look at). No new commit is started with less than 3 seconds of judging time left. Commits that are not
   reached are counted in the message ("12 commits of this session: UNJUDGED … they are
   judged at the next stop"). **A commit that gets no verdict is not done.** It is named at
   every stop while it has none ("2 commits of this session have no verdict: ab12cd34ef56
@@ -908,8 +906,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   stop that first judges it, and each further such commit can block a later stop (from 0.11.2);
   a commit an earlier stop answered with a final answer is reported from that answer and not
   asked again, and one with no verdict yet is asked about again in its turn and can be UNJUDGED
-  at that stop; and a stop's time (45 seconds in all, 30 for one run of the judge, time kept back
-  for what it asks after, its own order). Neither a stop nor a check sees what Git does not list
+  at that stop; and the stop's own order and time limits. A stop budgets 45 seconds for its ordinary work, allows at most 30 seconds per judge run and keeps time for later work. The entry checks and the exceptions under “Hook work budgets” can add elapsed time. Neither a stop nor a check sees what Git does not list
   (the six ways in the limits below), and a judge whose verdict changes between two runs on the
   same inputs can answer otherwise at the stop.
   **What a check writes.** With no judge it stages nothing and writes nothing (the answer is
@@ -1118,8 +1115,8 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
 
   If DDF loses the result while waiting for a restarted process, the diagnostic alone cannot establish whether that process ran the command or wrote output. See `SECURITY.md`, “Patch and agent child descriptors,” for how DDF binds the replacement hook executable and which explicit-loader, emulator or instrumentation-wrapper invocations fail closed when a restart is required.
 
-- **One deadline for each hook.** A stop has a shared work budget of 45 seconds for Git, hashing the rankers and every run of the judge across all trees and commits. Advice has 4 seconds and a session start has 8. The client is configured to wait 60, 5 and 10 seconds respectively. Its clock may already be running during the Linux startup check and any restart, before the hook's budget begins.
-  Each step normally gets only the time left. During patch acquisition, DDF must list the Git configuration after a command that can run a hook. If the command times out or less than one second remains when DDF prepares the listing, the listing gets up to one second from its own start. All helper reads in a top-level acquisition look share one extension. Only a listing that finishes at or after the look's ordinary deadline uses it. In a stop, time spent on the listing counts against the time left for other trees.
+- **Hook work budgets.** A stop budgets 45 seconds for Git, hashing the rankers and all runs of the judge across all trees and commits. Advice has 4 seconds and a session start has 8. Before any of these budgets starts, DDF can check up to two directories. In each, Git discovery (including the version check) and the configuration listing have separate limits, each starting afresh with a nominal 20 seconds. The client is configured to wait 60 seconds for a stop, 5 for advice and 10 for a session start. Its wait can already be running during the Linux startup check, a restart and the initial Git checks.
+  Most steps draw on the time left. When checking for uncommitted work, DDF gives `git status` a time limit. If the status is clean, the submodule walk starts a new deadline with the full time originally given to the status. During patch acquisition, DDF must list the Git configuration after a Git command that can run a hook. If the command times out or less than one second remains when DDF prepares the listing, the listing gets up to one second from its own start. All helper reads in one top-level acquisition look, including the status and the walk, share one extension. A listing that finishes before its phase's ordinary deadline leaves the extension available. One that finishes at or after that deadline uses it, and that look starts no further Git command that can run a hook. Time spent on the walk and the listing leaves less time for other trees and can eat into the stop's reserve.
   Process startup, waiting, termination, cleanup and scheduling can add elapsed time. The client can time out and drop the response, even with the configured five-second wait for advice. A wait for the state-directory write turn has a minimum even after the ordinary work deadline has passed. See the detailed acquisition-listing rule in `SECURITY.md`, “Residual risks and non-goals.”
   The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. Where the file system supports locking, a hook holds a lock (`flock`) on the `tmp-r…` directory it uses. Cleanup skips a `tmp-r…` entry unless it can acquire the lock without waiting. The lock does not prevent the directory's name from changing. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
@@ -1295,9 +1292,7 @@ project and not judged at every stop while it is true, as stated above):
   0.10.0; since 0.11.0 it is refused as older than the last release: "The state's schema",
   at the end). A path that is not UTF-8 or is longer than 16 KiB, and the paths past 256 KiB in
   all, are not recorded: such a tree is forgotten when it is no longer listed, as before.
-- The order of a stop, and its time. One limit: 45 seconds for everything, of which 4 are
-  kept for remembering and saying, and 6 more for looking at the submodules and the other
-  working trees when the project has any. So the judging has 41 seconds, or 35.
+- The order of a stop, and its time. Of its ordinary 45-second budget a stop reserves 4 seconds to remember and report what happened. If the project has submodules or other working trees, it reserves another 6 seconds to look at them. That leaves a judging budget of 41 seconds, or 35 with both reserves. Earlier work can use some of that time before the first judge run.
 
   | in this order | the time one run of the judge may take |
   | --- | --- |
@@ -1305,9 +1300,9 @@ project and not judged at every stop while it is true, as stated above):
   | the project's tree, when the stop is in a linked one | the same, of what is left then |
   | the asks a stop owes, three at most: the commit whose turn it is, the one with fewer attempts asked about longest ago, the oldest commit never asked about | what is left, less 5 seconds for each owed ask after it; when that is under 3 seconds, 3 seconds. Not made with under 3 seconds left. |
   | the other commits | what is left; not made with under 3 seconds left |
-  | the submodules and up to sixteen other working trees, looked at and not judged | 6 seconds together; one `git status` may take half of what is left of them |
+  | the submodules and up to sixteen other working trees, looked at and not judged | 6 seconds budgeted together. Each other tree's `git status` gets half the remaining time, or all of it when only one tree remains. After a clean status the submodule walk can use that share afresh. |
 
-  No run of the judge has more than 30 seconds, and no stop takes longer than the 45. A
+  No judge run gets more than 30 seconds. The stop can take longer than 45 seconds for the reasons under “Hook work budgets”. A
   run that was stopped says what time it had. A tree is read (Git) when its turn comes,
   not before: the project's tree is read after the tree the stop is in has its verdicts.
 - A shallow clone: a commit whose parent the clone does not have is UNJUDGED by its id,
