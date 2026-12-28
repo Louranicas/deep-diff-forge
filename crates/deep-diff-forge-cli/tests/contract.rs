@@ -4132,6 +4132,24 @@ fn spawnf_texts_are_placed() {
     assert!(SPAWNF_R85.contains(&format!("message. \"{printed}\"")));
 }
 
+/// R85 goes on with these (Astra's report 7, item 7): the admission's diagnostics.
+const SPAWNF_DIAGNOSTICS: &str = r"**Git admission diagnostics.** If an admission command starts but an I/O error prevents DDF from reading its result, the error detail now says “`{what}` was started, but its result could not be read: {e}”. Here `{what}` names the command and `{e}` is the I/O error. Clients can receive a general Git error without that detail. The fixed message in R85 applies only to the ordinary start failures described there.";
+/// And what a Rust caller changes.
+const SPAWNF_RUST_SOURCE: &str = r"**Rust source compatibility.** `deep_diff_forge_patch` now exports `SpawnStage` and re-exports `deep_diff_forge_core::git::REQUIRED_START_FAILED`. Exhaustive matches on `GitAcquireError` must handle the new `RequiredStartFailed` variant, which refuses the whole read. `GitAcquireError::Spawn` gains `stage: SpawnStage` (`NotStarted`, `VersionCheck` or `Started`). In `deep_diff_forge_core::git_admission`, `NotAdmitted::Launch` gains `started: bool`. Supply the new fields when constructing these variants. In patterns, bind the fields or use `..` to ignore them.";
+
+/// The paragraphs of R85 once each, and in their order between its first line and R86.
+#[test]
+fn spawnf_the_paragraphs_of_r85_are_placed_in_order() {
+    let notes = repo_text("docs/release-notes/0.11.2.md");
+    for text in [SPAWNF_DIAGNOSTICS, SPAWNF_RUST_SOURCE] {
+        assert_eq!(notes.matches(text).count(), 1, "not once: {text}");
+    }
+    let unit = format!(
+        "\n{SPAWNF_R85}\n\n  {SPAWNF_DIAGNOSTICS}\n\n  {SPAWNF_RUST_SOURCE}\n\n- **R86.** (RBASE, KI-487)"
+    );
+    assert!(notes.contains(&unit), "R85 goes on otherwise than: {unit}");
+}
+
 /// Package RBASE (register KI-487): the documents' texts of rulings 4, 4a, 5a and 7, Astra's words
 /// with Vesper's replacements, each with its document.
 const RBASE_TEXTS: [(&str, &str); 35] = [
