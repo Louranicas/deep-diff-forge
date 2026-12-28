@@ -5005,7 +5005,7 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
         (
             "SECURITY.md",
             "directory is in, and the session's commits. ",
-            "Another working tree of the project that has changes which are not committed is named as not judged, and so is one that was removed by hand. After judging, the stop looks at up to sixteen other working trees, starting with those where a failure stands. They share a six-second budget with the submodules. The stop reports how many trees it did not look at and in how many of those a failure stands.",
+            "Another working tree of the project that has changes which are not committed is named as not judged, and so is one that was removed by hand. After judging, the stop looks at up to sixteen other working trees, starting with those where a failure stands. They share a six-second budget with the submodules. The stop checks the project's own submodules first. If there is only one other tree, its share is all the time left. The stop skips the turn if that share is under 200 milliseconds. Even a single tree can be too large for the patch reader to finish in the time left in its share when the stop checks a remembered failure. The stop reports how many trees it did not look at and in how many of those a failure stands.",
             " Named the same way: another repository the",
         ),
         (
