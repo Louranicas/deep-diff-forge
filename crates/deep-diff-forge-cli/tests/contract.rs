@@ -4621,6 +4621,47 @@ fn scrdir_texts_are_placed() {
     }
 }
 
+/// Register KI-507, a stated limit and no numbered entry: Astra's three texts, whole, as Vesper
+/// accepted them (her report 9 on KI-493, section 3), each with its document and the words directly
+/// before and after it. Apart from [`SCRDIR_TEXTS`], as she asks.
+const KI507_TEXTS: [(&str, &str, &str, &str); 3] = [
+    (
+        "SECURITY.md",
+        "The same checks apply where locking is unavailable.\n\n",
+        r"  **Locking a new scratch directory (KI-507).** If `flock` returns `EBADF` when DDF tries to lock the newly opened `tmp-r…` directory, DDF refuses the allocation and leaves the entry in place. This error does not establish that the file system lacks locking support. DDF skips a stale `tmp-r…` entry if it cannot lock it. The state directory has a separate rule. If locking that directory returns `EBADF`, there is no write turn and two saves can overlap. The 0.11.1 source also refuses scratch allocation on `EBADF`. This scratch failure was not measured on NFS or any other real file system. Set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own on a local file system that supports exclusive directory locks. Choose a path you can keep under your control outside all judged working trees and Git directories. Changing permissions or choosing another directory on the same file system may leave the error unchanged.",
+        "\n\n  **KI-493 retained limit",
+    ),
+    (
+        "docs/reference/agent-hooks.md",
+        "outside the judged trees and Git directories, then retry.\n\n",
+        r"  **If the hook says a scratch entry could not be locked (KI-507).** If the system returns `EBADF` when the hook tries to lock the newly opened `tmp-r…` directory, DDF refuses that scratch allocation. Set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own on a local file system that supports exclusive directory locks. Keep the path under your control and outside all judged working trees and Git directories. Changing permissions or moving to another directory on the same file system may leave the error unchanged. The 0.11.1 source shows the same refusal. This case was not measured on NFS or any other real file system.",
+        "\n\n  Stated: the listing of\n",
+    ),
+    (
+        "docs/release-notes/0.11.2.md",
+        "file operations, Git runs, size checks or removal.\n",
+        r"- **Scratch directory locking (KI-507, stated limit).** If locking a newly opened `tmp-r…` scratch directory returns `EBADF`, DDF refuses the allocation. The 0.11.1 source shows the same refusal. This comparison is based on source code. The failure was not measured on NFS or any other real file system. Set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own on a local file system that supports exclusive directory locks. Keep the path under your control and outside all judged working trees and Git directories. A permissions change or another path on the same file system may leave the error unchanged. R41 describes a different lock, the state directory's write turn.",
+        "\n- **Stated (KI-434)",
+    ),
+];
+
+/// Each of [`KI507_TEXTS`] stands once in its document, and there in its place.
+#[test]
+fn ki507_the_stated_limit_is_placed_once_a_document() {
+    for (document, before, text, after) in KI507_TEXTS {
+        let words = repo_text(document);
+        assert_eq!(
+            words.matches(text).count(),
+            1,
+            "KI-507: not once in {document}: {text}"
+        );
+        assert!(
+            words.contains(&format!("{before}{text}{after}")),
+            "KI-507: in another place of {document}: {text}"
+        );
+    }
+}
+
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
 const PDOOR5_DOCUMENTS: [&str; 13] = [
     "SECURITY.md",

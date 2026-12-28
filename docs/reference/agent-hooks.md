@@ -577,6 +577,9 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `reason`. Both exit 0. A process of the same user can still
   write the scratch directory, and the scratch repository borrows the repository's object
   store through its alternates file. When allocating scratch space for a hook, DDF refuses to proceed if it cannot open the scratch directory for reading or verify its location and identity. Check that you own the directory, can read and write it and can traverse its parents. If necessary, set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own outside the judged trees and Git directories, then retry.
+
+  **If the hook says a scratch entry could not be locked (KI-507).** If the system returns `EBADF` when the hook tries to lock the newly opened `tmp-r…` directory, DDF refuses that scratch allocation. Set `XDG_STATE_HOME` to the absolute path of a private, writable directory you own on a local file system that supports exclusive directory locks. Keep the path under your control and outside all judged working trees and Git directories. Changing permissions or moving to another directory on the same file system may leave the error unchanged. The 0.11.1 source shows the same refusal. This case was not measured on NFS or any other real file system.
+
   Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
   the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have
@@ -1421,12 +1424,10 @@ Stated limits, which the judge on the pull request covers:
   EOPNOTSUPP or ENOSYS, or ENOTSUP on macOS), and where no state
   directory can be made, the hooks run as they did without one: two that overlap can each
   write what the other did not see, and a commit is then judged again or a failure blocks
-  again; nothing becomes a pass by it. Any other refusal of `flock` is a lock that cannot be
+  again; nothing becomes a pass by it. Any other refusal of `flock` on the session's lock file is a lock that cannot be
   taken: the stop judges with the state it read, writes none, and says so with the errno. Where
   the lock file is removed while a stop holds it (a cleanup, another process), a second stop
-  of the session takes a lock on a new file and runs at the same time. A hook writes the state
-  in the state directory's write turn (a `flock` on the directory, which every hook takes for
-  its writes; it waits a second at most, or what is left of the hook's time, but never under a
+  of the session takes a lock on a new file and runs at the same time. Where both the session's lock file and the state directory can be locked, a hook writes the state in the state directory's write turn (a `flock` on the directory; it waits a second at most, or what is left of the hook's time, but never under a
   tenth of a second, so that a stop past its time still has its turn after another hook's
   write), only if at its look under that turn the lock file's name names the lock it holds, and
   only over the state it read: a pending save of the first stop that finds the name changed
