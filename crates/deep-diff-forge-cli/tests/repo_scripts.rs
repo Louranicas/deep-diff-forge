@@ -920,6 +920,7 @@ gate_receipt "$1/receipt.json" 0123abc
 echo "failed: $failed""#,
             "bash",
         ])
+        .env("GIT_CEILING_DIRECTORIES", s.0.parent().unwrap())
         .arg(&s.0)
         .arg(ROOT));
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -955,7 +956,9 @@ echo "failed: $failed""#,
         serde_json::from_str(&std::fs::read_to_string(s.0.join("receipt.json")).unwrap()).unwrap();
     assert_eq!(receipt["commit"], "0123abc");
     assert_eq!(receipt["failed"], 1);
-    assert_eq!(receipt["uncommitted_changes"], false);
+    assert_eq!(receipt["failures"], serde_json::json!(["step: red"]));
+    // (Git finds no repository there: that is not a tree without changes)
+    assert_eq!(receipt["uncommitted_changes"], serde_json::Value::Null);
     assert!(
         receipt["started"].as_str().unwrap().ends_with('Z'),
         "{receipt}"
@@ -1574,6 +1577,7 @@ case " $* " in
 esac
 [ -z "${RECORDS:-}" ] || cat "$RECORDS"
 [ -z "${SPOIL:-}" ] || mkdir "$SPOIL"
+[ -z "${MEANWHILE:-}" ] || eval "$MEANWHILE" >/dev/null 2>&1 || exit 98
 exit "${PASS1:-0}"
 "#;
 
@@ -2048,74 +2052,238 @@ fn the_test_step_keeps_what_it_judged_and_says_what_it_could_not() {
     );
 }
 
-/// The gate's own lines around its test step and at its receipt, in a scratch directory under `$1`;
-/// `$2` is run in the evidence's directory between them.
+/// Vesper's answer 60, A: the evidence is of the commit that was there before the tests began and is
+/// there when they have ended. Where that is not one known commit it names none, keeps both looks and
+/// says why; what the tests said is kept whole, and their result is theirs.
+#[test]
+fn the_test_step_s_evidence_names_no_commit_where_head_moved_in_the_run() {
+    let s = scratch("evidence-moved");
+    for (name, born, meanwhile, before, after) in [
+        ("still", true, ":", true, true),
+        (
+            "committed",
+            true,
+            "git commit -q --allow-empty -m later",
+            true,
+            true,
+        ),
+        ("lost", true, "mv .git git-that-was", true, false),
+        (
+            "found",
+            false,
+            "git init -q && git add -A && git commit -qm first",
+            false,
+            true,
+        ),
+    ] {
+        let tree = if born {
+            step_repository(&s, name)
+        } else {
+            step_tree(&s, name)
+        };
+        let first = git_says(&s, &tree).0;
+        let kept = s.0.join("kept").join(name);
+        let env = [
+            ("DDF_TEST_EVIDENCE", kept.as_path()),
+            ("MEANWHILE", Path::new(meanwhile)),
+        ];
+        let (out, _) = test_step_with(&s, &tree, 0, "", &env);
+        assert!(out.status.success(), "{name}: {out:?}");
+        let last = git_says(&s, &tree).0;
+        assert_eq!(
+            [first != "unknown", last != "unknown", first == last],
+            [before, after, name == "still"],
+            "(control) {name}: {first} {last}"
+        );
+        let evidence = json(&kept.join("evidence.json"));
+        assert_eq!(
+            (
+                &evidence["at_start"]["commit"],
+                &evidence["at_end"]["commit"]
+            ),
+            (&first, &last),
+            "{name}: {evidence}"
+        );
+        for (look, known) in [("at_start", before), ("at_end", after)] {
+            assert_eq!(
+                evidence[look]["commit_lookup_exit"] == 0,
+                known,
+                "{name}: {evidence}"
+            );
+        }
+        if name == "still" {
+            assert_eq!(evidence["commit"], first, "{evidence}");
+            assert_eq!(evidence["commit_why"], serde_json::Value::Null);
+        } else {
+            let (first, last) = (first.as_str().unwrap(), last.as_str().unwrap());
+            let why =
+                format!("HEAD was {first} when the tests began and {last} when they had ended");
+            assert_eq!(evidence["commit"], "unknown", "{name}: {evidence}");
+            assert_eq!(evidence["commit_why"], why, "{name}: {evidence}");
+        }
+        assert_eq!(evidence["complete"], true, "{name}: {evidence}");
+        assert!(names_its_files(&kept), "{name}: {evidence}");
+    }
+}
+
+/// The gate's own lines before its first step, around its test step, and from its receipt to its end,
+/// in a scratch directory under `$1`. `$2` is run in the evidence's directory between the last two, and
+/// `$3` as the work of an earlier step.
 const GATE_AROUND_THE_TEST_STEP: &str = r#"scratch=$(mktemp -d "$1/ci-local.XXXXXX") || exit 2
 trap 'rm -rf -- "$scratch"' EXIT
 gate_steps="$scratch/steps.tsv"; long_tmp=$scratch
 . scripts/gate_steps.sh
+grep -x gate_on scripts/ci_local.sh >"$scratch/on.sh" || exit 2
 sed -n '/^keep=/,/^unset DDF_TEST_EVIDENCE/p' scripts/ci_local.sh >"$scratch/around.sh"
-sed -n '/^receipt=/,/^fi$/p' scripts/ci_local.sh >"$scratch/receipt.sh"
+sed -n '/^receipt=/,$p' scripts/ci_local.sh >"$scratch/end.sh"
+. "$scratch/on.sh"
+eval "$3"
 . "$scratch/around.sh"
 (cd "$evidence" && eval "$2")
-. "$scratch/receipt.sh"
-echo "steps failed: $failed"
-[ "$failed" -eq 0 ]"#;
+. "$scratch/end.sh""#;
 
-/// R4 in the gate: its own lines around the test step and at its receipt, run with the step's stand-in
-/// `cargo`. When the scratch directory is gone the evidence is there, the receipt names it with its
-/// digest, and a copy of the receipt is beside it, of a gate that passed and of one whose tests failed.
-/// Evidence that is not there, not as written, or of another commit fails the gate.
+/// The gate's lines, run in trees of its own with the test step's stand-in `cargo`.
+struct Gate {
+    s: Scratch,
+    records: PathBuf,
+}
+
+/// What a run of [`Gate`] left.
+struct Gated {
+    out: Output,
+    said: String,
+    evidence: PathBuf,
+}
+
+impl Gate {
+    fn new(name: &str) -> Self {
+        let s = scratch(name);
+        let records = attempt_records(&s.0);
+        tool(&s.0.join("bin/cargo"), CARGO);
+        Self { s, records }
+    }
+
+    fn receipt(&self) -> PathBuf {
+        self.s.0.join("receipt.json")
+    }
+
+    /// The gate in `tree`: `earlier` is an earlier step's work, `meanwhile` is run in the first pass,
+    /// and `spoil` between the test step and the receipt, in the evidence's directory.
+    fn run(&self, tree: &Path, pass1: &str, [earlier, meanwhile, spoil]: [&str; 3]) -> Gated {
+        let base = &self.s.0;
+        let _ = std::fs::remove_dir_all(base.join("keep"));
+        let _ = std::fs::remove_file(self.receipt());
+        let _ = std::fs::remove_dir(self.receipt());
+        let out = run(Command::new("bash")
+            .current_dir(tree)
+            .env("DDF_GATE_KEEP", base.join("keep"))
+            .env("DDF_GATE_RECEIPT", self.receipt())
+            .env("GIT_CEILING_DIRECTORIES", base)
+            .env("PATH", path_with(&base.join("bin")))
+            .env("CALLS", base.join("calls"))
+            .env("RECORDS", &self.records)
+            .env("PASS1", pass1)
+            .env("MEANWHILE", meanwhile)
+            .env("TREE", tree)
+            .args(["-c", GATE_AROUND_THE_TEST_STEP, "bash"])
+            .arg(base)
+            .args([spoil, earlier]));
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let evidence = said
+            .lines()
+            .find_map(|line| line.strip_prefix("the test step's evidence: "))
+            .unwrap_or_else(|| panic!("no evidence is named: {out:?}"));
+        Gated {
+            evidence: PathBuf::from(evidence),
+            said,
+            out,
+        }
+    }
+
+    /// The gate that ended as `gated` failed for its evidence alone, for `why`, though its tests passed:
+    /// its exit status, its last lines and the receipt on disk (returned) all say one failure.
+    fn failed_for_its_evidence(&self, gated: &Gated, what: &str, why: &str) -> serde_json::Value {
+        let said = &gated.said;
+        assert!(
+            said.contains("PASS test (") && !gated.out.status.success(),
+            "{what}: {said}"
+        );
+        let line = said
+            .lines()
+            .find_map(|line| line.strip_prefix("test evidence: NOT COMPLETE in "));
+        assert!(
+            line.is_some_and(|line| line.contains(why)),
+            "{what}: {said}"
+        );
+        assert!(
+            said.ends_with(
+                "steps passed: 1, skipped: 0, failed: 1 (failed steps: 0; test evidence or receipt: 1)\n\
+                 steps failed: 1\n"
+            ),
+            "{what}: {said}"
+        );
+        let receipt = json(&self.receipt());
+        assert_eq!(receipt["steps"][0]["status"], "PASS", "{what}: {receipt}");
+        assert_eq!(
+            [
+                &receipt["result"],
+                &receipt["failed"],
+                &receipt["failed_steps"]
+            ],
+            [&serde_json::Value::from("fail"), &1.into(), &0.into()],
+            "{what}: {receipt}"
+        );
+        assert_eq!(receipt["test_evidence"]["complete"], false, "{what}");
+        let told = receipt["test_evidence"]["why"].as_str().unwrap();
+        assert!(told.contains(why), "{what}: {receipt}");
+        assert_eq!(
+            receipt["failures"],
+            serde_json::json!([format!("test evidence: {told}")]),
+            "{what}"
+        );
+        receipt
+    }
+}
+
+/// R4 in the gate: its own lines before the first step, around the test step and at its receipt, run
+/// with the step's stand-in `cargo` in a repository of its own. When the scratch directory is gone the
+/// evidence is there, the receipt names it with its digest and the commit, and a copy of the receipt is
+/// beside it, of a gate that passed and of one whose tests failed.
 #[test]
 fn the_gate_keeps_the_test_step_s_evidence_past_its_scratch_directory() {
-    let s = scratch("gate-evidence");
-    let records = attempt_records(&s.0);
-    tool(&s.0.join("bin/cargo"), CARGO);
-    let keep = s.0.join("keep");
-    // `spoil`: run between the test step and the receipt, in the evidence's directory
-    let gate = |pass1: &str, spoil: &str| {
-        let _ = std::fs::remove_dir_all(&keep);
-        let _ = std::fs::remove_file(s.0.join("receipt.json"));
-        run(Command::new("bash")
-            .current_dir(ROOT)
-            .env("DDF_GATE_KEEP", &keep)
-            .env("DDF_GATE_RECEIPT", s.0.join("receipt.json"))
-            .env("PATH", path_with(&s.0.join("bin")))
-            .env("CALLS", s.0.join("calls"))
-            .env("RECORDS", &records)
-            .env("PASS1", pass1)
-            .args(["-c", GATE_AROUND_THE_TEST_STEP, "bash"])
-            .arg(&s.0)
-            .arg(spoil))
-    };
-    let said = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
-    let evidence = |out: &Output| {
-        let line = said(out);
-        let line = line
-            .lines()
-            .find_map(|line| line.strip_prefix("the test step's evidence: "));
-        PathBuf::from(line.unwrap_or_else(|| panic!("no evidence is named: {out:?}")))
-    };
-
-    for (pass1, status) in [("0", "PASS"), ("101", "FAIL")] {
-        let out = gate(pass1, ":");
+    let gate = Gate::new("gate-evidence");
+    let tree = step_repository(&gate.s, "gate");
+    let (commit, changes) = git_says(&gate.s, &tree);
+    assert_ne!(commit, "unknown", "(control) a commit");
+    assert_eq!(changes, false, "(control) a clean tree");
+    for (pass1, status, result) in [("0", "PASS", "pass"), ("101", "FAIL", "fail")] {
+        let Gated {
+            out,
+            said,
+            evidence: kept,
+        } = gate.run(&tree, pass1, ["", "", ":"]);
         assert_eq!(out.status.success(), pass1 == "0", "{out:?}");
         assert!(
-            said(&out).contains(&format!("{status} test (")),
-            "{}",
-            said(&out)
+            said.contains(&format!("gate on {}\n", commit.as_str().unwrap()))
+                && said.contains(&format!("{status} test (")),
+            "{said}"
         );
-        let kept = evidence(&out);
-        assert!(kept.starts_with(&keep), "{}", kept.display());
+        assert!(
+            kept.starts_with(gate.s.0.join("keep")),
+            "{}",
+            kept.display()
+        );
         let scratch_dir = kept.file_name().unwrap().to_str().unwrap().to_owned();
-        let scratch_dir =
-            s.0.join(scratch_dir.strip_suffix(".test-evidence").unwrap());
+        let scratch_dir = gate
+            .s
+            .0
+            .join(scratch_dir.strip_suffix(".test-evidence").unwrap());
         assert!(
             !scratch_dir.exists(),
             "(control) the scratch directory is gone"
         );
         assert!(names_its_files(&kept));
-        let receipt = json(&s.0.join("receipt.json"));
+        let receipt = json(&gate.receipt());
         let named = &receipt["test_evidence"];
         assert_eq!(named["complete"], true, "{receipt}");
         assert_eq!(named["path"], kept.to_str().unwrap());
@@ -2124,45 +2292,222 @@ fn the_gate_keeps_the_test_step_s_evidence_past_its_scratch_directory() {
             named["sha256"],
             deep_diff_forge_core::sha256_hex(&own).as_str()
         );
-        let commit = &json(&kept.join("evidence.json"))["commit"];
+        assert_eq!(json(&kept.join("evidence.json"))["commit"], commit);
+        assert_eq!(receipt["commit"], commit, "{receipt}");
+        assert_eq!(receipt["uncommitted_changes"], false, "{receipt}");
+        assert_eq!(receipt["steps"][0]["status"], status);
+        let failed = i32::from(pass1 != "0");
         assert_eq!(
-            (commit, &receipt["steps"][0]["status"]),
-            (&receipt["commit"], &status.into())
+            [&receipt["failed"], &receipt["failed_steps"]],
+            [failed, failed],
+            "{receipt}"
+        );
+        assert_eq!(receipt["result"], result, "{receipt}");
+        assert!(
+            said.ends_with(&format!(", failed: {failed}\nsteps failed: {failed}\n")),
+            "{said}"
         );
         assert_eq!(json(&kept.join("gate-receipt.json")), receipt);
     }
-    for (spoil, why) in [
-        ("rm evidence.json", "FileNotFoundError"),
-        ("rm pass-1.log", "FileNotFoundError"),
+}
+
+/// Evidence that is not there, not as it was written, not whole or of another commit fails the gate, and
+/// so does a receipt whose copy or itself cannot be written (Vesper's answer 60, B): the exit status, the
+/// last lines and the receipt on disk say the same one failure, and the test step stays passed.
+#[test]
+fn a_gate_whose_evidence_or_receipt_failed_says_one_failure_everywhere() {
+    let gate = Gate::new("gate-spoilt");
+    let tree = step_repository(&gate.s, "gate");
+    let other = "sed -i.old 's/^ \"commit\": \"[0-9a-f]*\"/ \"commit\": \"";
+    let at_end = "sed -i.old '/\"at_end\"/,/}/s/\"commit\": \"[0-9a-f]*\"/\"commit\": \"";
+    let ones = "1".repeat(40);
+    for (spoil, why, collected) in [
+        ("rm evidence.json", "FileNotFoundError", false),
+        ("rm pass-1.log", "FileNotFoundError", false),
         (
             "echo more >>pass-1.log",
             "files that are not as they were written: ['pass-1.log']",
-        ),
-        (
-            "sed -i.old 's/\"commit\": \"./\"commit\": \"x/' evidence.json",
-            "of another commit: x",
+            false,
         ),
         (
             "sed -i.old 's/\"complete\": true/\"complete\": false/' evidence.json",
             "not written whole",
+            false,
         ),
-        ("mkdir gate-receipt.json", "the receipt's copy"),
+        (
+            &format!("{other}{ones}\"/' evidence.json"),
+            &format!("of another commit: evidence.json names {ones}; the gate began on "),
+            true,
+        ),
+        (
+            &format!("{at_end}{ones}\"/' evidence.json"),
+            &format!("of another commit: its tests ended on {ones}; the gate began on "),
+            true,
+        ),
+        (
+            &format!("{other}{}\"/' evidence.json", &ones[1..]),
+            &format!("of no known commit: evidence.json names '{}'", &ones[1..]),
+            true,
+        ),
+        (
+            &format!("{other}\"/' evidence.json"),
+            "of no known commit: evidence.json names ''",
+            true,
+        ),
+        ("mkdir gate-receipt.json", "the receipt's copy: ", true),
     ] {
-        let out = gate("0", spoil);
-        let said = said(&out);
-        assert!(
-            said.contains("PASS test (") && !out.status.success(),
-            "{spoil}: {said}"
+        let gated = gate.run(&tree, "0", ["", "", spoil]);
+        let receipt = gate.failed_for_its_evidence(&gated, spoil, why);
+        assert_eq!(
+            receipt["test_evidence"]["collected"], collected,
+            "{spoil}: {receipt}"
         );
-        let told = said
-            .lines()
-            .find(|line| line.starts_with("test evidence: NOT COMPLETE in "));
         assert!(
-            told.is_some_and(|line| line.contains(why)),
-            "{spoil}: {said}"
+            !gated.evidence.join("gate-receipt.json").is_file(),
+            "{spoil}: a receipt of a gate that failed for its evidence is kept as this evidence's"
         );
-        assert!(said.ends_with("steps failed: 1\n"), "{spoil}: {said}");
     }
+
+    // the receipt itself cannot be written: no file is called this gate's receipt, no copy is left that
+    // says it passed, and the evidence is kept
+    let gated = gate.run(&tree, "0", ["", "", "mkdir \"$DDF_GATE_RECEIPT\""]);
+    let said = &gated.said;
+    assert!(
+        said.contains("PASS test (") && !gated.out.status.success(),
+        "{said}"
+    );
+    assert!(
+        said.contains("is not this gate's receipt\nreceipt: NOT WRITTEN ("),
+        "{said}"
+    );
+    assert!(
+        said.ends_with("(failed steps: 0; test evidence or receipt: 1)\nsteps failed: 1\n"),
+        "{said}"
+    );
+    assert!(!gated.evidence.join("gate-receipt.json").exists());
+    assert!(names_its_files(&gated.evidence));
+
+    // tests that failed and evidence that is lost are two failures
+    let gated = gate.run(&tree, "101", ["", "", "rm evidence.json"]);
+    let receipt = json(&gate.receipt());
+    assert_eq!(
+        [&receipt["failed"], &receipt["failed_steps"]],
+        [2, 1],
+        "{receipt}"
+    );
+    assert!(
+        gated.said.ends_with(
+            ", failed: 2 (failed steps: 1; test evidence or receipt: 1)\nsteps failed: 2\n"
+        ),
+        "{}",
+        gated.said
+    );
+}
+
+/// Vesper's report 2, D2, and answer 60, A: the evidence is the gate's only where one full commit id is
+/// known when the gate begins, when its tests begin and end, and at its receipt. Otherwise the gate fails
+/// and says which was not; the files are kept as they were collected, and the receipt keeps the commit
+/// the gate began on.
+#[test]
+fn the_gate_takes_evidence_of_the_one_commit_it_began_on() {
+    const COMMIT: &str = "git commit -q --allow-empty -m later";
+    let gate = Gate::new("gate-commit");
+    let later = format!("git -C \"$TREE\" {}", &COMMIT["git ".len()..]);
+    let gone = "mv .git git-that-was";
+    let gone_later = "mv \"$TREE/.git\" \"$TREE/git-that-was\"";
+    let born = "git init -q && git add -A && git commit -qm first";
+    for (name, known, work, why) in [
+        (
+            "earlier",
+            true,
+            [COMMIT, "", ":"],
+            "of another commit: its tests began on ",
+        ),
+        (
+            "meanwhile",
+            true,
+            ["", COMMIT, ":"],
+            "of another commit: its tests ended on ",
+        ),
+        (
+            "after",
+            true,
+            ["", "", later.as_str()],
+            "of another commit: the receipt is written on ",
+        ),
+        (
+            "lost",
+            true,
+            ["", gone, ":"],
+            "of no known commit: its tests ended on 'unknown'",
+        ),
+        (
+            "lost-after",
+            true,
+            ["", "", gone_later],
+            "of no known commit: the receipt is written on 'unknown'",
+        ),
+        (
+            "found",
+            false,
+            ["", born, ":"],
+            "of no known commit: the gate began on 'unknown', its tests began on 'unknown', evidence.json names 'unknown'",
+        ),
+        (
+            "none",
+            false,
+            ["", "", ":"],
+            "of no known commit: the gate began on 'unknown', its tests began on 'unknown', its tests ended on 'unknown', evidence.json names 'unknown', the receipt is written on 'unknown'",
+        ),
+    ] {
+        let tree = if known {
+            step_repository(&gate.s, name)
+        } else {
+            step_tree(&gate.s, name)
+        };
+        let (began, _) = git_says(&gate.s, &tree);
+        assert_eq!(began != "unknown", known, "(control) {name}");
+        let gated = gate.run(&tree, "0", work);
+        let (ended, _) = git_says(&gate.s, &tree);
+        assert_eq!(began == ended, name == "none", "(control) {name}");
+        let receipt = gate.failed_for_its_evidence(&gated, name, why);
+        assert_eq!(receipt["commit"], began, "{name}: {receipt}");
+        assert_eq!(receipt["at_start"]["commit"], began, "{name}: {receipt}");
+        assert_eq!(receipt["at_end"]["commit"], ended, "{name}: {receipt}");
+        let evidence = &receipt["test_evidence"];
+        assert_eq!(evidence["collected"], true, "{name}: {receipt}");
+        assert!(names_its_files(&gated.evidence), "{name}");
+        let own = json(&gated.evidence.join("evidence.json"));
+        assert_eq!(own["complete"], true, "{name}: {own}");
+        for part in ["commit", "at_start", "at_end"] {
+            assert_eq!(evidence[part], own[part], "{name}: {receipt}");
+        }
+        if name == "none" {
+            // what could not be asked is not a clean tree
+            let null = serde_json::Value::Null;
+            assert_eq!(
+                (&receipt["uncommitted_changes"], &own["uncommitted_changes"]),
+                (&null, &null),
+                "{receipt}"
+            );
+            assert!(
+                gated
+                    .said
+                    .contains("gate on unknown (uncommitted changes: not known)\n"),
+                "{}",
+                gated.said
+            );
+        }
+    }
+    // a change that is not committed is said and does not fail the gate
+    let tree = step_repository(&gate.s, "changed");
+    std::fs::write(tree.join("a-file"), "two\n").unwrap();
+    let gated = gate.run(&tree, "0", ["", "", ":"]);
+    assert!(gated.out.status.success(), "{}", gated.said);
+    assert!(gated.said.contains(" (uncommitted changes)\n"));
+    let receipt = json(&gate.receipt());
+    assert_eq!(receipt["uncommitted_changes"], true, "{receipt}");
+    assert_eq!(receipt["test_evidence"]["complete"], true, "{receipt}");
 }
 
 // --- release.yml's own checks, run for real (lane T3e of 0.11.1) ----------------------------

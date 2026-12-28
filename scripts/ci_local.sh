@@ -10,7 +10,8 @@
 # step judged (its two passes' whole output with the hook tests' attempt records, and the checker's
 # answer; scripts/test_step.sh) is kept too, of a gate that passes and of one that fails: in
 # `<scratch's name>.test-evidence` in $DDF_GATE_KEEP, by default beside the scratch directory. The
-# receipt names it with its digest, and a gate whose evidence is not whole fails.
+# receipt names it with its digest, and a gate whose evidence is not whole, or not of the commit the
+# gate began on, fails: that is one failure beside the steps', in the receipt and in the last lines.
 # Steps only this machine's gate runs (GitHub is a mirror; its workflow is not changed for them)
 # are listed in LOCAL_ONLY in ci_replica.rs. A step that skips work says so in one form, a line
 # `skipped: <why>` of its output, which its PASS line carries. check_glibc_floor.sh is not a step
@@ -267,7 +268,7 @@ skip_step() {
   echo "SKIP $1 (0.0 s; skipped: $2)"
   printf '%s\t%s\t%s\t%s\n' "$1" SKIP 0.0 "$2" >>"$gate_steps"
 }
-echo "gate on $(git rev-parse HEAD 2>/dev/null || echo unknown)$(git status --porcelain 2>/dev/null | grep -q . && echo ' (uncommitted changes)')"
+gate_on
 if [ "${DDF_GATE_FULL:-}" = 1 ]; then
   echo "gate mode: full (DDF_GATE_FULL=1): the generated differential's seeds 1 to 64 and the release-script self-test run"
 else
@@ -368,13 +369,16 @@ echo "agent doctor: diagnostics_parity true; 2 tests by name"' "$scratch"
 # (--require-real: a missing one is red).
 step "contract matrix" bash -c 'cargo build -q --locked -p deep-diff-forge-cli && scripts/contract_matrix.sh ${FW_BIN:+--require-real} target/debug/deep-diff-forge'
 receipt="${DDF_GATE_RECEIPT:-$scratch.receipt.json}"
-if gate_receipt "$receipt" "$(git rev-parse HEAD 2>/dev/null || echo unknown)" "$evidence" 2>&1; then
-  echo "receipt: $receipt"
-else
-  failed=$((failed + 1))
-  echo "receipt: not written, or without whole test evidence ($receipt)"
-fi
-awk -F'\t' '{ n[$2]++; if ($2 == "SKIP") s = s (s == "" ? "" : ", ") $1 }
-  END { printf "steps passed: %d, skipped: %d%s, failed: %d\n", n["PASS"], n["SKIP"], s == "" ? "" : " (" s ")", n["FAIL"] }' "$gate_steps"
+gate_receipt "$receipt" "$gate_commit" "$evidence" 2>&1
+case $? in
+0) beside=0; echo "receipt: $receipt" ;;
+3) beside=1; echo "receipt: $receipt (of a gate that failed: its test evidence is not complete)" ;;
+*) beside=1; echo "receipt: NOT WRITTEN ($receipt)" ;;
+esac
+# ($failed counts the failed steps until here; evidence or a receipt that failed is one failure more)
+failed=$((failed + beside))
+awk -F'\t' -v beside="$beside" '{ n[$2]++; if ($2 == "SKIP") s = s (s == "" ? "" : ", ") $1 }
+  END { printf "steps passed: %d, skipped: %d%s, failed: %d%s\n", n["PASS"], n["SKIP"], s == "" ? "" : " (" s ")", n["FAIL"] + beside,
+    beside ? " (failed steps: " n["FAIL"] + 0 "; test evidence or receipt: 1)" : "" }' "$gate_steps"
 echo "steps failed: $failed"
 [ "$failed" -eq 0 ]

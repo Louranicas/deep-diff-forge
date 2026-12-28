@@ -32,6 +32,10 @@
 # `evidence.json`: the commit, when, how each part ended, and each file's size and SHA-256. The step
 # fails where one of them could not be written whole; a directory without `evidence.json` is of a run
 # that did not come to its end. Without the variable the first pass's log is a temporary file.
+# The commit is asked before the first pass and after the last (`at_start`, `at_end`: each lookup with
+# its exit status). `commit` is the id that both found; where they differ, or there was none to find,
+# it is `unknown` and `commit_why` says why. The tests' result does not change for that: a gate does
+# not take such evidence as its commit's (gate_receipt in scripts/gate_steps.sh).
 # Usage: scripts/test_step.sh   (in the checkout; runs on bash 3.2)
 set -u
 # shellcheck source=scripts/clean_child_boundary.sh
@@ -82,6 +86,20 @@ done <"$list"
 skips=()
 for name in "${names[@]}"; do skips+=(--skip "$name"); done
 
+# What Git says of the checkout: the commit (`unknown` where the lookup failed), that lookup's exit
+# status, whether something is uncommitted (`unknown` where that could not be asked), and that one's.
+looks() {
+  local id id_exit changes changes_exit
+  id=$(git rev-parse --verify HEAD 2>/dev/null)
+  id_exit=$?
+  changes=$(git status --porcelain 2>/dev/null)
+  changes_exit=$?
+  if [ "$id_exit" -ne 0 ] || [ -z "$id" ]; then id=unknown; fi
+  if [ "$changes_exit" -ne 0 ]; then changes=unknown; elif [ -n "$changes" ]; then changes=yes; else changes=no; fi
+  echo "$id $id_exit $changes $changes_exit"
+}
+began=$(looks)
+
 echo "test step, pass 1: the workspace's tests less the ${#names[@]} listed in $list"
 cargo test --workspace --locked --no-fail-fast -- --exact "${skips[@]}" 2>&1 | tee "$log"
 ends=("${PIPESTATUS[@]}")
@@ -109,14 +127,15 @@ printf '%s\n' "$said"
 echo "test step: pass 1 rc=$first, pass 2 rc=$second, attempt records rc=$attempts"
 if [ -n "$evidence" ]; then
   printf '%s\n' "$said" >"$evidence/checker.txt" || lost="$lost checker.txt"
-  python3 -I - "$evidence" "$started" "$first" "$second" "$attempts" "$lost" <<'PY' || lost="$lost evidence.json"
-import datetime, hashlib, json, os, platform, subprocess, sys
-where, started, first, second, attempts, lost = sys.argv[1:]
+  python3 -I - "$evidence" "$started" "$first" "$second" "$attempts" "$lost" "$began" "$(looks)" <<'PY' || lost="$lost evidence.json"
+import datetime, hashlib, json, os, platform, sys
+where, started, first, second, attempts, lost, began, ended = sys.argv[1:]
 
 
-def git(*args):
-    done = subprocess.run(["git", *args], capture_output=True, text=True)
-    return done.stdout.strip() if done.returncode == 0 else None
+def looks(text):
+    commit, commit_exit, changes, changes_exit = text.split()
+    return {"commit": commit, "commit_lookup_exit": int(commit_exit),
+            "uncommitted_changes": {"yes": True, "no": False}.get(changes), "status_exit": int(changes_exit)}
 
 
 files = {}
@@ -124,11 +143,22 @@ for name in ("pass-1.log", "pass-2.log", "checker.txt"):
     with open(os.path.join(where, name), "rb") as f:
         data = f.read()
     files[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-changes = git("status", "--porcelain")
+at_start, at_end = looks(began), looks(ended)
+commit, why = at_start["commit"], None
+if commit != at_end["commit"]:
+    commit, why = "unknown", f"HEAD was {commit} when the tests began and {at_end['commit']} when they had ended"
+elif commit == "unknown":
+    why = "no commit could be looked up"
+if why:
+    print(f"test step: its evidence names no commit: {why}")
+changes = (at_start["uncommitted_changes"], at_end["uncommitted_changes"])
 said = {
     "run": os.path.basename(where),
-    "commit": git("rev-parse", "HEAD") or "unknown",
-    "uncommitted_changes": None if changes is None else changes != "",
+    "commit": commit,
+    "commit_why": why,
+    "at_start": at_start,
+    "at_end": at_end,
+    "uncommitted_changes": True if True in changes else None if None in changes else False,
     "system": platform.system(),
     "started": started,
     "ended": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
