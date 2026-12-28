@@ -71,10 +71,15 @@ fn run(cmd: &mut Command) -> Output {
     out
 }
 
+/// Git for a test's own steps. `maintenance.auto=false`: `git commit` starts a detached `git maintenance
+/// run --auto`, which removes a working tree's entry that a `git worktree add` right after it is still
+/// making (no `locked` and no `gitdir` in it yet): that `add` then failed.
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = run(Command::new("git")
         .current_dir(dir)
         .args([
+            "-c",
+            "maintenance.auto=false",
             "-c",
             "commit.gpgSign=false",
             "-c",
