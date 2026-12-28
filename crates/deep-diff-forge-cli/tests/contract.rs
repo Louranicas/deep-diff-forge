@@ -4942,6 +4942,27 @@ fn ki492_the_daemon_smokes_wait_for_health() {
     }
 }
 
+/// What the ledger's `agent_checks` counts (Astra's report 2 on the words, section 4).
+const AGENT_CHECKS_COUNT_ATTEMPTS: &str = r"`agent_checks.runs` and `agent_checks.failed` count attempts. The `failed` count can include UNJUDGED checks. A check held solely because of the configuration can still leave an attempt record and affect the counts. That record gives no verdict and decides neither the policy nor the baseline. Do not read `failed` as the number of checks the judge found to have failed.";
+
+/// It stands once in the hooks' reference, a paragraph between the record's definition and `seals`.
+#[test]
+fn the_ledger_s_agent_checks_are_said_to_count_attempts() {
+    let hooks = repo_text("docs/reference/agent-hooks.md");
+    assert_eq!(
+        hooks.matches(AGENT_CHECKS_COUNT_ATTEMPTS).count(),
+        1,
+        "agent_checks: not once in the hooks' reference"
+    );
+    let place = format!(
+        "0.11.0 has none, and is read as before).\n\n  {AGENT_CHECKS_COUNT_ATTEMPTS}\n\n  `seals` records SHA-256 evidence"
+    );
+    assert!(
+        hooks.contains(&place),
+        "agent_checks: not in its place: {place}"
+    );
+}
+
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
 const PDOOR5_DOCUMENTS: [&str; 13] = [
     "SECURITY.md",

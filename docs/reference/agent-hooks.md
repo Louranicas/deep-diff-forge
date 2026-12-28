@@ -974,6 +974,8 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   from: the ledger's first whole baseline record and the accepted policy's digest; a record of
   0.11.0 has none, and is read as before).
 
+  `agent_checks.runs` and `agent_checks.failed` count attempts. The `failed` count can include UNJUDGED checks. A check held solely because of the configuration can still leave an attempt record and affect the counts. That record gives no verdict and decides neither the policy nor the baseline. Do not read `failed` as the number of checks the judge found to have failed.
+
   `seals` records SHA-256 evidence for the policy and ranker attempt and, for a commit, its patch. In records written by this release and earlier, `verdict_sha256` may be the digest of any collected judge stdout that passed UTF-8, duplicate-key and JSON parsing, including output Deep-Diff Forge did not accept as a verdict or bind to the recorded inputs; its presence proves neither acceptance nor binding. A tree has null patch and verdict digests, and `seals` is null when no judge attempt supplied seals.
 
   In records written before KI-434, `seals.verdict_sha256` can be the digest of any duplicate-free JSON output from the judge; its presence does not establish that Deep-Diff Forge accepted the output as a verdict. Stop and branch-verification decisions use the recorded outcome and the accepted-policy rules, not this digest.
