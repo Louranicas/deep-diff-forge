@@ -213,6 +213,14 @@ class Whole(unittest.TestCase):
             with self.subTest(more=more, unlisted=unlisted):
                 self.passes(text(records, results), "85 of 85 positions exercised")
 
+    def test_a_log_that_cannot_be_read(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            for log in (os.path.join(scratch, "none"), scratch):
+                done = subprocess.run([sys.executable, "-I", os.path.join(HERE, "hook_attempts.py"), "--system", "Linux", log],
+                                      capture_output=True, text=True, check=False)
+                self.assertEqual((done.returncode, done.stderr), (1, ""), done.stdout)
+                self.assertTrue(done.stdout.startswith("HOOK-ATTEMPTS FAIL: the log cannot be read: "), done.stdout)
+
     def test_the_held_start_s_base_is_recorded_after_the_third_that_verifies_it(self):
         recorded = {r["position"]: r["recorded"] for *_, r in sample()[0] if r["kind"] == "position"}
         self.assertEqual([recorded[at] for at in (39, 40, 41, 42)], [False, False, True, True])
@@ -506,6 +514,15 @@ class Damaged(unittest.TestCase):
     def test_no_summary(self):
         self.without("summary", "its last record is not one summary")
 
+    def test_a_record_after_the_summary(self):
+        """The part's last position, whole and once, but told after the summary that counts it."""
+        def change(records):
+            at = self.at(records, "summary")
+            self.assertEqual(records[at - 1][3]["kind"], "position")
+            records[at - 1], records[at] = records[at], records[at - 1]
+        self.changed(change, "part 0: its last record is not one summary of [0, 45]: [[0, 45]]")
+        self.changed(change, "85 of 85 positions exercised; 1 wrong")
+
     def test_no_hold_recorded(self):
         self.without("position", "its hold and recovery are not recorded once", position=45)
 
@@ -543,6 +560,14 @@ class Damaged(unittest.TestCase):
             with self.subTest(facts):
                 self.changed(lambda records, f=facts: records[self.at(records, "end", session="sweep-63-1")][3].update(f),
                              "position 63, attempt 1: tried again without the reason", {63: 2})
+
+    def test_a_retry_for_a_link_that_is_not_the_start_s(self):
+        """The witness is whole and its own time ran out: only the link is another."""
+        for link in ("policy", "", None):
+            other = [dict(TIMED[0], link=link)]
+            self.ended("sweep-63-1", f"position 63, attempt 1: tried again without the reason that permits it: {other[0]}",
+                       {63: 2}, witness=other)
+            self.ended("sweep-63-1", "85 of 85 positions exercised; 1 wrong", {63: 2}, witness=other)
 
     def test_more_attempts_than_permitted(self):
         self.changed(lambda records: None, "attempts numbered [1, 2, 3, 4]", {63: 4})
