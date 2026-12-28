@@ -4060,7 +4060,7 @@ fn pdoor_the_descriptor_refusal_rows_are_placed() {
 /// the listing after a command, are [`POSTL_K2`]'s since the merge of lane POSTL.)
 const SPAWNF_SECURITY: &str = r"When an ordinary launch failure prevents Git from starting for a binary file's second reading, tracked or untracked, or for its required version check or pre-command configuration listing, DDF refuses the read with no answer and one fixed message that names no command, path or system error (`RequiredStartFailed`, KI-479). An ordinary failure to start `git check-attr` retains the attribute fallback and still requires the second reading, subject to the read's existing limits. A recognized descriptor or configuration refusal keeps its own refusal treatment. For `git version`, this fixed message applies to an ordinary launch failure when admission is being checked for the second reading itself. During initial repository discovery, a failed version start keeps discovery's own diagnostic. If another request clears the shared admission decision before `git check-attr`, an ordinary failed version start there can take the attribute fallback without a separate diagnostic. Any second reading that follows must still pass admission and its required configuration checks. If the second reading cannot start, DDF reports the failed start and schedules no listing after it. The refusal does not say that the configuration is free of hooks. If the required version check or pre-command configuration listing exits with an error, or if DDF encounters an I/O error while reading its output, DDF refuses the read with that check's own error. The same applies if the version check exceeds its 4 KiB output limit. If either prerequisite times out or the pre-command listing exceeds its output cap, DDF keeps the file's label as before. For commands other than the binary second reading, a pre-command listing that cannot start keeps its own error.";
 /// Row R85.
-const SPAWNF_R85: &str = r#"- **R85.** (SPAWNF, KI-479) DDF uses a second Git reading as text for binary changes when the existing read limits and path checks permit it. In 0.11.1, if Git failed to start for that second reading, DDF could return the file as a binary change without its lines or their hazards and without reporting the failed start. An ordinary failure to start Git for that second reading, or for the version check or configuration listing required before it, now refuses the repository read with this fixed message. "DDF could not start a Git process required for this repository read. The repository read has no answer." Recognized descriptor and configuration refusals keep their own messages. For `git version`, this fixed message applies to an ordinary launch failure when admission is being checked for the second reading itself. During initial repository discovery, a failed version start keeps discovery's own diagnostic. If another request clears the shared admission decision before `git check-attr`, an ordinary failed version start there can take the attribute fallback without a separate diagnostic. Any second reading that follows must still pass admission and its required configuration checks. If the required version check or pre-command configuration listing exits with an error, or if DDF encounters an I/O error while reading its output, DDF refuses the read with that check's own error. The same applies if the version check exceeds its 4 KiB output limit. For the ordinary start failures and prerequisite errors covered by R85, one-shot Git selections exit 3 with nothing on standard output, RPC and daemon requests return error 3 and MCP returns a tool error. A completed but malformed configuration listing remains a configuration refusal. RPC and daemon `review.change` return error -32602 in that case. Timeouts of either prerequisite and the pre-command listing's output limit keep their existing treatment. So do failures, timeouts and byte-budget cuts during a second reading that started. Ensure DDF can start Git or correct the reported error, then repeat the read."#;
+const SPAWNF_R85: &str = r#"- **R85.** (SPAWNF, KI-479) DDF uses a second Git reading as text for binary changes when the existing read limits and path checks permit it. In 0.11.1, if Git failed to start for that second reading, DDF could return the file as a binary change without its lines or their hazards and without reporting the failed start. An ordinary failure to start Git for that second reading, or for the version check or configuration listing required before it, now refuses the repository read with this fixed message. "DDF could not start a Git process required for this repository read. The repository read has no answer." Recognized descriptor and configuration refusals keep their own messages. For `git version`, this fixed message applies to an ordinary launch failure when admission is being checked for the second reading itself. During initial repository discovery, a failed version start keeps discovery's own diagnostic. If another request clears the shared admission decision before `git check-attr`, an ordinary failed version start there can take the attribute fallback without a separate diagnostic. Any second reading that follows must still pass admission and its required configuration checks. If the required version check or pre-command configuration listing exits with an error, or if DDF encounters an I/O error while reading its output, DDF refuses the read with that check's own error. The same applies if the version check exceeds its 4 KiB output limit. For the ordinary start failures and prerequisite errors covered by R85, one-shot Git selections exit 3 with nothing on standard output, RPC and daemon requests return error 3 and MCP returns a tool error. A completed but malformed configuration listing remains a configuration refusal. RPC and daemon `review.change` return error -32602 in that case. Timeouts of either prerequisite and the pre-command listing's output limit keep their existing treatment. So do failures, timeouts and byte-budget cuts during a second reading that started. Correct the reported launch or prerequisite error before repeating the read. If the selected input exceeds the operating system's limit on command arguments, retrying the same range under the same limits will not help. Change the input to this read so the required Git command can start, or review the affected change another way. Reviewing only the other files leaves the range incomplete. A separate review does not complete the refused DDF read."#;
 /// The server's reference.
 const SPAWNF_MCP: &str = r"They return error 3 with the fixed message for an ordinary failure to start Git for a binary file's second reading as text. RPC and daemon `review.change` return the same error and message for an ordinary failure to start Git for the version check or pre-command configuration listing required before that reading (see [R85](../release-notes/0.11.2.md)). For `git version`, this fixed message applies to an ordinary launch failure when admission is being checked for the second reading itself. During initial repository discovery, a failed version start keeps discovery's own diagnostic. If another request clears the shared admission decision before `git check-attr`, an ordinary failed version start there can take the attribute fallback without a separate diagnostic. Any second reading that follows must still pass admission and its required configuration checks.";
 /// The changelog's row.
@@ -4132,6 +4132,43 @@ fn spawnf_texts_are_placed() {
     assert!(SPAWNF_R85.contains(&format!("message. \"{printed}\"")));
 }
 
+/// Register KI-491 (Astra's report 8, accepted in Vesper's report 9): the long paths, one text in
+/// two documents, first of the paragraphs of R85 and in the commands' reference.
+const KI491_LONG_PATHS: &str = r"**Long paths (KI-491).** A binary file's path can exceed the operating system's limit on command arguments and prevent Git from starting for the required second reading as text, even when Git is working correctly. Since 0.11.2, DDF then refuses the entire selected read, including other files it could read, and returns no review. The fixed error message neither names the path nor distinguishes this limit from other reasons Git could not start. Repeating the same range under the same limits will fail again. Reinstalling a working copy of Git will not help.";
+/// The same register entry's evidence, among the stated limits.
+const KI491_EVIDENCE: &str = r"- **Long paths in binary changes (KI-491, R85).** On Linux, a two-commit range created with `git fast-import` contained a file with a 140,705-byte path and a file named `short.bin`. The 0.11.2 build under review refused the whole range with each of `--json`, `--rank` and `--outline`. With `--json`, standard output was empty and standard error carried the fixed message quoted in R85. In the review JSON from both older builds tested, the entry for the long path had no hunks and the entry for `short.bin` included its text. The reviewer reported the suppression label `attribute` for the long path. The review JSON omits that field, so those documents cannot confirm the label. The result suggests `E2BIG`, but there was no system call trace. The path length is an example. The failure threshold was not measured. The test did not cover macOS, whether a hosting service would accept such a path, or other commands that take paths as arguments.";
+
+/// The commands' reference has the long paths once, between the binary reading and the listing
+/// after a command; the notes have the evidence once, outside the bullet on SA3.
+#[test]
+fn ki491_texts_are_placed() {
+    for (document, before, text, after) in [
+        (
+            "docs/reference/commands.md",
+            "marks the remaining binary changes `unread`.\n\n",
+            KI491_LONG_PATHS,
+            "\n\nDuring patch acquisition, DDF checks the Git configuration again",
+        ),
+        (
+            "docs/release-notes/0.11.2.md",
+            "architectural change that closes them is planned (SA3), not in this release.\n",
+            KI491_EVIDENCE,
+            "\n- **The hooks' stated limits**",
+        ),
+    ] {
+        let words = repo_text(document);
+        assert_eq!(
+            words.matches(text).count(),
+            1,
+            "KI-491: not once in {document}: {text}"
+        );
+        assert!(
+            words.contains(&format!("{before}{text}{after}")),
+            "KI-491: in another place of {document}: {text}"
+        );
+    }
+}
+
 /// R85 goes on with these (Astra's report 7, item 7): the admission's diagnostics.
 const SPAWNF_DIAGNOSTICS: &str = r"**Git admission diagnostics.** If an admission command starts but an I/O error prevents DDF from reading its result, the error detail now says “`{what}` was started, but its result could not be read: {e}”. Here `{what}` names the command and `{e}` is the I/O error. Clients can receive a general Git error without that detail. The fixed message in R85 applies only to the ordinary start failures described there.";
 /// And what a Rust caller changes.
@@ -4141,11 +4178,11 @@ const SPAWNF_RUST_SOURCE: &str = r"**Rust source compatibility.** `deep_diff_for
 #[test]
 fn spawnf_the_paragraphs_of_r85_are_placed_in_order() {
     let notes = repo_text("docs/release-notes/0.11.2.md");
-    for text in [SPAWNF_DIAGNOSTICS, SPAWNF_RUST_SOURCE] {
+    for text in [KI491_LONG_PATHS, SPAWNF_DIAGNOSTICS, SPAWNF_RUST_SOURCE] {
         assert_eq!(notes.matches(text).count(), 1, "not once: {text}");
     }
     let unit = format!(
-        "\n{SPAWNF_R85}\n\n  {SPAWNF_DIAGNOSTICS}\n\n  {SPAWNF_RUST_SOURCE}\n\n- **R86.** (RBASE, KI-487)"
+        "\n{SPAWNF_R85}\n\n  {KI491_LONG_PATHS}\n\n  {SPAWNF_DIAGNOSTICS}\n\n  {SPAWNF_RUST_SOURCE}\n\n- **R86.** (RBASE, KI-487)"
     );
     assert!(notes.contains(&unit), "R85 goes on otherwise than: {unit}");
 }
