@@ -2247,6 +2247,51 @@ eval "$3"
 (cd "$evidence" && eval "$2")
 . "$scratch/end.sh""#;
 
+/// DIAGNOSTIC, not to be landed: `text` on the test program's own standard error, which the test runner
+/// does not capture, each line marked.
+fn diag(text: &str) {
+    use std::io::Write as _;
+    let text = format!("DIAG {}\n", text.trim_end().replace('\n', "\nDIAG "));
+    std::io::stderr().write_all(text.as_bytes()).unwrap();
+}
+
+/// DIAGNOSTIC, not to be landed: the summary's own lines of `scripts/ci_local.sh`, by themselves, with this
+/// system's shell and awk; then the forms that tell its possible causes apart. It asserts nothing.
+const SUMMARY: &str = r#"exec 2>&1
+uname -srm; if command -v sw_vers >/dev/null; then sw_vers; fi
+echo "bash: $BASH_VERSION"; ls -lL "$(command -v awk)"
+for v in -version --version; do said=$(awk "$v" </dev/null 2>&1); echo "awk $v: exit $?: $(echo "$said" | head -1)"; done
+gate_steps=$1/steps.tsv failed=1 others="; step records: 1"
+printf 'a\tPASS\t0.1\t\nb\tSKIP\t0.0\twhy\n' >"$gate_steps"
+sed -n '/^cat "\$gate_steps"/,/others }/p' "$2/scripts/ci_local.sh" >"$1/now.sh"
+sed 's/s == "" ? "" : " (" s ")", failed/(s == "" ? "" : " (" s ")"), failed/' "$1/now.sh" >"$1/parens.sh"
+for form in now parens; do
+  echo 'echo "exits of cat and awk: ${PIPESTATUS[*]}"' >>"$1/$form.sh"
+  echo "== the summary's lines, $form"; cat "$1/$form.sh"; echo "-- said:"; . "$1/$form.sh"
+done
+one() { echo "== $1"; shift; awk "$@" <"$gate_steps"; echo "exit $?"; }
+one "as at 66c9e777" -F'\t' '{ n[$2]++; if ($2 == "SKIP") s = s (s == "" ? "" : ", ") $1 }
+  END { printf "steps passed: %d, skipped: %d%s, failed: %d\n", n["PASS"], n["SKIP"], s == "" ? "" : " (" s ")", n["FAIL"] }'
+one "a comparison in printf" 'END { printf "%s\n", s == "" ? "empty" : s }'
+one "in parentheses" 'END { printf "%s\n", (s == "" ? "empty" : s) }'
+one "a conditional without a comparison" 'END { printf "%s\n", s ? s : "empty" }'
+one "both variables, no comparison" -v failed="$failed" -v others="$others" '
+  END { printf "%d%s\n", failed, others }'"#;
+
+/// DIAGNOSTIC, not to be landed: see [`SUMMARY`].
+#[test]
+fn diag_the_gate_s_summary_by_itself() {
+    let s = scratch("diag-summary");
+    let out = run(Command::new("bash")
+        .args(["-c", SUMMARY, "bash"])
+        .arg(&s.0)
+        .arg(ROOT));
+    diag(&format!(
+        "the summary by itself:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    ));
+}
+
 /// The gate's lines, run in trees of its own with the test step's stand-in `cargo`.
 struct Gate {
     s: Scratch,
@@ -2294,6 +2339,11 @@ impl Gate {
             .args(["-c", GATE_AROUND_THE_TEST_STEP, "bash"])
             .arg(base)
             .args([spoil, earlier]));
+        diag(&format!(
+            "a gate ended with {:?}; its standard error:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         let evidence = said
             .lines()
