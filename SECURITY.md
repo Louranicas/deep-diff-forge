@@ -896,18 +896,25 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   this, not read and why. Only the first forgets anything. A tree that could not be read
   came with "no staged change", so one stop at which Git failed, or a file could not be
   opened, forgot what had blocked of the staged change, and it blocked a second time.
-  And a look is not a reading: a stop made from another tree looks at a tree with `git
-  status`, which does not show a file marked assume-unchanged nor what a clean filter or
-  the line-ending settings hide, all of which the judge's patch has. Where a failure had
-  blocked in such a tree, a stop from the project's tree forgot it and printed nothing,
-  and the unchanged failure blocked again on return. Only the reader the judge's patch is
-  made by may say that a tree where something is remembered has nothing there. Two limits
-  follow. Where nothing is remembered of a tree, `git status` alone decides whether a stop
-  from another tree names it: a linked tree whose only change is in a file marked
-  assume-unchanged, with nothing blocked there yet, is not named. And that reading must end
-  within the tree's share of the time left from the six seconds budgeted for submodules and other working trees (all that remains for a single other tree): a tree too large for it is named "could not be looked at", its failure
-  standing, at each stop made from elsewhere, also after a repair, and each such stop takes
-  about that much longer (10,000 files, 314 MB read in 0.9 seconds with a warm cache).
+  A preliminary look is not the reader that makes the judge's patch. DDF runs `git status` with
+  repository-defined filters off and dirty submodules ignored, then walks submodules after a
+  clean status. The preliminary check can miss work in assume-unchanged files or work hidden by
+  filters, line-ending conversion or Git's index/stat-cache behavior; it can also expose work
+  that plain `git status` hides. Before the remembered-tree repair, a clean preliminary result
+  could make a stop elsewhere forget a failure and print nothing, so the unchanged failure
+  blocked again on return. Now, when a failure is remembered and the preliminary check reports
+  no change, only the reader that makes the judge's patch may establish that nothing remains;
+  an incomplete read leaves the failure standing. Two limits follow. With no remembered
+  failure, DDF relies on the preliminary status/submodule check and can leave hidden work
+  unnamed; a tree with only a working-tree edit in an assume-unchanged file and no staged or
+  submodule change is one such case. A clean `git status` alone is not the whole decision,
+  because the clean-status path walks submodules. Where a failure is remembered and the
+  preliminary check reports no change, the extra patch-reader look uses the time left in that
+  tree's share, subject to the work-budget exceptions stated below. If an attempted read cannot
+  complete, the tree is named “could not be looked at” and the failure remains standing.
+  Skipped trees are counted without forgetting their failures. Repeated reader looks at later
+  stops from elsewhere can add work even after a repair; the recorded warm-cache example read
+  10,000 files, 314 MB in 0.9 seconds.
 - **The tree a stop is in is the one Git says.** A directory under the Git common
   directory was taken for one of Git's own files, and Git was not asked: in a bare
   repository with its working trees inside it, a stop made from a linked tree did not

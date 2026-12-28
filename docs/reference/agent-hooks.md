@@ -615,15 +615,16 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   working tree remembers what it saw: a line that is gone is forgotten, so it blocks again
   if it comes back, and a number that fell is remembered as the lower one. A stop that did
   not look (the session's directory was not in that linked working tree) forgets nothing,
-  names the tree and says at every such stop that a failure stands there. Such a stop
-  looks at that tree with `git status`, which is not the reading the judge's patch is
-  made by: it does not show a change in a file marked assume-unchanged, nor one that a
-  clean filter or the line-ending settings of the repository hide (the judge's patch is
-  made with the repository's filters off). So where something of the tree is
-  remembered, `git status` saying nothing forgets nothing: the tree is read the way a
-  stop from inside it reads it, and only that reading finding nothing forgets; a change
-  it finds names the tree, and a tree it cannot read (a path marked skip-worktree) is
-  named as one that could not be looked at. What is staged
+  names the tree and says at every such stop that a failure stands there. Such a stop uses a
+  preliminary check, not the reader that makes the judge's patch. DDF runs `git status` with
+  repository-defined filters off and dirty submodules ignored, then walks the submodules if
+  that status is clean. This check can miss a working-tree edit in an assume-unchanged file, or
+  work still hidden by filters, line-ending conversion or Git's index/stat-cache behavior. It
+  can also find a change that plain `git status` hides. Where a failure is remembered and the
+  preliminary check reports no change, the tree is read as a stop from inside it reads it. Only
+  that reader finding nothing forgets the failure; a change it finds names the tree, and a tree
+  it cannot read, such as a path marked skip-worktree, is named as one that could not be looked
+  at. What is staged
   is a failure of its own only in the lines the working tree's failure does not have: a
   credential that blocked while it was staged and in the working tree blocks again, as
   "Staged changes", when the file is repaired and not staged again, and the message says
@@ -1158,15 +1159,19 @@ project and not judged at every stop while it is true, as stated above):
   now (prune would forget what blocked there). Git lists a main Git
   directory made apart under another name than `.git` as the main tree itself: a session
   that began in a linked tree of such a repository has that entry named so at every stop,
-  and prune does not change it. Where nothing is remembered of a tree, `git status` alone decides whether it is
-  named: a tree whose only change is in a file marked assume-unchanged (or one a clean
-  filter or the line-ending settings hide from `git status`), and in which nothing has
-  blocked yet, is not named by a stop made from another tree. Where something is
-  remembered of a tree and `git status` there shows nothing, the tree is read with the
-  judge's own reader within that tree's share of the remaining time (all that remains when it is the only other tree); a tree too large to read in that time (that reader hashes every
-  tracked file again: 10,000 files, 314 MB took 0.9 seconds with a warm cache) is named
-  "could not be looked at", with its failure standing, at each stop made from elsewhere,
-  also after the failure was repaired, and each such stop takes about that much longer. A
+  and prune does not change it. Where nothing is remembered of a tree, the preliminary
+  status/submodule check decides whether it is named. For example, a tree with only a
+  working-tree edit in an assume-unchanged file, no staged or submodule change and no
+  remembered failure is not named. A change hidden by a filter or line-ending conversion can
+  also go unnamed; this is not guaranteed, because DDF neutralizes repository-defined filters
+  and Git's index/stat cache affects which changes status detects. Where a failure is
+  remembered and the preliminary check reports no change, DDF uses the reader that makes the
+  judge's patch, with the time left in that tree's share and the work-budget exceptions
+  described above. An attempted read that cannot complete is reported as “could not be looked
+  at”, with the failure still standing. A skipped tree is counted without forgetting its
+  failure. Later stops from elsewhere can repeat this work even after a repair. The reader
+  hashes tracked files again: the recorded warm-cache example read 10,000 files, 314 MB in 0.9
+  seconds. A
   tree in which a failure has blocked is named with that ("a failure stands there") at
   every stop, before the others; for the trees a stop's line
   does not name, and for the ones it only counts, the line gives their number ("among
