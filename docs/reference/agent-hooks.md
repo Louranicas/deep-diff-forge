@@ -1296,7 +1296,7 @@ project and not judged at every stop while it is true, as stated above):
   | the project's tree, when the stop is in a linked one | the same, of what is left then |
   | the asks a stop owes, three at most: the commit whose turn it is, the one with fewer attempts asked about longest ago, the oldest commit never asked about | what is left, less 5 seconds for each owed ask after it; when that is under 3 seconds, 3 seconds. Not made with under 3 seconds left. |
   | the other commits | what is left; not made with under 3 seconds left |
-  | the submodules and up to sixteen other working trees, looked at and not judged | The stop budgets 6 seconds for both. It checks the project's own submodules first, with an ordinary limit of up to 3 seconds. Each other tree's `git status` gets half the remaining time, or all of it when only one tree remains. After a clean status the submodule walk can use that share afresh. |
+  | the submodules and up to sixteen other working trees, looked at and not judged | The stop budgets 6 seconds for both. It checks the project's own submodules first, with an ordinary limit of up to 3 seconds. Each other tree gets half the time left, or all of it for the last turn. A share under 200 milliseconds is skipped. After verifying the tree's identity, DDF gives the status phase the time left in that share. After a clean status the submodule walk starts afresh with the same allowance as the status phase. |
 
   No judge run gets more than 30 seconds. The stop can take longer than 45 seconds for the reasons under “Hook work budgets”. A
   run that was stopped says what time it had. A tree is read (Git) when its turn comes,

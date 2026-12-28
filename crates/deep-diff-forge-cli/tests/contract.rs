@@ -4974,8 +4974,8 @@ fn the_ledger_s_agent_checks_are_said_to_count_attempts() {
     );
 }
 
-/// The last row of the table of a stop's order (her report 5, section 3).
-const KI504_LAST_ROW: &str = "| the submodules and up to sixteen other working trees, looked at and not judged | The stop budgets 6 seconds for both. It checks the project's own submodules first, with an ordinary limit of up to 3 seconds. Each other tree's `git status` gets half the remaining time, or all of it when only one tree remains. After a clean status the submodule walk can use that share afresh. |";
+/// The last row of the table of a stop's order (her report 5, section 3, and report 6, row 5).
+const KI504_LAST_ROW: &str = "| the submodules and up to sixteen other working trees, looked at and not judged | The stop budgets 6 seconds for both. It checks the project's own submodules first, with an ordinary limit of up to 3 seconds. Each other tree gets half the time left, or all of it for the last turn. A share under 200 milliseconds is skipped. After verifying the tree's identity, DDF gives the status phase the time left in that share. After a clean status the submodule walk starts afresh with the same allowance as the status phase. |";
 
 /// Texts of KI-504 no other test holds, Astra's (her reports 2 to 7 on the words): each once in its
 /// document, and once between the words before it and the words after it.
