@@ -6,10 +6,10 @@
 //! environment, its bounded launcher, its parser and its decision) and show that decision.
 //!
 //! "Admitted" is the version's admission and nothing more: no repository, configuration or judge
-//! is read here. The version shown is the one the decision was made on, from its one start; the
-//! program is shown as it was given to the launcher, never as a path looked up beside it (which
-//! file a bare name reaches is the launcher's to know: KI-521). Nothing here clears an admission
-//! or a hold (`begin_request` is a request's entry, never a diagnostic's).
+//! is read here. The version shown is the one the decision holds; the program shown is the name
+//! the admission was given, and no line here says which file that name reaches (KI-521). Nothing
+//! here clears an admission or a hold (`begin_request` is a request's entry, never a
+//! diagnostic's).
 
 use deep_diff_forge_core::display_safe_bounded_ends;
 use deep_diff_forge_core::git_admission::{Admitted, How, NotAdmitted, require};
@@ -25,7 +25,7 @@ pub(crate) struct GitShown {
 }
 
 impl GitShown {
-    /// Ask the admission for the Git program and environment every acquisition starts with.
+    /// Ask the admission with the default Git program name and environment of an acquisition.
     pub(crate) fn ask() -> Self {
         let options = GitAcquireOptions::default();
         Self {
@@ -39,8 +39,8 @@ impl GitShown {
         self.decision.is_ok()
     }
 
-    /// `text` with the program as given to the launcher, on one line: every control and hidden
-    /// character escaped, bounded (a cut keeps both ends).
+    /// `text` with the program name the admission was given, on one line: every control and
+    /// hidden character escaped, bounded (a cut keeps both ends).
     fn line(&self, text: &str) -> String {
         display_safe_bounded_ends(&format!("{text} [program: {}]", self.program), SHOWN_MOST)
     }
