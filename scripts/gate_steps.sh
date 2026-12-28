@@ -19,6 +19,7 @@
 # becomes `skipped: N tests ignored`. The contract matrix's line `real rows: N run, M skipped` is
 # carried as it is. Every step is recorded in the file $gate_steps (one line each: name, status,
 # seconds, what it skipped; tab-separated) for gate_receipt. $failed counts the failed steps.
+# $gate_unrecorded names each step whose line could not be written, with its status, passed or not.
 #
 # gate_on: asks Git, before the first step, which commit the gate is of, and prints it (`gate on <id>`,
 # and whether something is uncommitted). $gate_commit holds it until the receipt is written: nothing
@@ -27,18 +28,23 @@
 # gate_receipt <file> <commit> [<evidence>]: writes the gate's receipt, JSON: the commit ($gate_commit),
 # what Git said of the checkout when the gate began and says now (`at_start`, `at_end`: each lookup with
 # its exit status; `uncommitted_changes` is true where either saw one, and null where one could not be
-# asked), when the gate began, each step (name, status, seconds, and `skipped` where it said so), the
-# `failures`, their number (`failed`; `failed_steps` counts the steps alone) and the `result`. Of the
-# directory in which the test step kept its evidence (scripts/test_step.sh) it says the path, the
+# asked), when the gate began, each recorded step (name, status, seconds, and `skipped` where it said
+# so), the `failures`, their number (`failed`; `failed_steps` is $failed, the steps alone) and the
+# `result`. Step records that were not written, cannot be read or do not have $failed failed steps are
+# one failure beside the steps', which says what is missing. Of the directory in which the test step
+# kept its evidence (scripts/test_step.sh) it says the path, the
 # SHA-256 of its `evidence.json`, whether each file is there, whole, as `evidence.json` names it
 # (`collected`), and whether it is this gate's evidence (`complete`): collected, and of a full commit id
 # that is the same where the gate and the tests began, where the tests ended and now. These are looks at
 # four moments: a change that was made and taken back between two of them is not seen. Evidence that is
 # not complete is one failure beside the steps', with its reason in `why`. The receipt is kept with the
 # evidence too, as `gate-receipt.json`; a receipt whose copy could not be written is of a failed gate.
-# Prints one line on the evidence. Exit status: 0, 3 where the evidence is not complete and the receipt
-# says so, 1 where no receipt was written. Needs python3, as the gate does.
+# Prints one line on the evidence, before the receipt says that the gate passed: where that line cannot
+# be written either, the receipt is of a failed gate and has no copy. Exit status: 0; where the receipt
+# says so, 3 (the evidence is not complete), 4 (the step records are not whole) or 5 (both); where no
+# receipt was written, 6 (nor are the step records whole) or another. Needs python3, as the gate does.
 failed=0
+gate_unrecorded=
 gate_started=$(date -u +%FT%TZ)
 
 # The time in microseconds: bash 5's EPOCHREALTIME (its decimal mark taken out), else whole
@@ -78,6 +84,14 @@ gate_verdicts() {
     END { if (n > max) print "    (" n - max " more lines of verdicts cut; the whole output is in the kept file)" }'
 }
 
+# gate_record <name> <status> <seconds> <what it skipped>: the step's line in $gate_steps.
+gate_record() {
+  printf '%s\t%s\t%s\t%s\n' "$@" >>"$gate_steps" && return
+  gate_unrecorded="$gate_unrecorded$2 $1
+"
+  echo "    its record could not be written to $gate_steps"
+}
+
 step() {
   local name="$1" start out status us seconds skip rows ignored
   shift
@@ -97,7 +111,7 @@ step() {
     printf '%s\n' "$out" | gate_verdicts
     printf '%s\n' "$out" | tail -15 | sed 's/^/    /'
   fi
-  printf '%s\t%s\t%s\t%s\n' "$name" "$status" "$seconds" "${skip#skipped: }" >>"$gate_steps"
+  gate_record "$name" "$status" "$seconds" "${skip#skipped: }"
 }
 
 # gate_looks: what Git says of the checkout: the commit (`unknown` where the lookup failed), that
@@ -125,9 +139,10 @@ gate_on() {
 }
 
 gate_receipt() {
-  python3 -P -E - "$1" "$2" "${gate_began:-}" "$(gate_looks)" "$gate_started" "$gate_steps" "${3:-}" <<'PY'
+  python3 -P -E - "$1" "$2" "${gate_began:-}" "$(gate_looks)" "$gate_started" "$gate_steps" "${3:-}" \
+    "$failed" "$gate_unrecorded" <<'PY'
 import hashlib, json, os, re, sys
-path, commit, began, now, started, steps, evidence = sys.argv[1:8]
+path, commit, began, now, started, steps, evidence, failed, unrecorded = sys.argv[1:10]
 
 
 def looks(text):
@@ -189,10 +204,48 @@ def write(name, mode, text):
         out.write(text)
 
 
+def say(fd, line):
+    """Writes `line` past Python's buffers, so that a failure is told here and not at the exit."""
+    left = os.fsencode(line + "\n")
+    while left:
+        left = left[os.write(fd, left):]
+
+
+def recorded():
+    """The recorded steps, the names of the failed ones, and why the records are not whole, if they are not."""
+    rows, wrong = [], []
+    lost = [line.split(" ", 1) for line in unrecorded.splitlines()]
+    if lost:
+        wrong.append("not written: " + ", ".join(f"{status} {name}" for status, name in lost))
+    try:
+        with open(steps, encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                try:
+                    name, status, seconds, skipped = line.rstrip("\n").split("\t", 3)
+                    row = {"name": name, "status": status, "seconds": float(seconds)}
+                    if not line.endswith("\n") or status not in ("PASS", "FAIL", "SKIP"):
+                        raise ValueError
+                except ValueError:
+                    wrong.append(f"no step's record: {line[:200]!r}")
+                    continue
+                if skipped:
+                    row["skipped"] = skipped
+                rows.append(row)
+    except OSError as error:
+        wrong.append(f"not read: {error}")
+    names = [row["name"] for row in rows if row["status"] == "FAIL"]
+    if len(names) != failed:
+        wrong.append(f"steps that failed: {failed}, recorded as failed: {len(names)}")
+    names += [name for status, name in lost if status == "FAIL"]
+    names = names[:failed] + ["(failed, and has no record)"] * (failed - len(names))
+    return rows, names, "; ".join(wrong)
+
+
 def receipt(said):
     """The receipt's text with `said` of the evidence."""
-    failures = [f"step: {row['name']}" for row in rows if row["status"] == "FAIL"]
-    failed_steps = len(failures)
+    failures = [f"step: {name}" for name in failed_names]
+    if records_why:
+        failures.append(f"step records: {records_why}")
     if said and not said["complete"]:
         failures.append(f"test evidence: {said['why']}")
     whole = {
@@ -202,7 +255,7 @@ def receipt(said):
         "at_end": at_end,
         "started": started,
         "steps": rows,
-        "failed_steps": failed_steps,
+        "failed_steps": failed,
         "failures": failures,
         "failed": len(failures),
         "result": "fail" if failures else "pass",
@@ -214,31 +267,29 @@ def receipt(said):
 
 at_start, at_end = looks(began), looks(now)
 changes = [seen["uncommitted_changes"] for seen in (at_start, at_end) if seen]
-rows = []
-with open(steps, encoding="utf-8", errors="replace") as lines:
-    for line in lines:
-        name, status, seconds, skipped = line.rstrip("\n").split("\t", 3)
-        row = {"name": name, "status": status, "seconds": float(seconds)}
-        if skipped:
-            row["skipped"] = skipped
-        rows.append(row)
+failed = int(failed)
+rows, failed_names, records_why = recorded()
 said = kept() if evidence else None
 copy = os.path.join(evidence, "gate-receipt.json")
 made = False
 try:
     if said and said["complete"]:
-        # (until its copy is there the receipt is of a gate that failed, whatever stops this)
+        # (until its copy is there and the evidence's line is out, the receipt is of a gate that failed,
+        # whatever stops this)
         text = receipt(said)
         said = dict(said, complete=False, why="the receipt's copy was not written yet")
         write(path, "w", receipt(said))
+        part = "copy"
         try:
             with open(copy, "xb") as out:
                 made = True
                 out.write(text.encode())
+            part = "closing output"
+            say(1, f"test evidence: {evidence} (evidence.json {said['sha256']}); the receipt is prepared")
             said = dict(said, complete=True)
             del said["why"]
         except OSError as error:
-            said["why"] = f"the receipt's copy: {error}"
+            said["why"] = f"the receipt's {part}: {error}"
             if made:
                 made = False
                 os.unlink(copy)
@@ -246,12 +297,19 @@ try:
 except OSError as error:
     if made:
         os.unlink(copy)
-    print(f"receipt: {type(error).__name__}: {error}; a file at {path} is not this gate's receipt", file=sys.stderr)
-    sys.exit(1)
-if said and said["complete"]:
-    print(f"test evidence: {evidence} (evidence.json {said['sha256']})")
-elif said:
-    print(f"test evidence: NOT COMPLETE in {evidence}: {said['why']}", file=sys.stderr)
-    sys.exit(3)
+    ends = 6 if records_why else 1
+    lines = [f"receipt: {type(error).__name__}: {error}; a file at {path} is not this gate's receipt"]
+else:
+    lost = bool(said) and not said["complete"]
+    ends = {(False, False): 0, (True, False): 3, (False, True): 4, (True, True): 5}[lost, bool(records_why)]
+    lines = [f"test evidence: NOT COMPLETE in {evidence}: {said['why']}"] if lost else []
+if records_why:
+    lines.append(f"step records: NOT WHOLE: {records_why}")
+try:
+    for line in lines:
+        say(2, line)
+except OSError:
+    pass  # (the exit status says it too)
+sys.exit(ends)
 PY
 }

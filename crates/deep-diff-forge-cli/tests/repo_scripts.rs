@@ -2243,6 +2243,57 @@ impl Gate {
         );
         receipt
     }
+
+    /// The gate that ended as `gated` failed for its step records, for `why`, beside the failed `steps`:
+    /// its exit status, its last lines and the receipt on disk (returned) all say so.
+    fn failed_for_its_records(
+        &self,
+        gated: &Gated,
+        what: &str,
+        passed: usize,
+        steps: &[&str],
+        why: &str,
+    ) -> serde_json::Value {
+        let said = &gated.said;
+        assert!(!gated.out.status.success(), "{what}: {said}");
+        let failed = steps.len() + 1;
+        let ends = format!(
+            "steps passed: {passed}, skipped: 0, failed: {failed} (failed steps: {}; step records: 1)\n\
+             steps failed: {failed}\n",
+            steps.len()
+        );
+        assert!(said.ends_with(&ends), "{what}: {said}");
+        let receipt = json(&self.receipt());
+        let failures: Vec<&str> = receipt["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap())
+            .collect();
+        let (records, named) = failures.split_last().unwrap();
+        assert!(
+            records.starts_with(&format!("step records: {why}")),
+            "{what}: {receipt}"
+        );
+        assert!(
+            named
+                .iter()
+                .copied()
+                .eq(steps.iter().map(|step| format!("step: {step}"))),
+            "{what}: {receipt}"
+        );
+        assert_eq!(
+            [&receipt["failed"], &receipt["failed_steps"]],
+            [failed, steps.len()],
+            "{what}: {receipt}"
+        );
+        assert_eq!(receipt["result"], "fail", "{what}: {receipt}");
+        // what was recorded is kept as it was, and no step is invented for what was not
+        let recorded = receipt["steps"].as_array().unwrap().iter();
+        let kept = recorded.filter(|step| step["status"] == "PASS").count();
+        assert_eq!(kept, passed, "{what}: {receipt}");
+        receipt
+    }
 }
 
 /// R4 in the gate: its own lines before the first step, around the test step and at its receipt, run
@@ -2402,6 +2453,230 @@ fn a_gate_whose_evidence_or_receipt_failed_says_one_failure_everywhere() {
         "{}",
         gated.said
     );
+}
+
+/// Vesper's answer 61, 1: a step record that was not written, is gone or cannot be read is one failure of
+/// its own beside the steps'. The steps that failed are those that the gate's shell counted; the exit
+/// status, the last lines, the receipt and its copy say the same numbers, and none says that it passed.
+#[test]
+fn a_gate_whose_step_records_are_not_whole_says_one_failure_more_everywhere() {
+    // `$gate_steps` is a directory, or on a full device, while one step's record is appended
+    const AWAY: &str = r#"step plain true
+away='mv "$0" "$0.kept" && mkdir "$0"'; full='mv "$0" "$0.kept" && ln -s /dev/full "$0"'
+back() { { rm "$gate_steps" 2>/dev/null || rmdir "$gate_steps"; } && mv "$gate_steps.kept" "$gate_steps"; }
+"#;
+    let gate = Gate::new("gate-records");
+    let tree = step_repository(&gate.s, "gate");
+    let lost_row = "step plain true; step red false
+sed '/^red/d' \"$gate_steps\" >\"$gate_steps.new\" && mv \"$gate_steps.new\" \"$gate_steps\"";
+    let quiet = format!("{AWAY}step quiet sh -c \"$away\" \"$gate_steps\"; back");
+    let red = format!("{AWAY}step red sh -c \"$away; exit 3\" \"$gate_steps\"; back");
+    let full = format!("{AWAY}step quiet sh -c \"$full\" \"$gate_steps\"; back");
+    let torn = "printf torn >>\"$gate_steps\"";
+    let no_row = "steps that failed: 1, recorded as failed: 0";
+    for (what, pass1, earlier, spoil, passed, steps, why) in [
+        (
+            "a failed step's row is gone",
+            "0",
+            lost_row,
+            ":",
+            2,
+            &["(failed, and has no record)"][..],
+            no_row.to_owned(),
+        ),
+        (
+            "a passed step's append",
+            "0",
+            &quiet,
+            ":",
+            2,
+            &[],
+            "not written: PASS quiet".to_owned(),
+        ),
+        (
+            "a failed step's append",
+            "0",
+            &red,
+            ":",
+            2,
+            &["red"],
+            format!("not written: FAIL red; {no_row}"),
+        ),
+        (
+            "a passed step's append, the tests failed",
+            "101",
+            &quiet,
+            ":",
+            1,
+            &["test"],
+            "not written: PASS quiet".to_owned(),
+        ),
+        (
+            "a full device",
+            "0",
+            &full,
+            ":",
+            2,
+            &[],
+            "not written: PASS quiet".to_owned(),
+        ),
+        (
+            "a torn row",
+            "0",
+            "",
+            torn,
+            1,
+            &[],
+            "no step's record: 'torn'".to_owned(),
+        ),
+        (
+            "no records",
+            "0",
+            "",
+            "rm \"$gate_steps\"",
+            0,
+            &[],
+            "not read: ".to_owned(),
+        ),
+    ] {
+        if what == "a full device" && !Path::new("/dev/full").exists() {
+            continue; // (macOS has none)
+        }
+        let gated = gate.run(&tree, pass1, [earlier, "", spoil]);
+        let receipt = gate.failed_for_its_records(&gated, what, passed, steps, &why);
+        let recorded = receipt["steps"].as_array().unwrap();
+        assert_eq!(
+            recorded.len() - passed,
+            usize::from(pass1 != "0"),
+            "{what}: {receipt}"
+        );
+        assert_eq!(
+            receipt["test_evidence"]["complete"], true,
+            "{what}: {receipt}"
+        );
+        assert_eq!(
+            json(&gated.evidence.join("gate-receipt.json")),
+            receipt,
+            "{what}"
+        );
+    }
+}
+
+/// Beside evidence that is lost, or a receipt that is not written, records that are not whole are counted
+/// once, and so is the other.
+#[test]
+fn a_gate_whose_step_records_and_evidence_failed_says_two_failures() {
+    let gate = Gate::new("gate-records-beside");
+    let tree = step_repository(&gate.s, "gate");
+    let torn = "printf torn >>\"$gate_steps\"";
+    for (spoil, written) in [
+        ("rm evidence.json", true),
+        ("mkdir \"$DDF_GATE_RECEIPT\"", false),
+    ] {
+        let gated = gate.run(&tree, "0", ["", "", &format!("{torn}; {spoil}")]);
+        let said = &gated.said;
+        assert!(!gated.out.status.success(), "{spoil}: {said}");
+        assert!(
+            said.ends_with(
+                ", failed: 2 (failed steps: 0; step records: 1; test evidence or receipt: 1)\nsteps failed: 2\n"
+            ),
+            "{spoil}: {said}"
+        );
+        assert_eq!(
+            said.contains("receipt: NOT WRITTEN ("),
+            !written,
+            "{spoil}: {said}"
+        );
+        assert!(
+            !gated.evidence.join("gate-receipt.json").exists(),
+            "{spoil}"
+        );
+        if written {
+            let receipt = json(&gate.receipt());
+            assert_eq!(
+                [&receipt["failed"], &receipt["failed_steps"]],
+                [2, 0],
+                "{receipt}"
+            );
+            assert_eq!(
+                receipt["failures"].as_array().unwrap().len(),
+                2,
+                "{receipt}"
+            );
+        }
+    }
+}
+
+/// Vesper's answer 61, 1: the evidence's line is written before the receipt says that the gate passed.
+/// Where the receipt's program cannot write it, and the gate's last lines can be, the receipt is of a gate
+/// that failed, as they say, and there is no copy that says otherwise.
+#[test]
+fn a_gate_whose_receipt_s_closing_output_failed_has_no_receipt_that_passed() {
+    let gate = Gate::new("gate-closing");
+    let tree = step_repository(&gate.s, "gate");
+    let gated = gate.run(&tree, "0", ["", "", ":"]);
+    let receipt = gate.receipt();
+    let closing = format!(
+        "); the receipt is prepared\nreceipt: {}\nsteps passed: 1, ",
+        receipt.display()
+    );
+    assert!(
+        gated.out.status.success() && gated.said.contains(&closing),
+        "(control) {}",
+        gated.said
+    );
+    assert_eq!(json(&receipt)["result"], "pass", "(control)");
+
+    let why = "the receipt's closing output: ";
+    for to in [">&-", ">/dev/full"] {
+        if to == ">/dev/full" && !Path::new("/dev/full").exists() {
+            continue; // (macOS has none)
+        }
+        let earlier = format!("python3() {{ command python3 \"$@\" {to}; }}");
+        let gated = gate.run(&tree, "0", [&earlier, "", ":"]);
+        let receipt = gate.failed_for_its_evidence(&gated, to, why);
+        assert_eq!(
+            receipt["test_evidence"]["collected"], true,
+            "{to}: {receipt}"
+        );
+        assert!(
+            !gated.evidence.join("gate-receipt.json").exists(),
+            "{to}: a copy that says it passed"
+        );
+        assert!(names_its_files(&gated.evidence), "{to}");
+    }
+    // nor can it say why: the last lines and the receipt still do, and tests that failed are one more
+    let earlier = "python3() { command python3 \"$@\" >&- 2>&-; }";
+    for (pass1, steps) in [("0", 0), ("101", 1)] {
+        let gated = gate.run(&tree, pass1, [earlier, "", ":"]);
+        let failed = steps + 1;
+        let ends = format!(
+            ", failed: {failed} (failed steps: {steps}; test evidence or receipt: 1)\nsteps failed: {failed}\n"
+        );
+        assert!(
+            !gated.out.status.success() && gated.said.ends_with(&ends),
+            "{pass1}: {}",
+            gated.said
+        );
+        let receipt = json(&gate.receipt());
+        assert_eq!(
+            [&receipt["failed"], &receipt["failed_steps"]],
+            [failed, steps],
+            "{receipt}"
+        );
+        assert_eq!(receipt["result"], "fail", "{receipt}");
+        assert!(
+            receipt["test_evidence"]["why"]
+                .as_str()
+                .unwrap()
+                .starts_with(why),
+            "{receipt}"
+        );
+        assert!(
+            !gated.evidence.join("gate-receipt.json").exists(),
+            "{pass1}"
+        );
+    }
 }
 
 /// Vesper's report 2, D2, and answer 60, A: the evidence is the gate's only where one full commit id is
