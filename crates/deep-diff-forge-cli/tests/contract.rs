@@ -5079,7 +5079,8 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
 
 /// The security reader's texts (Vesper's report 2 on the words, rows R1 and R2 and her four texts for
 /// KI-520): each whole, once in its document, and once between the words before it and the words
-/// after it, however the lines are broken. (R3 is with the table it stands before, above.)
+/// after it, however the lines are broken. (R3 is with the table it stands before, above.) Row B of
+/// her report 3 is held as three whole rows of the table of versions: the first two end alike.
 #[test]
 fn vesper_2_the_rows_on_the_words_are_placed() {
     let joined = |document: &str| {
@@ -5137,6 +5138,27 @@ fn vesper_2_the_rows_on_the_words_are_placed() {
             "an incomplete read leaves the failure standing. ",
             "Two limits follow. With no remembered failure, DDF relies on the preliminary status/submodule check and can leave hidden work unnamed; a tree with only a working-tree edit in an assume-unchanged file and no staged or submodule change is one such case. A clean `git status` alone is not the whole decision, because the clean-status path walks submodules. Where a failure is remembered and the preliminary check reports no change, the extra patch-reader look uses the time left in that tree's share, subject to the work-budget exceptions stated below. If an attempted read cannot complete, the tree is named “could not be looked at” and the failure remains standing. Skipped trees are counted without forgetting their failures. Repeated reader looks at later stops from elsewhere can add work even after a repair; the recorded warm-cache example read 10,000 files, 314 MB in 0.9 seconds.",
             " - **The tree a stop is in is the one Git says.**",
+        ),
+        (
+            "B, v0.11.0",
+            "SECURITY.md",
+            "under the owner's compatibility exception of 2026-12-25. | ",
+            "| `v0.11.0` (2026-11-25) | Published, superseded | No. A commit left without its stop could loosen the policy for itself and for the next session's own work ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. Sections 1, 2, 7 and 17 of [DDF-2026-013](docs/advisories/DDF-2026-013.md) were measured on it too; 0.11.2 repairs the findings identified as fixed in those sections; their stated limits remain, including KI-368 in section 17. |",
+            " | `v0.10.0` (2026-11-23) | Published, superseded |",
+        ),
+        (
+            "B, v0.10.0",
+            "SECURITY.md",
+            "0.11.2 repairs the findings identified as fixed in those sections; their stated limits remain, including KI-368 in section 17. | ",
+            "| `v0.10.0` (2026-11-23) | Published, superseded | No. `eval` and `agent doctor --gate` with the reader of their output gone ([DDF-2026-011](docs/advisories/DDF-2026-011.md)), and a source file a stray byte makes binary ([DDF-2026-006](docs/advisories/DDF-2026-006.md), the miss it declared); 0.11.0 fixes them. The next session's own work judged under a left commit's edit of the policy ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. Sections 1, 2, 7 and 17 of [DDF-2026-013](docs/advisories/DDF-2026-013.md) were measured on it too; 0.11.2 repairs the findings identified as fixed in those sections; their stated limits remain, including KI-368 in section 17. |",
+            " | `v0.9.0` (2026-11-18) | Published, superseded |",
+        ),
+        (
+            "B, v0.9.0",
+            "SECURITY.md",
+            "0.11.2 repairs the findings identified as fixed in those sections; their stated limits remain, including KI-368 in section 17. | ",
+            "| `v0.9.0` (2026-11-18) | Published, superseded | No. A journal one fault could block ([DDF-2026-004](docs/advisories/DDF-2026-004.md)), a quoted CI privilege grant ([DDF-2026-005](docs/advisories/DDF-2026-005.md)), a source change an attribute made unreadable ([DDF-2026-006](docs/advisories/DDF-2026-006.md)), GitLab and fine-grained GitHub tokens ([DDF-2026-007](docs/advisories/DDF-2026-007.md)), a judge's leftover process ([DDF-2026-008](docs/advisories/DDF-2026-008.md)) and a findings gate with its reader gone ([DDF-2026-010](docs/advisories/DDF-2026-010.md)); 0.10.0 fixes them. Sections 1, 2 and 7 of [DDF-2026-013](docs/advisories/DDF-2026-013.md) were measured on it too; 0.11.2 repairs the findings identified as fixed in those sections; their stated limits remain. |",
+            " | `v0.8.4` (2026-11-17) | Published, superseded |",
         ),
     ] {
         let joined = joined(document);
