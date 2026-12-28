@@ -181,7 +181,7 @@ pub const RECORD_PREFIXES: [&str; 2] = ["PDOOR-RECORD ", "PDOOR-OBSERVED "];
 /// The most bytes one record takes with its frame. On Linux a pipe takes that much in one write
 /// whole (`PIPE_BUF`), so no other writer's text gets into it; elsewhere that bound can be smaller
 /// (macOS's is 512 bytes) and a longer record can be cut into there.
-pub const RECORD_BYTES: usize = 4096;
+const RECORD_BYTES: usize = 4096;
 
 /// Write the record `line` on this process's standard error directly (not through the harness's
 /// capture), in one write: a line feed, the record, a line feed. So it stands on a line of its own
@@ -190,7 +190,7 @@ pub const RECORD_BYTES: usize = 4096;
 /// which `scripts/hook_attempts.py` puts together again.
 ///
 /// # Panics
-/// Where `line` is no one line, or is too long for [`RECORD_BYTES`], or was not written whole: a
+/// Where `line` is no one line, or is too long (4096 bytes with its frame), or was not written whole: a
 /// record that is cut or lost fails its test.
 pub fn record(line: &str) {
     if let Err(why) = framed(&mut std::io::stderr().lock(), line) {
