@@ -4098,6 +4098,9 @@ fn spawnf_texts_are_placed() {
             format!("can run a hook. {SPAWNF_MCP} MCP `review_change` reports each refusal"),
         ),
         ("CHANGELOG.md", format!("\n{SPAWNF_CHANGELOG}\n")),
+        ("CHANGELOG.md", format!("\n{SPAWNF_CHANGELOG_RUST}\n")),
+        // (and no copy of it inside another line, or on a last line without its end)
+        ("CHANGELOG.md", SPAWNF_CHANGELOG_RUST.to_owned()),
         (
             COMMANDS,
             format!("unless the failure requires refusal. {SPAWNF_READING} DDF takes paths"),
