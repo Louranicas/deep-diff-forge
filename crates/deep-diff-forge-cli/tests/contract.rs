@@ -4904,8 +4904,8 @@ const KI492_SMOKES: [Ki492Smoke; 2] = [
         "docs/END_TO_END_DEPLOYMENT.md",
         "\nDaemon:\n\n",
         [
-            "Use two terminals with the same account and `XDG_RUNTIME_DIR`. Choose a startup wait limit for this smoke test and start with the default socket unused. In the first terminal run the daemon in the foreground. The other commands use this path by default.",
-            "In the second terminal run `deep-diff-forge daemon health`. The socket path can appear before the daemon listens. If no daemon answers (exit 6) while the first terminal is still starting the daemon, wait and retry the health check within that limit. If startup fails, health reports another error or the wait expires, fail the smoke test and interrupt the foreground command if it is still running. Only after health succeeds, run these commands in the second terminal.",
+            "Use the same account in both terminals and set `XDG_RUNTIME_DIR` to the same absolute path in both. Choose a startup wait limit for this smoke test and start with the default socket unused. In the first terminal run the daemon in the foreground. The other commands use this path by default.",
+            "In the second terminal run `deep-diff-forge daemon health`. The socket path can appear before the daemon listens. Read the diagnostic as well as the exit code. Retry only if the daemon is still starting and the diagnostic says no daemon answered (exit 6). Wait between attempts and keep to the startup limit. If the diagnostic says this account cannot use the daemon (also exit 6), fail the smoke test immediately. Startup failure, any other health error or an expired wait also fails the test. On failure, interrupt the foreground command if it is still running. Only after health succeeds, run these commands in the second terminal.",
         ],
         [
             "deep-diff-forge daemon start --foreground --socket \"$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock\"",
@@ -4918,7 +4918,7 @@ const KI492_SMOKES: [Ki492Smoke; 2] = [
         "\nDaemon, when included:\n\n",
         [
             "Use two terminals in the same directory with the same account and runtime environment. Choose a startup wait limit for this smoke test and start with the default socket unused. In the first terminal run the daemon in the foreground.",
-            "In the second terminal run `target/release/deep-diff-forge daemon health`. The socket path can appear before the daemon listens. If no daemon answers (exit 6) while startup is still in progress, wait and retry the health check within that limit. If startup fails, health reports another error or the wait expires, fail the smoke test and interrupt the foreground command if it is still running. Only after health succeeds, stop the daemon from the second terminal.",
+            "In the second terminal run `target/release/deep-diff-forge daemon health`. The socket path can appear before the daemon listens. Read the diagnostic as well as the exit code. Retry only if the daemon is still starting and the diagnostic says no daemon answered (exit 6). Wait between attempts and keep to the startup limit. If the diagnostic says this account cannot use the daemon (also exit 6), fail the smoke test immediately. Startup failure, any other health error or an expired wait also fails the test. On failure, interrupt the foreground command if it is still running. Only after health succeeds, stop the daemon from the second terminal.",
         ],
         [
             "target/release/deep-diff-forge daemon start --foreground",
