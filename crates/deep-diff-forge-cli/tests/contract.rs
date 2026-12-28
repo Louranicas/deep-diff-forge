@@ -4977,8 +4977,9 @@ fn the_ledger_s_agent_checks_are_said_to_count_attempts() {
 /// The last row of the table of a stop's order (her report 5, section 3, and report 6, row 5).
 const KI504_LAST_ROW: &str = "| the submodules and up to sixteen other working trees, looked at and not judged | The stop budgets 6 seconds for both. It checks the project's own submodules first, with an ordinary limit of up to 3 seconds. Each other tree gets half the time left, or all of it for the last turn. A share under 200 milliseconds is skipped. After verifying the tree's identity, DDF gives the status phase the time left in that share. After a clean status the submodule walk starts afresh with the same allowance as the status phase. |";
 
-/// Texts of KI-504 no other test holds, Astra's (her reports 2 to 7 on the words): each once in its
-/// document, and once between the words before it and the words after it.
+/// Texts of KI-504 no other test holds, Astra's (her reports 2 to 7 on the words), and
+/// Vesper's row R3 (her report 2 on the words): each once in its document, and once between the
+/// words before it and the words after it.
 #[test]
 fn ki504_the_time_budgets_of_a_stop_are_placed() {
     let after_the_table = format!("  {KI504_LAST_ROW}\n\n  ");
@@ -5041,6 +5042,12 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
             "docs/reference/agent-hooks.md",
             "such a tree is forgotten when it is no longer listed, as before.\n",
             "- The order of a stop, and its time. Of its ordinary 45-second budget a stop reserves 4 seconds to remember and report what happened. If the project has submodules or other working trees, it reserves another 6 seconds to look at them. That leaves a judging budget of 41 seconds, or 35 with both reserves. Earlier work can use some of that time before the first judge run.",
+            "\n\n  The judge-run allowances in the table below describe judging under one policy.",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "Earlier work can use some of that time before the first judge run.\n\n  ",
+            "The judge-run allowances in the table below describe judging under one policy. When a unit is judged under two policies, its two runs use the allocation described above; each later owed ask reserves 8 seconds rather than 5.",
             "\n\n  | in this order | the time one run of the judge may take |\n",
         ),
         (
