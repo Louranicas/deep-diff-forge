@@ -5089,6 +5089,20 @@ fn vesper_2_the_rows_on_the_words_are_placed() {
             "0.11.2 repairs the findings identified as fixed in that advisory; its stated limits remain, including the architectural limits in section 18 and KI-465 in section 21 under the owner's compatibility exception of 2026-12-25.",
             " |",
         ),
+        (
+            "R2a",
+            "SECURITY.md",
+            "(see \"Git subprocesses have a time limit\" below). ",
+            "The judge, the helper that hashes the rankers, and the council's Git and tuicr calls are started as leaders of their own process groups. The process runner attempts to kill the group when a supervised call reaches its normal return or error/timeout cleanup. That depends on the DDF controller remaining alive to execute that cleanup. It is not whole-tree custody: ending DDF by a signal can leave children running, and a process that leaves the group can survive. See KI-465 below. The Claude Code observation that follows is a dated client measurement, not a general DDF cleanup guarantee.",
+            " Under Claude Code 2.1.330 the client ends a timed-out hook's descendants",
+        ),
+        (
+            "R2b",
+            "docs/reference/agent-hooks.md",
+            "cost one blocked turn (below). - ",
+            "**A process the judge starts can outlive the hook.** While the DDF controller remains alive to execute its cleanup, it attempts to kill the judge's process group when the supervised call ends. A signal ending DDF can prevent that cleanup, and a process that leaves the group (`setsid`, or a double fork into its own group) can survive it. The following Claude Code result is a dated client measurement, not whole-tree custody supplied by DDF.",
+            " Claude Code 2.1.330 ends a timed-out hook's descendants",
+        ),
     ] {
         let joined = joined(document);
         assert_eq!(
@@ -5101,6 +5115,19 @@ fn vesper_2_the_rows_on_the_words_are_placed() {
             1,
             "Vesper 2, {row}: in another place of {document}: {text}"
         );
+    }
+    // of the passages they replaced, what neither document says again
+    for stale in [
+        "the whole group is killed when the call ends, however it ends",
+        "is not killed by DDF and runs on",
+        "is not killed by the hook and runs on after the stop",
+    ] {
+        for document in ["SECURITY.md", "docs/reference/agent-hooks.md"] {
+            assert!(
+                !joined(document).contains(stale),
+                "Vesper 2: a displaced phrase stands in {document}: {stale}"
+            );
+        }
     }
 }
 

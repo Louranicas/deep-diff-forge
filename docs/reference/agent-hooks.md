@@ -1529,8 +1529,11 @@ Stated limits, which the judge on the pull request covers:
   sees each, and the judge on the pull request judges what was committed. From 0.11.0 a file
   the hook cannot read, paths marked skip-worktree and a hold for a label the judge does not
   know cost one blocked turn (below).
-- **A process the judge starts that leaves its process group** (`setsid`, or a double fork
-  into a group of its own) is not killed by the hook and runs on after the stop. Claude Code
+- **A process the judge starts can outlive the hook.** While the DDF controller remains alive
+  to execute its cleanup, it attempts to kill the judge's process group when the supervised
+  call ends. A signal ending DDF can prevent that cleanup, and a process that leaves the group
+  (`setsid`, or a double fork into its own group) can survive it. The following Claude Code
+  result is a dated client measurement, not whole-tree custody supplied by DDF. Claude Code
   2.1.330 ends a timed-out hook's descendants, those in their own group or session too
   (measured 2026-11-22); one that detaches from them is ended by no one. The judge is the
   program the person who installed the hooks named. A judge that exits while a process it

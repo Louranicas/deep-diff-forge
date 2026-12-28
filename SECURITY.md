@@ -1306,13 +1306,14 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
 - **Every child DDF's process runner waits for runs in a process group of its own.** Git in a
   review's acquisition (`--git-*`, `review_change`, `review.change`) is not run by it: that
   runner kills Git alone at the time limit and returns, and a process Git started runs on
-  (see "Git subprocesses have a time limit" below). The judge, the helper
-  that hashes the rankers, and the council's Git and tuicr calls are each the leader of their
-  own group, and the whole group is killed when the call ends, however it ends (time limit,
-  output cap, normal exit); the call returns by its time limit even when something holds its
-  output (0.9.0 let a judge's leftover child stretch a stop to 75 s:
-  [DDF-2026-008](docs/advisories/DDF-2026-008.md)). A process that leaves the group (`setsid`,
-  or a double fork into its own group) is not killed by DDF and runs on. Under Claude Code
+  (see "Git subprocesses have a time limit" below). The judge, the helper that hashes the
+  rankers, and the council's Git and tuicr calls are started as leaders of their own process
+  groups. The process runner attempts to kill the group when a supervised call reaches its
+  normal return or error/timeout cleanup. That depends on the DDF controller remaining alive to
+  execute that cleanup. It is not whole-tree custody: ending DDF by a signal can leave children
+  running, and a process that leaves the group can survive. See KI-465 below. The Claude Code
+  observation that follows is a dated client measurement, not a general DDF cleanup guarantee.
+  Under Claude Code
   2.1.330 the client ends a timed-out hook's descendants, including those in their own group
   or session (measured 2026-11-22); a process that detaches from them is ended by no one.
   A judge that exits while a process it detached from its group still holds its output is not
