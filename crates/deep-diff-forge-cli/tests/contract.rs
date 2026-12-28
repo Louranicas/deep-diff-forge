@@ -4974,10 +4974,14 @@ fn the_ledger_s_agent_checks_are_said_to_count_attempts() {
     );
 }
 
+/// The last row of the table of a stop's order (her report 5, section 3).
+const KI504_LAST_ROW: &str = "| the submodules and up to sixteen other working trees, looked at and not judged | The stop budgets 6 seconds for both. It checks the project's own submodules first, with an ordinary limit of up to 3 seconds. Each other tree's `git status` gets half the remaining time, or all of it when only one tree remains. After a clean status the submodule walk can use that share afresh. |";
+
 /// Texts of KI-504 no other test holds, Astra's (her reports 2 to 5 on the words): each once in its
 /// document, and once between the words before it and the words after it.
 #[test]
 fn ki504_the_time_budgets_of_a_stop_are_placed() {
+    let after_the_table = format!("  {KI504_LAST_ROW}\n\n  ");
     for (document, before, text, after) in [
         (
             "docs/reference/agent-hooks.md",
@@ -5008,6 +5012,48 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
             "less 5 for its own staged change when there is one, ",
             "less 3 for the project's tree when the stop is in a linked tree and the project's tree has uncommitted work. To check for that work, the stop gives the `git status` phase up to 2 seconds, limited by the judging time left. After a clean status the submodule walk starts afresh with the same original allowance. Both phases share one listing extension. If the check cannot establish that the tree is clean, the stop counts it as changed. A judge run gets at most 30 seconds. If the deductions leave less than 3 seconds, the run gets what is left. For example, from a linked tree with nothing else to judge, if the full 35 seconds remain, reserving 3 for commits leaves 32 and the run gets 30.",
             " |\n  | the project's tree, when the stop is in a linked one |",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "the second took 1 second and judged the last 3. ",
+            "A slower judge can spread the work over more stops. Each stop has its own ordinary 45-second budget.",
+            " A session's start that writes the baseline says so",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "one asked about least recently first; ",
+            "all in the time left from the ordinary 45-second budget after the stop's reserves (4 seconds to finish and another 6 when there are submodules or other working trees to look at). No new commit is started with less than 3 seconds of judging time left.",
+            " Commits that are not",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "and attempts to remove eligible stale scratch.\n  ",
+            "(\"Hook work budgets\", below.)",
+            "\n  Making the patch stages nothing in the repository",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "at that stop; ",
+            "and the stop's own order and time limits. A stop budgets 45 seconds for its ordinary work, allows at most 30 seconds per judge run and keeps time for later work. The entry checks and the exceptions under “Hook work budgets” can add elapsed time.",
+            " Neither a stop nor a check sees what Git does not list",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "such a tree is forgotten when it is no longer listed, as before.\n",
+            "- The order of a stop, and its time. Of its ordinary 45-second budget a stop reserves 4 seconds to remember and report what happened. If the project has submodules or other working trees, it reserves another 6 seconds to look at them. That leaves a judging budget of 41 seconds, or 35 with both reserves. Earlier work can use some of that time before the first judge run.",
+            "\n\n  | in this order | the time one run of the judge may take |\n",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "  | the other commits | what is left; not made with under 3 seconds left |\n  ",
+            KI504_LAST_ROW,
+            "\n\n  No judge run gets more than 30 seconds.",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            after_the_table.as_str(),
+            "No judge run gets more than 30 seconds. The stop can take longer than 45 seconds for the reasons under “Hook work budgets”.",
+            " A\n  run that was stopped says what time it had.",
         ),
     ] {
         let words = repo_text(document);
