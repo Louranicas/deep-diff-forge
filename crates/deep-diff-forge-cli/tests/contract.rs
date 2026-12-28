@@ -4977,7 +4977,7 @@ fn the_ledger_s_agent_checks_are_said_to_count_attempts() {
 /// The last row of the table of a stop's order (her report 5, section 3).
 const KI504_LAST_ROW: &str = "| the submodules and up to sixteen other working trees, looked at and not judged | The stop budgets 6 seconds for both. It checks the project's own submodules first, with an ordinary limit of up to 3 seconds. Each other tree's `git status` gets half the remaining time, or all of it when only one tree remains. After a clean status the submodule walk can use that share afresh. |";
 
-/// Texts of KI-504 no other test holds, Astra's (her reports 2 to 5 on the words): each once in its
+/// Texts of KI-504 no other test holds, Astra's (her reports 2 to 7 on the words): each once in its
 /// document, and once between the words before it and the words after it.
 #[test]
 fn ki504_the_time_budgets_of_a_stop_are_placed() {
@@ -5009,8 +5009,8 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
         ),
         (
             "docs/reference/agent-hooks.md",
-            "less 5 for its own staged change when there is one, ",
-            "less 3 for the project's tree when the stop is in a linked tree and the project's tree has uncommitted work. To check for that work, the stop gives the `git status` phase up to 2 seconds, limited by the judging time left. After a clean status the submodule walk starts afresh with the same original allowance. Both phases share one listing extension. If the check cannot establish that the tree is clean, the stop counts it as changed. A judge run gets at most 30 seconds. If the deductions leave less than 3 seconds, the run gets what is left. For example, from a linked tree with nothing else to judge, if the full 35 seconds remain, reserving 3 for commits leaves 32 and the run gets 30.",
+            "\n  | the working tree the stop is in: its uncommitted change, then its staged change when that is another | ",
+            "For a stop judging under one policy, the time left for judging, less what the asks about commits can need (3 seconds when no commit of the session waits for a verdict; 5 more when one waits for its turn, 5 more when one with fewer attempts waits: 13 at most; a commit waits by the last line the session's file of judged commits has for it), less 5 for its own staged change when there is one, less 3 for the project's tree when the stop is in a linked tree and the project's tree has uncommitted work. To check for that work, the stop gives the `git status` phase up to 2 seconds, limited by the judging time left. After a clean status the submodule walk starts afresh with the same original allowance. Both phases share one listing extension. If the check cannot establish that the tree is clean, the stop counts it as changed. A judge run gets at most 30 seconds. If the deductions would leave less than 3 seconds, the stop makes no deductions for this run and gives it all the remaining judging time, up to 30 seconds. For example, from a linked tree with nothing else to judge, if the full 35 seconds remain, reserving 3 for commits leaves 32 and the run gets 30.",
             " |\n  | the project's tree, when the stop is in a linked one |",
         ),
         (
