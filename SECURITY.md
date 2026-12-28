@@ -905,8 +905,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   follow. Where nothing is remembered of a tree, `git status` alone decides whether a stop
   from another tree names it: a linked tree whose only change is in a file marked
   assume-unchanged, with nothing blocked there yet, is not named. And that reading must end
-  within the tree's share of the six seconds a stop has for looking (all six for a single
-  other tree): a tree too large for it is named "could not be looked at", its failure
+  within the tree's share of the time left from the six seconds budgeted for submodules and other working trees (all that remains for a single other tree): a tree too large for it is named "could not be looked at", its failure
   standing, at each stop made from elsewhere, also after a repair, and each such stop takes
   about that much longer (10,000 files, 314 MB read in 0.9 seconds with a warm cache).
 - **The tree a stop is in is the one Git says.** A directory under the Git common
@@ -1031,11 +1030,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   the session's directory, the client names none, and none is recorded.
 - **What the hooks do not judge, and what they name.** They judge the uncommitted and the
   staged change of the project's working tree and of a linked working tree the session's
-  directory is in, and the session's commits. Another working tree of the project that has
-  changes which are not committed is named as not judged, and so is one that was
-  removed by hand (sixteen are looked at, after everything that is judged and in six
-  seconds of their own, the ones where a failure stands first; how many were not looked
-  at, and in how many of those a failure stands, is said). Named the same way: another repository the
+  directory is in, and the session's commits. Another working tree of the project that has changes which are not committed is named as not judged, and so is one that was removed by hand. After judging, the stop looks at up to sixteen other working trees, starting with those where a failure stands. They share a six-second budget with the submodules. The stop reports how many trees it did not look at and in how many of those a failure stands. Named the same way: another repository the
   session's directory is in at a stop, a submodule with changes that are not committed in
   it, a nested repository in the project's tree, which is left out of the patch (Git cannot
   even stage one that has no commit), a directory there that Git places in this repository

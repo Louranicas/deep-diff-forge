@@ -3085,6 +3085,11 @@ fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
             "6 seconds together; one `git status` may take half of what is left of them",
             "no stop takes longer than the 45",
             "Ordinary subprocess time limits derive from the hook's remaining work budget",
+            // (the fix round of KI-504)
+            "in six seconds of their own",
+            "all six when it is the only other tree",
+            "the six seconds a stop has for looking",
+            "all six for a single other tree",
         ] {
             assert!(
                 !joined.contains(stale),
@@ -4963,6 +4968,50 @@ fn the_ledger_s_agent_checks_are_said_to_count_attempts() {
         hooks.contains(&place),
         "agent_checks: not in its place: {place}"
     );
+}
+
+/// Texts of KI-504 no other test holds, Astra's (her reports 2 to 5 on the words): each once in its
+/// document, and once between the words before it and the words after it.
+#[test]
+fn ki504_the_time_budgets_of_a_stop_are_placed() {
+    for (document, before, text, after) in [
+        (
+            "docs/reference/agent-hooks.md",
+            "uncommitted or staged changes: named, as not judged. ",
+            "After judging, the stop looks at up to sixteen other working trees, starting with those where a failure has blocked. They share a six-second budget with the submodules. Each tree's `git status` gets half the time left, or all the remaining time for the last tree. The stop says how many trees it did not reach, including those beyond the first sixteen, and forgets nothing it remembers about them.",
+            " A working tree that was removed by hand: named, with",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "judge's own reader ",
+            "within that tree's share of the remaining time (all that remains when it is the only other tree)",
+            "; a tree too large to read in that time",
+        ),
+        (
+            "SECURITY.md",
+            "And that reading must end\n  ",
+            "within the tree's share of the time left from the six seconds budgeted for submodules and other working trees (all that remains for a single other tree)",
+            ": a tree too large for it is named",
+        ),
+        (
+            "SECURITY.md",
+            "directory is in, and the session's commits. ",
+            "Another working tree of the project that has changes which are not committed is named as not judged, and so is one that was removed by hand. After judging, the stop looks at up to sixteen other working trees, starting with those where a failure stands. They share a six-second budget with the submodules. The stop reports how many trees it did not look at and in how many of those a failure stands.",
+            " Named the same way: another repository the",
+        ),
+    ] {
+        let words = repo_text(document);
+        assert_eq!(
+            words.matches(text).count(),
+            1,
+            "KI-504: not once in {document}: {text}"
+        );
+        assert_eq!(
+            words.matches(&format!("{before}{text}{after}")).count(),
+            1,
+            "KI-504: in another place of {document}: {text}"
+        );
+    }
 }
 
 /// The documents ruling 5 changed, with the guides that copy the exit codes.

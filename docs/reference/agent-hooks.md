@@ -1152,12 +1152,7 @@ project and not judged at every stop while it is true, as stated above):
   stop's verdict there, are not judged, whatever brings them onto the branch: every message
   that names the range says so.
 - Another working tree of the project that the session's directory is not in and that has
-  uncommitted or staged changes: named, as not judged. The other trees are looked at
-  last, after everything the stop judges, in six seconds of their own (each `git status`
-  may take half of what is left of them, or an even share when that is more), the trees
-  where a failure has blocked first. Sixteen are looked at; the ones beyond, and the ones the six seconds did not
-  reach, were not looked at: the stop says how many, and nothing that is remembered of
-  them is forgotten. A working tree that was removed by hand: named, with
+  uncommitted or staged changes: named, as not judged. After judging, the stop looks at up to sixteen other working trees, starting with those where a failure has blocked. They share a six-second budget with the submodules. Each tree's `git status` gets half the time left, or all the remaining time for the last tree. The stop says how many trees it did not reach, including those beyond the first sixteen, and forgets nothing it remembers about them. A working tree that was removed by hand: named, with
   `git worktree prune`, which forgets a linked tree that is gone; where a failure stands in
   it the note advises no prune but `git worktree repair` where a tree moved with `mv` is
   now (prune would forget what blocked there). Git lists a main Git
@@ -1168,8 +1163,7 @@ project and not judged at every stop while it is true, as stated above):
   filter or the line-ending settings hide from `git status`), and in which nothing has
   blocked yet, is not named by a stop made from another tree. Where something is
   remembered of a tree and `git status` there shows nothing, the tree is read with the
-  judge's own reader within that tree's share of the six seconds (all six when it is the
-  only other tree); a tree too large to read in that time (that reader hashes every
+  judge's own reader within that tree's share of the remaining time (all that remains when it is the only other tree); a tree too large to read in that time (that reader hashes every
   tracked file again: 10,000 files, 314 MB took 0.9 seconds with a warm cache) is named
   "could not be looked at", with its failure standing, at each stop made from elsewhere,
   also after the failure was repaired, and each such stop takes about that much longer. A
