@@ -3091,7 +3091,7 @@ fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
             "all six when it is the only other tree",
             "the six seconds a stop has for looking",
             "all six for a single other tree",
-            "(including the version check)",
+            "Git discovery (including the version check)",
             "one `git status` of at most 2 seconds says",
             "From a linked tree with nothing else to judge: 30 seconds",
         ] {
