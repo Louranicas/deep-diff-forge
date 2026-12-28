@@ -4752,16 +4752,48 @@ const KI465_SECTION_21: &str = r"## 21. A program DDF started can outlive DDF (K
 - **0.11.2.** Not repaired. KI-465 remains OPEN as an inherited limit under the owner's explicit compatibility exception of 2026-12-25. The limit is stated in SECURITY.md, “Residual risks and non-goals”. The exception does not close the security review's class-A finding.
 - **Stays.** The whole finding. Package CUSTODY, to establish kernel-owned custody of every inventoried child-producing surface or refuse before starting an uncovered program, is the first release-blocking package of the next release. A container or systemd unit has not been validated here as a mitigation. Do not treat DDF ending, or a direct child ending, as proof that its descendants have ended.";
 
-/// Each of the five stands once in its document, on lines of its own.
+/// The bullet of the release notes, Astra's (her report 2 on the words, section 2).
+const KI465_NOTES: &str = r"- **A program DDF started can outlive DDF (KI-465, OPEN, not repaired in 0.11.2).** If a signal ends DDF, an external program it started and that program's descendants can keep running with the invoking account's authority. Linux probes observed this on the published 0.11.1 and on 0.11.2 candidates. Neither DDF ending nor a direct child's timeout proves that all descendants have ended. On 2026-12-25 the owner accepted this inherited limit for 0.11.2 as an explicit compatibility exception. The class-A finding remains open. CUSTODY is the first release-blocking package of the next release. See [advisory DDF-2026-013](../advisories/DDF-2026-013.md), section 21, and [SECURITY.md](../../SECURITY.md#residual-risks-and-non-goals).";
+
+/// Each of the six stands once in its document, on lines of its own, and between the words its
+/// writer places it by: the bullet first in `SECURITY.md`'s section on residual risks, the notes'
+/// among the known issues, row 21 after row 20, the paragraph after section 18's list and before
+/// section 19, and section 21 last.
 #[test]
 fn ki465_the_open_limit_is_placed_once_a_document() {
     const ADVISORY: &str = "docs/advisories/DDF-2026-013.md";
-    for (document, text) in [
-        ("SECURITY.md", KI465_SECURITY),
-        (ADVISORY, KI465_FIXED_IN),
-        (ADVISORY, KI465_ROW_21),
-        (ADVISORY, KI465_SECTION_18),
-        (ADVISORY, KI465_SECTION_21),
+    for (document, before, text, after) in [
+        (
+            "SECURITY.md",
+            "\n## Residual risks and non-goals\n\nKnown limits, first listed at 0.3.0 (production-readiness review, 2026-10-28); each closed item\nsays when it closed:\n\n",
+            KI465_SECURITY,
+            "\n- **Closed in 0.4.0: one engine serialized daemon requests.**",
+        ),
+        (
+            ADVISORY,
+            "the section says \"not measured on earlier releases\" |\n",
+            KI465_FIXED_IN,
+            "\n| Found | ",
+        ),
+        (
+            ADVISORY,
+            "(lane CFGHOOK, found after the cut); the insert-and-remove race stated |\n",
+            KI465_ROW_21,
+            "\n\n## 1. ",
+        ),
+        (
+            ADVISORY,
+            "(a row of the threat table; no change\n  planned).\n\n",
+            KI465_SECTION_18,
+            "\n\n## 19. ",
+        ),
+        (ADVISORY, "\n\n", KI465_SECTION_21, "\n"),
+        (
+            "docs/release-notes/0.11.2.md",
+            "build under load, KI-367, open).\n",
+            KI465_NOTES,
+            "\n- **Apple Git capability probe (KI-496, open in 0.11.2).**",
+        ),
     ] {
         let words = repo_text(document);
         assert_eq!(
@@ -4773,7 +4805,15 @@ fn ki465_the_open_limit_is_placed_once_a_document() {
             words.contains(&format!("\n{text}\n")),
             "KI-465: not on lines of its own in {document}: {text}"
         );
+        assert!(
+            words.contains(&format!("{before}{text}{after}")),
+            "KI-465: in another place of {document}: {text}"
+        );
     }
+    assert!(
+        repo_text(ADVISORY).ends_with(&format!("\n{KI465_SECTION_21}\n")),
+        "KI-465: section 21 is not the last of {ADVISORY}"
+    );
 }
 
 /// `number` from 1 to 99 in words.
