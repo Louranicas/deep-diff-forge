@@ -770,7 +770,7 @@ mod tests {
         }
         for (line, most, fails, words) in [
             ("PDOOR-RECORD x", 5, None, "5 of a record's 16 bytes"),
-            ("x", 9, Some(ErrorKind::BrokenPipe), "was not written"),
+            ("x", 9, Some(ErrorKind::PermissionDenied), "was not written"),
             (&format!("{longest}r"), 9999, None, "a record of 4097 bytes"),
             ("one\ntwo", 9999, None, "not one line"),
             ("", 9999, None, "not one line"),
