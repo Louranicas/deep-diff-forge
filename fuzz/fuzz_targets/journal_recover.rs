@@ -9,6 +9,9 @@
 // its length), and the rest are arbitrary bytes written after the cut. The property: no panic; a
 // dry run and the import after it plan as many events and announce the same repairs, or both
 // refuse; after an import that succeeds, nothing is left to repair or append.
+#[path = "clean_boundary.rs"]
+mod clean_boundary;
+
 use deep_diff_forge_review::{ImportOptions, JOURNAL_FILE, Profile, cli, import_tuicr, prepare};
 use libfuzzer_sys::fuzz_target;
 use std::{fs, path::PathBuf, process::Command, sync::OnceLock};
@@ -88,7 +91,7 @@ fn prepared() -> Run {
     Run(dir, session, journal, checkpoint)
 }
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: clean_boundary::require_clean(), |data: &[u8]| {
     let Run(dir, session, journal, (name, bytes)) = RUN.get_or_init(prepared);
     let Some((&how, rest)) = data.split_first() else {
         return;
@@ -127,6 +130,7 @@ fuzz_target!(|data: &[u8]| {
     let import = |execute| import_tuicr(dir, session, ImportOptions { execute });
     match (import(false), import(true)) {
         (Ok(dry), Ok(done)) => {
+            clean_boundary::reached("journal_recover");
             assert_eq!(
                 dry.repairs, done.repairs,
                 "the dry run announced other repairs"

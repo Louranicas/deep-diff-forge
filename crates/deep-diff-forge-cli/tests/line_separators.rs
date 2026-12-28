@@ -154,7 +154,7 @@ fn a_page_of_c1_text_fits_its_budget_as_printed() {
 /// with the raw 8-bit CSI.
 #[test]
 fn del_and_c1_are_escaped_by_the_pretty_printed_documents() {
-    let dir = Scratch::new("c1-pretty");
+    let (dir, socket) = Scratch::for_socket("c1-pretty", "s\u{9b}k");
     let findings = dir.join("f.jsonl");
     let finding = serde_json::json!({"agent": "a", "severity": "low", "title": "t\u{9d}", "body": "b\u{7f}", "path": "p\u{9b}2J"});
     std::fs::write(&findings, format!("{finding}\n")).unwrap();
@@ -172,7 +172,6 @@ fn del_and_c1_are_escaped_by_the_pretty_printed_documents() {
     assert_eq!(doc["accepted"][0]["path"], "p\u{9b}2J", "{out}");
 
     // No daemon listens there, so doctor exits 6; its document is what is tested.
-    let socket = dir.join("s\u{9b}k");
     let doctor = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .args(["deploy", "doctor", "--json", "--socket"])
         .arg(&socket)

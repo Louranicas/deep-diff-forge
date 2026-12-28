@@ -25,7 +25,7 @@ pub(crate) const REPEATABLE: [&str; 4] = ["--address", "--path", "--allow-repo",
 /// Every valued option any [`Spec`] declares. [`help_requested`] reads a `-h` that follows one of
 /// these as its value, not as a request for help; [`admit`] checks, in debug builds, that a spec
 /// declares no valued option missing here, so the two lists cannot drift.
-pub(crate) const VALUED: [&str; 28] = [
+pub(crate) const VALUED: [&str; 29] = [
     "--layout",
     "--parallel",
     "--address",
@@ -50,6 +50,7 @@ pub(crate) const VALUED: [&str; 28] = [
     "--policy",
     "--ranker-dir",
     "--fail-on",
+    "--accept-unread",
     "--session",
     "--base",
     "--range",
