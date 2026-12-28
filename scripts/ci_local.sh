@@ -387,7 +387,7 @@ others=
 [ -z "$others" ] || others=" (failed steps: $failed$others)"
 failed=$((failed + records + beside))
 # (a comparison among printf's arguments is in parentheses: macOS's awk, version 20200816, refuses it
-# without them, as POSIX's grammar does)
+# without them)
 cat "$gate_steps" 2>/dev/null | awk -F'\t' -v failed="$failed" -v others="$others" '
   { n[$2]++; if ($2 == "SKIP") s = s (s == "" ? "" : ", ") $1 }
   END { printf "steps passed: %d, skipped: %d%s, failed: %d%s\n", n["PASS"], n["SKIP"], (s == "" ? "" : " (" s ")"), failed, others }'
