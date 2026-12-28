@@ -1898,6 +1898,27 @@ fn step_repository(s: &Scratch, name: &str) -> PathBuf {
     tree
 }
 
+/// [`step_tree`] unpacked, as from an archive, in the ignored directory `unpacked` of a repository made
+/// around it, which is clean and has a commit; with that repository's top level.
+fn step_tree_in_a_repository(s: &Scratch, name: &str) -> (PathBuf, PathBuf) {
+    let outer = s.0.join("trees").join(name);
+    std::fs::create_dir_all(&outer).unwrap();
+    git(&outer, &["init", "-q"]);
+    commit(&outer, ".gitignore", "/unpacked/\n");
+    let tree = step_tree(s, &format!("{name}/unpacked"));
+    for (dir, args) in [
+        (&outer, &["status", "--porcelain"][..]),
+        (&tree, &["status", "--porcelain"]),
+    ] {
+        assert_eq!(git(dir, args), "", "(control) a clean repository around");
+    }
+    assert!(
+        full_id(git(&tree, &["rev-parse", "HEAD"]).trim()),
+        "(control)"
+    );
+    (tree, outer)
+}
+
 /// Whether `text` is a full object id.
 fn full_id(text: &str) -> bool {
     [40, 64].contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -1905,7 +1926,8 @@ fn full_id(text: &str) -> bool {
 
 /// What evidence of a run in `dir` must say of it: the commit and whether something is uncommitted.
 /// Each lookup is judged by its own status, and what a failed one printed is not read: without a commit
-/// to look up it is exactly `unknown`, and without a status null.
+/// to look up it is exactly `unknown`, and without a status null. So it is where the repository found is
+/// not `dir`'s but one around it.
 fn git_says(s: &Scratch, dir: &Path) -> (serde_json::Value, serde_json::Value) {
     let ask = |args: &[&str]| {
         let out = run(Command::new("git")
@@ -1916,9 +1938,12 @@ fn git_says(s: &Scratch, dir: &Path) -> (serde_json::Value, serde_json::Value) {
             .success()
             .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
     };
-    let commit = ask(&["rev-parse", "HEAD"]);
+    let own = ask(&["rev-parse", "--show-toplevel"])
+        .is_some_and(|top| top.as_str() == dir.canonicalize().unwrap().to_str().unwrap());
+    let commit = ask(&["rev-parse", "HEAD"]).filter(|_| own);
     assert!(commit.as_deref().is_none_or(full_id), "{commit:?}");
-    let changes = ask(&["status", "--porcelain"]).map(|changes| !changes.is_empty());
+    let changes = ask(&["status", "--porcelain"]).filter(|_| own);
+    let changes = changes.map(|changes| !changes.is_empty());
     (
         commit.unwrap_or_else(|| "unknown".to_owned()).into(),
         changes.into(),
@@ -1959,6 +1984,86 @@ fn the_test_step_s_evidence_says_of_the_tree_what_git_says() {
         );
         assert_eq!(evidence["complete"], true, "{name}: {evidence}");
         assert!(names_its_files(&kept), "{name}: {evidence}");
+    }
+}
+
+/// A tree in a repository of its own, a linked worktree of it, whose `.git` is a file, and a symbolic link
+/// to the first: each with its name, its path as it is to be spelled, and its commit.
+fn own_repositories(s: &Scratch) -> [(&'static str, PathBuf, String); 3] {
+    let own = step_repository(s, "own");
+    let trees = own.parent().unwrap().to_owned();
+    let (linked, spelled) = (trees.join("linked"), trees.join("spelled"));
+    let path = linked.to_str().unwrap();
+    git(&own, &["worktree", "add", "-q", "--detach", path]);
+    assert!(linked.join(".git").is_file(), "(control) a linked worktree");
+    std::os::unix::fs::symlink(&own, &spelled).unwrap();
+    let id = git(&own, &["rev-parse", "HEAD"]);
+    assert!(full_id(&id), "(control) {id}");
+    [
+        ("own", own, id.clone()),
+        ("linked", linked, id.clone()),
+        ("spelled", spelled, id),
+    ]
+}
+
+/// Vesper's answer 61, 2: Git looks upwards for a repository. The evidence has the commit and the status
+/// that Git says only where the working tree it found is the tree of the run, however its path is spelled;
+/// of a repository around the tree it says where that is, and that neither is known. The files are kept.
+#[test]
+fn the_test_step_s_evidence_has_no_commit_of_a_repository_around_the_tree() {
+    let s = scratch("evidence-around");
+    let null = serde_json::Value::Null;
+    let run = |name: &str, tree: &Path| {
+        let kept = s.0.join("kept").join(name);
+        // (the shell takes this spelling of its directory, as after a `cd` to it)
+        let env = [("DDF_TEST_EVIDENCE", kept.as_path()), ("PWD", tree)];
+        let (out, _) = test_step_with(&s, tree, 0, "", &env);
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert!(names_its_files(&kept), "{name}");
+        let evidence = json(&kept.join("evidence.json"));
+        assert_eq!(evidence["complete"], true, "{name}: {evidence}");
+        evidence
+    };
+    for (name, tree, id) in own_repositories(&s) {
+        let evidence = run(name, &tree);
+        assert_eq!(evidence["commit"], id, "{name}: {evidence}");
+        assert_eq!(evidence["commit_why"], null, "{name}: {evidence}");
+        assert_eq!(evidence["uncommitted_changes"], false, "{name}: {evidence}");
+        for look in ["at_start", "at_end"] {
+            let look = &evidence[look];
+            let real = tree.canonicalize().unwrap();
+            assert_eq!(look["top_level"], real.to_str().unwrap(), "{name}");
+            assert_eq!(look["top_level_is_this_tree"], true, "{name}: {look}");
+        }
+    }
+    let (inside, outer) = step_tree_in_a_repository(&s, "around");
+    let around = outer.canonicalize().unwrap();
+    let around = around.to_str().unwrap();
+    let elsewhere = format!("; the repository found is another tree's, {around}");
+    for (name, tree, exit, top, own, why) in [
+        (
+            "alone",
+            step_tree(&s, "alone"),
+            128,
+            null.clone(),
+            null.clone(),
+            "",
+        ),
+        ("inside", inside, 0, around.into(), false.into(), &elsewhere),
+    ] {
+        let evidence = run(name, &tree);
+        assert_eq!(evidence["commit"], "unknown", "{name}: {evidence}");
+        let why = format!("no commit could be looked up{why}");
+        assert_eq!(evidence["commit_why"], why, "{name}: {evidence}");
+        assert_eq!(evidence["uncommitted_changes"], null, "{name}: {evidence}");
+        for look in ["at_start", "at_end"] {
+            let expected = serde_json::json!({
+                "commit": "unknown", "commit_lookup_exit": exit,
+                "uncommitted_changes": null, "status_exit": exit,
+                "top_level": top, "top_level_exit": exit, "top_level_is_this_tree": own,
+            });
+            assert_eq!(evidence[look], expected, "{name}: {look}");
+        }
     }
 }
 
@@ -2185,6 +2290,7 @@ impl Gate {
             .env("PASS1", pass1)
             .env("MEANWHILE", meanwhile)
             .env("TREE", tree)
+            .env("PWD", tree)
             .args(["-c", GATE_AROUND_THE_TEST_STEP, "bash"])
             .arg(base)
             .args([spoil, earlier]));
@@ -2783,6 +2889,98 @@ fn the_gate_takes_evidence_of_the_one_commit_it_began_on() {
     let receipt = json(&gate.receipt());
     assert_eq!(receipt["uncommitted_changes"], true, "{receipt}");
     assert_eq!(receipt["test_evidence"]["complete"], true, "{receipt}");
+}
+
+/// Vesper's answer 61, 2, at the gate: a tree unpacked in an ignored directory of a clean repository is of
+/// no known commit, and its gate fails with the evidence kept; so does one whose own repository is lost in
+/// the run, with another around it. A tree's own repository is known by whatever path it is reached.
+#[test]
+fn the_gate_takes_no_commit_of_a_repository_around_its_tree() {
+    let gate = Gate::new("gate-around");
+    for (name, tree, id) in own_repositories(&gate.s) {
+        let gated = gate.run(&tree, "0", ["", "", ":"]);
+        let said = &gated.said;
+        assert!(gated.out.status.success(), "{name}: {said}");
+        assert!(
+            said.starts_with(&format!("gate on {id}\nthe test step's ")),
+            "{name}: {said}"
+        );
+        let receipt = json(&gate.receipt());
+        assert_eq!(receipt["commit"], id, "{name}: {receipt}");
+        assert_eq!(receipt["uncommitted_changes"], false, "{name}: {receipt}");
+        assert_eq!(
+            receipt["at_end"]["top_level_is_this_tree"], true,
+            "{name}: {receipt}"
+        );
+        assert_eq!(receipt["test_evidence"]["commit"], id, "{name}: {receipt}");
+        assert_eq!(
+            receipt["test_evidence"]["complete"], true,
+            "{name}: {receipt}"
+        );
+    }
+
+    let (inside, outer) = step_tree_in_a_repository(&gate.s, "around");
+    let (lost, outer_of_lost) = step_tree_in_a_repository(&gate.s, "around-lost");
+    git(&lost, &["init", "-q"]);
+    commit(&lost, "a-file", "one\n");
+    let id = git(&lost, &["rev-parse", "HEAD"]);
+    let named = |outer: &Path| {
+        let outer = outer.canonicalize().unwrap();
+        format!(
+            "'unknown' (the repository found is another tree's, {})",
+            outer.display()
+        )
+    };
+    let (it, its) = (named(&outer), named(&outer_of_lost));
+    for (name, tree, meanwhile, began, why) in [
+        (
+            "inside",
+            &inside,
+            "",
+            "unknown",
+            format!(
+                "of no known commit: the gate began on {it}, its tests began on {it}, its tests ended on {it}, evidence.json names 'unknown', the receipt is written on {it}"
+            ),
+        ),
+        (
+            "lost",
+            &lost,
+            "mv .git git-that-was",
+            id.as_str(),
+            format!(
+                "of no known commit: its tests ended on {its}, evidence.json names 'unknown', the receipt is written on {its}"
+            ),
+        ),
+    ] {
+        let gated = gate.run(tree, "0", ["", meanwhile, ":"]);
+        let receipt = gate.failed_for_its_evidence(&gated, name, &why);
+        assert_eq!(receipt["commit"], began, "{name}: {receipt}");
+        assert_eq!(
+            receipt["uncommitted_changes"],
+            serde_json::Value::Null,
+            "{name}: {receipt}"
+        );
+        assert_eq!(
+            receipt["at_end"]["top_level_is_this_tree"], false,
+            "{name}: {receipt}"
+        );
+        assert_eq!(
+            receipt["test_evidence"]["collected"], true,
+            "{name}: {receipt}"
+        );
+        assert!(names_its_files(&gated.evidence), "{name}");
+        let told = format!(
+            "gate on unknown (uncommitted changes: not known)\n\
+            gate: the repository that Git finds here is another tree's, {}\n",
+            outer.canonicalize().unwrap().display()
+        );
+        assert_eq!(
+            gated.said.starts_with(&told),
+            name == "inside",
+            "{name}: {}",
+            gated.said
+        );
+    }
 }
 
 // --- release.yml's own checks, run for real (lane T3e of 0.11.1) ----------------------------

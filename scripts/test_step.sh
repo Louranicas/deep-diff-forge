@@ -34,8 +34,9 @@
 # that did not come to its end. Without the variable the first pass's log is a temporary file.
 # The commit is asked before the first pass and after the last (`at_start`, `at_end`: each lookup with
 # its exit status). `commit` is the id that both found; where they differ, or there was none to find,
-# it is `unknown` and `commit_why` says why. The tests' result does not change for that: a gate does
-# not take such evidence as its commit's (gate_receipt in scripts/gate_steps.sh).
+# it is `unknown` and `commit_why` says why. The repository of another tree around this one (`top_level`)
+# does not say this one's commit or status: both are unknown then. The tests' result does not change for
+# that: a gate does not take such evidence as its commit's (gate_receipt in scripts/gate_steps.sh).
 # Usage: scripts/test_step.sh   (in the checkout; runs on bash 3.2)
 set -u
 # shellcheck source=scripts/clean_child_boundary.sh
@@ -87,16 +88,21 @@ skips=()
 for name in "${names[@]}"; do skips+=(--skip "$name"); done
 
 # What Git says of the checkout: the commit (`unknown` where the lookup failed), that lookup's exit
-# status, whether something is uncommitted (`unknown` where that could not be asked), and that one's.
+# status, whether something is uncommitted (`unknown` where that could not be asked), that one's, whether
+# the working tree Git found is this directory, and that lookup's exit status and answer (see gate_looks
+# in scripts/gate_steps.sh).
 looks() {
-  local id id_exit changes changes_exit
+  local id id_exit changes changes_exit top top_exit own=unknown
+  top=$(git rev-parse --show-toplevel 2>/dev/null)
+  top_exit=$?
   id=$(git rev-parse --verify HEAD 2>/dev/null)
   id_exit=$?
   changes=$(git status --porcelain 2>/dev/null)
   changes_exit=$?
-  if [ "$id_exit" -ne 0 ] || [ -z "$id" ]; then id=unknown; fi
-  if [ "$changes_exit" -ne 0 ]; then changes=unknown; elif [ -n "$changes" ]; then changes=yes; else changes=no; fi
-  echo "$id $id_exit $changes $changes_exit"
+  if [ "$top_exit" -eq 0 ]; then if [ "$top" -ef . ]; then own=yes; else own=no; fi; fi
+  if [ "$own" != yes ] || [ "$id_exit" -ne 0 ] || [ -z "$id" ]; then id=unknown; fi
+  if [ "$own" != yes ] || [ "$changes_exit" -ne 0 ]; then changes=unknown; elif [ -n "$changes" ]; then changes=yes; else changes=no; fi
+  echo "$id $id_exit $changes $changes_exit $own $top_exit $top"
 }
 began=$(looks)
 
@@ -133,9 +139,11 @@ where, started, first, second, attempts, lost, began, ended = sys.argv[1:]
 
 
 def looks(text):
-    commit, commit_exit, changes, changes_exit = text.split()
+    commit, commit_exit, changes, changes_exit, own, top_exit, top = text.split(" ", 6)
     return {"commit": commit, "commit_lookup_exit": int(commit_exit),
-            "uncommitted_changes": {"yes": True, "no": False}.get(changes), "status_exit": int(changes_exit)}
+            "uncommitted_changes": {"yes": True, "no": False}.get(changes), "status_exit": int(changes_exit),
+            "top_level": top or None, "top_level_exit": int(top_exit),
+            "top_level_is_this_tree": {"yes": True, "no": False}.get(own)}
 
 
 files = {}
@@ -149,6 +157,9 @@ if commit != at_end["commit"]:
     commit, why = "unknown", f"HEAD was {commit} when the tests began and {at_end['commit']} when they had ended"
 elif commit == "unknown":
     why = "no commit could be looked up"
+elsewhere = sorted({at["top_level"] for at in (at_start, at_end) if at["top_level_is_this_tree"] is False})
+if elsewhere:
+    why += f"; the repository found is another tree's, {', '.join(elsewhere)}"
 if why:
     print(f"test step: its evidence names no commit: {why}")
 changes = (at_start["uncommitted_changes"], at_end["uncommitted_changes"])

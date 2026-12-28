@@ -32,13 +32,14 @@
 # so), the `failures`, their number (`failed`; `failed_steps` is $failed, the steps alone) and the
 # `result`. Step records that were not written, cannot be read or do not have $failed failed steps are
 # one failure beside the steps', which says what is missing. Of the directory in which the test step
-# kept its evidence (scripts/test_step.sh) it says the path, the
-# SHA-256 of its `evidence.json`, whether each file is there, whole, as `evidence.json` names it
-# (`collected`), and whether it is this gate's evidence (`complete`): collected, and of a full commit id
-# that is the same where the gate and the tests began, where the tests ended and now. These are looks at
-# four moments: a change that was made and taken back between two of them is not seen. Evidence that is
-# not complete is one failure beside the steps', with its reason in `why`. The receipt is kept with the
-# evidence too, as `gate-receipt.json`; a receipt whose copy could not be written is of a failed gate.
+# kept its evidence (scripts/test_step.sh) it says the path, the SHA-256 of its `evidence.json`,
+# whether each file is there, whole, as `evidence.json` names it (`collected`), and whether it is this
+# gate's evidence (`complete`): collected, and of a full commit id that is the same where the gate and
+# the tests began, where the tests ended and now. These are looks at four moments: a change that was
+# made and taken back between two of them is not seen. A look that finds the repository of another
+# tree around this one (`top_level`) knows no commit and no status. Evidence that is not complete is
+# one failure beside the steps', with its reason in `why`. The receipt is kept with the evidence too,
+# as `gate-receipt.json`; a receipt whose copy could not be written is of a failed gate.
 # Prints one line on the evidence, before the receipt says that the gate passed: where that line cannot
 # be written either, the receipt is of a failed gate and has no copy. Exit status: 0; where the receipt
 # says so, 3 (the evidence is not complete), 4 (the step records are not whole) or 5 (both); where no
@@ -115,27 +116,35 @@ step() {
 }
 
 # gate_looks: what Git says of the checkout: the commit (`unknown` where the lookup failed), that
-# lookup's exit status, whether something is uncommitted (`unknown` where that could not be asked) and
-# that one's.
+# lookup's exit status, whether something is uncommitted (`unknown` where that could not be asked), that
+# one's, whether the working tree Git found is this directory (`unknown` where it found none), and that
+# lookup's exit status and answer. Git looks upwards: of a tree without a repository of its own that is
+# unpacked inside another's, it says the other's commit and status, which are not this tree's, so both
+# are `unknown`. `-ef` asks whether two paths lead to one directory, however each is spelled.
 gate_looks() {
-  local id id_exit changes changes_exit
+  local id id_exit changes changes_exit top top_exit own=unknown
+  top=$(git rev-parse --show-toplevel 2>/dev/null)
+  top_exit=$?
   id=$(git rev-parse --verify HEAD 2>/dev/null)
   id_exit=$?
   changes=$(git status --porcelain 2>/dev/null)
   changes_exit=$?
-  if [ "$id_exit" -ne 0 ] || [ -z "$id" ]; then id=unknown; fi
-  if [ "$changes_exit" -ne 0 ]; then changes=unknown; elif [ -n "$changes" ]; then changes=yes; else changes=no; fi
-  echo "$id $id_exit $changes $changes_exit"
+  if [ "$top_exit" -eq 0 ]; then if [ "$top" -ef . ]; then own=yes; else own=no; fi; fi
+  if [ "$own" != yes ] || [ "$id_exit" -ne 0 ] || [ -z "$id" ]; then id=unknown; fi
+  if [ "$own" != yes ] || [ "$changes_exit" -ne 0 ]; then changes=unknown; elif [ -n "$changes" ]; then changes=yes; else changes=no; fi
+  echo "$id $id_exit $changes $changes_exit $own $top_exit $top"
 }
 
 gate_on() {
+  local id_exit changes changes_exit own top_exit top
   gate_began=$(gate_looks)
-  gate_commit=${gate_began%% *}
-  case $gate_began in
-  *" yes "*) echo "gate on $gate_commit (uncommitted changes)" ;;
-  *" no "*) echo "gate on $gate_commit" ;;
+  read -r gate_commit id_exit changes changes_exit own top_exit top <<<"$gate_began"
+  case $changes in
+  yes) echo "gate on $gate_commit (uncommitted changes)" ;;
+  no) echo "gate on $gate_commit" ;;
   *) echo "gate on $gate_commit (uncommitted changes: not known)" ;;
   esac
+  [ "$own" != no ] || echo "gate: the repository that Git finds here is another tree's, $top"
 }
 
 gate_receipt() {
@@ -148,14 +157,23 @@ path, commit, began, now, started, steps, evidence, failed, unrecorded = sys.arg
 def looks(text):
     if not text:
         return None
-    commit, commit_exit, changes, changes_exit = text.split()
+    commit, commit_exit, changes, changes_exit, own, top_exit, top = text.split(" ", 6)
     return {"commit": commit, "commit_lookup_exit": int(commit_exit),
-            "uncommitted_changes": {"yes": True, "no": False}.get(changes), "status_exit": int(changes_exit)}
+            "uncommitted_changes": {"yes": True, "no": False}.get(changes), "status_exit": int(changes_exit),
+            "top_level": top or None, "top_level_exit": int(top_exit),
+            "top_level_is_this_tree": {"yes": True, "no": False}.get(own)}
 
 
 def digest(name):
     with open(os.path.join(evidence, name), "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+def elsewhere(look):
+    """Where the repository was that `look` found, if it was another tree's."""
+    if look and look["top_level_is_this_tree"] is False:
+        return f" (the repository found is another tree's, {look['top_level']})"
+    return ""
 
 
 def not_of_the_gate(own):
@@ -171,7 +189,9 @@ def not_of_the_gate(own):
     other = [f"{what} {named[what]}" for what in named if known[what] and named[what] != commit]
     if known["the gate began on"] and other:
         return f"of another commit: {', '.join(other)}; the gate began on {commit}"
-    unknown = [f"{what} {named[what]!r}" for what in named if not known[what]]
+    seen = {"the gate began on": at_start, "its tests began on": own["at_start"],
+            "its tests ended on": own["at_end"], "the receipt is written on": at_end}
+    unknown = [f"{what} {named[what]!r}{elsewhere(seen.get(what))}" for what in named if not known[what]]
     return f"of no known commit: {', '.join(unknown)}" if unknown else None
 
 
