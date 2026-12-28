@@ -3135,7 +3135,7 @@ fn lane_postl_fix_round_texts_stand_and_what_they_replaced_is_gone() {
             "CHANGELOG.md",
             &changelog,
             format!(
-                "keeps its existing refusal.\n{CHANGELOG_KI468}\n{SPAWNF_CHANGELOG}\n- **Changed behaviour for resumed sessions (KI-487).**"
+                "keeps its existing refusal.\n{CHANGELOG_KI468}\n{SPAWNF_CHANGELOG}\n{SPAWNF_CHANGELOG_RUST}\n- **Changed behaviour for resumed sessions (KI-487).**"
             ),
         ),
     ];
@@ -4065,6 +4065,8 @@ const SPAWNF_R85: &str = r#"- **R85.** (SPAWNF, KI-479) DDF uses a second Git re
 const SPAWNF_MCP: &str = r"They return error 3 with the fixed message for an ordinary failure to start Git for a binary file's second reading as text. RPC and daemon `review.change` return the same error and message for an ordinary failure to start Git for the version check or pre-command configuration listing required before that reading (see [R85](../release-notes/0.11.2.md)). For `git version`, this fixed message applies to an ordinary launch failure when admission is being checked for the second reading itself. During initial repository discovery, a failed version start keeps discovery's own diagnostic. If another request clears the shared admission decision before `git check-attr`, an ordinary failed version start there can take the attribute fallback without a separate diagnostic. Any second reading that follows must still pass admission and its required configuration checks.";
 /// The changelog's row.
 const SPAWNF_CHANGELOG: &str = r"- **Changed behaviour, refused where 0.11.1 answered (KI-479).** If Git failed to start for a binary file’s second reading as text, 0.11.1 could return the binary change without its lines or their hazards. DDF now refuses the read if Git cannot start for that reading or for the required version check or configuration listing before it. It also refuses the read if either check exits with an error, if DDF cannot read its output or if the version check exceeds its 4 KiB output limit. See R85 in the [release notes](docs/release-notes/0.11.2.md).";
+/// The changelog's row on what a Rust caller changes (Astra's report 7, item 7).
+const SPAWNF_CHANGELOG_RUST: &str = r"- **Rust source compatibility (KI-479).** Handle the new `GitAcquireError::RequiredStartFailed` variant and update constructors and field patterns for `GitAcquireError::Spawn` and `NotAdmitted::Launch`. The patch crate now exports `SpawnStage` and `REQUIRED_START_FAILED`. See R85 in the [release notes](docs/release-notes/0.11.2.md).";
 /// The commands' reference: what a second reading refuses.
 const SPAWNF_READING: &str = r"Since 0.11.2 DDF refuses the read if Git cannot start for the second reading or for its required version check or pre-command configuration listing. It also refuses the read if either check exits with an error, if DDF cannot read its output or if the version check exceeds its 4 KiB output limit. If either check times out or the pre-command listing exceeds its output cap, DDF keeps the file’s label as before.";
 /// The commands' reference: what each surface answers.
