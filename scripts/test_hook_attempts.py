@@ -78,7 +78,8 @@ def position(at, tries=1):
     for number in range(1, tries):
         out += attempt("sweep", at, f"sweep-{at}-{number}", number, "retry", base=BASE,
                        start_records=[BASE], witness=copy.deepcopy(TIMED))
-    out += attempt("sweep", at, f"sweep-{at}-{tries}", tries, "exercised", barrier=at > 0, refused=True, note=True)
+    out += attempt("sweep", at, f"sweep-{at}-{tries}", tries, "exercised", barrier=at > 0, refused=True, note=True,
+                   starts=at, marks=at)
     return out + [{"kind": "position", "position": at, "session": f"sweep-{at}-{tries}", "attempt": tries,
                    "recorded": at > VERIFY[2]}]
 
@@ -200,6 +201,17 @@ class Whole(unittest.TestCase):
                 code, said = told(log, system)
                 self.assertEqual(code, 1, said)
                 self.assertIn(f"the system {system!r} is neither Linux nor Darwin", said)
+
+    def test_starts_after_the_held_one_and_a_listing_refused_too(self):
+        """As in the kept logs of whole runs: the hold ends at the first refusal, so later starts are
+        counted, and Git's configuration can be refused beside the launch."""
+        for more, unlisted in ((0, True), (1, False), (1, True), (66, False), (66, True)):
+            records, results = sample()
+            for *_, record in records:
+                if record["kind"] == "end" and record["outcome"] == "exercised" and record["position"] > 0:
+                    record.update(starts=record["position"] + more, marks=record["position"] + more, unlisted=unlisted)
+            with self.subTest(more=more, unlisted=unlisted):
+                self.passes(text(records, results), "85 of 85 positions exercised")
 
     def test_the_held_start_s_base_is_recorded_after_the_third_that_verifies_it(self):
         recorded = {r["position"]: r["recorded"] for *_, r in sample()[0] if r["kind"] == "position"}
@@ -502,6 +514,23 @@ class Damaged(unittest.TestCase):
             with self.subTest(facts):
                 self.changed(lambda records, f=facts: records[self.at(records, "end", position=50)][3].update(f),
                              "position 50: NOT EXERCISED")
+
+    def test_a_position_with_facts_that_are_no_observation(self):
+        """Position 0 is held before the first launch, every other one at a barrier it reached."""
+        lost = {"unavailable": "the state: Permission denied"}
+        for barrier in (True, None, 0, 7, "false", lost):
+            self.ended("sweep-0-1", "position 0: NOT EXERCISED: exercised", barrier=barrier)
+        for barrier in (False, None, 1, 7, "true", lost):
+            self.ended("sweep-50-1", "position 50: NOT EXERCISED: exercised", barrier=barrier)
+        for session in ("sweep-0-1", "sweep-50-1"):
+            for unlisted in (None, 0, 7, "false", lost):
+                self.ended(session, f"position {session[6:-2]}: NOT EXERCISED: exercised", unlisted=unlisted)
+
+    def test_a_position_that_its_starts_do_not_reach(self):
+        for position, counts in ((0, (1, 9)), (50, (0, 3, 49)), (84, (83,))):
+            for count in counts:
+                self.ended(f"sweep-{position}-1", f"position {position}: exercised, and {count} starts do not reach it",
+                           starts=count, marks=count)
 
     def test_a_retry_that_nothing_permits(self):
         short = dict(TIMED[0], limit_us=200000)

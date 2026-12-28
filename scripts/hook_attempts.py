@@ -342,10 +342,16 @@ class Check:
                 self.retried(at, end, clean["base"])
             begin, last = tries[-1]
             exercised = last["outcome"] == "exercised" and last["refused"] is True
-            if not exercised or not (last["barrier"] is True or position == 0):
-                self.bad(f"{at}: NOT EXERCISED: {last['outcome']}: {last['why']}")
-            else:
+            # (position 0 is held before the first launch: its barrier is not reached and nothing starts)
+            if not exercised or last["barrier"] is not (position > 0) or not isinstance(last["unlisted"], bool):
+                self.bad(f"{at}: NOT EXERCISED: {last['outcome']}: {last['why']}: refused {last['refused']}, "
+                         f"barrier {last['barrier']}, unlisted {last['unlisted']}")
+            if exercised:
                 self.counted(at, last)
+                # (more than the position is right: the hold ends at the first refusal, and starts go on)
+                starts = last["starts"]
+                if whole(starts) and (starts < position or position == 0 and starts != 0):
+                    self.bad(f"{at}: exercised, and {starts} starts do not reach it")
             held = [(r["session"], r["attempt"]) for r in done if r["position"] == position]
             if held != [(begin["session"], begin["attempt"])]:
                 self.bad(f"{at}: its hold and recovery are not recorded once: {held}")
