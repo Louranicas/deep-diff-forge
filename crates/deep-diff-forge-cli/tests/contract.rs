@@ -5070,6 +5070,40 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
     }
 }
 
+/// The security reader's texts (Vesper's report 2 on the words, rows R1 and R2 and her four texts for
+/// KI-520): each whole, once in its document, and once between the words before it and the words
+/// after it, however the lines are broken. (R3 is with the table it stands before, above.)
+#[test]
+fn vesper_2_the_rows_on_the_words_are_placed() {
+    let joined = |document: &str| {
+        repo_text(document)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (row, document, before, text, after) in [
+        (
+            "R1",
+            "SECURITY.md",
+            "| `v0.11.1` (2026-11-30) | Published, superseded | No. Reads, hooks and gates that reached or reported what lay outside what they were given ([DDF-2026-013](docs/advisories/DDF-2026-013.md)); ",
+            "0.11.2 repairs the findings identified as fixed in that advisory; its stated limits remain, including the architectural limits in section 18 and KI-465 in section 21 under the owner's compatibility exception of 2026-12-25.",
+            " |",
+        ),
+    ] {
+        let joined = joined(document);
+        assert_eq!(
+            joined.matches(text).count(),
+            1,
+            "Vesper 2, {row}: not once in {document}: {text}"
+        );
+        assert_eq!(
+            joined.matches(&format!("{before}{text}{after}")).count(),
+            1,
+            "Vesper 2, {row}: in another place of {document}: {text}"
+        );
+    }
+}
+
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
 const PDOOR5_DOCUMENTS: [&str; 13] = [
     "SECURITY.md",
