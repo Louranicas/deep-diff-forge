@@ -4986,7 +4986,7 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
         (
             "docs/reference/agent-hooks.md",
             "uncommitted or staged changes: named, as not judged. ",
-            "After judging, the stop looks at up to sixteen other working trees, starting with those where a failure has blocked. They share a six-second budget with the submodules. Each tree's `git status` gets half the time left, or all the remaining time for the last tree. The stop says how many trees it did not reach, including those beyond the first sixteen, and forgets nothing it remembers about them.",
+            "After judging, the stop looks at up to sixteen other working trees, starting with those where a failure has blocked. They share a six-second budget with the submodules. DDF allocates half the time left to the next tree, or all of it for the last turn. It skips a turn whose share is under 200 milliseconds. On a turn it starts, DDF first checks that Git identifies the expected tree, then gives the status check what remains of that share. The stop says how many trees it did not reach, including those beyond the first sixteen, and forgets nothing it remembers about them.",
             " A working tree that was removed by hand: named, with",
         ),
         (

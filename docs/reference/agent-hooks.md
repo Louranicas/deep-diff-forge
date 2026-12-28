@@ -1152,7 +1152,7 @@ project and not judged at every stop while it is true, as stated above):
   stop's verdict there, are not judged, whatever brings them onto the branch: every message
   that names the range says so.
 - Another working tree of the project that the session's directory is not in and that has
-  uncommitted or staged changes: named, as not judged. After judging, the stop looks at up to sixteen other working trees, starting with those where a failure has blocked. They share a six-second budget with the submodules. Each tree's `git status` gets half the time left, or all the remaining time for the last tree. The stop says how many trees it did not reach, including those beyond the first sixteen, and forgets nothing it remembers about them. A working tree that was removed by hand: named, with
+  uncommitted or staged changes: named, as not judged. After judging, the stop looks at up to sixteen other working trees, starting with those where a failure has blocked. They share a six-second budget with the submodules. DDF allocates half the time left to the next tree, or all of it for the last turn. It skips a turn whose share is under 200 milliseconds. On a turn it starts, DDF first checks that Git identifies the expected tree, then gives the status check what remains of that share. The stop says how many trees it did not reach, including those beyond the first sixteen, and forgets nothing it remembers about them. A working tree that was removed by hand: named, with
   `git worktree prune`, which forgets a linked tree that is gone; where a failure stands in
   it the note advises no prune but `git worktree repair` where a tree moved with `mv` is
   now (prune would forget what blocked there). Git lists a main Git
