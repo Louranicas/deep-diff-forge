@@ -4877,6 +4877,71 @@ fn security_md_counts_the_advisory_s_sections() {
     );
 }
 
+/// A daemon smoke: document, words before it, its two paragraphs, the commands of the fence after
+/// each, words after it.
+type Ki492Smoke = (
+    &'static str,
+    &'static str,
+    [&'static str; 2],
+    [&'static str; 2],
+    &'static str,
+);
+/// Register KI-492 (Astra's report 2 on the words, section 3): the two guides start the daemon in a
+/// terminal of its own and wait for its health.
+const KI492_SMOKES: [Ki492Smoke; 2] = [
+    (
+        "docs/END_TO_END_DEPLOYMENT.md",
+        "\nDaemon:\n\n",
+        [
+            "Use two terminals with the same account and `XDG_RUNTIME_DIR`. Choose a startup wait limit for this smoke test and start with the default socket unused. In the first terminal run the daemon in the foreground. The other commands use this path by default.",
+            "In the second terminal run `deep-diff-forge daemon health`. The socket path can appear before the daemon listens. If no daemon answers (exit 6) while the first terminal is still starting the daemon, wait and retry the health check within that limit. If startup fails, health reports another error or the wait expires, fail the smoke test and interrupt the foreground command if it is still running. Only after health succeeds, run these commands in the second terminal.",
+        ],
+        [
+            "deep-diff-forge daemon start --foreground --socket \"$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock\"",
+            "deep-diff-forge daemon status\ndeep-diff-forge daemon stop",
+        ],
+        "\n\nThe daemon smoke must assert:\n",
+    ),
+    (
+        "docs/DEPLOYMENT_FRAMEWORK.md",
+        "\nDaemon, when included:\n\n",
+        [
+            "Use two terminals in the same directory with the same account and runtime environment. Choose a startup wait limit for this smoke test and start with the default socket unused. In the first terminal run the daemon in the foreground.",
+            "In the second terminal run `target/release/deep-diff-forge daemon health`. The socket path can appear before the daemon listens. If no daemon answers (exit 6) while startup is still in progress, wait and retry the health check within that limit. If startup fails, health reports another error or the wait expires, fail the smoke test and interrupt the foreground command if it is still running. Only after health succeeds, stop the daemon from the second terminal.",
+        ],
+        [
+            "target/release/deep-diff-forge daemon start --foreground",
+            "target/release/deep-diff-forge daemon stop",
+        ],
+        "\n\n`daemon health` prints JSON already and takes no `--json` flag",
+    ),
+];
+
+/// Each paragraph once in its guide, and each guide's smoke whole in its place: a paragraph, a fence
+/// with the start alone, a paragraph, a fence with the commands that follow.
+#[test]
+fn ki492_the_daemon_smokes_wait_for_health() {
+    for (document, before, paragraphs, commands, after) in KI492_SMOKES {
+        let words = repo_text(document);
+        for text in paragraphs {
+            assert_eq!(
+                words.matches(text).count(),
+                1,
+                "KI-492: not once in {document}: {text}"
+            );
+        }
+        let ([start, ready], [first, second]) = (paragraphs, commands);
+        let smoke = format!(
+            "{before}{start}\n\n```bash\n{first}\n```\n\n{ready}\n\n```bash\n{second}\n```{after}"
+        );
+        assert_eq!(
+            words.matches(&smoke).count(),
+            1,
+            "KI-492: the smoke of {document} is another than: {smoke}"
+        );
+    }
+}
+
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
 const PDOOR5_DOCUMENTS: [&str; 13] = [
     "SECURITY.md",

@@ -437,9 +437,15 @@ target/release/deep-diff-forge --self-test
 
 Daemon, when included:
 
+Use two terminals in the same directory with the same account and runtime environment. Choose a startup wait limit for this smoke test and start with the default socket unused. In the first terminal run the daemon in the foreground.
+
 ```bash
-target/release/deep-diff-forge daemon start --foreground &
-target/release/deep-diff-forge daemon health
+target/release/deep-diff-forge daemon start --foreground
+```
+
+In the second terminal run `target/release/deep-diff-forge daemon health`. The socket path can appear before the daemon listens. If no daemon answers (exit 6) while startup is still in progress, wait and retry the health check within that limit. If startup fails, health reports another error or the wait expires, fail the smoke test and interrupt the foreground command if it is still running. Only after health succeeds, stop the daemon from the second terminal.
+
+```bash
 target/release/deep-diff-forge daemon stop
 ```
 

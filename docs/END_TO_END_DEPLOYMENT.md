@@ -209,11 +209,15 @@ target/release/deep-diff-forge --self-test
 
 Daemon:
 
-`daemon start` blocks in the foreground, so a smoke runs it in the background.
-The path below is the default one, so the other commands need no `--socket`:
+Use two terminals with the same account and `XDG_RUNTIME_DIR`. Choose a startup wait limit for this smoke test and start with the default socket unused. In the first terminal run the daemon in the foreground. The other commands use this path by default.
 
 ```bash
-deep-diff-forge daemon start --foreground --socket "$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock" &
+deep-diff-forge daemon start --foreground --socket "$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock"
+```
+
+In the second terminal run `deep-diff-forge daemon health`. The socket path can appear before the daemon listens. If no daemon answers (exit 6) while the first terminal is still starting the daemon, wait and retry the health check within that limit. If startup fails, health reports another error or the wait expires, fail the smoke test and interrupt the foreground command if it is still running. Only after health succeeds, run these commands in the second terminal.
+
+```bash
 deep-diff-forge daemon status
 deep-diff-forge daemon stop
 ```
