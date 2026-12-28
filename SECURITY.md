@@ -279,8 +279,8 @@ Stated limits by row:
   (`deep-diff-forge/scratch`), under the Git common directory before. At normal exit the hook
   attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch
   there. A later scratch allocation examines up to 4,096 entries in each applicable directory
-  and attempts to remove eligible stale scratch. ("One deadline for each
-  hook" in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and
+  and attempts to remove eligible stale scratch. ("Hook work budgets"
+  in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and
   this build; `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)
 - **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can
   have its filter run by the hook's Git.

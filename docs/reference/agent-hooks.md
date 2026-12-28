@@ -558,8 +558,8 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file). The
   patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
   `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before
-  0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. ("One deadline for each
-  hook", below.)
+  0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch.
+  ("Hook work budgets", below.)
   Making the patch stages nothing in the repository: the index and the objects are in a
   scratch directory in the user's state directory (its cleanup as above), which must lie
   outside every working tree the hook judges (the project's, and for a stop the tree of the
