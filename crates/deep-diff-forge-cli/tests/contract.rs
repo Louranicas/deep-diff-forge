@@ -4722,6 +4722,108 @@ fn ki507_the_stated_limit_is_placed_once_a_document() {
     }
 }
 
+/// Register KI-465, open in 0.11.2 under the owner's exception: the words Vesper ruled on
+/// 2026-12-25, whole. The bullet of `SECURITY.md`.
+const KI465_SECURITY: &str = r"- **A program DDF started can outlive DDF (KI-465, OPEN, not repaired in 0.11.2).** If a signal ends the DDF process that started an external program, that program and its descendants can keep running after DDF is gone, retaining the invoking account's authority. Linux probes on the published 0.11.1 and on the measured 0.11.2 candidates exercised five stop paths with hung stand-ins for core Git, patch Git, the hook judge, the council's storage Git, provider and Podman, the envelope's product child and the daemon's Git. The probes recorded surviving children and grandchildren after the stop, including at the code's timeout bound plus 5 s where the path had such a bound. There were two qualifications. The patch crate's Git ended under a group SIGINT because it shared the controller's process group. Where the controller survived the stop, it killed its Git at the deadline, but grandchildren survived. Neither result proves termination of the whole process tree. The envelope's wait has no termination bound. The probes did not reach tuicr, and there is no proved macOS custody mechanism. The behaviour was measured on 0.11.1 and is inherited by the measured 0.11.2 candidates. The security review's class-A finding remains open. On 2026-12-25 the owner accepted this inherited limit for 0.11.2 as an explicit compatibility exception. The measured custody prototype requires Linux user and PID namespaces and refused before starting a program on the measured Ubuntu 26.04.1 x86-64 host. That prototype is not a whole-product repair, and the Podman gate, daemon and public-library callers need further integration or separate designs. Package CUSTODY is the first release-blocking package of the next release. Do not treat a DDF process ending, or a direct child's timeout, as proof that all programs it started have ended.";
+/// The advisory's "Fixed in" row.
+const KI465_FIXED_IN: &str = r"| Fixed in | 0.11.2 for the repaired findings. Findings identified as stated limits remain open, including KI-465 in section 21, which is not repaired in 0.11.2 and is carried under the owner's compatibility exception of 2026-12-25 |";
+/// The advisory's summary row.
+const KI465_ROW_21: &str = r"| 21 | KI-465 | a program DDF started can outlive DDF | OPEN, not repaired in 0.11.2 (owner's compatibility exception of 2026-12-25) |";
+/// The paragraph after the list of the advisory's section 18.
+const KI465_SECTION_18: &str = r"KI-465 is a separate open finding, described in section 21. It is not repaired in 0.11.2 and is carried under the owner's explicit compatibility exception of 2026-12-25. Package CUSTODY is the first release-blocking package of the next release.";
+/// The advisory's section 21.
+const KI465_SECTION_21: &str = r"## 21. A program DDF started can outlive DDF (KI-465, OPEN)
+
+- **Could.** A signal ending DDF could leave an external program it had started, and that program's descendants, running with the invoking account's authority after DDF was gone. A direct child's timeout also did not prove that its descendants had ended.
+- **Releases.** Measured on the published 0.11.1 and on 0.11.2 candidates on Linux, across five stop paths with hung stand-ins for core Git, patch Git, the hook judge, the council's storage Git, provider and Podman, the envelope's product child and the daemon's Git. Children and grandchildren survived after the stop, including at the code's timeout bound plus 5 s where the path had such a bound. The patch crate's Git ended under group SIGINT because it shared the controller's group. Where a controller survived the stop, it killed its Git at the deadline, but grandchildren survived. The envelope's wait has no termination bound. Tuicr was not reached by these probes. Earlier releases were not measured, and there is no proved macOS custody mechanism.
+- **0.11.2.** Not repaired. KI-465 remains OPEN as an inherited limit under the owner's explicit compatibility exception of 2026-12-25. The limit is stated in SECURITY.md, “Residual risks and non-goals”. The exception does not close the security review's class-A finding.
+- **Stays.** The whole finding. Package CUSTODY, to establish kernel-owned custody of every inventoried child-producing surface or refuse before starting an uncovered program, is the first release-blocking package of the next release. A container or systemd unit has not been validated here as a mitigation. Do not treat DDF ending, or a direct child ending, as proof that its descendants have ended.";
+
+/// Each of the five stands once in its document, on lines of its own.
+#[test]
+fn ki465_the_open_limit_is_placed_once_a_document() {
+    const ADVISORY: &str = "docs/advisories/DDF-2026-013.md";
+    for (document, text) in [
+        ("SECURITY.md", KI465_SECURITY),
+        (ADVISORY, KI465_FIXED_IN),
+        (ADVISORY, KI465_ROW_21),
+        (ADVISORY, KI465_SECTION_18),
+        (ADVISORY, KI465_SECTION_21),
+    ] {
+        let words = repo_text(document);
+        assert_eq!(
+            words.matches(text).count(),
+            1,
+            "KI-465: not once in {document}: {text}"
+        );
+        assert!(
+            words.contains(&format!("\n{text}\n")),
+            "KI-465: not on lines of its own in {document}: {text}"
+        );
+    }
+}
+
+/// `number` from 1 to 99 in words.
+fn number_word(number: usize) -> String {
+    const TO_NINETEEN: [&str; 19] = [
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    assert!((1..100).contains(&number), "no word for {number}");
+    if number < 20 {
+        return TO_NINETEEN[number - 1].to_owned();
+    }
+    let tens = TENS[number / 10 - 2];
+    match number % 10 {
+        0 => tens.to_owned(),
+        unit => format!("{tens}-{}", TO_NINETEEN[unit - 1]),
+    }
+}
+
+/// `SECURITY.md` says how many sections the advisory has: as many as it has headings `## N.`.
+#[test]
+fn security_md_counts_the_advisory_s_sections() {
+    let sections = repo_text("docs/advisories/DDF-2026-013.md")
+        .lines()
+        .filter_map(|line| line.strip_prefix("## ")?.split_once(". "))
+        .filter(|(number, _)| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .count();
+    let security = repo_text("SECURITY.md");
+    let (_, rest) = security
+        .split_once("[DDF-2026-013](docs/advisories/DDF-2026-013.md) (")
+        .expect("the sentence on the advisory");
+    let (said, _) = rest
+        .split_once(" sections, each")
+        .expect("its count of sections");
+    assert_eq!(
+        said,
+        number_word(sections),
+        "SECURITY.md's count of the advisory's {sections} numbered sections"
+    );
+}
+
 /// The documents ruling 5 changed, with the guides that copy the exit codes.
 const PDOOR5_DOCUMENTS: [&str; 13] = [
     "SECURITY.md",
