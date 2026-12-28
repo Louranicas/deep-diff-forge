@@ -910,9 +910,11 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   submodule change is one such case. A clean `git status` alone is not the whole decision,
   because the clean-status path walks submodules. Where a failure is remembered and the
   preliminary check reports no change, the extra patch-reader look uses the time left in that
-  tree's share, subject to the work-budget exceptions stated below. If an attempted read cannot
-  complete, the tree is named “could not be looked at” and the failure remains standing.
-  Skipped trees are counted without forgetting their failures. Repeated reader looks at later
+  tree's share, subject to the work-budget exceptions stated below. If an attempted
+  patch-reader look cannot complete, the tree is named “could not be looked at” and the failure
+  remains standing. A tree whose turn is skipped, or whose preliminary identity, status or
+  submodule check ends with a timeout, is counted as not reached without forgetting its
+  remembered failure. Repeated reader looks at later
   stops from elsewhere can add work even after a repair; the recorded warm-cache example read
   10,000 files, 314 MB in 0.9 seconds.
 - **The tree a stop is in is the one Git says.** A directory under the Git common

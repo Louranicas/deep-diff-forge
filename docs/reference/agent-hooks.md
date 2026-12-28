@@ -1167,9 +1167,11 @@ project and not judged at every stop while it is true, as stated above):
   and Git's index/stat cache affects which changes status detects. Where a failure is
   remembered and the preliminary check reports no change, DDF uses the reader that makes the
   judge's patch, with the time left in that tree's share and the work-budget exceptions
-  described above. An attempted read that cannot complete is reported as “could not be looked
-  at”, with the failure still standing. A skipped tree is counted without forgetting its
-  failure. Later stops from elsewhere can repeat this work even after a repair. The reader
+  described above. An attempted patch-reader look that cannot complete is reported as “could
+  not be looked at”, with the failure still standing. A tree whose turn is skipped, or whose
+  preliminary identity, status or submodule check ends with a timeout, is counted as not
+  reached without forgetting its remembered failure.
+  Later stops from elsewhere can repeat this work even after a repair. The reader
   hashes tracked files again: the recorded warm-cache example read 10,000 files, 314 MB in 0.9
   seconds. A
   tree in which a failure has blocked is named with that ("a failure stands there") at

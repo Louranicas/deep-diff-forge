@@ -4994,13 +4994,13 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
             "docs/reference/agent-hooks.md",
             "preliminary check reports no change, ",
             "DDF uses the reader that makes the\n  judge's patch, with the time left in that tree's share and the work-budget exceptions\n  described above",
-            ". An attempted read that cannot complete is reported",
+            ". An attempted patch-reader look that cannot complete is reported",
         ),
         (
             "SECURITY.md",
             "preliminary check reports no change, ",
             "the extra patch-reader look uses the time left in that\n  tree's share, subject to the work-budget exceptions stated below",
-            ". If an attempted read cannot\n  complete, the tree is named",
+            ". If an attempted\n  patch-reader look cannot complete, the tree is named",
         ),
         (
             "SECURITY.md",
@@ -5129,14 +5129,14 @@ fn vesper_2_the_rows_on_the_words_are_placed() {
             "F3",
             "docs/reference/agent-hooks.md",
             "and prune does not change it. ",
-            "Where nothing is remembered of a tree, the preliminary status/submodule check decides whether it is named. For example, a tree with only a working-tree edit in an assume-unchanged file, no staged or submodule change and no remembered failure is not named. A change hidden by a filter or line-ending conversion can also go unnamed; this is not guaranteed, because DDF neutralizes repository-defined filters and Git's index/stat cache affects which changes status detects. Where a failure is remembered and the preliminary check reports no change, DDF uses the reader that makes the judge's patch, with the time left in that tree's share and the work-budget exceptions described above. An attempted read that cannot complete is reported as “could not be looked at”, with the failure still standing. A skipped tree is counted without forgetting its failure. Later stops from elsewhere can repeat this work even after a repair. The reader hashes tracked files again: the recorded warm-cache example read 10,000 files, 314 MB in 0.9 seconds.",
+            "Where nothing is remembered of a tree, the preliminary status/submodule check decides whether it is named. For example, a tree with only a working-tree edit in an assume-unchanged file, no staged or submodule change and no remembered failure is not named. A change hidden by a filter or line-ending conversion can also go unnamed; this is not guaranteed, because DDF neutralizes repository-defined filters and Git's index/stat cache affects which changes status detects. Where a failure is remembered and the preliminary check reports no change, DDF uses the reader that makes the judge's patch, with the time left in that tree's share and the work-budget exceptions described above. An attempted patch-reader look that cannot complete is reported as “could not be looked at”, with the failure still standing. A tree whose turn is skipped, or whose preliminary identity, status or submodule check ends with a timeout, is counted as not reached without forgetting its remembered failure. Later stops from elsewhere can repeat this work even after a repair. The reader hashes tracked files again: the recorded warm-cache example read 10,000 files, 314 MB in 0.9 seconds.",
             " A tree in which a failure has blocked is named with that",
         ),
         (
             "F4",
             "SECURITY.md",
             "an incomplete read leaves the failure standing. ",
-            "Two limits follow. With no remembered failure, DDF relies on the preliminary status/submodule check and can leave hidden work unnamed; a tree with only a working-tree edit in an assume-unchanged file and no staged or submodule change is one such case. A clean `git status` alone is not the whole decision, because the clean-status path walks submodules. Where a failure is remembered and the preliminary check reports no change, the extra patch-reader look uses the time left in that tree's share, subject to the work-budget exceptions stated below. If an attempted read cannot complete, the tree is named “could not be looked at” and the failure remains standing. Skipped trees are counted without forgetting their failures. Repeated reader looks at later stops from elsewhere can add work even after a repair; the recorded warm-cache example read 10,000 files, 314 MB in 0.9 seconds.",
+            "Two limits follow. With no remembered failure, DDF relies on the preliminary status/submodule check and can leave hidden work unnamed; a tree with only a working-tree edit in an assume-unchanged file and no staged or submodule change is one such case. A clean `git status` alone is not the whole decision, because the clean-status path walks submodules. Where a failure is remembered and the preliminary check reports no change, the extra patch-reader look uses the time left in that tree's share, subject to the work-budget exceptions stated below. If an attempted patch-reader look cannot complete, the tree is named “could not be looked at” and the failure remains standing. A tree whose turn is skipped, or whose preliminary identity, status or submodule check ends with a timeout, is counted as not reached without forgetting its remembered failure. Repeated reader looks at later stops from elsewhere can add work even after a repair; the recorded warm-cache example read 10,000 files, 314 MB in 0.9 seconds.",
             " - **The tree a stop is in is the one Git says.**",
         ),
         (
