@@ -136,7 +136,6 @@ pub(crate) const CHILD_FREE: &[&str] = &[
     "version",
     "--self-test",
     "self-test",
-    "doctor",
     "findings",
     "eval",
     "analyze",
@@ -199,14 +198,15 @@ pub(crate) fn policy(args: &[String]) -> Policy {
     }
 }
 
-/// [`policy`] for `agent`: `setup` and `doctor` without `--gate` start no program (Vesper's
-/// answer 0, section 2), nor does the stop hook's own helper; every hook event passes the door on
-/// the hook surface; every other form passes it on the engine surface.
+/// [`policy`] for `agent`: `setup --json` starts no program, nor does the stop hook's own helper;
+/// every hook event passes the door on the hook surface; every other form passes it on the engine
+/// surface. `doctor` with or without `--gate` and the text form of `setup` ask `git version` since
+/// row D62-DIAG of 0.11.2 (KI-516; Vesper's answer 62, section 2), so they are doored: before it
+/// they started nothing without `--gate` (her answer 0, section 2).
 fn agent_policy(args: &[String]) -> Policy {
     let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
-        Some("setup") => Policy::ChildFree,
-        Some("doctor") if !crate::agent::gated(rest) => Policy::ChildFree,
+        Some("setup") if crate::agent::setup_json(rest) => Policy::ChildFree,
         Some("hook") => {
             if crate::hook_run::is_seal_helper(rest) {
                 Policy::ChildFree

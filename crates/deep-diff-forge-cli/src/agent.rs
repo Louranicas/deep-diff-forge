@@ -3,8 +3,10 @@
 //! with Claude Code or Codex, and with `--hooks` the Claude Code hooks that run it during a
 //! session. `agent doctor` proves, in-process, that the surfaces an agent will use agree: the MCP
 //! handshake and tool list, and one sealed document across the CLI path, the daemon's dispatcher
-//! and MCP. `agent hook` answers one hook event ([`crate::hook_run`]).
+//! and MCP; without `--gate` it also asks whether the selected Git is admitted
+//! ([`crate::git_shown`]). `agent hook` answers one hook event ([`crate::hook_run`]).
 
+use crate::git_shown::GitShown;
 use crate::{emit, mcp};
 use deep_diff_forge_core::{display_safe, exit, json_escape};
 use serde_json::{Value, json};
@@ -98,7 +100,7 @@ fn setup(args: &[String]) {
         server_args.push(canonical.to_string_lossy().into_owned());
     }
     let command = binary.to_string_lossy().into_owned();
-    if args.iter().any(|a| a == "--json") {
+    if setup_json(args) {
         let mut document = json!({"schema": "deep-diff-forge.agent-setup.v0", "client": client, "name": "deep-diff-forge", "command": command, "args": server_args});
         if hooks {
             document["hooks"] = hook_settings(&command, &judged_by)["hooks"].clone();
@@ -111,6 +113,9 @@ fn setup(args: &[String]) {
         );
         return;
     }
+    // Row D62-DIAG (KI-516): whether this machine's Git is admitted, as one comment line. It
+    // changes no setting and no exit; the JSON form above asks no Git and says nothing of it.
+    emitln!("{}", GitShown::ask().setup_comment(hooks));
     if client == "claude" {
         let words: Vec<String> = server_args.iter().map(|a| sh_quote(a)).collect();
         emitln!(
@@ -145,6 +150,14 @@ fn setup(args: &[String]) {
             "note: no --allow-repo: review_change will read no repository; review_outline and review_hunks still work on a patch."
         );
     }
+}
+
+/// Whether `agent setup`'s arguments ask for the JSON document, the one form that starts no
+/// program: [`setup`] and the descriptor door ([`crate::door::policy`]) both read it here. An
+/// admitted command line holds `--json` only as that flag (no option takes a value that begins
+/// with `--`, and `--` is refused).
+pub(crate) fn setup_json(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--json")
 }
 
 /// Refuses `agent setup`'s command line: the reason, the usage, exit 2.
@@ -423,10 +436,44 @@ fn checks() -> Vec<Check> {
     checks
 }
 
-/// Whether `agent doctor`'s arguments ask for `--gate`: only then does it start a program (the
-/// descriptor door reads it the same way: lane PDOOR, KI-460).
+/// Whether `agent doctor`'s arguments ask for `--gate`: only then does it read the repository and
+/// start the judge's chain. Without it, it starts the Git version admission alone
+/// ([`git_check`]); both forms pass the descriptor door (lane PDOOR, KI-460; row D62-DIAG).
 pub(crate) fn gated(args: &[String]) -> bool {
     args.iter().any(|a| a == "--gate")
+}
+
+/// The Git readiness check of `agent doctor` without `--gate` (row D62-DIAG, KI-516): the version
+/// admission alone. `--gate` has its own link of this name.
+fn git_check() -> Check {
+    let git = GitShown::ask();
+    Check {
+        name: "git",
+        ok: git.admitted(),
+        detail: git.agent(),
+    }
+}
+
+/// How `agent doctor` ends.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Ready,
+    /// The surfaces agree and this many readiness checks failed: exit 7.
+    NotReady(usize),
+    /// The surfaces disagree, whatever the readiness checks found: a bug, exit 101.
+    SurfacesDisagree,
+}
+
+/// The end by the parity checks, first and alone, then by the readiness checks (Git's, or the
+/// gate's links): a Git that is not admitted is never evidence that the surfaces disagree.
+fn end(parity: &[Check], readiness: &[Check]) -> End {
+    if parity.iter().any(|c| !c.ok) {
+        return End::SurfacesDisagree;
+    }
+    match readiness.iter().filter(|c| !c.ok).count() {
+        0 => End::Ready,
+        failed => End::NotReady(failed),
+    }
 }
 
 fn doctor(args: &[String]) {
@@ -443,10 +490,9 @@ fn doctor(args: &[String]) {
     // this request's entry, before any check that may start Git; nothing clears it again before
     // the gate's guard below reads it (point 2).
     crate::hook_run::Hold::begin_request();
-    let mut checks = checks();
-    let surfaces_agree = checks.iter().all(|c| c.ok);
+    let parity = checks();
     // `--gate`: also every link a judged stop depends on, in this directory's repository.
-    if gated(args) {
+    let readiness: Vec<Check> = if gated(args) {
         let cwd = std::env::current_dir().unwrap_or_else(|e| {
             eprintln!("error: cannot find the current directory: {e}");
             std::process::exit(exit::IO);
@@ -485,20 +531,25 @@ fn doctor(args: &[String]) {
             );
             std::process::exit(exit::IO);
         }
-        checks.extend(gate.into_iter().map(|c| Check {
-            name: c.name,
-            ok: c.ok,
-            detail: c.detail,
-        }));
-    }
-    let ok = checks.iter().all(|c| c.ok);
+        gate.into_iter()
+            .map(|c| Check {
+                name: c.name,
+                ok: c.ok,
+                detail: c.detail,
+            })
+            .collect()
+    } else {
+        vec![git_check()]
+    };
+    let end = end(&parity, &readiness);
+    let checks: Vec<Check> = parity.into_iter().chain(readiness).collect();
+    let ok = end == End::Ready;
     // A chain not ready is decided before the checks are written (F7.h2); surfaces that disagree
     // are a bug (exit 101), not a refusal.
-    if surfaces_agree && !ok {
+    if let End::NotReady(failed) = end {
         eprintln!(
             "error: the chain is not ready: a stop here would not be judged, or the policy would not hold"
         );
-        let failed = checks.iter().filter(|c| !c.ok).count();
         let class = exit::refusal("chain_not_ready");
         crate::refusal::pending(&[(class, format!("{failed} checks failed"))]);
     }
@@ -524,7 +575,7 @@ fn doctor(args: &[String]) {
             );
         }
     }
-    if !surfaces_agree {
+    if end == End::SurfacesDisagree {
         eprintln!("error: the agent surfaces disagree; report this as a bug");
         std::process::exit(exit::PANIC);
     }
@@ -539,6 +590,29 @@ mod tests {
     fn every_doctor_check_passes_on_this_build() {
         for check in checks() {
             assert!(check.ok, "{}: {}", check.name, check.detail);
+        }
+    }
+
+    /// The parity result is decided apart from Git's: Git alone is a readiness failure, a parity
+    /// failure stays the surface bug whatever Git's check found.
+    #[test]
+    fn a_git_refusal_is_readiness_and_never_a_surface_disagreement() {
+        let check = |ok| Check {
+            name: "x",
+            ok,
+            detail: String::new(),
+        };
+        for (parity, git, expected) in [
+            (true, true, End::Ready),
+            (true, false, End::NotReady(1)),
+            (false, true, End::SurfacesDisagree),
+            (false, false, End::SurfacesDisagree),
+        ] {
+            assert_eq!(
+                end(&[check(true), check(parity)], &[check(git)]),
+                expected,
+                "parity {parity}, git {git}"
+            );
         }
     }
 

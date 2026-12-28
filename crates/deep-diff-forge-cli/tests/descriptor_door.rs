@@ -248,6 +248,12 @@ fn a_stray_marker_refuses_every_engine_surface_before_any_program() {
         vec!["agent", "check"],
         vec!["deploy", "doctor"],
         vec!["bench", "--quick", "--workload", "rank_long_line"],
+        // (row D62-DIAG: these three ask `git version`)
+        vec!["doctor"],
+        vec!["agent", "doctor"],
+        vec!["agent", "doctor", "--json"],
+        vec!["agent", "setup", "--client", "claude", "--hooks"],
+        vec!["agent", "setup", "--client", "codex"],
     ] {
         for marker in ["1", "", "x"] {
             let (out, _) = f.run(&args, &[(MARKER, marker)], "", None);
@@ -316,7 +322,7 @@ fn a_child_free_command_does_not_read_the_marker() {
         vec!["schema", "exit-codes"],
         vec!["council", "example"],
         vec!["daemon", "path", "--socket", socket.to_str().unwrap()],
-        vec!["agent", "doctor", "--json"],
+        vec!["agent", "setup", "--client", "claude", "--json"],
     ] {
         let (with, _) = f.run(&args, &[(MARKER, "1")], "", None);
         let (without, _) = f.run(&args, &[], "", None);
@@ -370,6 +376,55 @@ fn a_held_descriptor_costs_one_restart_and_changes_no_answer() {
             "the first controller started Git: {call:?}"
         );
         assert_eq!(call[2], dirty_pid.to_string(), "one restart: {call:?}");
+    }
+}
+
+/// Row D62-DIAG (KI-516): the three diagnostics that ask `git version` pass the same door. With
+/// descriptor 7 open across `exec` each restarts once and answers as without it; its one Git holds
+/// no descriptor of the caller's and no marker, and is started by the restarted controller.
+#[test]
+fn the_git_diagnostics_restart_once_and_hand_git_no_descriptor() {
+    deep_diff_forge_testkit::clean_rerun!(
+        the_git_diagnostics_restart_once_and_hand_git_no_descriptor
+    );
+    let f = Fixture::new("diagnostics");
+    let held = f.held.to_str().unwrap().to_owned();
+    for args in [
+        vec!["doctor"],
+        vec!["agent", "doctor"],
+        vec!["agent", "doctor", "--json"],
+        vec!["agent", "setup", "--client", "claude", "--hooks"],
+        vec!["agent", "setup", "--client", "codex"],
+    ] {
+        let (clean, clean_pid) = f.run(&args, &[], "", None);
+        let clean_calls = f.calls();
+        let (dirty, dirty_pid) = f.run(&args, &[], "", Some(&f.held));
+        let dirty_calls = f.calls();
+        assert_eq!(clean.status.code(), Some(0), "{args:?}: {clean:?}");
+        assert_eq!(dirty.status.code(), clean.status.code(), "{args:?}");
+        assert_eq!(dirty.stdout, clean.stdout, "{args:?}");
+        assert_eq!(dirty.stderr, clean.stderr, "{args:?}");
+        assert_eq!(
+            (clean_calls.len(), dirty_calls.len()),
+            (1, 1),
+            "{args:?}: one Git each: {clean_calls:?} {dirty_calls:?}"
+        );
+        let (clean, dirty) = (&clean_calls[0], &dirty_calls[0]);
+        assert_eq!(clean[1], clean_pid.to_string(), "{args:?}: {clean:?}");
+        for call in [clean, dirty] {
+            assert!(call[4].ends_with("version"), "{args:?}: {call:?}");
+            assert_eq!(call[0], "unset", "the marker reached Git: {call:?}");
+        }
+        assert!(
+            !dirty[3].contains(&held),
+            "{args:?}: Git held the caller's descriptor: {dirty:?}"
+        );
+        assert_ne!(
+            dirty[1],
+            dirty_pid.to_string(),
+            "{args:?}: the first controller started Git: {dirty:?}"
+        );
+        assert_eq!(dirty[2], dirty_pid.to_string(), "one restart: {dirty:?}");
     }
 }
 
@@ -434,7 +489,7 @@ const CHILD_CLASSES: [&str; 8] = [
 
 /// The words of the door's `CHILD_FREE` table that [`child_free_forms`] runs with no argument
 /// (their bodies need none).
-const BARE_WORDS: [&str; 16] = [
+const BARE_WORDS: [&str; 15] = [
     "--help",
     "-h",
     "help",
@@ -443,7 +498,6 @@ const BARE_WORDS: [&str; 16] = [
     "version",
     "--self-test",
     "self-test",
-    "doctor",
     "learn",
     "--stdin-patch",
     "schema",
@@ -540,8 +594,8 @@ fn child_free_forms(f: &Fixture) -> (Vec<Vec<String>>, String) {
         "setup".into(),
         "--client".into(),
         "claude".into(),
+        "--json".into(),
     ]);
-    forms.push(vec!["agent".into(), "doctor".into()]);
     forms.push(vec![
         "agent".into(),
         "hook".into(),
@@ -555,8 +609,8 @@ fn child_free_forms(f: &Fixture) -> (Vec<Vec<String>>, String) {
 /// Reviewer M1, layer 1 (Vesper's answer 3, section 4, on lane PDOOR; ruling 5): every form the
 /// door's classifier calls child-free, derived from its tables in `src/door.rs` (the command
 /// words, the `daemon` and `deploy` subcommands) and from its fixed forms (no command, the
-/// withdrawn words, `council` help and `example`, `agent setup`, `agent doctor` without
-/// `--gate`, the stop hook's seal helper), runs with descriptor 7 open across `exec` (an
+/// withdrawn words, `council` help and `example`, `agent setup --json`, the stop hook's seal
+/// helper), runs with descriptor 7 open across `exec` (an
 /// identity-bound file) and a recording stand-in first on `PATH` for every child class
 /// ([`CHILD_CLASSES`] and the fixture's Git): every recorder's count is zero. Each form is given
 /// the arguments that run its body (the member says which forms only reach their usage words).
@@ -1694,6 +1748,10 @@ fn hidden_procfs_answers(f: &Fixture) {
         vec!["mcp", "--allow-repo", root],
         vec!["deploy", "doctor"],
         vec!["daemon", "start", "--socket", socket.to_str().unwrap()],
+        vec!["doctor"],
+        vec!["agent", "doctor"],
+        vec!["agent", "doctor", "--json"],
+        vec!["agent", "setup", "--client", "claude", "--hooks"],
     ] {
         let out = run(&args, "{}\n");
         assert_eq!(out.status.code(), Some(3), "{args:?}");
@@ -1717,6 +1775,7 @@ fn hidden_procfs_answers(f: &Fixture) {
         vec!["--version"],
         vec!["schema", "exit-codes"],
         vec!["council", "example"],
+        vec!["agent", "setup", "--client", "claude", "--json"],
     ] {
         let inside = run(&args, "");
         let (outside, _) = f.run(&args, &[], "", None);

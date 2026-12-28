@@ -22,6 +22,7 @@ mod eval;
 mod fail_on;
 mod file_pair;
 mod git_input;
+mod git_shown;
 mod mcp;
 mod refusal;
 mod regular;
@@ -2315,7 +2316,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "doctor",
         "deep-diff-forge doctor",
-        "Print the runtime, cache, state and socket paths.",
+        "Print the runtime, cache, state and socket paths, and whether the selected Git is admitted (git=); a Git that is not does not change the exit.",
     ),
     (
         "deploy",
@@ -2711,6 +2712,10 @@ fn doctor() {
         hook_run::STATE_SCHEMA
     );
     emitln!("ledger_version={}", ledger::VERSION);
+    // Row D62-DIAG (KI-516): the version admission of the selected Git, last, because it is the
+    // one line that starts a program. A refusal does not change this command's exit: the first
+    // line is about bootstrap alone.
+    emitln!("git={}", git_shown::GitShown::ask().doctor());
 }
 
 fn claude_code_contract() {

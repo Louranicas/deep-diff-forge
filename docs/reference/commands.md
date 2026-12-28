@@ -190,7 +190,7 @@ deep-diff-forge explain {<code> [--family engine|council] | signal <label> [--au
 deep-diff-forge mcp [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...      # read-only MCP server over stdio; --allow-repo lets review_change read those repositories
 deep-diff-forge rpc [--allow-unaudited-git-minor MAJOR.MINOR] [--allow-repo PATH]...      # the daemon's JSON-RPC over stdio, no daemon; --allow-repo as for mcp
 deep-diff-forge agent setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # print the MCP registration and the hooks, never written; --hooks with --client claude only (codex: exit 2) (agent-hooks.md)
-deep-diff-forge agent doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # the agent surfaces agree; --gate: every link a judged stop needs
+deep-diff-forge agent doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # the agent surfaces agree and the selected Git is admitted; --gate: every link a judged stop needs
 deep-diff-forge agent hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]  # the hook commands agent setup --hooks prints
 deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]  # the working-tree, staged and selected commit units the check reconstructs, judged with the selected judge and base policy (agent-hooks.md: which, with a session, by default and by an option)
 deep-diff-forge agent verify-branch BASE..HEAD [--json]  # every commit of the range passed by a stop in the project's ledger, else exit 7 (agent-hooks.md)
@@ -210,7 +210,7 @@ deep-diff-forge analyze <patch-file> <base-dir> <candidate-dir>   # deep-diff-fo
 deep-diff-forge deploy status [--json]                # declared maturity and gate stack; the gates it names run from a clone (scripts/ci_local.sh, or just ci)
 deep-diff-forge deploy release [--json]               # per-target publication posture
 deep-diff-forge deploy doctor [--json] [--socket PATH] # can this machine run the daemon and Git? exit 6 if not
-deep-diff-forge doctor                                # runtime, cache, state and socket paths
+deep-diff-forge doctor                                # runtime, cache, state and socket paths, and git=: whether the selected Git is admitted
 deep-diff-forge --self-test
 deep-diff-forge {claude-code-contract|chain-contract|cluster-contract|loom-contract}
 ```
@@ -221,6 +221,8 @@ relative one is ignored for `$HOME/.local/state`). An invalid receipt exits 4.
 
 `analyze` checks that a patch turns the captured base directory into the candidate before it
 attaches semantics.
+
+`doctor`, `agent doctor` without `--gate` and the text form of `agent setup` ask the selected Git for its version once and show the admission decision made on it, with the program as DDF starts it. Admitted means that this version is admitted and no more: no repository or configuration was read, and no later stop is promised to be judged. In `doctor` the line is `git=admitted: …` or `git=not usable: …` with the reason; its first line, `doctor ok: bootstrap binary is executable`, is about the binary alone, and a Git that is not usable leaves exit 0. In `agent doctor` it is the check `git`: a Git that is not admitted, or whose version could not be read, fails it and exits 7 (`chain_not_ready`), apart from the parity checks, whose failure exits 101. `agent doctor --gate` keeps its own `git` link and its exits. In `agent setup` it is one `#` comment line that changes no setting and no exit; `agent setup --json` starts no Git and says nothing of it. These commands pass the descriptor check above, whose refusal is exit 3; `agent setup --json` does not.
 
 `deploy release` is a declared snapshot. From 0.10.0 every target is `published`: the owner's
 signed tag and a local release on GitLab (the place of release), Gitea and Forgejo; GitHub as a

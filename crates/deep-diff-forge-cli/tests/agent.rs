@@ -244,12 +244,13 @@ fn doctor_reports_every_check_passing() {
             "review_parity",
             "rank_parity",
             "diagnostics_parity",
-            "views"
+            "views",
+            "git"
         ]
     );
     let (code, human, _) = run(&["agent", "doctor"]);
     assert_eq!(code, 0);
-    assert_eq!(human.lines().filter(|l| l.starts_with("ok")).count(), 5);
+    assert_eq!(human.lines().filter(|l| l.starts_with("ok")).count(), 6);
 }
 
 /// F7.h2: a chain that is not ready (here: no Git repository) exits 7 with its `error:` line and
