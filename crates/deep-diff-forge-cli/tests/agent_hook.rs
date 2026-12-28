@@ -18,6 +18,8 @@ const ISOLATE: [(&str, &str); 2] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
 ];
 
+/// (`maintenance.auto=false`: the detached maintenance of a `git commit` removes the entry that a
+/// `git worktree add` right after it is still making.)
 fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(root)
@@ -31,6 +33,8 @@ fn git(root: &Path, args: &[&str]) -> String {
             "init.defaultBranch=main",
             "-c",
             "commit.gpgSign=false",
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(args)
         .output()

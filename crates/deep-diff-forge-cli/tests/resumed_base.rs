@@ -133,6 +133,8 @@ fi
 exec '@GIT@' "$@"
 "#;
 
+/// (`maintenance.auto=false`: the detached maintenance of a `git commit` removes the entry that a
+/// `git worktree add` right after it is still making.)
 fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(root)
@@ -140,6 +142,7 @@ fn git(root: &Path, args: &[&str]) -> String {
         .args(["-c", "user.name=ddf", "-c", "commit.gpgSign=false"])
         .args(["-c", "user.email=ddf@example.invalid"])
         .args(["-c", "init.defaultBranch=main"])
+        .args(["-c", "maintenance.auto=false"])
         .args(args)
         .stdin(Stdio::null())
         .output()

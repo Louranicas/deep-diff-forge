@@ -19,6 +19,8 @@ struct Dir(
     #[expect(dead_code, reason = "held for its Drop, which removes the directory")] Scratch,
 );
 
+/// (`maintenance.auto=false`: the detached maintenance of a `git commit` removes the entry that a
+/// `git worktree add` right after it is still making.)
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .current_dir(dir)
@@ -29,6 +31,8 @@ fn git(dir: &Path, args: &[&str]) {
             "user.email=t@t",
             "-c",
             "commit.gpgsign=false",
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
