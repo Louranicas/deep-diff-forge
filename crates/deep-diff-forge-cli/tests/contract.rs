@@ -3092,6 +3092,8 @@ fn lane_postl_time_statements_stand_and_what_they_replaced_is_gone() {
             "the six seconds a stop has for looking",
             "all six for a single other tree",
             "(including the version check)",
+            "one `git status` of at most 2 seconds says",
+            "From a linked tree with nothing else to judge: 30 seconds",
         ] {
             assert!(
                 !joined.contains(stale),
@@ -5000,6 +5002,12 @@ fn ki504_the_time_budgets_of_a_stop_are_placed() {
             "directory is in, and the session's commits. ",
             "Another working tree of the project that has changes which are not committed is named as not judged, and so is one that was removed by hand. After judging, the stop looks at up to sixteen other working trees, starting with those where a failure stands. They share a six-second budget with the submodules. The stop reports how many trees it did not look at and in how many of those a failure stands.",
             " Named the same way: another repository the",
+        ),
+        (
+            "docs/reference/agent-hooks.md",
+            "less 5 for its own staged change when there is one, ",
+            "less 3 for the project's tree when the stop is in a linked tree and the project's tree has uncommitted work. To check for that work, the stop gives the `git status` phase up to 2 seconds, limited by the judging time left. After a clean status the submodule walk starts afresh with the same original allowance. Both phases share one listing extension. If the check cannot establish that the tree is clean, the stop counts it as changed. A judge run gets at most 30 seconds. If the deductions leave less than 3 seconds, the run gets what is left. For example, from a linked tree with nothing else to judge, if the full 35 seconds remain, reserving 3 for commits leaves 32 and the run gets 30.",
+            " |\n  | the project's tree, when the stop is in a linked one |",
         ),
     ] {
         let words = repo_text(document);
