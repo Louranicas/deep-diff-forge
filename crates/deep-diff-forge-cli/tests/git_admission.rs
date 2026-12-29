@@ -731,6 +731,82 @@ fn apples_line_is_admitted_only_by_its_probe() {
     }
 }
 
+/// Row D62-DIAG of 0.11.2 (KI-516; Vesper's answer 73, row R2): the three diagnostics by the same
+/// stand-in for Apple's build. From a directory beside the state directory its probe admits it;
+/// from one above it the same Git is refused, because the probe's scratch would lie under the
+/// current directory. Each surface then keeps the version and the probe's own reason, says what a
+/// failed probe does and does not establish, and predicts no hold and no refusal of a server; the
+/// settings and the JSON document are the same in both. This tests the integration and the words,
+/// not Apple's implementation.
+#[test]
+fn the_diagnostics_show_a_failed_probe_as_one_and_predict_nothing_from_it() {
+    const PREFIX: &str = "# Git admission in this directory and environment: ";
+    let s = Stand::new("apple-diagnostics");
+    s.says("git version 2.39.5 (Apple Git-154)");
+    std::fs::write(s.bin.join("swallow"), "").unwrap();
+    let above = s.state.parent().unwrap();
+    let admitted =
+        "admitted: Git 2.39.5 (Apple's build, admitted after its capability probe) [program: git]";
+    let refused = "not usable: `git version` said: 2.39.5 (Apple Git-154); its capability probe: its scratch place lies inside an allowed root or the current directory. This capability probe did not establish admission here. Its result depends on the probe conditions; check admission in the directory and environment the generated hooks or server will use. [program: git]";
+    let run = |from: &Path, args: &[&str]| {
+        let out = s.command(args, &[]).current_dir(from).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let mut settings = Vec::new();
+    for (from, said, exit, asked) in [(s.root.as_path(), admitted, 0, 2), (above, refused, 7, 1)] {
+        s.says("git version 2.39.5 (Apple Git-154)");
+        let (code, text) = run(from, &["doctor"]);
+        assert_eq!(code, Some(0), "doctor's exit: {text}");
+        assert_eq!(
+            text.lines().last().unwrap(),
+            format!("git={said}"),
+            "doctor from {from:?}"
+        );
+        assert_eq!(s.versions_asked(), asked, "from {from:?}");
+        let (code, text) = run(from, &["agent", "doctor"]);
+        assert_eq!(code, Some(exit), "agent doctor's exit: {text}");
+        let mark = if exit == 0 { "ok  " } else { "FAIL" };
+        assert_eq!(
+            text.lines().last().unwrap(),
+            format!("{mark}  {:<22} {said}", "git")
+        );
+        let (code, text) = run(from, &["agent", "doctor", "--json"]);
+        assert_eq!(code, Some(exit), "agent doctor --json's exit: {text}");
+        let document: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(document["checks"][5]["name"], "git", "{document}");
+        assert_eq!(document["checks"][5]["detail"], said, "{document}");
+        let mut printed = Vec::new();
+        for options in [
+            &["--client", "claude", "--hooks"][..],
+            &["--client", "claude"],
+            &["--client", "codex"],
+        ] {
+            let (code, text) = run(from, &[&["agent", "setup"][..], options].concat());
+            assert_eq!(code, Some(0), "setup's exit: {text}");
+            let (comment, rest) = text.split_once('\n').unwrap();
+            assert_eq!(comment, format!("{PREFIX}{said}"), "setup {options:?}");
+            printed.push(rest.to_owned());
+            s.says("git version 2.39.5 (Apple Git-154)");
+            let _ = s.calls();
+            let (code, text) = run(from, &[&["agent", "setup", "--json"][..], options].concat());
+            assert_eq!(code, Some(0), "setup --json's exit: {text}");
+            assert_eq!((s.versions_asked(), s.calls()), (0, Vec::new()));
+            printed.push(text);
+        }
+        settings.push(printed);
+    }
+    assert_eq!(
+        settings[0], settings[1],
+        "the settings under a failed probe"
+    );
+    let left = std::fs::read_dir(s.state.join("deep-diff-forge/scratch"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("git-probe-"))
+        .count();
+    assert_eq!(left, 0, "a probe's scratch was left");
+}
+
 /// Ruling 1 of the lane, row 8: on macOS, `/usr/bin/git` (Apple's build, from the Command Line
 /// Tools) is admitted after its capability probe, and a review reads through it. Where the Command
 /// Line Tools are absent, this member fails and says so; it is never skipped.

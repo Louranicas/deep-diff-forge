@@ -113,8 +113,9 @@ fn setup(args: &[String]) {
         );
         return;
     }
-    // Row D62-DIAG (KI-516): whether this machine's Git is admitted, as one comment line. It
-    // changes no setting and no exit; the JSON form above asks no Git and says nothing of it.
+    // Row D62-DIAG (KI-516): whether Git is admitted in this directory and environment, as one
+    // comment line. It changes no setting, and a refusal changes no exit; the JSON form above asks
+    // no Git and says nothing of it.
     emitln!("{}", GitShown::ask().setup_comment(hooks));
     if client == "claude" {
         let words: Vec<String> = server_args.iter().map(|a| sh_quote(a)).collect();
@@ -134,13 +135,13 @@ fn setup(args: &[String]) {
     }
     if hooks {
         emitln!(
-            "\n# Claude Code hooks: merge into .claude/settings.json (one project) or ~/.claude/settings.json (every project).\n# Nothing is written for you. After a tool call the hook gives advice and never blocks; at a stop it\n# asks forge-warden for a verdict on the working tree and the commits made since the session began, and only a fail holds the stop.\n# {}\n{:#}",
+            "\n# Claude Code hooks: merge into .claude/settings.json (one project) or ~/.claude/settings.json (every project).\n# Nothing is written for you. After a tool call the hook gives advice when it can safely read the repository.\n# At Stop it attempts to obtain a forge-warden verdict on the working tree and the commits made since the session began.\n# A failed verdict blocks Stop. A safety hold can also block Stop before the judge runs.\n# {}\n{:#}",
             match &judge {
                 Some(judge) => format!(
                     "The judge is named by its path as found now: {}",
                     display_safe(judge)
                 ),
-                None => "forge-warden was not found on PATH: install it and print these settings again, or print them with --judge /absolute/path. Until then a stop is UNJUDGED.".to_owned(),
+                None => "forge-warden was not found on PATH: install it and print these settings again, or print them with --judge /absolute/path. Without a judge there can be no verdict; a safety hold may still block Stop.".to_owned(),
             },
             hook_settings(&command, &judged_by)
         );

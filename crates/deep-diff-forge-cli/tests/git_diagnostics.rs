@@ -25,6 +25,13 @@ const NEWER: &str = "this Git version is not admitted for hook-free repository r
 /// The same refusal as the agent surfaces say it: the hold's words, which name no option.
 const NEWER_AGENT: &str = "Git 2.98 is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git 2.98, or use an audited Git version.";
 
+/// What `agent setup`'s comment begins with, and its effect by the kind of the decision (Vesper's
+/// answer 73, row R2).
+const PREFIX: &str = "# Git admission in this directory and environment: ";
+const LINE_HOOKS: &str = "If this version-line refusal still applies in the hook's environment, each Stop invocation that reaches the printed hook is blocked when it needs the repository; the client may cap or override repeated blocks.";
+const LINE_SERVER: &str = "If this version-line refusal still applies in the server's environment, repository-dependent review_change requests are refused. This refusal does not disable patch-only tools.";
+const LAUNCH: &str = "No version-admission decision was obtained here. Check admission in the directory and environment the generated hooks or server will use.";
+
 /// Write an executable `path` from a child process (no ETXTBSY under parallel tests).
 fn program(path: &Path, text: &str) {
     let made = Command::new("/bin/sh")
@@ -204,7 +211,7 @@ fn an_admitted_git_is_shown_with_its_version_and_program() {
     assert_eq!(stand.calls(), ["version", "version"]);
     for options in [&CLAUDE[..], &CODEX] {
         let (comment, rest) = stand.setup(options);
-        assert_eq!(comment, format!("# Git for these settings: {shown}"));
+        assert_eq!(comment, format!("{PREFIX}{shown}"));
         assert!(rest.starts_with("# "), "{rest}");
         assert_eq!(stand.calls(), ["version"], "{options:?}");
     }
@@ -226,7 +233,8 @@ fn an_admitted_git_is_shown_with_its_version_and_program() {
 
 /// A refused newer minor: named on every surface; one `git version` a command and no other Git,
 /// no judge; plain `doctor` stays exit 0; `agent doctor` is a readiness failure, exit 7 with its
-/// class, not the surface bug's 101; `agent setup` stays exit 0 and says the hooks will hold.
+/// class, not the surface bug's 101; `agent setup` stays exit 0 and says what follows where the
+/// refusal still applies.
 #[test]
 fn a_refused_newer_minor_is_named_and_starts_nothing_else() {
     let stand = Stand::saying("newer", "git version 2.98.0");
@@ -252,15 +260,11 @@ fn a_refused_newer_minor_is_named_and_starts_nothing_else() {
     assert_eq!(stand.calls(), ["version", "version"]);
     assert_eq!(
         stand.setup(&CLAUDE).0,
-        format!(
-            "# Git for these settings: not usable: {NEWER_AGENT} While this stands, the repository-dependent hooks printed below will hold. [program: git]"
-        )
+        format!("{PREFIX}not usable: {NEWER_AGENT} {LINE_HOOKS} [program: git]")
     );
     assert_eq!(
         stand.setup(&CODEX).0,
-        format!(
-            "# Git for these settings: not usable: {NEWER_AGENT} While this stands, review_change will refuse every repository. [program: git]"
-        )
+        format!("{PREFIX}not usable: {NEWER_AGENT} {LINE_SERVER} [program: git]")
     );
     assert_eq!(stand.calls(), ["version", "version"]);
 }
@@ -270,7 +274,7 @@ fn a_refused_newer_minor_is_named_and_starts_nothing_else() {
 #[test]
 fn each_failed_start_and_refused_shape_keeps_its_own_reason() {
     let mut reasons = std::collections::BTreeSet::new();
-    let mut said = |stand: &Stand, case: &str, expected: &str| {
+    let mut said = |stand: &Stand, case: &str, expected: &str, effects: [&str; 2]| {
         let doctor = stand.doctor();
         assert!(
             doctor.starts_with("not usable: ") && doctor.contains(expected),
@@ -279,16 +283,24 @@ fn each_failed_start_and_refused_shape_keeps_its_own_reason() {
         let (code, ok, detail, stderr) = stand.agent_doctor();
         assert_eq!((code, ok), (Some(7), false), "{case}: {stderr}");
         assert!(detail.contains(expected), "{case}: {detail}");
-        let (comment, _) = stand.setup(&CLAUDE);
-        assert!(
-            comment.starts_with("# Git for these settings: not usable: ")
-                && comment.contains(expected),
-            "{case}: {comment}"
-        );
-        assert!(
-            !detail.contains(OPTION) && !comment.contains(OPTION),
-            "{case}"
-        );
+        for (options, effect) in [(&CLAUDE[..], effects[0]), (&CODEX, effects[1])] {
+            let (comment, _) = stand.setup(options);
+            let said = comment.strip_prefix(PREFIX).unwrap();
+            assert!(
+                said.starts_with("not usable: ") && said.contains(expected),
+                "{case}: {comment}"
+            );
+            for words in [LINE_HOOKS, LINE_SERVER, LAUNCH] {
+                assert_eq!(
+                    said.ends_with(&format!(" {words} [program: git]")),
+                    words == effect,
+                    "{case}: the effect: {comment}"
+                );
+                assert_eq!(said.contains(words), words == effect, "{case}: {comment}");
+            }
+            assert!(!comment.contains(OPTION), "{case}: {comment}");
+        }
+        assert!(!detail.contains(OPTION), "{case}: {detail}");
         assert!(reasons.insert(doctor), "{case}: a reason given twice");
     };
     // No Git on the search path; one that is no program; one that ends badly.
@@ -298,6 +310,7 @@ fn each_failed_start_and_refused_shape_keeps_its_own_reason() {
         &none,
         "missing",
         "could not run `git version`: No such file",
+        [LAUNCH; 2],
     );
     let broken = Stand::new("broken", "exit 0");
     program(&broken.base.join("bin/git"), "no program\n");
@@ -310,16 +323,18 @@ fn each_failed_start_and_refused_shape_keeps_its_own_reason() {
     } else {
         "could not run `git version`: Exec format error"
     };
-    said(&broken, "not a program", not_a_program);
+    said(&broken, "not a program", not_a_program, [LAUNCH; 2]);
     said(
         &Stand::new("failed", "exit 3"),
         "failed",
         "`git version` ended with exit status: 3",
+        [LAUNCH; 2],
     );
     said(
         &Stand::new("flood", "head -c 100000 /dev/zero"),
         "too much output",
         "`git version` wrote more than its output limit",
+        [LAUNCH; 2],
     );
     for (case, line, expected) in [
         ("malformed", "git version banana", "said: banana"),
@@ -332,7 +347,7 @@ fn each_failed_start_and_refused_shape_keeps_its_own_reason() {
         ),
     ] {
         let stand = Stand::saying(case, line);
-        said(&stand, case, expected);
+        said(&stand, case, expected, [LINE_HOOKS, LINE_SERVER]);
         assert!(stand.calls().iter().all(|call| call == "version"), "{case}");
     }
 }
@@ -348,6 +363,12 @@ fn a_git_version_that_never_answers_is_said_to_have_run_out_of_time() {
     let document: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(out.code, Some(7), "{}", out.stderr);
     assert_eq!(document["checks"][5]["detail"], expected, "{document}");
+    assert_eq!(
+        stand.setup(&CLAUDE).0,
+        format!(
+            "{PREFIX}not usable: `git version` ran past its time limit. {LAUNCH} [program: git]"
+        )
+    );
 }
 
 /// `agent doctor --gate` keeps its contract: under a refused Git its HOLD, exit 3 and no document
@@ -391,9 +412,10 @@ fn the_gate_keeps_its_hold_and_its_one_git_link() {
     );
 }
 
-/// `agent setup` under a refused Git prints the settings it prints under an admitted one, byte for
-/// byte after the comment line, and names the unaudited option nowhere; `--json` is the same
-/// document either way, holds no comment, and starts no program.
+/// `agent setup` under a refused Git, and under one that gives no version, prints the settings it
+/// prints under an admitted one, byte for byte after the comment line, and names the unaudited
+/// option nowhere; `--json` is the same document each time, holds no comment, and starts no
+/// program.
 #[test]
 fn a_refused_git_changes_no_setting_and_no_json() {
     let stand = Stand::saying("settings", "git version 2.56.7");
@@ -417,10 +439,68 @@ fn a_refused_git_changes_no_setting_and_no_json() {
     stand.answers("printf '%s\\n' 'git version 2.98.0'");
     let refused = (settings(&stand), documents(&stand));
     assert_eq!(refused, admitted, "the settings under a refused Git");
+    stand.answers("exit 3");
+    let failed = (settings(&stand), documents(&stand));
+    assert_eq!(failed, admitted, "the settings under a failed launch");
     for text in refused.0.iter().chain(&refused.1) {
         assert!(!text.contains(OPTION), "the unaudited option in: {text}");
     }
     assert!(!stand.setup(&CLAUDE).0.contains(OPTION));
+}
+
+/// The explanation above the hooks, whole, under a refused Git: with a judge named by `--judge`,
+/// with one found on `PATH` and with none. It says that a safety hold can block a stop as well as a
+/// failed verdict, and makes no promise of either.
+#[test]
+fn the_common_advice_names_both_causes_of_a_blocked_stop() {
+    let mut stand = Stand::saying("advice", "git version 2.98.0");
+    let named = stand.base.join("a-judge");
+    program(&named, "#!/bin/sh\nexit 1\n");
+    let advice = |stand: &Stand, options: &[&str]| -> Vec<String> {
+        let (comment, rest) = stand.setup(&[&CLAUDE[..], options].concat());
+        assert!(comment.contains(LINE_HOOKS), "{comment}");
+        let (_, hooks) = rest.split_once("\n# Claude Code hooks: ").unwrap();
+        hooks
+            .lines()
+            .skip(1)
+            .take_while(|line| line.starts_with("# "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let expected = |last: String| {
+        [
+            "Nothing is written for you. After a tool call the hook gives advice when it can safely read the repository.",
+            "At Stop it attempts to obtain a forge-warden verdict on the working tree and the commits made since the session began.",
+            "A failed verdict blocks Stop. A safety hold can also block Stop before the judge runs.",
+            last.as_str(),
+        ]
+        .map(|line| format!("# {line}"))
+        .to_vec()
+    };
+    let found = |judge: &Path| {
+        expected(format!(
+            "The judge is named by its path as found now: {}",
+            judge.display()
+        ))
+    };
+    assert_eq!(
+        advice(&stand, &["--judge", named.to_str().unwrap()]),
+        found(&named)
+    );
+    assert_eq!(
+        advice(&stand, &[]),
+        found(&stand.base.join("bin/forge-warden"))
+    );
+    std::fs::remove_file(stand.base.join("bin/forge-warden")).unwrap();
+    stand.path = stand.base.join("bin").display().to_string();
+    assert_eq!(
+        advice(&stand, &[]),
+        expected("forge-warden was not found on PATH: install it and print these settings again, or print them with --judge /absolute/path. Without a judge there can be no verdict; a safety hold may still block Stop.".to_owned())
+    );
+    assert!(
+        stand.calls().iter().all(|call| call == "version"),
+        "a judge or another Git ran"
+    );
 }
 
 /// A `git version` that answers with more lines and control characters adds no line to the
