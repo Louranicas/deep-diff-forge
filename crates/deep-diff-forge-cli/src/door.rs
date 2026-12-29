@@ -6,7 +6,8 @@
 //! programs) passes [`pass`] at the start of `main`, after the argument checks that start nothing
 //! and before the command runs: the process is still single-threaded and command input has not been consumed. A
 //! command proved to start no program ([`policy`]: a closed list; a new command is doored) does
-//! not pass it and needs no `/proc`.
+//! not pass it, so the door asks no `/proc` of it. The command itself may: `agent setup --json`
+//! prints its own path, reads it from `/proc` and exits 3 where that is hidden.
 //!
 //! The door reads this process's descriptor table completely (the shared reading,
 //! `deep_diff_forge_core::descriptors`). With no inheritable descriptor above 2 the command goes
@@ -198,7 +199,8 @@ pub(crate) fn policy(args: &[String]) -> Policy {
     }
 }
 
-/// [`policy`] for `agent`: `setup --json` starts no program, nor does the stop hook's own helper;
+/// [`policy`] for `agent`: `setup --json` starts no program, nor does the stop hook's own helper
+/// (child-free is no promise of an answer without `/proc`: see the module);
 /// every hook event passes the door on the hook surface; every other form passes it on the engine
 /// surface. `doctor` with or without `--gate` and the text form of `setup` ask `git version` since
 /// row D62-DIAG of 0.11.2 (KI-516; Vesper's answer 62, section 2), so they are doored: before it

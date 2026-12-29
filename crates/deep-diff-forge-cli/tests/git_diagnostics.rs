@@ -574,6 +574,7 @@ fn the_command_reference_separates_bootstrap_and_parity_from_admission() {
         "a Git that is not admitted, or whose version could not be read, fails it and exits 7 (`chain_not_ready`), apart from the parity checks, whose failure exits 101.",
         "`agent doctor --gate` keeps its own `git` link and its exits.",
         "`agent setup --json` starts no Git and says nothing of it.",
+        "`agent setup --json` does not pass it, but it prints its own path: on Linux, where `/proc` is hidden, it exits 3 with nothing on standard output.",
     ] {
         assert_eq!(text.matches(sentence).count(), 1, "commands.md: {sentence}");
     }

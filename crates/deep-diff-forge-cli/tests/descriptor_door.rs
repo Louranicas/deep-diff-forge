@@ -1700,6 +1700,7 @@ fn without_procfs(f: &Fixture) -> Result<Command, String> {
 /// surface before any program (engine commands, `bench` and `agent check` among them: her line C2,
 /// nothing on standard output, exit 3; a hook: its did-not-run document with reason H2, exit 0;
 /// the council: its own words, exit 4), and the child-free controls answer as they do outside.
+/// `agent setup --json`, child-free too, refuses in its own words: it cannot read its own path.
 /// Where no sandbox without `/proc` can be made here (no `bwrap`, or one that cannot run), it says
 /// so and checks nothing, unless `DDF_PDOOR_REQUIRE_SANDBOX` is set: then it fails.
 #[test]
@@ -1775,12 +1776,30 @@ fn hidden_procfs_answers(f: &Fixture) {
         vec!["--version"],
         vec!["schema", "exit-codes"],
         vec!["council", "example"],
-        vec!["agent", "setup", "--client", "claude", "--json"],
+        vec!["deploy", "status"],
+        vec!["daemon", "path", "--socket", socket.to_str().unwrap()],
     ] {
         let inside = run(&args, "");
         let (outside, _) = f.run(&args, &[], "", None);
         assert_eq!(inside.status.code(), Some(0), "{args:?}");
         assert_eq!(inside.stdout, outside.stdout, "{args:?}");
+    }
+    // `agent setup --json` does not pass the door and still cannot answer here: it prints its own
+    // path, which it reads from `/proc`. Its own refusal, not the door's.
+    for args in [
+        vec!["agent", "setup", "--client", "claude", "--json"],
+        vec!["agent", "setup", "--client", "claude", "--hooks", "--json"],
+        vec!["agent", "setup", "--json", "--client", "codex"],
+    ] {
+        let out = run(&args, "");
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {:?}", out.stdout);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "error: cannot find this binary's path: no /proc/self/exe available. Is /proc mounted?\n",
+            "{args:?}"
+        );
+        assert!(f.calls().is_empty(), "{args:?}: a Git started");
     }
 }
 
