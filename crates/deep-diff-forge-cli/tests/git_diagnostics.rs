@@ -317,7 +317,7 @@ fn each_failed_start_and_refused_shape_keeps_its_own_reason() {
     program(&broken.base.join("bin/git"), "no program\n");
     let mut broken = broken;
     broken.path = broken.base.join("bin").display().to_string();
-    // The system's own answer. Measured on the hosted macOS runner (run 52424780641): the exit
+    // A file without a normal executable format. Measured on the hosted macOS runner (run 52424780641): the exit
     // status below, where Linux refuses the start; the cause on macOS is not established.
     let not_a_program = if cfg!(target_os = "macos") {
         "`git version` ended with exit status: 127"
@@ -656,11 +656,12 @@ fn the_command_reference_separates_bootstrap_and_parity_from_admission() {
     )
     .unwrap();
     for sentence in [
-        "Admitted means that this version is admitted and no more: no repository or configuration was read, and no later stop is promised to be judged.",
+        "`doctor`, `agent doctor` without `--gate` and the text form of `agent setup` each request the product's Git version admission once and show its result, with the program name the admission was given. This is one admission request, not a promise of one Git process. The existing capability probe for an eligible Apple build can make two scratch repositories in DDF's state directory, write and read its own Git configuration, and ask for the version before and after the probe. The probe refuses if its scratch place lies inside the current directory or a server's allowed root, so admission can differ between working directories. This admission check does not acquire a repository of yours or inspect its Git configuration. An admitted version does not establish a successful repository read or promise that a later Stop will be judged.",
         "its first line, `doctor ok: bootstrap binary is executable`, is about the binary alone, and a Git that is not usable leaves exit 0.",
         "a Git that is not admitted, or whose version could not be read, fails it and exits 7 (`chain_not_ready`), apart from the parity checks, whose failure exits 101.",
         "`agent doctor --gate` keeps its own `git` link and its exits.",
-        "`agent setup --json` starts no Git and says nothing of it.",
+        "In `agent setup` the diagnostic is one `#` comment line about the directory and environment that printed the settings; it changes no registration or hook argument, and Git refusal alone does not change setup's successful exit. A client may later start the hooks or server in another directory or environment. `agent setup --json` starts no Git and says nothing of it.",
+        "On Linux these commands pass the descriptor check above, whose refusal is exit 3.",
         "`agent setup --json` does not pass it, but it prints its own path: on Linux, where `/proc` is hidden, it exits 3 with nothing on standard output.",
     ] {
         assert_eq!(text.matches(sentence).count(), 1, "commands.md: {sentence}");

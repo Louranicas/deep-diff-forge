@@ -5,11 +5,15 @@
 //! ([`deep_diff_forge_core::git_admission::require`]: the Git program an acquisition is given, its
 //! environment, its bounded launcher, its parser and its decision) and show that decision.
 //!
-//! "Admitted" is the version's admission and nothing more: no repository, configuration or judge
-//! is read here. The version shown is the one the decision holds; the program shown is the name
-//! the admission was given, and no line here says which file that name reaches (KI-521). Nothing
-//! here clears an admission or a hold (`begin_request` is a request's entry, never a
-//! diagnostic's).
+//! "Admitted" is the version's admission and nothing more: no repository of the user's is acquired,
+//! its configuration is not inspected and no judge is run. For an eligible Apple build the
+//! admission's own capability probe makes scratch repositories in DDF's state directory, writes and
+//! reads their configuration, and asks for the version again; it refuses where that place lies
+//! under the current directory, so the answer can differ between directories.
+//!
+//! The version shown is the one the decision holds; the program shown is the name the admission was
+//! given, and no line here says which file that name reaches (KI-521). Nothing here clears an
+//! admission or a hold (`begin_request` is a request's entry, never a diagnostic's).
 
 use deep_diff_forge_core::display_safe_bounded_ends;
 use deep_diff_forge_core::git_admission::{Admitted, How, NotAdmitted, Refusal, require};
