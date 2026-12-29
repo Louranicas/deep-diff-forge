@@ -4542,15 +4542,32 @@ fn a_start_that_was_not_recorded_is_said_at_the_stop_whoever_recorded() {
         START_NOT_RECORDED_AGAIN
     );
 
-    // 2a: a started session loses its state in the same tool call as a commit
+    // 2a: a started session loses its state in the same tool call as a commit. Since 0.11.2 it goes on
+    // from its own start in the project's ledger, so what it committed is its work (before, its base was
+    // the commit `HEAD` named then, and the tool's end said nothing; Vesper's answer 53, point 4)
     start(&root, "2a");
+    let began = git(&root, &["rev-parse", "--short=7", "HEAD"]);
     std::fs::write(root.join("b.rs"), "#[allow(unused)]\nfn n() {}\n").unwrap();
     git(&root, &["add", "--all"]);
     git(&root, &["commit", "--quiet", "-m", "more work"]);
     for entry in std::fs::read_dir(sessions()).unwrap() {
-        std::fs::remove_file(entry.unwrap().path()).unwrap();
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
     }
-    assert_eq!(post("2a").1, "");
+    let advice = advice_of(&post("2a").1);
+    let since = format!(
+        "deep-diff-forge: 1 new finding in the changes since commit {}, ",
+        began.trim()
+    );
+    assert!(advice.starts_with(&since), "{since}: {advice}");
+    let (found, _) = advice.split_once("\nRepairs:\n").unwrap();
+    let items: Vec<&str> = found.lines().filter(|l| l.starts_with("- ")).collect();
+    let item = "- \"b.rs\":1: check_suppressed@line (integrity, new side, read as lexical); repairs: check_suppressed:a1, check_suppressed:a2.";
+    assert_eq!(items, [item], "{advice}");
     let decision = stop_from(&root, "2a", &script);
     assert!(allowed(&decision).contains(NOT_RECORDED), "{decision}");
     // and the messages of such a session do not say "since this session began"
