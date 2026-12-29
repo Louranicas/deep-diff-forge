@@ -4026,8 +4026,10 @@ fn the_state_of_a_session_is_in_the_users_state_directory_or_the_hook_says_it_ha
     assert!(stdout.contains("check_suppressed"), "{stdout}");
     // four files: the state, the list of commits that were there when the session began,
     // the session's lock, which a hook holds while it writes, and (since hook state v12) the
-    // user's key its digests are made with
-    assert_eq!(files(&xdg.join("deep-diff-forge/hooks")), 4);
+    // user's key its digests are made with; and since 0.11.2 the directory of the starts that
+    // the ledger does not hold yet (package NOANS)
+    assert_eq!(files(&xdg.join("deep-diff-forge/hooks")), 5);
+    assert!(xdg.join("deep-diff-forge/hooks/pending").is_dir());
     assert_eq!(files(&sessions()), 0);
     let (_, stdout, _) = hook_in("post-tool", &[], &event, |command| {
         command
@@ -4035,6 +4037,7 @@ fn the_state_of_a_session_is_in_the_users_state_directory_or_the_hook_says_it_ha
             .current_dir(&root);
     });
     assert!(stdout.contains("check_suppressed"), "{stdout}");
+    // (this session's start is in the project's ledger already, so none is retained here)
     assert_eq!(files(&sessions()), 4);
     assert!(!root.join("relative").exists());
     // nothing of a session's state is kept in the repository: only the project's ledger
@@ -10650,8 +10653,10 @@ fn state_and_lock_names_are_the_documented_ones() {
         .map(|kind| format!("{stem}.{kind}"))
         .into();
     documented.insert(0, "key".to_owned());
-    // (and the directory's `.gitignore`, documented since 0.11.1: P5d)
+    // (and the directory's `.gitignore`, documented since 0.11.1: P5d; and since 0.11.2 the
+    // directory of the starts that the ledger does not hold yet: package NOANS)
     documented.insert(0, ".gitignore".to_owned());
+    documented.insert(2, "pending".to_owned());
     assert_eq!(names, documented);
 }
 
