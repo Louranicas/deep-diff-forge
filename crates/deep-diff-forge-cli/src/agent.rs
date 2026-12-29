@@ -3,8 +3,10 @@
 //! with Claude Code or Codex, and with `--hooks` the Claude Code hooks that run it during a
 //! session. `agent doctor` proves, in-process, that the surfaces an agent will use agree: the MCP
 //! handshake and tool list, and one sealed document across the CLI path, the daemon's dispatcher
-//! and MCP. `agent hook` answers one hook event ([`crate::hook_run`]).
+//! and MCP; without `--gate` it also asks whether the selected Git is admitted
+//! ([`crate::git_shown`]). `agent hook` answers one hook event ([`crate::hook_run`]).
 
+use crate::git_shown::GitShown;
 use crate::{emit, mcp};
 use deep_diff_forge_core::{display_safe, exit, json_escape};
 use serde_json::{Value, json};
@@ -15,13 +17,14 @@ const DOCTOR_USAGE: &str = "deep-diff-forge agent doctor [--gate [--judge PATH] 
 /// `agent setup`, `agent doctor`, `agent check`, `agent verify-branch`, `agent policy-accept` or
 /// `agent hook`.
 pub(crate) fn run(args: &[String]) {
+    let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
-        Some("setup") => setup(&args[1..]),
-        Some("doctor") => doctor(&args[1..]),
-        Some("check") => crate::agent_check::run(&args[1..]),
-        Some("verify-branch") => crate::ledger::verify_branch(&args[1..]),
-        Some("policy-accept") => crate::policy_accept::run(&args[1..]),
-        Some("hook") => crate::hook_run::run(&args[1..]),
+        Some("setup") => setup(rest),
+        Some("doctor") => doctor(rest),
+        Some("check") => crate::agent_check::run(rest),
+        Some("verify-branch") => crate::ledger::verify_branch(rest),
+        Some("policy-accept") => crate::policy_accept::run(rest),
+        Some("hook") => crate::hook_run::run(rest),
         _ => {
             eprintln!("usage: {SETUP_USAGE}");
             eprintln!("       {DOCTOR_USAGE}");
@@ -97,15 +100,23 @@ fn setup(args: &[String]) {
         server_args.push(canonical.to_string_lossy().into_owned());
     }
     let command = binary.to_string_lossy().into_owned();
-    if args.iter().any(|a| a == "--json") {
+    if setup_json(args) {
         let mut document = json!({"schema": "deep-diff-forge.agent-setup.v0", "client": client, "name": "deep-diff-forge", "command": command, "args": server_args});
         if hooks {
             document["hooks"] = hook_settings(&command, &judged_by)["hooks"].clone();
             document["judge"] = json!(judge);
         }
-        emitln!("{document}");
+        // (the one escape of every JSON line the product writes, KI-028)
+        emitln!(
+            "{}",
+            deep_diff_forge_core::json_line_safe(&document.to_string())
+        );
         return;
     }
+    // Row D62-DIAG (KI-516): whether Git is admitted in this directory and environment, as one
+    // comment line. It changes no setting, and a refusal changes no exit; the JSON form above asks
+    // no Git and says nothing of it.
+    emitln!("{}", GitShown::ask().setup_comment(hooks));
     if client == "claude" {
         let words: Vec<String> = server_args.iter().map(|a| sh_quote(a)).collect();
         emitln!(
@@ -124,13 +135,13 @@ fn setup(args: &[String]) {
     }
     if hooks {
         emitln!(
-            "\n# Claude Code hooks: merge into .claude/settings.json (one project) or ~/.claude/settings.json (every project).\n# Nothing is written for you. After a tool call the hook gives advice and never blocks; at a stop it\n# asks forge-warden for a verdict on the working tree and the commits made since the session began, and only a fail holds the stop.\n# {}\n{:#}",
+            "\n# Claude Code hooks: merge into .claude/settings.json (one project) or ~/.claude/settings.json (every project).\n# Nothing is written for you. After a tool call the hook gives advice when it can safely read the repository.\n# At Stop it attempts to obtain a forge-warden verdict on the working tree and the commits made since the session began.\n# A failed verdict blocks Stop. A safety hold can also block Stop before the judge runs.\n# {}\n{:#}",
             match &judge {
                 Some(judge) => format!(
                     "The judge is named by its path as found now: {}",
                     display_safe(judge)
                 ),
-                None => "forge-warden was not found on PATH: install it and print these settings again, or print them with --judge /absolute/path. Until then a stop is UNJUDGED.".to_owned(),
+                None => "forge-warden was not found on PATH: install it and print these settings again, or print them with --judge /absolute/path. Without a judge there can be no verdict; a safety hold may still block Stop.".to_owned(),
             },
             hook_settings(&command, &judged_by)
         );
@@ -140,6 +151,14 @@ fn setup(args: &[String]) {
             "note: no --allow-repo: review_change will read no repository; review_outline and review_hunks still work on a patch."
         );
     }
+}
+
+/// Whether `agent setup`'s arguments ask for the JSON document, the one form that starts no
+/// program: [`setup`] and the descriptor door ([`crate::door::policy`]) both read it here. An
+/// admitted command line holds `--json` only as that flag (no option takes a value that begins
+/// with `--`, and `--` is refused).
+pub(crate) fn setup_json(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--json")
 }
 
 /// Refuses `agent setup`'s command line: the reason, the usage, exit 2.
@@ -369,7 +388,10 @@ fn checks() -> Vec<Check> {
     checks.push(Check {
         name: "review_parity",
         ok: review_parity_ok(&expected, &cli, &daemon, &via_mcp),
-        detail: format!("CLI, daemon and MCP review.v0 for {}", &expected[..16]),
+        detail: format!(
+            "CLI, daemon and MCP review.v0 for {}",
+            crate::hook::short_id(&expected, 16)
+        ),
     });
 
     let cli_rank = review.as_ref().map_or(String::new(), |review| {
@@ -415,6 +437,46 @@ fn checks() -> Vec<Check> {
     checks
 }
 
+/// Whether `agent doctor`'s arguments ask for `--gate`: only then does it read the repository and
+/// start the judge's chain. Without it, it starts the Git version admission alone
+/// ([`git_check`]); both forms pass the descriptor door (lane PDOOR, KI-460; row D62-DIAG).
+pub(crate) fn gated(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--gate")
+}
+
+/// The Git readiness check of `agent doctor` without `--gate` (row D62-DIAG, KI-516): the version
+/// admission alone. `--gate` has its own link of this name.
+fn git_check() -> Check {
+    let git = GitShown::ask();
+    Check {
+        name: "git",
+        ok: git.admitted(),
+        detail: git.agent(),
+    }
+}
+
+/// How `agent doctor` ends.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Ready,
+    /// The surfaces agree and this many readiness checks failed: exit 7.
+    NotReady(usize),
+    /// The surfaces disagree, whatever the readiness checks found: a bug, exit 101.
+    SurfacesDisagree,
+}
+
+/// The end by the parity checks, first and alone, then by the readiness checks (Git's, or the
+/// gate's links): a Git that is not admitted is never evidence that the surfaces disagree.
+fn end(parity: &[Check], readiness: &[Check]) -> End {
+    if parity.iter().any(|c| !c.ok) {
+        return End::SurfacesDisagree;
+    }
+    match readiness.iter().filter(|c| !c.ok).count() {
+        0 => End::Ready,
+        failed => End::NotReady(failed),
+    }
+}
+
 fn doctor(args: &[String]) {
     crate::args::admit_or_exit(
         args,
@@ -425,32 +487,70 @@ fn doctor(args: &[String]) {
         },
         DOCTOR_USAGE,
     );
-    let mut checks = checks();
-    let surfaces_agree = checks.iter().all(|c| c.ok);
+    // Lane CFGHOOK of 0.11.2 (Vesper's answer 10, point 1): the refusal mark is cleared once, at
+    // this request's entry, before any check that may start Git; nothing clears it again before
+    // the gate's guard below reads it (point 2).
+    crate::hook_run::Hold::begin_request();
+    let parity = checks();
     // `--gate`: also every link a judged stop depends on, in this directory's repository.
-    if args.iter().any(|a| a == "--gate") {
+    let readiness: Vec<Check> = if gated(args) {
         let cwd = std::env::current_dir().unwrap_or_else(|e| {
             eprintln!("error: cannot find the current directory: {e}");
             std::process::exit(exit::IO);
         });
-        checks.extend(
-            crate::hook_run::gate(&cwd, args)
-                .into_iter()
-                .map(|c| Check {
-                    name: c.name,
-                    ok: c.ok,
-                    detail: c.detail,
-                }),
-        );
-    }
-    let ok = checks.iter().all(|c| c.ok);
+        // Lane CFGHOOK of 0.11.2 (Vesper's answers 4 and 5): one discovery, and the door-wide
+        // configuration listing of the repository it found, before the policy, the ledger or any
+        // other repository data is read. A discovery Git failed is a place that is not ready
+        // (no link that needs the repository is checked); a timeout, a hold or a listing that
+        // failed checks nothing.
+        let gate = match crate::hook_run::door(&cwd) {
+            Ok(door) => crate::hook_run::gate(&door, args),
+            Err(refused) => {
+                if let Some(reason) = refused.not_ready() {
+                    crate::hook_run::gate_not_ready(&cwd, reason, args)
+                } else {
+                    eprintln!(
+                        "error: agent doctor --gate could not complete its repository checks: {}",
+                        refused.words()
+                    );
+                    std::process::exit(exit::IO);
+                }
+            }
+        };
+        // Lane CFGHOOK of 0.11.2 (Vesper's answer 10, the final one-shot guard): a hook
+        // definition, an unreadable listing or a refused Git first met during the gate is a hold
+        // with its late words: exit 3, nothing on stdout, one line on stderr. It is read at once
+        // after the gate returns, before the checks are extended, readiness is decided, a refusal
+        // is pending or anything is written (point 3); only those three refusals, and a start the
+        // descriptor reading refused (lane PDOOR), are kept in the marks, and an ordinary failed
+        // link is not promoted (point 4); the marks are this one-shot process's own, and no server
+        // request reads them (point 5).
+        if let Some(hold) = crate::hook_run::Hold::met() {
+            eprintln!(
+                "error: agent doctor --gate could not complete its repository checks: HOLD: {}",
+                hold.cause_words()
+            );
+            std::process::exit(exit::IO);
+        }
+        gate.into_iter()
+            .map(|c| Check {
+                name: c.name,
+                ok: c.ok,
+                detail: c.detail,
+            })
+            .collect()
+    } else {
+        vec![git_check()]
+    };
+    let end = end(&parity, &readiness);
+    let checks: Vec<Check> = parity.into_iter().chain(readiness).collect();
+    let ok = end == End::Ready;
     // A chain not ready is decided before the checks are written (F7.h2); surfaces that disagree
     // are a bug (exit 101), not a refusal.
-    if surfaces_agree && !ok {
+    if let End::NotReady(failed) = end {
         eprintln!(
             "error: the chain is not ready: a stop here would not be judged, or the policy would not hold"
         );
-        let failed = checks.iter().filter(|c| !c.ok).count();
         let class = exit::refusal("chain_not_ready");
         crate::refusal::pending(&[(class, format!("{failed} checks failed"))]);
     }
@@ -464,16 +564,19 @@ fn doctor(args: &[String]) {
             json!({"schema": "deep-diff-forge.agent-doctor.v0", "tool": {"name": "deep-diff-forge", "version": env!("CARGO_PKG_VERSION")}, "ok": ok, "checks": list})
         );
     } else {
+        // A second guard: a detail's names are shown quoted and escaped where they are written
+        // (`hook_run::shown`); whatever else a detail holds (Git's or a file's words) reaches the
+        // terminal with no control character, the tab included (V-H1 of lane ESC's review).
         for c in &checks {
             emitln!(
                 "{}  {:<22} {}",
                 if c.ok { "ok  " } else { "FAIL" },
                 c.name,
-                c.detail
+                display_safe(&c.detail).replace('\t', "\\x09")
             );
         }
     }
-    if !surfaces_agree {
+    if end == End::SurfacesDisagree {
         eprintln!("error: the agent surfaces disagree; report this as a bug");
         std::process::exit(exit::PANIC);
     }
@@ -488,6 +591,29 @@ mod tests {
     fn every_doctor_check_passes_on_this_build() {
         for check in checks() {
             assert!(check.ok, "{}: {}", check.name, check.detail);
+        }
+    }
+
+    /// The parity result is decided apart from Git's: Git alone is a readiness failure, a parity
+    /// failure stays the surface bug whatever Git's check found.
+    #[test]
+    fn a_git_refusal_is_readiness_and_never_a_surface_disagreement() {
+        let check = |ok| Check {
+            name: "x",
+            ok,
+            detail: String::new(),
+        };
+        for (parity, git, expected) in [
+            (true, true, End::Ready),
+            (true, false, End::NotReady(1)),
+            (false, true, End::SurfacesDisagree),
+            (false, false, End::SurfacesDisagree),
+        ] {
+            assert_eq!(
+                end(&[check(true), check(parity)], &[check(git)]),
+                expected,
+                "parity {parity}, git {git}"
+            );
         }
     }
 

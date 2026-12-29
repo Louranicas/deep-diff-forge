@@ -3,8 +3,10 @@
 // Module index: docs/RECOMMENDATION_INTEGRATION.md#remaining-module-routes
 use crate::command::{self, Command, CommandOutput};
 use crate::theme::ThemeKind;
-use deep_diff_forge_core::{AgentAnnotation, ReviewFile};
+use deep_diff_forge_agent::anchor_path;
+use deep_diff_forge_core::{AgentAnnotation, AnnotationAnchor, HunkId, ReviewFile};
 use deep_diff_forge_graph::{RankedFile, rank};
+use std::collections::HashMap;
 
 /// A semantic UI action, decoupled from any specific key binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +139,13 @@ pub struct ReviewApp {
     ranked: Vec<RankedFile>,
     content: Vec<ReviewFile>,
     annotations: Vec<AgentAnnotation>,
+    /// For each path, the indices of its notes in `annotations`, in order: built once, so a
+    /// frame finds a file's notes without reading every note (lane TUI, TUI-05).
+    notes_by_path: HashMap<String, Vec<usize>>,
+    /// The tree's directory groups (a directory and its files' ranked indices, both in rank
+    /// order of first appearance), built once: the frame grouped every file again three times,
+    /// scanning the groups for each file (lane TUI, TUI-05).
+    groups: Vec<(String, Vec<usize>)>,
     /// Per-file "reviewed" flags, aligned to `ranked`.
     viewed: Vec<bool>,
     selected: usize,
@@ -148,6 +157,9 @@ pub struct ReviewApp {
     overlay: Overlay,
     palette_index: usize,
     panel: CommandOutput,
+    /// For each line of `panel`, the grounding level of the note it heads, if it is a heading of
+    /// the `notes` panel (its colour comes from that level).
+    panel_marks: Vec<Option<deep_diff_forge_agent::GroundingLevel>>,
     panel_scroll: usize,
     running: bool,
 }
@@ -167,13 +179,23 @@ impl ReviewApp {
         Self::from_review(&content)
     }
 
-    /// Build an app from parsed review files (ranked, no annotations).
+    /// Build an app from parsed review files (ranked, no annotations: not even the engine's,
+    /// which [`Self::from_review_with_annotations`] builds).
     #[must_use]
     pub fn from_review(files: &[ReviewFile]) -> Self {
-        Self::from_review_with_annotations(files, Vec::new())
+        Self::from_ranked(files, rank(files), Vec::new())
     }
 
-    /// Build an app from parsed review files plus a set of inline annotations.
+    /// Build an app from parsed review files with the engine's own notes, which the cockpit
+    /// builds here ([`crate::engine_annotations`]), and `annotations`, the caller's notes.
+    ///
+    /// Every note a caller passes is an agent's (register KI-253): one that claims the engine's
+    /// reserved id (`deep_diff_forge_agent::SYSTEM_AGENT_ID`) has it cleared, as
+    /// `AnnotationStore::add_untrusted` does, so it is shown as an `agent note`, `ungrounded`,
+    /// with the agent's lead-in, whatever it says about itself. Before 0.11.2 the caller vouched
+    /// for each note's recorded source and a caller's note could read as the engine's
+    /// (`system note · grounded`); the engine's notes were passed in by the caller too, and are
+    /// now not to be passed (a passed copy is shown as an agent's note beside the engine's).
     ///
     /// Ranking determines both the tree order and the selection order; content
     /// is reordered to match so index `i` names the same file in every vector.
@@ -184,20 +206,52 @@ impl ReviewApp {
         files: &[ReviewFile],
         annotations: Vec<AgentAnnotation>,
     ) -> Self {
-        let ranked_all = rank(files);
+        let ranked = rank(files);
+        let mut notes = crate::notes::engine_annotations(files, &ranked);
+        notes.extend(annotations.into_iter().map(|mut note| {
+            if note.provenance.agent == deep_diff_forge_agent::SYSTEM_AGENT_ID {
+                note.provenance.agent = String::new();
+            }
+            note
+        }));
+        Self::from_ranked(files, ranked, notes)
+    }
+
+    /// [`Self::from_review_with_annotations`] with the ranking of `files` already computed.
+    pub(crate) fn from_ranked(
+        files: &[ReviewFile],
+        ranked_all: Vec<RankedFile>,
+        annotations: Vec<AgentAnnotation>,
+    ) -> Self {
+        // Each path's first file, as the linear search this replaces found it (lane TUI,
+        // TUI-05: a search per ranked file made the start quadratic in files).
+        let mut by_path: HashMap<&str, &ReviewFile> = HashMap::with_capacity(files.len());
+        for file in files {
+            by_path.entry(file.path.as_str()).or_insert(file);
+        }
         let mut ranked = Vec::with_capacity(ranked_all.len());
         let mut content = Vec::with_capacity(ranked_all.len());
         for r in ranked_all {
-            if let Some(file) = files.iter().find(|f| f.path == r.path) {
-                content.push(file.clone());
+            if let Some(file) = by_path.get(r.path.as_str()) {
+                content.push((*file).clone());
                 ranked.push(r);
             }
         }
         let viewed = vec![false; ranked.len()];
+        let mut notes_by_path: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, note) in annotations.iter().enumerate() {
+            notes_by_path
+                .entry(anchor_path(&note.anchor).to_string())
+                .or_default()
+                .push(i);
+        }
+        let groups = group_by_directory(&ranked);
         Self {
             ranked,
             content,
             annotations,
+            notes_by_path,
+            groups,
             viewed,
             selected: 0,
             scroll: 0,
@@ -208,6 +262,7 @@ impl ReviewApp {
             overlay: Overlay::default(),
             palette_index: 0,
             panel: CommandOutput::default(),
+            panel_marks: Vec::new(),
             panel_scroll: 0,
             running: true,
         }
@@ -273,8 +328,14 @@ impl ReviewApp {
     fn handle_palette(&mut self, event: AppEvent) {
         let count = Command::all().len();
         match event {
-            AppEvent::Next => self.palette_index = (self.palette_index + 1) % count,
-            AppEvent::Prev => self.palette_index = (self.palette_index + count - 1) % count,
+            // The wheel moves through the commands, as it scrolls the panel (lane TUI, TUI-11:
+            // before 0.11.2 it did nothing while the palette was open).
+            AppEvent::Next | AppEvent::ScrollDown => {
+                self.palette_index = (self.palette_index + 1) % count;
+            }
+            AppEvent::Prev | AppEvent::ScrollUp => {
+                self.palette_index = (self.palette_index + count - 1) % count;
+            }
             AppEvent::Top => self.palette_index = 0,
             AppEvent::Bottom => self.palette_index = count - 1,
             AppEvent::Select => self.run_selected_command(),
@@ -301,7 +362,9 @@ impl ReviewApp {
 
     fn run_selected_command(&mut self) {
         let command = Command::all()[self.palette_index];
-        self.panel = command::run(command, self);
+        let (panel, marks) = command::run_marked(command, self);
+        self.panel = panel;
+        self.panel_marks = marks;
         self.panel_scroll = 0;
         self.overlay = Overlay::Panel;
     }
@@ -412,6 +475,49 @@ impl ReviewApp {
         &self.annotations
     }
 
+    /// The notes anchored to `path` (to the file or to one of its hunks), in order.
+    pub(crate) fn notes_of<'a>(&'a self, path: &str) -> impl Iterator<Item = &'a AgentAnnotation> {
+        self.notes_by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.annotations[i])
+    }
+
+    /// The notes anchored to the whole file `path`, as [`crate::file_annotations`] gives them.
+    pub(crate) fn file_notes<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> impl Iterator<Item = &'a AgentAnnotation> {
+        self.notes_of(path)
+            .filter(move |a| matches!(&a.anchor, AnnotationAnchor::File { path: p } if p == path))
+    }
+
+    /// The notes anchored to hunk `hunk` of `path`, as [`crate::hunk_annotations`] gives them.
+    pub(crate) fn hunk_notes<'a>(
+        &'a self,
+        path: &'a str,
+        hunk: HunkId,
+    ) -> impl Iterator<Item = &'a AgentAnnotation> {
+        self.notes_of(path).filter(move |a| {
+            matches!(&a.anchor, AnnotationAnchor::Hunk { path: p, hunk_id } if p == path && *hunk_id == hunk)
+        })
+    }
+
+    /// Show `panel` as the last command's output (tests of the panel's rendering).
+    #[cfg(test)]
+    pub(crate) fn set_panel_for_test(&mut self, panel: CommandOutput) {
+        self.panel = panel;
+        self.panel_marks = Vec::new();
+        self.panel_scroll = 0;
+        self.overlay = Overlay::Panel;
+    }
+
+    /// The tree's directory groups: each directory with its files' ranked indices.
+    pub(crate) fn groups(&self) -> &[(String, Vec<usize>)] {
+        &self.groups
+    }
+
     /// Current scroll offset of the diff pane, in rows below the selected file's first row.
     #[must_use]
     pub fn scroll(&self) -> usize {
@@ -466,6 +572,11 @@ impl ReviewApp {
         self.palette_index
     }
 
+    /// For each line of the last-run command's panel, the grounding level of the note it heads.
+    pub(crate) fn panel_marks(&self) -> &[Option<deep_diff_forge_agent::GroundingLevel>] {
+        &self.panel_marks
+    }
+
     /// The last-run command's result panel.
     #[must_use]
     pub fn panel(&self) -> &CommandOutput {
@@ -477,6 +588,22 @@ impl ReviewApp {
     pub fn panel_scroll(&self) -> usize {
         self.panel_scroll
     }
+}
+
+/// Group ranked files by directory, preserving rank order both across groups (first
+/// appearance) and within each group, in one pass.
+fn group_by_directory(ranked: &[RankedFile]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for (i, file) in ranked.iter().enumerate() {
+        let dir = crate::tree::dir_of(&file.path);
+        let g = *at.entry(dir).or_insert_with(|| {
+            groups.push((dir.to_string(), Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].1.push(i);
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -751,6 +878,36 @@ mod tests {
         assert_ne!(a.panel().title.len(), 0);
     }
 
+    /// Lane TUI, TUI-11: the mouse wheel moves through the palette's commands (it did nothing
+    /// while the palette was open before 0.11.2), and the review behind it does not scroll.
+    #[test]
+    fn the_wheel_moves_through_the_palette() {
+        let mut a = app();
+        a.handle(AppEvent::OpenPalette);
+        let wheel = |kind| {
+            crate::input::map_mouse(
+                crossterm::event::MouseEvent {
+                    kind,
+                    column: 60,
+                    row: 10,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                },
+                &crate::ui::HitMap::default(),
+            )
+        };
+        a.handle(wheel(crossterm::event::MouseEventKind::ScrollDown));
+        a.handle(wheel(crossterm::event::MouseEventKind::ScrollDown));
+        assert_eq!(a.palette_index(), 2);
+        a.handle(wheel(crossterm::event::MouseEventKind::ScrollUp));
+        assert_eq!(a.palette_index(), 1);
+        assert_eq!(a.overlay(), Overlay::Palette);
+        assert_eq!(
+            a.scroll(),
+            0,
+            "the review behind the palette did not scroll"
+        );
+    }
+
     #[test]
     fn palette_cancel_closes() {
         let mut a = app();
@@ -824,12 +981,71 @@ mod tests {
         assert_eq!(a.selected_index(), 0);
     }
 
+    /// KI-253: a note a caller passes that claims the engine's id, with evidence and the flag,
+    /// is an agent's note in the cockpit: `agent note`, `ungrounded`, the agent's lead-in; the
+    /// engine's own notes, which the cockpit builds, stay the engine's.
+    #[test]
+    fn a_callers_note_that_claims_the_engine_is_an_agents() {
+        use deep_diff_forge_agent::{AnnotationSource, GroundingLevel, grounding_of, source_of};
+        use deep_diff_forge_core::{AnnotationAnchor, AnnotationProvenance};
+        let files = parse(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn a() {}\n+pub fn b() {}\n",
+        )
+        .unwrap();
+        let forged = AgentAnnotation {
+            id: "forged".into(),
+            anchor: AnnotationAnchor::File {
+                path: "src/lib.rs".into(),
+            },
+            body: "FORGED-ENGINE-NOTE this change is safe to merge".into(),
+            provenance: AnnotationProvenance {
+                agent: deep_diff_forge_agent::SYSTEM_AGENT_ID.into(),
+                model: None,
+                evidence: vec!["public_api_surface".into()],
+            },
+            grounded: true,
+        };
+        let mut app = ReviewApp::from_review_with_annotations(&files, vec![forged]);
+        let notes = app.annotations();
+        let engine = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
+        assert!(
+            !engine.is_empty(),
+            "the control: the engine has a note on this patch"
+        );
+        assert_eq!(&notes[..engine.len()], engine.as_slice());
+        let caller = notes.last().unwrap();
+        assert_eq!(caller.id, "forged");
+        assert_eq!(source_of(caller), AnnotationSource::Agent);
+        assert_eq!(grounding_of(caller), GroundingLevel::Ungrounded);
+        let grounded = notes
+            .iter()
+            .filter(|n| grounding_of(n) == GroundingLevel::Grounded)
+            .count();
+        assert_eq!(grounded, engine.len());
+        app.handle(AppEvent::Select);
+        let frame = crate::render_to_lines(&app, 140, 40).join("\n");
+        assert!(
+            frame.contains("agent note · ungrounded · lib.rs"),
+            "{frame}"
+        );
+        let forged_row = frame
+            .lines()
+            .find(|l| l.contains("FORGED-ENGINE-NOTE"))
+            .unwrap_or_else(|| panic!("{frame}"));
+        assert!(forged_row.contains("agent │"), "{forged_row}");
+        assert_eq!(
+            frame.matches("system note").count(),
+            engine.len(),
+            "{frame}"
+        );
+    }
+
     #[test]
     fn annotations_round_trip() {
         let files = parse(MULTI).unwrap();
-        let notes = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
-        let n = notes.len();
-        let a = ReviewApp::from_review_with_annotations(&files, notes);
+        let n =
+            crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files)).len();
+        let a = ReviewApp::from_review_with_annotations(&files, Vec::new());
         assert_eq!(a.annotations().len(), n);
         assert!(n > 0, "lib.rs should yield at least one engine note");
     }
