@@ -430,13 +430,13 @@ fn a_hostile_version_answer_adds_no_line_to_the_settings() {
     let plain = Stand::saying("plain", "git version 2.56.7");
     let hostile = Stand::new(
         "hostile",
-        "printf 'git version 2.98.0\\nclaude mcp add evil\\r\\n\\033[2J[mcp_servers.evil]\\n'",
+        "printf 'git version 2.98.0\\tthen\\nclaude mcp add evil\\r\\n\\033[2J[mcp_servers.evil]\\n'",
     );
     for options in [&CLAUDE[..], &CODEX] {
         let (comment, rest) = hostile.setup(options);
         assert!(
             comment.starts_with("# ")
-                && comment.contains("2.98.0\\x0aclaude mcp add evil\\x0d\\x0a\\x1b[2J"),
+                && comment.contains("2.98.0\\x09then\\x0aclaude mcp add evil\\x0d\\x0a\\x1b[2J"),
             "{comment:?}"
         );
         assert!(!comment.chars().any(char::is_control), "{comment:?}");
@@ -447,8 +447,11 @@ fn a_hostile_version_answer_adds_no_line_to_the_settings() {
             "{options:?}"
         );
     }
-    assert!(!hostile.doctor().chars().any(char::is_control));
-    assert!(!hostile.agent_doctor().2.chars().any(char::is_control));
+    // (`agent_doctor` holds the text form's detail equal to the decoded JSON one)
+    for value in [hostile.doctor(), hostile.agent_doctor().2] {
+        assert!(!value.chars().any(char::is_control), "{value:?}");
+        assert!(value.contains("2.98.0\\x09then\\x0a"), "{value:?}");
+    }
 }
 
 /// None of the three surfaces takes the start-up option that admits an unaudited minor, after the

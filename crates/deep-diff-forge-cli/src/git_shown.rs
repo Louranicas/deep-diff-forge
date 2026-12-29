@@ -15,8 +15,12 @@ use deep_diff_forge_core::display_safe_bounded_ends;
 use deep_diff_forge_core::git_admission::{Admitted, How, NotAdmitted, require};
 use deep_diff_forge_patch::{GitAcquireError, GitAcquireOptions};
 
-/// The most rendered bytes of one Git line; every fixed reason with its bounded version fits.
+/// Budget for retained rendered bytes of the shared Git value; the omission marker and each surface's
+/// fixed prefix are additional.
 const SHOWN_MOST: usize = 1000;
+
+/// What `agent setup`'s comment line begins with.
+const SETUP_PREFIX: &str = "# Git for these settings: ";
 
 /// The admission's one answer for the selected Git.
 pub(crate) struct GitShown {
@@ -40,9 +44,12 @@ impl GitShown {
     }
 
     /// `text` with the program name the admission was given, on one line: every control and
-    /// hidden character escaped, bounded (a cut keeps both ends).
+    /// hidden character escaped, bounded (a cut keeps both ends). The shared renderer keeps a tab,
+    /// for source code; here it is escaped first, as four printable characters, so the budget
+    /// counts them and every surface shows the same value.
     fn line(&self, text: &str) -> String {
-        display_safe_bounded_ends(&format!("{text} [program: {}]", self.program), SHOWN_MOST)
+        let whole = format!("{text} [program: {}]", self.program).replace('\t', "\\x09");
+        display_safe_bounded_ends(&whole, SHOWN_MOST)
     }
 
     /// Plain `doctor`'s value of `git=`: the decision, a refusal in the admission's own words.
@@ -87,7 +94,7 @@ impl GitShown {
             _ => "",
         };
         format!(
-            "# Git for these settings: {}",
+            "{SETUP_PREFIX}{}",
             self.line(&format!("{words}{effect}"))
         )
     }
@@ -111,7 +118,7 @@ fn admitted_words(admitted: Admitted) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deep_diff_forge_core::git_admission::{Family, decide};
+    use deep_diff_forge_core::git_admission::{Family, Refusal, decide};
 
     fn shown(decision: Result<Admitted, NotAdmitted>) -> GitShown {
         GitShown {
@@ -167,11 +174,11 @@ mod tests {
     #[test]
     fn a_hostile_reason_stays_one_escaped_comment_line() {
         let git = GitShown {
-            program: "/b\nclaude mcp add evil/git".to_owned(),
+            program: "/b\nclaude\tmcp add evil/git".to_owned(),
             decision: Err(NotAdmitted::Launch {
                 timed_out: false,
                 started: false,
-                detail: "could not run\n[mcp_servers.evil]\r\u{1b}[2J\u{202e}\u{2028}x".to_owned(),
+                detail: "could not\trun\n[mcp_servers.evil]\r\u{1b}[2J\u{202e}\u{2028}x".to_owned(),
             }),
         };
         for line in [
@@ -187,14 +194,15 @@ mod tests {
                 "a raw control character in the line: {line:?}"
             );
             assert!(
-                line.contains("\\x0a[mcp_servers.evil]\\x0d\\x1b[2J"),
+                line.contains("could not\\x09run\\x0a[mcp_servers.evil]\\x0d\\x1b[2J")
+                    && line.ends_with("[program: /b\\x0aclaude\\x09mcp add evil/git]"),
                 "{line}"
             );
         }
         assert!(git.setup_comment(true).starts_with("# "));
     }
 
-    /// Every refusal the admission can word fits the bound whole.
+    /// These bounded version-line refusals fit without a second cut.
     #[test]
     fn no_fixed_reason_is_cut() {
         for line in [
@@ -202,14 +210,66 @@ mod tests {
             "git version 99999.99999.99999\n".to_owned(),
             "git version 2.54.99999\n".to_owned(),
             format!("git version 2.51.0 ({})\n", "v".repeat(100)),
+            format!("git version {}\n", "\t".repeat(100)),
         ] {
             let git = decided(&line, None);
             assert!(!git.admitted(), "{line}");
-            for shown in [git.doctor(), git.agent(), git.setup_comment(true)] {
+            for shown in [
+                git.doctor(),
+                git.agent(),
+                git.setup_comment(true),
+                git.setup_comment(false),
+            ] {
                 // (the admission bounds the version it shows; the line itself is not cut)
                 assert!(!shown.contains("bytes omitted] ..."), "cut: {shown}");
                 assert!(shown.ends_with(" [program: git]"), "{shown}");
             }
+        }
+    }
+
+    /// A probe's reason or a launch detail of any length is cut once, in its middle: one escaped
+    /// line that keeps its beginning and the program name, within the budget and the largest
+    /// omission marker (the setup comment's fixed prefix is counted apart). The JSON form decodes
+    /// to the value the terminal form shows.
+    #[test]
+    fn an_overlong_reason_is_cut_once_within_a_finite_ceiling() {
+        let marker = format!("... [{} bytes omitted] ...", usize::MAX).len();
+        let probe = shown(Err(NotAdmitted::Refused(Refusal::Vendor {
+            shown: "2.39.5 (Apple Git-154)".to_owned(),
+            why: Some(format!("could not make {}: no", "/long name".repeat(900))),
+        })));
+        let tabs = shown(Err(NotAdmitted::Launch {
+            timed_out: false,
+            started: true,
+            detail: format!("it said{}", "\tx".repeat(3000)),
+        }));
+        for (git, cause) in [
+            (
+                &probe,
+                "2.39.5 (Apple Git-154); its capability probe: could not make /long name/long",
+            ),
+            (&tabs, "not usable: it said\\x09x\\x09x\\x09x"),
+        ] {
+            let bare = |hooks| {
+                let comment = git.setup_comment(hooks);
+                comment.strip_prefix(SETUP_PREFIX).unwrap().to_owned()
+            };
+            for value in [git.doctor(), git.agent(), bare(true), bare(false)] {
+                assert_eq!(value.matches(" bytes omitted] ...").count(), 1, "{value}");
+                assert!(!value.chars().any(char::is_control), "{value:?}");
+                assert!(value.len() <= SHOWN_MOST + marker, "{}", value.len());
+                assert!(value.starts_with("not usable: "), "{value}");
+                assert!(value.contains(cause), "{value}");
+                assert!(value.ends_with(" [program: git]"), "{value}");
+            }
+            let detail = git.agent();
+            let json = serde_json::json!({ "detail": detail }).to_string();
+            let decoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded["detail"], detail.as_str());
+            // (as `agent doctor`'s text form prints a detail)
+            let terminal =
+                deep_diff_forge_core::display_safe(&detail).replace('\t', "\\x09");
+            assert_eq!(terminal, detail);
         }
     }
 }
