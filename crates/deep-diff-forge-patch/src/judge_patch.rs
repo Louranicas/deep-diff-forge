@@ -46,7 +46,12 @@
 //! (`core.autocrlf`, `core.fileMode=false`, a filter), this tree is the working tree's bytes
 //! and modes, not that commit's.
 
-use crate::git_acquire::{Runner, deadline_after, path_from_bytes, repository_filters_off};
+use crate::git_acquire::{
+    AllowanceScope, Runner, deadline_after, index_record, neutral_filters, path_from_bytes,
+    repository_filters_off, too_large, unprotected_filter_names,
+};
+use crate::places::registered_trees;
+use crate::ref_store::{Unseen, logs_seen, refs_seen};
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -163,6 +168,50 @@ const ISOLATED: &[(&str, &str)] = &[
     ("GIT_CONFIG_PARAMETERS", ""),
 ];
 
+/// The readings of this module: each is of something a patch or a judgement needs, and an answer over
+/// its limit is that reading's ([`GitAcquireError::ResponseTooLarge`]), never the patch's.
+impl Runner<'_> {
+    /// [`Runner::run_reading`] so named.
+    fn read_from(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        ok_codes: &[i32],
+        budget: usize,
+        input: &Path,
+    ) -> Result<Vec<u8>, GitAcquireError> {
+        self.run_reading(command, args, ok_codes, budget, input)
+            .map_err(|error| too_large(command, error))
+    }
+
+    /// [`Runner::commit_id`] so named.
+    fn commit(&self, rev: &str) -> Result<Option<String>, GitAcquireError> {
+        self.commit_id(rev)
+            .map_err(|error| too_large("git rev-parse", error))
+    }
+
+    /// [`Runner::output_code`] so named.
+    fn code(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        ok_codes: &[i32],
+    ) -> Result<i32, GitAcquireError> {
+        self.output_code(command, args, ok_codes)
+            .map_err(|error| too_large(command, error))
+    }
+}
+
+/// Git's answer to `command` has a part that is not in the form Git writes (package NOANS of
+/// 0.11.2, register KI-489): no answer, and not a repository with more than a hook reads, which
+/// was kept for the whole session.
+fn malformed(command: &'static str) -> GitAcquireError {
+    GitAcquireError::NoAnswer {
+        command,
+        detail: "a part of it is not in the form Git writes",
+    }
+}
+
 fn refused(detail: impl Into<String>) -> GitAcquireError {
     GitAcquireError::InvalidSelection {
         detail: detail.into(),
@@ -200,6 +249,8 @@ fn pair(name: &str, value: impl Into<OsString>) -> (OsString, OsString) {
 struct Store {
     /// The repository's object directory.
     objects: std::path::PathBuf,
+    /// The repository's `info` directory, by name in its common directory.
+    info: std::path::PathBuf,
     /// The repository's `info/exclude`: paths it ignores without a `.gitignore` saying so.
     exclude: std::path::PathBuf,
     /// `sha1` or `sha256`.
@@ -208,10 +259,26 @@ struct Store {
 
 /// The [`Store`] of the repository `inside` runs in.
 fn store(inside: &Runner) -> Result<Store, GitAcquireError> {
+    // `info` by name in the common directory, and `exclude` in it by name: asked for either, Git
+    // answers with the path a link there resolves to, and the read then followed it (lane C2.4 of
+    // 0.11.2: a link at `info/exclude`, measured; ruling 1, the Claude reviewer's C-L2: a link at
+    // `info`, measured); [`empty_repository`] refuses a link at either name.
+    let common = path_answer(
+        inside,
+        "git rev-parse",
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+        &[0],
+    )?;
+    let info = common.join("info");
     Ok(Store {
         objects: git_path(inside, "objects")?,
-        exclude: git_path(inside, "info/exclude")?,
-        object_format: line(inside.run(
+        exclude: info.join("exclude"),
+        info,
+        object_format: line(inside.read(
             "git rev-parse",
             &[OsStr::new("rev-parse"), OsStr::new("--show-object-format")],
             &[0],
@@ -232,6 +299,8 @@ struct Source {
     /// The user's own ignore file (`core.excludesFile` in the user's configuration), when it is
     /// set to an absolute path.
     user_excludes: Option<std::path::PathBuf>,
+    /// The filters the checked-out submodules' own configuration defines ([`submodule_filters`]).
+    submodule_filters: Vec<Vec<u8>>,
 }
 
 /// Git's answer to `args`, a path on one line, without its newline.
@@ -241,7 +310,7 @@ fn path_answer(
     args: &[&OsStr],
     ok_codes: &[i32],
 ) -> Result<std::path::PathBuf, GitAcquireError> {
-    let mut bytes = runner.run(command, args, ok_codes, 64 * 1024)?;
+    let mut bytes = runner.read(command, args, ok_codes, 64 * 1024)?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
@@ -267,7 +336,7 @@ fn git_path(inside: &Runner, name: &str) -> Result<std::path::PathBuf, GitAcquir
 /// [`JudgePatchError::SkipWorktree`] when it marks any of them skip-worktree.
 fn indexed_paths(inside: &Runner) -> Result<Vec<Vec<u8>>, JudgePatchError> {
     // `-t` tags each path; `S` is skip-worktree. `--sparse` keeps a sparse index as it is.
-    let listing = inside.run(
+    let listing = inside.read(
         "git ls-files",
         &[
             OsStr::new("ls-files"),
@@ -298,12 +367,14 @@ fn source(
     base: &str,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<Source, JudgePatchError> {
     let probe = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline,
         config_env: Vec::new(),
+        scope: scope.clone(),
     };
     let root = path_answer(
         &probe,
@@ -311,15 +382,16 @@ fn source(
         &[OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
         &[0],
     )?;
-    let filters = repository_filters_off(options, &root, deadline)?;
+    let filters = repository_filters_off(options, &root, deadline, scope)?;
     let inside = Runner {
         options,
         cwd: root.clone(),
         deadline,
         // The repository's own filters stay off for everything that is read from it.
         config_env: filters,
+        scope: scope.clone(),
     };
-    let base = match inside.commit_id(base) {
+    let base = match inside.commit(base) {
         Ok(Some(id)) => id,
         Ok(None) | Err(GitAcquireError::InvalidSelection { .. }) => {
             return Err(JudgePatchError::NoBase);
@@ -347,6 +419,7 @@ fn source(
         Err(other) => return Err(other.into()),
     };
     Ok(Source {
+        submodule_filters: submodule_filters(&root, options, deadline, scope)?,
         root,
         base,
         store: store(&inside)?,
@@ -371,17 +444,18 @@ fn empty_repository(
     scratch: &Path,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<std::path::PathBuf, GitAcquireError> {
-    use std::io::Read as _;
     let repository = scratch.join("judge.git");
     let outside = Runner {
         options,
         cwd: scratch.to_path_buf(),
         deadline,
         config_env: isolated(),
+        scope: scope.clone(),
     };
     let object_format = OsString::from(format!("--object-format={}", from.object_format));
-    outside.run(
+    outside.read(
         "git init",
         &[
             OsStr::new("init"),
@@ -400,27 +474,31 @@ fn empty_repository(
     )
     .map_err(|e| refused(format!("cannot write the alternates file: {e}")))?;
     // What the repository ignores without a `.gitignore` saying so stays ignored. A missing
-    // file is no rule; one that cannot be read, or is over the cap, is refused rather than
-    // dropped, since dropping it would put files in the patch that a commit leaves out.
-    match std::fs::File::open(&from.exclude) {
-        Ok(file) => {
-            let mut rules = Vec::new();
-            file.take(EXCLUDE_CAP + 1)
-                .read_to_end(&mut rules)
-                .map_err(|e| refused(format!("cannot read the repository's info/exclude: {e}")))?;
-            if rules.len() as u64 > EXCLUDE_CAP {
-                return Err(refused("the repository's info/exclude is over 1 MiB"));
-            }
-            std::fs::create_dir_all(repository.join("info"))
-                .and_then(|()| std::fs::write(repository.join("info/exclude"), rules))
-                .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+    // file is no rule; one that cannot be read, is not a regular file, or is over the cap, is
+    // refused rather than dropped, since dropping it would put files in the patch that a commit
+    // leaves out. It is read through the door the hooks' other reads use
+    // (`deep_diff_forge_core::file::read_regular`: `lstat` first, no link followed at its name,
+    // no wait on a FIFO, the file opened the one looked at, at most the cap): a FIFO here held a
+    // stop past its time, since no deadline covers this read (lane C2.4 of 0.11.2; measured on
+    // 0.11.1: until a writer came, 70 s in the probe), and a link here was followed.
+    // A link at the `info` directory is refused as a link at `info/exclude` is: the hook does not
+    // follow it (ruling 1 of lane C2.4: an `exclude` outside the repository was applied).
+    if std::fs::symlink_metadata(&from.info).is_ok_and(|found| found.file_type().is_symlink()) {
+        return Err(refused(
+            "the repository's info directory is a symbolic link, which this hook does not follow",
+        ));
+    }
+    let rules = match deep_diff_forge_core::file::read_regular(&from.exclude, EXCLUDE_CAP) {
+        Ok(rules) => rules,
+        Err(deep_diff_forge_core::file::NotRead::OverCap(_)) => {
+            return Err(refused("the repository's info/exclude is over 1 MiB"));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(refused(format!(
-                "cannot read the repository's info/exclude: {error}"
-            )));
-        }
+        Err(why) => return Err(refused(format!("the repository's info/exclude {why}"))),
+    };
+    if let Some(rules) = rules {
+        std::fs::create_dir_all(repository.join("info"))
+            .and_then(|()| std::fs::write(repository.join("info/exclude"), rules))
+            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
     }
     Ok(repository)
 }
@@ -428,9 +506,13 @@ fn empty_repository(
 /// The environment of the commands that stage the working tree: the scratch repository as the
 /// Git directory, the reviewed repository's top level as the work tree, and no configuration.
 /// The system's and the user's files are off ([`ISOLATED`]), so no filter either defines
-/// exists; the user's attributes file is off; and the one value kept is the user's own ignore
-/// file, passed by hand.
-fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
+/// exists; the user's attributes file is off; the filters each checked-out submodule's own
+/// configuration defines are off as well, for the `git status` Git runs inside a submodule
+/// ([`submodule_filters`]); and the one value kept is the user's own ignore file, passed by hand.
+fn staging_env(
+    from: &Source,
+    repository: &Path,
+) -> Result<Vec<(OsString, OsString)>, GitAcquireError> {
     let mut config = vec![("core.attributesFile", OsString::from("/dev/null"))];
     if let Some(excludes) = &from.user_excludes {
         config.push(("core.excludesFile", excludes.clone().into_os_string()));
@@ -444,12 +526,41 @@ fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
         env.push(pair(&format!("GIT_CONFIG_KEY_{at}"), *key));
         env.push(pair(&format!("GIT_CONFIG_VALUE_{at}"), value.clone()));
     }
-    env.push(pair("GIT_CONFIG_COUNT", config.len().to_string()));
+    // (numbered after them, with the `GIT_CONFIG_COUNT` of all)
+    env.extend(neutral_filters(&from.submodule_filters, config.len())?);
     env.extend([
         pair("GIT_DIR", repository.to_path_buf()),
         pair("GIT_WORK_TREE", from.root.clone()),
     ]);
-    env
+    Ok(env)
+}
+
+/// The filters the configuration of each checked-out submodule of the tree at `top`, at every
+/// depth, defines in a scope that is not protected, by name (lane C2 of 0.11.2, C2.3d). `git add
+/// --all` asks whether a submodule is dirty by running `git status` inside it under the
+/// submodule's own configuration (no option of `git add` and no configuration turns that off:
+/// it overrides `diff.ignoreSubmodules`), and that ran a submodule's clean filter (measured).
+/// The child Git is given the parent's command-scope configuration, so these names switched off
+/// in the staging's environment ([`staging_env`]) are off there too (measured: the canary ran
+/// once without and never with them, the staged tree the same). Which submodules there are is
+/// read from the index's gitlinks (mode 160000), never from `.gitmodules`, a file the
+/// repository's author controls: a repository added with `git add` and no `.gitmodules` line
+/// ran its filter here (review of C2 part one, C2-CL-H1, measured).
+fn submodule_filters(
+    top: &Path,
+    options: &GitAcquireOptions,
+    deadline: std::time::Instant,
+    scope: &AllowanceScope,
+) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+    let mut look = SubmoduleLook {
+        options,
+        deadline,
+        left: SUBMODULES_CAP,
+        scope: scope.clone(),
+    };
+    let mut names = Vec::new();
+    look.filters(top, 1, &mut names)?;
+    Ok(names)
 }
 
 /// The paths the repository's own index lists that the scratch index does not hold although the
@@ -481,21 +592,23 @@ fn working_tree(
     repository: &Path,
     (options, opens): (&GitAcquireOptions, Option<Opens<'_>>),
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<(String, Vec<std::path::PathBuf>), JudgePatchError> {
     let staging = Runner {
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: staging_env(from, repository),
+        config_env: staging_env(from, repository)?,
+        scope: scope.clone(),
     };
-    staging.run(
+    staging.read(
         "git read-tree",
         &[OsStr::new("read-tree"), OsStr::new(&from.base)],
         &[0],
         4096,
     )?;
     let nested = leave_nested_out(&staging, repository, &from.indexed)?;
-    let added = staging.run(
+    let added = staging.read(
         "git add",
         &[
             OsStr::new("add"),
@@ -507,8 +620,14 @@ fn working_tree(
         64 * 1024,
     );
     if let Err(error) = added {
+        // (a configuration hook, a refused Git or a start the descriptor reading refused is
+        // returned as it is, and no later Git command
+        // runs: review of lane CFGHOOK, Vesper's answer 9, conditions 1 and 3)
+        if error.refuses_the_read() {
+            return Err(JudgePatchError::Failed(error));
+        }
         let (paths, whole) = match opens {
-            Some(opens) => unreadable_paths(from, &staging, opens, deadline),
+            Some(opens) => unreadable_paths(from, &staging, opens, deadline)?,
             None => (Vec::new(), true),
         };
         return Err(if paths.is_empty() {
@@ -522,7 +641,7 @@ fn working_tree(
         });
     }
     // What the repository's index holds is in the next commit, whatever an ignore rule says.
-    let staged = staging.run(
+    let staged = staging.read(
         "git ls-files",
         &[OsStr::new("ls-files"), OsStr::new("-z")],
         &[0],
@@ -540,7 +659,7 @@ fn working_tree(
             .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
         let mut from_file = OsString::from("--pathspec-from-file=");
         from_file.push(list.as_os_str());
-        staging.run(
+        staging.read(
             "git add",
             &[
                 OsStr::new("--literal-pathspecs"),
@@ -553,7 +672,7 @@ fn working_tree(
             64 * 1024,
         )?;
     }
-    let tree = line(staging.run("git write-tree", &[OsStr::new("write-tree")], &[0], 4096)?)?;
+    let tree = line(staging.read("git write-tree", &[OsStr::new("write-tree")], &[0], 4096)?)?;
     Ok((tree, nested))
 }
 
@@ -572,9 +691,9 @@ fn unreadable_paths(
     staging: &Runner,
     opens: Opens<'_>,
     deadline: std::time::Instant,
-) -> (Vec<std::path::PathBuf>, bool) {
+) -> Result<(Vec<std::path::PathBuf>, bool), GitAcquireError> {
     let others = staging
-        .run(
+        .read(
             "git ls-files",
             &[
                 OsStr::new("ls-files"),
@@ -585,12 +704,26 @@ fn unreadable_paths(
             &[0],
             INDEX_LISTING_CAP,
         )
-        .unwrap_or_default();
+        .or_else(|error| {
+            // (a refused Git, a start the descriptor reading refused, or a reading with no answer
+            // is the caller's refusal, never an empty listing)
+            if error.refuses_the_read() || error.has_no_answer() {
+                Err(error)
+            } else {
+                Ok(Vec::new())
+            }
+        })?;
     let untracked = others
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty() && !path.ends_with(b"/"));
     let paths = from.indexed.iter().map(Vec::as_slice).chain(untracked);
-    unreadable_among(&from.root, paths, opens, UNREADABLE_LOOKED, deadline)
+    Ok(unreadable_among(
+        &from.root,
+        paths,
+        opens,
+        UNREADABLE_LOOKED,
+        deadline,
+    ))
 }
 
 /// Of `paths` under `root`, the regular files (by `symlink_metadata`: no link is followed, and
@@ -649,7 +782,7 @@ fn leave_nested_out(
     indexed: &[Vec<u8>],
 ) -> Result<Vec<std::path::PathBuf>, GitAcquireError> {
     use std::io::Write as _;
-    let others = staging.run(
+    let others = staging.read(
         "git ls-files",
         &[
             OsStr::new("ls-files"),
@@ -707,18 +840,20 @@ fn diff_outside(
     repository: &Path,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    scope: &AllowanceScope,
 ) -> Result<Vec<u8>, GitAcquireError> {
     let outside = Runner {
         options,
         cwd: scratch.to_path_buf(),
         deadline,
         config_env: isolated(),
+        scope: scope.clone(),
     };
     let mut git_dir = OsString::from("--git-dir=");
     git_dir.push(repository.as_os_str());
     // Attributes come from the empty tree, not from any work tree: a `.gitattributes` saying
     // `-diff` or `binary` would otherwise turn added text into a binary patch a judge cannot read.
-    let empty_tree = line(outside.run(
+    let empty_tree = line(outside.read(
         "git hash-object",
         &[
             git_dir.as_os_str(),
@@ -748,6 +883,7 @@ fn diff_outside(
         base
     }));
     args.push(OsStr::new(tree));
+    // (the one reading whose size is the size of the patch)
     outside.run("git diff", &args, &[0], options.byte_budget)
 }
 
@@ -795,10 +931,26 @@ fn made(
     opens: Option<Opens<'_>>,
 ) -> Result<JudgePatch, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
-    let from = source(repo, base, options, deadline)?;
-    let repository = empty_repository(&from.store, scratch, options, deadline)?;
-    let (tree, nested) = working_tree(&from, scratch, &repository, (options, opens), deadline)?;
-    let bytes = diff_outside(&from.base, &tree, scratch, &repository, options, deadline)?;
+    let scope = AllowanceScope::new();
+    let from = source(repo, base, options, deadline, &scope)?;
+    let repository = empty_repository(&from.store, scratch, options, deadline, &scope)?;
+    let (tree, nested) = working_tree(
+        &from,
+        scratch,
+        &repository,
+        (options, opens),
+        deadline,
+        &scope,
+    )?;
+    let bytes = diff_outside(
+        &from.base,
+        &tree,
+        scratch,
+        &repository,
+        options,
+        deadline,
+        &scope,
+    )?;
     Ok(JudgePatch {
         bytes,
         base: from.base,
@@ -813,7 +965,10 @@ fn made(
 ///
 /// The entries of the repository's index are read (`git ls-files --stage`) and written into
 /// an index of the scratch repository, which borrows the object store; the tree is written
-/// there and diffed like a commit's. Nothing in the reviewed repository is written.
+/// there and diffed like a commit's. Nothing in the reviewed repository is written by DDF; the
+/// listing of intent-to-add entries (`git diff --name-only`, the index against the working tree)
+/// can have Git refresh the timestamp cache of the repository's index, as a plain `git diff`
+/// does ([`deep_diff_forge_core::git::ARGS`]).
 ///
 /// A stop judged the working tree and the commits. What was staged and then taken out of the
 /// working tree again without `git add` was in neither, and the next plain `git commit`
@@ -829,15 +984,20 @@ pub fn staged_patch(
     options: &GitAcquireOptions,
 ) -> Result<Vec<u8>, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
-    let from = source(repo, base, options, deadline)?;
-    let repository = empty_repository(&from.store, scratch, options, deadline)?;
+    let scope = AllowanceScope::new();
+    let from = source(repo, base, options, deadline, &scope)?;
+    let repository = empty_repository(&from.store, scratch, options, deadline, &scope)?;
+    // The repository's own filters stay off here too: the listing of intent-to-add entries
+    // compares the index with the working tree, and Git ran the repository's clean filter on a
+    // tracked file whose time had changed (measured on 0.11.1 and the base of lane C1, round 2).
     let inside = Runner {
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: Vec::new(),
+        config_env: repository_filters_off(options, &from.root, deadline, &scope)?,
+        scope: scope.clone(),
     };
-    let entries = inside.run(
+    let entries = inside.read(
         "git ls-files",
         &[
             OsStr::new("ls-files"),
@@ -862,13 +1022,17 @@ pub fn staged_patch(
     // a commit leaves it out, so it is no staged content. It was read as a staged empty
     // file (fifth independent review of the hooks, HR5-L-1). Git shows such a path, and
     // nothing else, as added when the index is compared with the working tree.
-    let intended = inside.run(
+    // `--ignore-submodules=dirty`: to see whether a submodule is dirty Git runs `git status`
+    // inside it, under the submodule's own configuration, and ran its clean filter (lane C2 of
+    // 0.11.2, C2.3c, measured); a submodule is never an intent-to-add entry.
+    let intended = inside.read(
         "git diff",
         &[
             OsStr::new("diff"),
             OsStr::new("--no-ext-diff"),
             OsStr::new("--no-textconv"),
             OsStr::new("--no-renames"),
+            OsStr::new("--ignore-submodules=dirty"),
             OsStr::new("--name-only"),
             OsStr::new("--diff-filter=A"),
             OsStr::new("-z"),
@@ -899,9 +1063,10 @@ pub fn staged_patch(
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: staging_env(&from, &repository),
+        config_env: staging_env(&from, &repository)?,
+        scope: scope.clone(),
     };
-    staging.run_reading(
+    staging.read_from(
         "git update-index",
         &[
             OsStr::new("update-index"),
@@ -912,7 +1077,7 @@ pub fn staged_patch(
         4096,
         &list,
     )?;
-    let tree = line(staging.run("git write-tree", &[OsStr::new("write-tree")], &[0], 4096)?)?;
+    let tree = line(staging.read("git write-tree", &[OsStr::new("write-tree")], &[0], 4096)?)?;
     Ok(diff_outside(
         &from.base,
         &tree,
@@ -920,6 +1085,7 @@ pub fn staged_patch(
         &repository,
         options,
         deadline,
+        &scope,
     )?)
 }
 
@@ -940,20 +1106,22 @@ pub fn commit_patch(
     options: &GitAcquireOptions,
 ) -> Result<Vec<u8>, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
+    let scope = AllowanceScope::new();
     let inside = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline,
         config_env: Vec::new(),
+        scope: scope.clone(),
     };
-    let resolved = |rev: &str| match inside.commit_id(rev) {
+    let resolved = |rev: &str| match inside.commit(rev) {
         Ok(Some(id)) => Ok(id),
         Ok(None) | Err(GitAcquireError::InvalidSelection { .. }) => Err(JudgePatchError::NoBase),
         Err(other) => Err(other.into()),
     };
     let from = from.map(resolved).transpose()?.unwrap_or_default();
     let to = resolved(to)?;
-    let repository = empty_repository(&store(&inside)?, scratch, options, deadline)?;
+    let repository = empty_repository(&store(&inside)?, scratch, options, deadline, &scope)?;
     Ok(diff_outside(
         &from,
         &to,
@@ -961,6 +1129,7 @@ pub fn commit_patch(
         &repository,
         options,
         deadline,
+        &scope,
     )?)
 }
 
@@ -993,9 +1162,10 @@ pub fn ref_tips(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let count = OsString::from(format!("--count={}", limit.saturating_add(1)));
-    let listing = runner.run(
+    let listing = runner.read(
         "git for-each-ref",
         &[
             OsStr::new("for-each-ref"),
@@ -1017,7 +1187,7 @@ pub fn ref_tips(
     for record in text.lines() {
         let fields: Vec<&str> = record.split('\0').collect();
         let [name, kind, id, tagged_kind, tagged] = fields[..] else {
-            return Err(refused("git for-each-ref wrote a line that cannot be read"));
+            return Err(malformed("git for-each-ref"));
         };
         seen += 1;
         if seen > limit {
@@ -1051,9 +1221,10 @@ pub fn has_commits_beyond(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let tip = runner
-        .commit_id(tip)?
+        .commit(tip)?
         .ok_or_else(|| refused(format!("`{tip}` does not name a commit")))?;
     let mut args: Vec<&OsStr> = vec![
         OsStr::new("rev-list"),
@@ -1069,7 +1240,7 @@ pub fn has_commits_beyond(
             .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(OsStr::new),
     );
-    Ok(!runner.run("git rev-list", &args, &[0], 4096)?.is_empty())
+    Ok(!runner.read("git rev-list", &args, &[0], 4096)?.is_empty())
 }
 
 /// One working tree of a repository, as `git worktree list` gives it.
@@ -1096,14 +1267,24 @@ pub fn worktrees(
     repo: &Path,
     options: &GitAcquireOptions,
 ) -> Result<Vec<Worktree>, GitAcquireError> {
+    let listed = listed_trees(repo, options)?;
+    Ok(listed.into_iter().map(|(tree, _)| tree).collect())
+}
+
+/// [`worktrees`], each with whether Git says that its `HEAD` is on a branch.
+fn listed_trees(
+    repo: &Path,
+    options: &GitAcquireOptions,
+) -> Result<Vec<(Worktree, bool)>, GitAcquireError> {
     use std::os::unix::ffi::OsStrExt as _;
     let runner = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
-    let listing = runner.run(
+    let listing = runner.read(
         "git worktree list",
         &[
             OsStr::new("worktree"),
@@ -1114,18 +1295,20 @@ pub fn worktrees(
         &[0],
         NAMED_LISTING_CAP,
     )?;
-    let mut found: Vec<Worktree> = Vec::new();
+    let mut found: Vec<(Worktree, bool)> = Vec::new();
     for record in listing.split(|byte| *byte == 0) {
         if let Some(path) = record.strip_prefix(b"worktree ") {
             let path = std::path::PathBuf::from(OsStr::from_bytes(path));
             let usable = path.is_dir() && path.join(".git").exists();
-            found.push(Worktree {
+            let tree = Worktree {
                 path,
                 head: None,
                 usable,
                 bare: false,
-            });
-        } else if let Some(last) = found.last_mut() {
+            };
+            found.push((tree, false));
+        } else if let Some((last, on_branch)) = found.last_mut() {
+            *on_branch |= record.starts_with(b"branch ");
             if record == b"bare" {
                 last.bare = true;
                 last.usable = last.path.is_dir();
@@ -1141,35 +1324,55 @@ pub fn worktrees(
     Ok(found)
 }
 
-/// Whether the working tree at `tree` has changes that are not committed: staged, unstaged or
-/// untracked. Asked with `git status`, told not to refresh the index, so nothing is written.
+/// Whether the working tree at `tree` (a top level) has changes that are not committed: staged,
+/// unstaged or untracked, or in a submodule. Asked with `git status` with optional locks
+/// disabled, and with every filter the repository's own configuration defines switched off
+/// (`repository_filters_off`): `git status` gives a tracked file whose time changed to the
+/// clean filter, and a stop ran a repository's program through it from a linked tree, for a
+/// repository with no commit and for another tree (lane C2 of 0.11.2, C2.3a; measured on 0.11.1
+/// and the lane's base). `--ignore-submodules=dirty`: to see whether a submodule is dirty Git
+/// ran `git status` inside it under the submodule's own configuration, which ran its filter
+/// (C2.3c, measured); its submodules are asked by
+/// [`dirty_submodules`] instead (by the index's gitlinks, whether or not `.gitmodules` names
+/// them), each with its own filters off. The user's own filters (global,
+/// system, command) run, unless the repository's configuration carries any key of the same
+/// driver name: then that driver is switched off whole (review of C2 part one, Astra M6). With a split index, Git can still update the shared index file's
+/// modification time.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a status over a mebibyte is one (and is a tree
-/// with changes).
+/// with changes); a repository filter whose name is not UTF-8; [`dirty_submodules`]' bounds.
 pub fn has_uncommitted_changes(
     tree: &Path,
     options: &GitAcquireOptions,
 ) -> Result<bool, GitAcquireError> {
+    let deadline = deadline_after(options.time_limit);
+    let scope = AllowanceScope::new();
     let runner = Runner {
         options,
         cwd: tree.to_path_buf(),
-        deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+        deadline,
+        config_env: repository_filters_off(options, tree, deadline, &scope)?,
+        scope: scope.clone(),
     };
-    let status = runner.run(
+    let status = runner.read(
         "git status",
         &[
             OsStr::new("--no-optional-locks"),
             OsStr::new("status"),
             OsStr::new("--porcelain=v1"),
             OsStr::new("-z"),
+            OsStr::new("--ignore-submodules=dirty"),
             OsStr::new("--untracked-files=normal"),
         ],
         &[0],
         1024 * 1024,
     )?;
-    Ok(!status.is_empty())
+    if !status.is_empty() {
+        return Ok(true);
+    }
+    // (the index's gitlinks say which submodules there are, `.gitmodules` or not: C2-CL-H1)
+    Ok(!dirty_submodules_in(tree, options, &scope)?.is_empty())
 }
 
 /// Which refs [`named_commits`] reads.
@@ -1208,21 +1411,94 @@ fn is_object_id(text: &str) -> bool {
 /// HR3-H-2 and HR3-L-4). The reflogs name what no ref names any more: a commit made on a
 /// detached `HEAD`, and the older entries of the stash.
 ///
+/// [`Named::Everything`], which a project's first record is made of, is listed as
+/// [`named_commits_whole`] lists it. [`Named::Own`] is not yet: some of its callers read an error as
+/// a list with nothing in it (package NOANS of 0.11.2, register KI-489).
+///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a listing that cannot be read; more than
-/// [`NAMED_COMMITS_CAP`] commits.
+/// [`NAMED_COMMITS_CAP`] commits; for [`Named::Everything`] as [`named_commits_whole`].
 pub fn named_commits(
     repo: &Path,
     which: Named,
     options: &GitAcquireOptions,
 ) -> Result<Vec<String>, GitAcquireError> {
-    let runner = Runner {
-        options,
-        cwd: repo.to_path_buf(),
-        deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+    names(repo, which, which == Named::Everything, options)
+}
+
+/// [`named_commits`], or [`GitAcquireError::NoAnswer`] where a part of the refs, the working trees or
+/// the reflogs could not be read (package NOANS of 0.11.2, register KI-489): Git leaves such a part
+/// out and succeeds, with a warning or with none (`ref_store.rs`).
+///
+/// The list of the working trees has to agree with what the repository registers
+/// ([`registered_trees`]): Git leaves out one whose registration it cannot read, and succeeds.
+/// A working tree whose place is gone or cannot be looked at ([`Worktree::usable`]) is passed over
+/// as before, for the caller to name.
+///
+/// # Errors
+/// As [`named_commits`], and [`GitAcquireError::NoAnswer`].
+pub fn named_commits_whole(
+    repo: &Path,
+    which: Named,
+    options: &GitAcquireOptions,
+) -> Result<Vec<String>, GitAcquireError> {
+    names(repo, which, true, options)
+}
+
+/// The repository's common directory, as an absolute path.
+fn common_directory(runner: &Runner<'_>) -> Result<std::path::PathBuf, GitAcquireError> {
+    path_answer(
+        runner,
+        "git rev-parse",
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+        &[0],
+    )
+}
+
+/// The refs and the reflogs under `common` can be read ([`refs_seen`], [`logs_seen`]).
+fn stores_seen(runner: &Runner<'_>, common: &Path) -> Result<(), GitAcquireError> {
+    let unseen = |command: &'static str, detail: &'static str| {
+        move |why: Unseen| match why {
+            Unseen::Time => GitAcquireError::TimedOut {
+                command,
+                limit_ms: runner.options.time_limit.as_millis(),
+            },
+            Unseen::Unreadable => GitAcquireError::NoAnswer { command, detail },
+            Unseen::Bound => GitAcquireError::NoAnswer {
+                command,
+                detail: "the repository has more refs than DDF looks at",
+            },
+        }
     };
-    let mut found = std::collections::BTreeSet::new();
+    refs_seen(common, runner.deadline).map_err(unseen(
+        "git for-each-ref",
+        "a part of the repository's refs cannot be read",
+    ))?;
+    logs_seen(common).map_err(unseen("git rev-list", "a reflog cannot be read"))
+}
+
+/// Whether `fields` are a line of the listing [`names`] asks for: an object's type and id, and for a
+/// tag those of what it leads to.
+fn is_ref_line(fields: &[&str]) -> bool {
+    let object = |kind: &str, id: &str| {
+        matches!(kind, "commit" | "tag" | "tree" | "blob") && is_object_id(id)
+    };
+    matches!(fields, [kind, id, led_kind, led]
+        if object(kind, id) && (led_kind.is_empty() && led.is_empty() || object(led_kind, led)))
+}
+
+/// Add to `found` the commits that the refs of `which` name; the whole of them, or an error, where the
+/// common directory is given.
+fn named_by_refs(
+    runner: &Runner<'_>,
+    which: Named,
+    common: Option<&Path>,
+    found: &mut std::collections::BTreeSet<String>,
+) -> Result<(), GitAcquireError> {
     let mut refs: Vec<&OsStr> = vec![
         OsStr::new("for-each-ref"),
         OsStr::new("--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname)"),
@@ -1234,38 +1510,78 @@ pub fn named_commits(
             OsStr::new("refs/stash"),
         ]);
     }
-    let listing = runner.run("git for-each-ref", &refs, &[0], NAMED_LISTING_CAP)?;
+    let listing = if let Some(common) = common {
+        stores_seen(runner, common)?;
+        runner.run_whole("git for-each-ref", &refs, NAMED_LISTING_CAP)?
+    } else {
+        runner.read("git for-each-ref", &refs, &[0], NAMED_LISTING_CAP)?
+    };
     for record in String::from_utf8_lossy(&listing).lines() {
         // `commit ID`, or for a tag `tag ID commit ID` with the commit it leads to.
         let fields: Vec<&str> = record.split(' ').collect();
+        if common.is_some() && !is_ref_line(&fields) {
+            return Err(malformed("git for-each-ref"));
+        }
         let (["commit", commit, ..] | [_, _, "commit", commit]) = fields[..] else {
             continue;
         };
         if !is_object_id(commit) {
-            return Err(refused("git for-each-ref wrote a line that cannot be read"));
+            return Err(malformed("git for-each-ref"));
         }
         found.insert(commit.to_owned());
     }
+    Ok(())
+}
+
+fn names(
+    repo: &Path,
+    which: Named,
+    whole: bool,
+    options: &GitAcquireOptions,
+) -> Result<Vec<String>, GitAcquireError> {
+    let runner = Runner {
+        options,
+        cwd: repo.to_path_buf(),
+        deadline: deadline_after(options.time_limit),
+        config_env: Vec::new(),
+        scope: AllowanceScope::new(),
+    };
+    let mut found = std::collections::BTreeSet::new();
+    let common = whole.then(|| common_directory(&runner)).transpose()?;
+    named_by_refs(&runner, which, common.as_deref(), &mut found)?;
     // Every working tree of the repository: its `HEAD`, and what the reflog of that `HEAD`
     // names. Each working tree has a `HEAD` and a reflog of its own, so each is asked where it
     // stands. One whose directory is gone, or is no working tree any more, is passed over:
     // [`worktrees`] says which, for the caller to name.
-    let places = worktrees(repo, options)?;
+    let places = listed_trees(repo, options)?;
     if places.len() > WORKTREES_CAP {
         return Err(refused(
             "the repository has more working trees than a hook reads the history of (256 at most; `git worktree prune` forgets the entries of trees that are gone)",
         ));
     }
+    // (the main working tree, or the bare repository, is always the first of the list)
+    if let Some(common) = &common
+        && !registered_trees(common)?.agrees_with(places.len().saturating_sub(1))
+    {
+        return Err(GitAcquireError::NoAnswer {
+            command: "git worktree list",
+            detail: "its list and the working trees the repository registers do not agree",
+        });
+    }
     // The reflog is read with `rev-list`, which prints ids and nothing else: `git log` adds
     // what the user's configuration asks for (`log.showSignature`), and a line that was no id
     // made every session of such a user one that could not be recorded (fourth independent
     // review of the hooks, HR4-L-1).
-    let reflog = |from: &Runner<'_>, walked: &str| -> Result<Vec<String>, GitAcquireError> {
-        // Nothing to walk from where the name leads to no commit.
-        if from.commit_id(walked)?.is_none() {
-            return Ok(Vec::new());
+    let reflog = |from: &Runner<'_>,
+                  walked: &str,
+                  unresolved: &dyn Fn() -> Result<(), GitAcquireError>|
+     -> Result<Vec<String>, GitAcquireError> {
+        // Nothing to walk from where the name leads to no commit, once `unresolved` has said that
+        // this is so and not that the commit could not be read.
+        if from.commit(walked)?.is_none() {
+            return unresolved().map(|()| Vec::new());
         }
-        let entries = from.run(
+        let entries = from.read(
             "git rev-list",
             &[
                 OsStr::new("rev-list"),
@@ -1278,12 +1594,14 @@ pub fn named_commits(
         )?;
         let text = String::from_utf8_lossy(&entries);
         if !text.lines().all(is_object_id) {
-            return Err(refused("git rev-list wrote a line that cannot be read"));
+            return Err(malformed("git rev-list"));
         }
         Ok(text.lines().map(str::to_owned).collect())
     };
-    found.extend(reflog(&runner, "refs/stash")?);
-    for place in places {
+    // (a whole listing names a stash that is there, or fails where its commit cannot be read)
+    found.extend(reflog(&runner, "refs/stash", &|| Ok(()))?);
+    for (place, on_branch) in places {
+        let named = place.head.is_some();
         found.extend(place.head);
         if !place.usable {
             continue;
@@ -1293,8 +1611,22 @@ pub fn named_commits(
             cwd: place.path,
             deadline: runner.deadline,
             config_env: Vec::new(),
+            scope: runner.scope.clone(),
         };
-        found.extend(reflog(&there, "HEAD")?);
+        let unresolved = || {
+            if !whole || (on_branch && !named) {
+                // (a branch that a whole listing of the refs would have named if it were there)
+                Ok(())
+            } else if named {
+                Err(GitAcquireError::NoAnswer {
+                    command: "git rev-parse",
+                    detail: "the commit a working tree's HEAD names could not be read",
+                })
+            } else {
+                unborn(&there)
+            }
+        };
+        found.extend(reflog(&there, "HEAD", &unresolved)?);
     }
     if found.len() > NAMED_COMMITS_CAP {
         return Err(refused(
@@ -1345,8 +1677,9 @@ pub fn commits_beyond(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
-    let listing = runner.run_reading(
+    let listing = runner.read_from(
         "git rev-list",
         &[
             OsStr::new("rev-list"),
@@ -1367,11 +1700,72 @@ pub fn commits_beyond(
             continue;
         };
         if !is_object_id(commit) || parent.is_some_and(|id| !is_object_id(id)) {
-            return Err(refused("git rev-list wrote a line that cannot be read"));
+            return Err(malformed("git rev-list"));
         }
         commits.push((commit.to_owned(), parent.map(str::to_owned)));
     }
     Ok(commits)
+}
+
+/// [`commits_beyond`], or [`GitAcquireError::NoAnswer`] where Git cannot read a commit of `sources`
+/// (package NOANS of 0.11.2, register KI-489). Git passes over an id it does not find and says
+/// nothing (`--ignore-missing`, which `known` needs), so each source that is neither known nor in
+/// the listing is asked for by itself.
+///
+/// # Errors
+/// As [`commits_beyond`], and [`GitAcquireError::NoAnswer`].
+pub fn commits_beyond_whole(
+    repo: &Path,
+    sources: &[String],
+    known: &[String],
+    list: &Path,
+    options: &GitAcquireOptions,
+) -> Result<Vec<CommitAndParent>, GitAcquireError> {
+    use std::collections::BTreeSet;
+    let deadline = deadline_after(options.time_limit);
+    let commits = commits_beyond(repo, sources, known, list, options)?;
+    let seen: BTreeSet<&str> = commits
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .chain(known.iter().map(String::as_str))
+        .collect();
+    let unseen: Vec<&str> = sources
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !seen.contains(id))
+        .collect();
+    if unseen.is_empty() {
+        return Ok(commits);
+    }
+    std::fs::write(list, unseen.join("\n") + "\n")
+        .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+    let runner = Runner {
+        options,
+        cwd: repo.to_path_buf(),
+        deadline,
+        config_env: Vec::new(),
+        scope: AllowanceScope::new(),
+    };
+    let answers = runner.read_from(
+        "git cat-file",
+        &[
+            OsStr::new("cat-file"),
+            OsStr::new("--batch-check=%(objectname) %(objecttype)"),
+        ],
+        &[0],
+        NAMED_LISTING_CAP,
+        list,
+    )?;
+    let answers = String::from_utf8_lossy(&answers);
+    let read = |(line, id): (&str, &&str)| line.strip_prefix(*id) == Some(" commit");
+    if answers.lines().count() == unseen.len() && answers.lines().zip(&unseen).all(read) {
+        Ok(commits)
+    } else {
+        Err(GitAcquireError::NoAnswer {
+            command: "git cat-file",
+            detail: "a commit that a ref or a reflog names could not be read",
+        })
+    }
 }
 
 /// The best common ancestor of the commits `one` and `other`, or `None` when they share no
@@ -1390,14 +1784,15 @@ pub fn merge_base(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let named = |rev: &str| {
         runner
-            .commit_id(rev)?
+            .commit(rev)?
             .ok_or_else(|| refused(format!("`{rev}` does not name a commit")))
     };
     let (one, other) = (named(one)?, named(other)?);
-    let found = line(runner.run(
+    let found = line(runner.read(
         "git merge-base",
         &[
             OsStr::new("merge-base"),
@@ -1410,48 +1805,221 @@ pub fn merge_base(
     Ok(Some(found).filter(|id| !id.is_empty()))
 }
 
-/// The submodules of the repository containing `repo` whose own working tree has changes that
-/// are not committed there (modified or untracked files), as paths from the top level. The
-/// patch of the outer repository shows a submodule only as the commit it is at.
+/// The submodules of the working tree whose top level is `top` whose own working tree has
+/// changes that are not committed there (modified, staged or untracked files, or a submodule of
+/// theirs that has such changes or is at another commit), as paths from the top level. The patch
+/// of the outer repository shows a submodule only as the commit it is at.
+///
+/// Each submodule is asked by itself, under its own configuration's filters switched off
+/// (`repository_filters_off` of that submodule), with `--ignore-submodules=dirty`, and a
+/// submodule of a submodule is asked the same way in turn. Before, one `git status
+/// --ignore-submodules=none` of the outer repository had Git run a status inside each
+/// submodule under that submodule's own configuration, which no listing taken in the outer
+/// repository names: a stop ran a clean filter a submodule's configuration defines (lane C2 of
+/// 0.11.2, C2.3b; measured on 0.11.1 and the lane's base, nested submodules too). A protected
+/// filter can run unless the submodule's unprotected configuration names the same driver. A
+/// submodule that is not checked out (no `.git` in its directory) has nothing
+/// that is not committed.
+///
+/// # Errors
+/// Any [`GitAcquireError`] from running Git; more than 256 submodules, or
+/// submodules nested deeper than 8 levels; a submodule filter whose name is not UTF-8.
+pub fn dirty_submodules(
+    top: &Path,
+    options: &GitAcquireOptions,
+) -> Result<Vec<String>, GitAcquireError> {
+    dirty_submodules_in(top, options, &AllowanceScope::new())
+}
+
+/// [`dirty_submodules`] as a helper read of a look whose listing extension is `scope`
+/// ([`has_uncommitted_changes`]: its status and this walk share one; KI-468, Vesper's answer 7a,
+/// section 2).
+fn dirty_submodules_in(
+    top: &Path,
+    options: &GitAcquireOptions,
+    scope: &AllowanceScope,
+) -> Result<Vec<String>, GitAcquireError> {
+    let mut look = SubmoduleLook {
+        options,
+        deadline: deadline_after(options.time_limit),
+        left: SUBMODULES_CAP,
+        scope: scope.clone(),
+    };
+    let mut dirty = Vec::new();
+    for path in look.gitlinks(top)? {
+        let Ok(name) = String::from_utf8(path.clone()) else {
+            continue;
+        };
+        if look.changed(&top.join(path_from_bytes(path)), 1)? {
+            dirty.push(name);
+        }
+    }
+    Ok(dirty)
+}
+
+/// Whether the index of the working tree at `top` records any submodule (a gitlink: a mode with
+/// a gitlink's type bits, at any stage): what the hooks ask before they set time aside for the submodules, in place
+/// of the existence of `.gitmodules`, a file the repository's author controls (review of C2 part
+/// one, C2-CL-H1). `git ls-files` reads no working-tree content and runs no filter.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git.
-pub fn dirty_submodules(
-    repo: &Path,
-    options: &GitAcquireOptions,
-) -> Result<Vec<String>, GitAcquireError> {
-    let runner = Runner {
+pub fn has_gitlinks(top: &Path, options: &GitAcquireOptions) -> Result<bool, GitAcquireError> {
+    let look = SubmoduleLook {
         options,
-        cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+        left: SUBMODULES_CAP,
+        scope: AllowanceScope::new(),
     };
-    let status = runner.run(
-        "git status",
-        &[
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v2"),
-            OsStr::new("-z"),
-            OsStr::new("--ignore-submodules=none"),
-            OsStr::new("--untracked-files=no"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    // An ordinary entry is `1 XY SUB mH mI mW hH hI PATH`; `SUB` is `S` with a letter for a
-    // changed commit, modified content (`M`) and untracked files (`U`).
-    Ok(status
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| {
-            let text = std::str::from_utf8(entry).ok()?;
-            let mut fields = text.splitn(9, ' ');
-            let (kind, _, sub) = (fields.next()?, fields.next()?, fields.next()?);
-            let path = fields.nth(5)?;
-            let dirty = sub.starts_with('S')
-                && (sub.as_bytes().get(2) == Some(&b'M') || sub.as_bytes().get(3) == Some(&b'U'));
-            (kind == "1" && dirty).then(|| path.to_owned())
-        })
-        .collect())
+    Ok(!look.gitlinks(top)?.is_empty())
+}
+
+/// The most submodules, at every depth together, that [`dirty_submodules`] asks about.
+pub const SUBMODULES_CAP: usize = 256;
+/// The deepest submodule of a submodule that [`dirty_submodules`] asks about.
+pub const SUBMODULE_DEPTH: usize = 8;
+
+/// What is left of [`dirty_submodules`]'s bounds.
+struct SubmoduleLook<'a> {
+    options: &'a GitAcquireOptions,
+    deadline: std::time::Instant,
+    left: usize,
+    /// The look's one listing extension (KI-468; Vesper's answer 7a, section 2).
+    scope: AllowanceScope,
+}
+
+impl SubmoduleLook<'_> {
+    /// The paths the index of the working tree at `top` records as submodules (a mode with a
+    /// gitlink's type bits, `160000` and any other permission bits, as Git tests it with
+    /// `S_ISGITLINK`; at any stage, each path once), from `top`, as Git wrote them. An unmerged
+    /// gitlink (stages 1 to 3) is a checked-out submodule all the same, and `git add --all` had
+    /// Git run a status in it under its own configuration: its filter ran (review of C2 round 2,
+    /// C2-CL-R2-H2, package C2b; 0.11.1 too). A gitlink of mode `160755` was not listed, and a
+    /// stop ran that submodule's own filter (lane STREAM, KI-339, measured). A record not in the
+    /// form Git writes is an error, never skipped.
+    fn gitlinks(&self, top: &Path) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+        let listing = Runner {
+            options: self.options,
+            cwd: top.to_path_buf(),
+            deadline: self.deadline,
+            config_env: Vec::new(),
+            scope: self.scope.clone(),
+        }
+        .read(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--stage"),
+                OsStr::new("-z"),
+            ],
+            &[0],
+            INDEX_LISTING_CAP,
+        )?;
+        // each entry is `MODE ID STAGE\tPATH` and ends in a NUL; the stages of one path are
+        // listed together
+        let mut paths: Vec<Vec<u8>> = Vec::new();
+        let records = listing.strip_suffix(&[0]).unwrap_or(&listing);
+        for entry in records
+            .split(|byte| *byte == 0)
+            .filter(|_| !listing.is_empty())
+        {
+            let Some((mode, path)) = index_record(entry) else {
+                return Err(GitAcquireError::InvalidSelection {
+                    detail: "git ls-files listed a record that is not in the form Git writes"
+                        .to_owned(),
+                });
+            };
+            if mode & 0o170_000 == 0o160_000 && paths.last().is_none_or(|last| last != path) {
+                paths.push(path.to_vec());
+            }
+        }
+        Ok(paths)
+    }
+
+    /// The filter names of the submodules checked out under `top` (and of theirs), each defined
+    /// in a scope of the submodule's configuration that is not protected, added to `names`.
+    fn filters(
+        &mut self,
+        top: &Path,
+        depth: usize,
+        names: &mut Vec<Vec<u8>>,
+    ) -> Result<(), GitAcquireError> {
+        for path in self.gitlinks(top)? {
+            let dir = top.join(path_from_bytes(path));
+            if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+                continue;
+            }
+            self.counted(depth)?;
+            // (a hook the submodule's configuration defines refuses, as the repository's does:
+            // lane CFGHOOK of 0.11.2)
+            let listing = Runner {
+                options: self.options,
+                cwd: dir.clone(),
+                deadline: self.deadline,
+                config_env: Vec::new(),
+                scope: self.scope.clone(),
+            }
+            .hook_free_listing()?;
+            for name in unprotected_filter_names(&listing) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            self.filters(&dir, depth + 1, names)?;
+        }
+        Ok(())
+    }
+
+    /// One more submodule at `depth`, within [`SUBMODULES_CAP`] and [`SUBMODULE_DEPTH`].
+    fn counted(&mut self, depth: usize) -> Result<(), GitAcquireError> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| {
+            refused("the project has more submodules than a hook looks into (256 at most)")
+        })?;
+        if depth > SUBMODULE_DEPTH {
+            return Err(refused(
+                "the project's submodules are nested deeper than a hook looks into (8 at most)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the submodule checked out at `dir` has changes that are not committed in it, or a
+    /// submodule of its own that has.
+    fn changed(&mut self, dir: &Path, depth: usize) -> Result<bool, GitAcquireError> {
+        if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+            return Ok(false);
+        }
+        self.counted(depth)?;
+        let status = Runner {
+            options: self.options,
+            cwd: dir.to_path_buf(),
+            deadline: self.deadline,
+            config_env: repository_filters_off(self.options, dir, self.deadline, &self.scope)?,
+            scope: self.scope.clone(),
+        }
+        .read(
+            "git status",
+            &[
+                OsStr::new("--no-optional-locks"),
+                OsStr::new("status"),
+                OsStr::new("--porcelain=v2"),
+                OsStr::new("-z"),
+                OsStr::new("--ignore-submodules=dirty"),
+                OsStr::new("--untracked-files=normal"),
+            ],
+            &[0],
+            INDEX_LISTING_CAP,
+        )?;
+        if !status.is_empty() {
+            return Ok(true);
+        }
+        for path in self.gitlinks(dir)? {
+            if self.changed(&dir.join(path_from_bytes(path)), depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// What `HEAD` names in a repository.
@@ -1467,28 +2035,77 @@ pub enum HeadState {
     },
 }
 
+/// `Ok` when `HEAD`, which `runner` could not resolve to a commit, is on a branch that Git says
+/// does not exist (package NOANS of 0.11.2, register KI-489). Until then every `HEAD` that did not
+/// resolve was such a branch, one in a directory that cannot be read among them, and the project was
+/// recorded as one that had no commit.
+///
+/// Only the answer Git documents for a reference that is not there (`git show-ref --exists`, exit
+/// 2) is that proof. Exit 1 (the look-up failed) is not, nor is a Git that does not know the
+/// option (exit 129), a detached `HEAD`, or a branch that is there.
+fn unborn(runner: &Runner<'_>) -> Result<(), GitAcquireError> {
+    let mut name = runner.read(
+        "git symbolic-ref",
+        &[
+            OsStr::new("symbolic-ref"),
+            OsStr::new("-q"),
+            OsStr::new("HEAD"),
+        ],
+        &[0, 1],
+        4096,
+    )?;
+    if name.last() == Some(&b'\n') {
+        name.pop();
+    }
+    let unresolved = GitAcquireError::NoAnswer {
+        command: "git rev-parse",
+        detail: "HEAD did not resolve to a commit, and its branch is not known to be missing",
+    };
+    // (nothing, and exit 1, for a detached `HEAD`; a name that is not a full reference could be an
+    // option)
+    if !name.starts_with(b"refs/") {
+        return Err(unresolved);
+    }
+    let name = path_from_bytes(name);
+    match runner.code(
+        "git show-ref",
+        &[
+            OsStr::new("show-ref"),
+            OsStr::new("--exists"),
+            name.as_os_str(),
+        ],
+        &[0, 2],
+    )? {
+        2 => Ok(()),
+        _ => Err(unresolved),
+    }
+}
+
 /// What `HEAD` names in the repository containing `repo`.
 ///
 /// # Errors
-/// Any [`GitAcquireError`] from running Git.
+/// Any [`GitAcquireError`] from running Git; [`GitAcquireError::NoAnswer`] where `HEAD` does not
+/// resolve to a commit and is not on a branch that is verified not to exist.
 pub fn head_state(repo: &Path, options: &GitAcquireOptions) -> Result<HeadState, GitAcquireError> {
     let runner = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
-    if let Some(id) = runner.commit_id("HEAD")? {
+    if let Some(id) = runner.commit("HEAD")? {
         return Ok(HeadState::Commit(id));
     }
-    let any = runner.run(
+    unborn(&runner)?;
+    stores_seen(&runner, &common_directory(&runner)?)?;
+    let any = runner.run_whole(
         "git rev-list",
         &[
             OsStr::new("rev-list"),
             OsStr::new("--max-count=1"),
             OsStr::new("--all"),
         ],
-        &[0],
         4096,
     )?;
     Ok(HeadState::Unborn {
@@ -1496,11 +2113,12 @@ pub fn head_state(repo: &Path, options: &GitAcquireOptions) -> Result<HeadState,
     })
 }
 
-/// Whether the history of `HEAD` contains `commit` (or is it). `false` when `HEAD` names no
-/// commit.
+/// Whether the history of `HEAD` contains `commit` (or is it). `false` when `HEAD` is on a branch
+/// that is verified not to exist.
 ///
 /// # Errors
-/// Any [`GitAcquireError`] from running Git, or `commit` not naming a commit that can be read.
+/// Any [`GitAcquireError`] from running Git; `commit` not naming a commit that can be read;
+/// [`GitAcquireError::NoAnswer`] for a `HEAD` as in [`head_state`].
 pub fn head_contains(
     repo: &Path,
     commit: &str,
@@ -1511,14 +2129,15 @@ pub fn head_contains(
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let commit = runner
-        .commit_id(commit)?
+        .commit(commit)?
         .ok_or_else(|| refused(format!("`{commit}` does not name a commit")))?;
-    let Some(head) = runner.commit_id("HEAD")? else {
-        return Ok(false);
+    let Some(head) = runner.commit("HEAD")? else {
+        return unborn(&runner).map(|()| false);
     };
-    match runner.output_code(
+    match runner.code(
         "git merge-base",
         &[
             OsStr::new("merge-base"),
@@ -1553,9 +2172,10 @@ pub fn file_at_commit(
         cwd: repo.to_path_buf(),
         deadline,
         config_env: Vec::new(),
+        scope: AllowanceScope::new(),
     };
     let commit = runner
-        .commit_id(commit)?
+        .commit(commit)?
         .ok_or_else(|| refused(format!("`{commit}` does not name a commit")))?;
     if path.is_empty() {
         return Ok(None);
@@ -1563,7 +2183,7 @@ pub fn file_at_commit(
     // `ls-tree -z` names the entry's mode, type and object without reading attributes or
     // running a filter. `:(literal)` keeps a path with `*` or `[` from being read as a pattern.
     let pathspec = OsString::from(format!(":(literal,top){path}"));
-    let listing = runner.run(
+    let listing = runner.read(
         "git ls-tree",
         &[
             OsStr::new("ls-tree"),
@@ -1581,7 +2201,7 @@ pub fn file_at_commit(
     let mut wanted = None;
     for entry in listing.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
-            return Err(refused("git ls-tree wrote an entry that cannot be read"));
+            return Err(malformed("git ls-tree"));
         };
         if &entry[tab + 1..] == path.as_bytes() {
             wanted = Some(&entry[..tab]);
@@ -1592,13 +2212,13 @@ pub fn file_at_commit(
     };
     let fields: Vec<&[u8]> = head.split(|&b| b == b' ').collect();
     let [mode, kind, object] = fields[..] else {
-        return Err(refused("git ls-tree wrote an entry that cannot be read"));
+        return Err(malformed("git ls-tree"));
     };
     if kind != b"blob" || !(mode == b"100644" || mode == b"100755") {
         return Ok(None);
     }
     let object = String::from_utf8_lossy(object).into_owned();
-    let bytes = runner.run(
+    let bytes = runner.read(
         "git cat-file",
         &[
             OsStr::new("cat-file"),
@@ -1665,5 +2285,109 @@ mod tests {
         // a file the account opens is not named
         let (found, whole) = unreadable_among(root, paths.into_iter(), &|_| true, 10, later);
         assert!(found.is_empty() && whole, "{found:?}");
+    }
+}
+
+/// Lane STREAM (KI-339): the hooks' list of submodules tests a gitlink as Git does.
+#[cfg(test)]
+#[cfg(unix)]
+mod gitlink_mode_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "advice.addEmbeddedRepo=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Set the mode of the index entry `name` to `mode` in a version-2 index file, and its
+    /// trailing checksum to zeros (which Git takes as "not written"): what a writer under the
+    /// root can do to `.git/index`.
+    fn set_index_mode(index: &Path, name: &[u8], mode: u32) {
+        let mut bytes = std::fs::read(index).unwrap();
+        assert_eq!(&bytes[..8], b"DIRC\0\0\0\x02", "a version-2 index");
+        let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+        let mut at = 12;
+        let mut hit = 0;
+        for _ in 0..count {
+            let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
+            let len = usize::from(flags & 0xfff);
+            if &bytes[at + 62..at + 62 + len] == name {
+                bytes[at + 24..at + 28].copy_from_slice(&mode.to_be_bytes());
+                hit += 1;
+            }
+            at += (62 + len + 8) / 8 * 8;
+        }
+        assert_eq!(hit, 1, "{name:?}");
+        let end = bytes.len();
+        bytes[end - 20..].fill(0);
+        std::fs::write(index, bytes).unwrap();
+    }
+
+    /// A gitlink whose index mode is `160755` (a gitlink's type bits, other permission bits) is
+    /// listed as a submodule, so its own filters are switched off at a stop (before: not listed,
+    /// and a stop ran the submodule's own filter, measured); `160000` is listed as before; a
+    /// regular file of mode `100755` is not.
+    #[test]
+    fn a_gitlink_is_listed_by_its_type_bits() {
+        let dir = Scratch::new("judge-gitlink-mode");
+        let top = dir.path().to_path_buf();
+        git(&top, &["init", "-q"]);
+        std::fs::write(top.join("a"), "a\n").unwrap();
+        let m = top.join("m");
+        std::fs::create_dir(&m).unwrap();
+        git(&m, &["init", "-q"]);
+        std::fs::write(m.join("s"), "s\n").unwrap();
+        git(&m, &["add", "s"]);
+        git(&m, &["commit", "-qm", "s"]);
+        git(&top, &["add", "a", "m"]);
+        git(&top, &["commit", "-qm", "one"]);
+        let options = GitAcquireOptions {
+            env: vec![
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ],
+            ..GitAcquireOptions::default()
+        };
+        let look = SubmoduleLook {
+            options: &options,
+            deadline: deadline_after(std::time::Duration::from_secs(30)),
+            left: SUBMODULES_CAP,
+            scope: AllowanceScope::new(),
+        };
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "(control) 160000"
+        );
+        set_index_mode(&top.join(".git/index"), b"m", 0o160_755);
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "a gitlink of mode 160755 is not listed"
+        );
+        set_index_mode(&top.join(".git/index"), b"a", 0o100_755);
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "a file is listed"
+        );
     }
 }

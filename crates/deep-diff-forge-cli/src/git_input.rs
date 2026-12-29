@@ -6,7 +6,8 @@
 //! Unlike `git diff | deep-diff-forge --stdin-patch`, these selections run Git
 //! themselves (fixed argv, no shell), take every path from Git's NUL-delimited
 //! raw records instead of display headers, and can include untracked files
-//! (`--include-untracked`, working tree only) without touching the index.
+//! (`--include-untracked`, working tree only) without staging anything (Git can refresh cached
+//! stat data in the index for a working-tree read).
 //!
 //! Exit codes: 2 = usage error or invalid selection, 3 = Git could not be run
 //! or failed, 4 = structured output was malformed, mismatched, over budget or
@@ -36,7 +37,7 @@ pub(crate) fn reject_with_stdin(opts: &[String]) {
 fn usage(message: &str) -> ! {
     eprintln!("error: {message}");
     eprintln!(
-        "usage: deep-diff-forge {{--git-working-tree [--include-untracked] | --git-staged | --git-range A..B}} [--repo PATH] [--acquisition-json | --json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST] | --cluster | --layout inline|side-by-side] [--require-files] [--require-hunks]"
+        "usage: deep-diff-forge {{--git-working-tree [--include-untracked] | --git-staged | --git-range A..B}} [--allow-unaudited-git-minor MAJOR.MINOR] [--repo PATH] [--acquisition-json | --json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster | --layout inline|side-by-side] [--require-files] [--require-hunks]"
     );
     std::process::exit(exit::USAGE);
 }
@@ -47,8 +48,22 @@ pub(crate) fn exit_code(err: &GitAcquireError) -> i32 {
         GitAcquireError::Spawn { .. }
         | GitAcquireError::CommandFailed { .. }
         | GitAcquireError::TimedOut { .. }
+        // a reading that ended with no answer (package NOANS of 0.11.2): as a Git failure, never
+        // as an input that is not valid
+        | GitAcquireError::NoAnswer { .. }
+        | GitAcquireError::ResponseTooLarge { .. }
         | GitAcquireError::NonUtf8Path { .. }
-        | GitAcquireError::FileUnreadable { .. } => exit::IO,
+        | GitAcquireError::FileUnreadable { .. }
+        // a hook the configuration defines, or a listing that cannot be read for one (lane
+        // CFGHOOK of 0.11.2): the repository cannot be read as it stands, as for a Git failure
+        | GitAcquireError::ConfigurationHook { .. }
+        | GitAcquireError::ConfigurationUnreadable
+        // the listing after a command that can run a hook did not complete (ruling 8 of the lane)
+        | GitAcquireError::ConfigurationUnchecked
+        // the second reading of a binary change could not be started (lane SPAWNF): as `Spawn`
+        | GitAcquireError::RequiredStartFailed
+        // a Git version not admitted for hook-free reads: as Git that cannot be run
+        | GitAcquireError::GitNotAdmitted(_) => exit::IO,
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: retrying
         // never helps, so it is not `io` (S3.27.f).
         GitAcquireError::Parse(PatchParseError::LossyHeader { .. }) => exit::INVALID_INPUT,
@@ -118,6 +133,7 @@ pub(crate) fn run(selector: &str, opts: &[String]) {
             "--max-bytes",
             "--cursor",
             "--fail-on",
+            "--accept-unread",
         ],
         positionals: 0,
     };
@@ -245,4 +261,62 @@ fn acquisition_json(acq: &GitAcquisition, include_untracked: bool, input: &[u8])
         input.len(),
         omitted.join(", ")
     )
+}
+
+/// Lane SPAWNF (Vesper's answer 22): the errors of a `git version` that ran and failed before a
+/// second reading exit the one-shot command as every Git failure does (the daemon's mapper has its
+/// member in `handler.rs`, MCP's in `mcp.rs`).
+#[cfg(test)]
+mod version_check_mapper_tests {
+    use super::{GitAcquireError, exit, exit_code};
+    use deep_diff_forge_patch::SpawnStage;
+
+    #[test]
+    fn a_failed_version_check_before_a_second_reading_exits_as_a_git_failure() {
+        for stage in [
+            SpawnStage::NotStarted,
+            SpawnStage::VersionCheck,
+            SpawnStage::Started,
+        ] {
+            let error = GitAcquireError::Spawn {
+                command: "git diff --text",
+                stage,
+                detail: "`git version` wrote more than its output limit".to_owned(),
+            };
+            assert_eq!(exit_code(&error), exit::IO, "{stage:?}");
+        }
+        assert_eq!(exit_code(&GitAcquireError::RequiredStartFailed), exit::IO);
+        assert_eq!(exit::IO, 3);
+    }
+}
+
+#[cfg(test)]
+mod no_answer_mapper_tests {
+    use super::{GitAcquireError, exit, exit_code};
+
+    /// Package NOANS of 0.11.2 (KI-489): a reading with no answer is Git's failure (3), not an
+    /// input that is not valid (4), which the catch-all below it gives; a selection that cannot be
+    /// used and a real size limit keep their exits.
+    #[test]
+    fn a_reading_with_no_answer_ends_as_a_git_failure() {
+        let unanswered = GitAcquireError::NoAnswer {
+            command: "git x",
+            detail: "y",
+        };
+        assert_eq!(exit_code(&unanswered), exit::IO);
+        let over = GitAcquireError::ResponseTooLarge {
+            reading: "git x",
+            limit_bytes: 1,
+        };
+        assert_eq!(exit_code(&over), exit::IO);
+        let detail = String::new();
+        assert_eq!(
+            exit_code(&GitAcquireError::InvalidSelection { detail }),
+            exit::USAGE
+        );
+        assert_eq!(
+            exit_code(&GitAcquireError::BudgetExceeded { limit_bytes: 1 }),
+            exit::INVALID_INPUT
+        );
+    }
 }

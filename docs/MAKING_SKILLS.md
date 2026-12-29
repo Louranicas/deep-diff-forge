@@ -102,7 +102,7 @@ a review skill leans on:
 | Reformat-aware structural diff | `deep-diff-forge structural <old> <new> --json` | `deep-diff-forge.structural.v0` |
 | Headless review frame | `git diff \| deep-diff-forge review --probe` | rendered TUI frame (text) |
 | Check agent findings against the patch | `deep-diff-forge findings verify --findings found.jsonl --require-findings --require-all < change.patch` | `deep-diff-forge.findings.v0` (exit `7` on refusal) |
-| On-demand stop-judge check & branch ledger check | `deep-diff-forge agent check --require-pass --json` · `agent verify-branch BASE..HEAD --json` | `deep-diff-forge.agent-check.v0` · `deep-diff-forge.agent-verify-branch.v0` (exit `7` on refusal) |
+| On-demand stop-judge check & branch ledger check | `deep-diff-forge agent check --session "$SESSION_ID" --require-pass --json` · `agent verify-branch BASE..HEAD --json` | `deep-diff-forge.agent-check.v0` · `deep-diff-forge.agent-verify-branch.v0` (exit `7` on refusal; `agent check --require-pass` exits `0` only when a unit was judged, every unit passed and the check found none of the differences it tracks between itself and a stop of that session, which needs `--session`; it is no promise of what the next stop decides) |
 | Record a learning receipt | `echo '<receipt>' \| deep-diff-forge learn record --stdin` | `recorded: …` line (exit `4` for an invalid receipt) |
 | Any command as one JSON object | `deep-diff-forge envelope -- <command…>` | `ddf.result.v1` |
 | 9 read-only tools for an MCP client | `deep-diff-forge mcp [--allow-repo PATH]...` | MCP over stdio |
@@ -115,9 +115,9 @@ full registry with `action` and `refusals`):
 - `3` (`io`) — I/O or encoding failure (unreadable file, Git failure, non-UTF-8 input).
 - `4` (`invalid_input`) — malformed/truncated patch, `--stdin-patch` input with no patch (`no_patch_in_input`, unless `--allow-empty`), input over the 64 MiB byte budget, invalid receipt, non-regular file path, or refused Git acquisition / file pair.
 - `6` (`daemon_or_terminal`) — daemon or interactive-terminal failure (`review` without TTY).
-- `7` (`input_contract_refused`) — contract or gate refusal; `stderr` prints `refused: <text> (<tag>)` naming one of the **11 registered reason classes**:
+- `7` (`input_contract_refused`) — contract or gate refusal; `stderr` prints `refused: <text> (<tag>)` naming one of the **12 registered reason classes**:
   - Input refusals (empty `stdout`): `require_files` (`--require-files`), `require_hunks` (`--require-hunks`).
-  - Verdict refusals (document printed to `stdout` first, exit `7` preserved even if stdout closes): `require_findings` (`--require-findings`), `require_all` (`--require-all`), `eval_failed` (`eval`), `chain_not_ready` (`agent doctor`), `fail_on_label` (`--fail-on`), `fail_on_truncated` (`--fail-on evidence_truncated`), `require_pass_no_unit` (`--require-pass no_unit`), `require_pass_not_pass` (`--require-pass not_pass`), `branch_unverified` (`verify-branch`).
+  - Verdict refusals (document printed to `stdout` first, exit `7` preserved even if stdout closes): `require_findings` (`--require-findings`), `require_all` (`--require-all`), `eval_failed` (`eval`), `chain_not_ready` (`agent doctor`), `fail_on_label` (`--fail-on`), `fail_on_truncated` (`--fail-on evidence_truncated`), `fail_on_unread` (`--fail-on unread`), `require_pass_no_unit` (`--require-pass no_unit`), `require_pass_not_pass` (`--require-pass not_pass`), `branch_unverified` (`verify-branch`).
 - `101` (`panic`) — internal error.
 
 Diagnostics go to **stderr**; primary records go to **stdout**.

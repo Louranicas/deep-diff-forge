@@ -29,8 +29,10 @@ pub const MIN_PAGE_BYTES: usize = 4096;
 pub enum PageError {
     /// `max_bytes` is outside [`MIN_PAGE_BYTES`]..=[`MAX_MAX_BYTES`].
     Budget(usize),
-    /// The cursor is not one this document's pages could have minted; the reason is a fixed
-    /// sentence that holds no byte of the cursor.
+    /// The cursor is malformed, belongs to another patch or engine, or its position is outside
+    /// the document. A cursor is a position in a listing, not a proof of what was read: its
+    /// position is checked to exist, not that a page issued it. The reason is a fixed sentence
+    /// that holds no byte of the cursor.
     Cursor(String),
     /// The first diagnostic the page must hold does not fit `max_bytes` with the header.
     Item {
@@ -251,6 +253,7 @@ fn page_member(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_wait::MAX_PAGES;
     use deep_diff_forge_patch::InputGuards;
 
     fn review(text: &str) -> SealedReview {
@@ -276,16 +279,23 @@ mod tests {
         text
     }
 
-    /// Every page from the first, following `next_cursor`.
+    /// Every page from the first, following `next_cursor`; a cursor that comes again, or more
+    /// pages than `MAX_PAGES`, fails the test instead of paging forever.
     fn pages(review: &SealedReview, max_bytes: usize) -> Vec<Value> {
         let (mut out, mut cursor) = (Vec::new(), None);
+        let mut seen = std::collections::HashSet::new();
         loop {
             let value = page(review, &at(max_bytes, cursor)).unwrap();
             cursor = value["page"]["next_cursor"].as_str().map(str::to_owned);
             out.push(value);
-            if cursor.is_none() {
+            let Some(next) = &cursor else {
                 return out;
-            }
+            };
+            assert!(
+                seen.insert(next.clone()) && out.len() < MAX_PAGES,
+                "the pages did not end: next_cursor {next} after {} pages",
+                out.len()
+            );
         }
     }
 

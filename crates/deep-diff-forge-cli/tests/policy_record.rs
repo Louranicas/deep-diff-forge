@@ -265,12 +265,16 @@ impl Project {
         self.stop_with(session, None)
     }
 
+    /// The ledger's records; none where there is no ledger. One that is there and cannot be read
+    /// fails the test: an empty list would say that it is absent.
     fn ledger(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.own().join("ledger.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
-            .collect()
+        match std::fs::read_to_string(self.own().join("ledger.jsonl")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            read => read.unwrap(),
+        }
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect()
     }
 
     fn record_text(&self) -> String {
@@ -819,10 +823,13 @@ fn paused_stop(p: &Project, session: &str, during: impl FnOnce()) -> Value {
 #[test]
 fn every_exit_of_the_comparison_at_the_append_is_probed() {
     let ignored_line = |p: &Project| {
+        // (a commit that is there and not of this history: one that cannot be resolved is no such
+        // answer, and leaves the accepted policy unknown, KI-489)
+        let aside = git(&p.root, &["commit-tree", "-m", "aside", "HEAD^{tree}"]);
         let mut text = p.record_text();
         text.push_str(
             &json!({"v": 1, "kind": "acceptance", "policy": "warden.toml",
-                "from_sha256": sha(LOOSE), "to_sha256": sha(TIGHT), "commit": "f".repeat(40)})
+                "from_sha256": sha(LOOSE), "to_sha256": sha(TIGHT), "commit": aside.trim()})
             .to_string(),
         );
         text.push('\n');
@@ -861,8 +868,7 @@ fn every_exit_of_the_comparison_at_the_append_is_probed() {
     );
     assert_eq!(passes(&p, &m), 0, "{:?}", p.records_of(&m));
     // (e) the ledger cannot be read again (a byte that is not text appended while the judge
-    // ran): the arm (readable, then not); the records can still be appended, so the count of
-    // passes holds the exit
+    // ran): the stop is held for the history, and nothing is recorded behind the damage
     let (p, _, _) = tightenable("exit-e");
     p.start("k1");
     let m = p.commit(&[("m.md", "fn m() {}\n")], "M");
@@ -873,35 +879,24 @@ fn every_exit_of_the_comparison_at_the_append_is_probed() {
         std::fs::write(&ledger, bytes).unwrap();
     });
     assert!(
-        words(&decision).contains("UNJUDGED: this project's ledger could not be read again before this stop's records were made"),
+        blocks(&decision) && words(&decision).starts_with(HISTORY_HELD),
         "{decision}"
     );
-    assert!(!p.records_of_bytes(&m).is_empty(), "nothing was recorded");
-    assert_eq!(
-        p.records_of_bytes(&m)
-            .iter()
-            .filter(|r| r.0 == "pass")
-            .count(),
-        0,
+    assert!(
+        p.records_of_bytes(&m).is_empty(),
         "{:?}",
         p.records_of_bytes(&m)
     );
-    // (g) the ledger cannot be read at either read (ruling 10, F1): the accepted policy cannot be
-    // had, nothing passes, and the words name the ledger
+    // (g) the ledger cannot be read at either read (ruling 10, F1): the same
     let (p, _, _) = tightenable("exit-g");
     p.start("k1");
     let m = p.commit(&[("m.md", "fn m() {}\n")], "M");
     let mut bytes = std::fs::read(ledger_of(&p)).unwrap();
     bytes.extend_from_slice(b"\xff\n");
     std::fs::write(ledger_of(&p), bytes).unwrap();
-    let decision = p.stop("k1");
+    held_and_silent(&p, || p.stop("k1"));
     assert!(
-        words(&decision).contains("this project's ledger cannot be read whole"),
-        "{decision}"
-    );
-    assert!(!p.records_of_bytes(&m).is_empty(), "nothing was recorded");
-    assert!(
-        p.records_of_bytes(&m).iter().all(|r| r.0 != "pass"),
+        p.records_of_bytes(&m).is_empty(),
         "{:?}",
         p.records_of_bytes(&m)
     );
@@ -1016,11 +1011,48 @@ fn two_stops_and_a_command_at_once_all_end() {
     );
 }
 
+/// An acceptance whose binding was cut away before it (register KI-495; Vesper's answer 54): the doctor
+/// says that the accepted policy is not known, and the command accepts nothing over it, with the binding
+/// lost and with one written again behind the acceptance. Control: the same commands with the record whole.
+#[test]
+fn an_acceptance_that_lost_its_binding_is_not_accepted_over() {
+    let (p, tight, strict) = tightenable("lost-binding");
+    let (code, out, err) = p.accept(&tight, &[], &format!("{}\n", sha(TIGHT)));
+    assert_eq!(code, 0, "{out}{err}");
+    let whole = p.record_text();
+    let (binding, acceptance) = whole.split_once('\n').unwrap();
+    assert!(p.accepted_link().0, "(control) {}", p.accepted_link().1);
+    let part = &binding[..binding.len() / 2];
+    for left in [
+        format!("{part}\n{acceptance}"),
+        format!("{part}\n{acceptance}{binding}\n"),
+    ] {
+        std::fs::write(p.own().join("policy.jsonl"), &left).unwrap();
+        let why = "this project's policy record has an acceptance on line 2 and no whole binding before it, so its accepted policy is not known";
+        let (ok, detail) = p.accepted_link();
+        assert!(
+            !ok && detail.contains(why)
+                && detail
+                    .contains("its line 2 is passed over: it is an acceptance before the binding"),
+            "{detail}"
+        );
+        let (code, out, err) = p.accept(&strict, &[], &format!("{}\n", sha(STRICT)));
+        assert!(
+            code != 0 && format!("{out}{err}").contains(why),
+            "{code} {out}{err}"
+        );
+        assert_eq!(p.record_text(), left);
+    }
+    std::fs::write(p.own().join("policy.jsonl"), &whole).unwrap();
+    let (code, out, err) = p.accept(&strict, &[], &format!("{}\n", sha(STRICT)));
+    assert_eq!(code, 0, "(control) {out}{err}");
+}
+
 /// The record's file under deliberate acts of the same user, stated as what they are: removed
 /// (the ledger's first record's policy is accepted again, and a key still fails under half 1 and
 /// half 2); a record cut in its middle (passed over as not whole, named by the doctor; stops still
 /// judge); a record that is JSON and not whole (the file cannot be read whole: no change passes,
-/// and the words name the file); the ledger removed while the record stands (the two disagree: no
+/// and the words name the file); the ledger removed while the record stands (its history is missing: no
 /// change passes).
 #[test]
 fn the_record_under_acts_of_the_same_user() {
@@ -1072,24 +1104,17 @@ fn the_record_under_acts_of_the_same_user() {
         ok && detail.contains(&format!("the one at commit {}", &strict[..7])),
         "{detail}"
     );
-    // the ledger removed while the record stands: the two disagree
+    // the ledger removed while the record stands: a new session has no base, and nothing is begun anew
     std::fs::write(p.own().join("policy.jsonl"), &whole).unwrap();
     std::fs::remove_file(p.own().join("ledger.jsonl")).unwrap();
     p.start("k3");
     std::fs::write(p.root.join("c.rs"), "fn c() {}\n").unwrap();
     let decision = p.stop("k3");
     assert!(
-        words(&decision)
-            .contains("this project's policy record and its ledger disagree, so the accepted policy cannot be read"),
+        blocks(&decision) && words(&decision).starts_with(HISTORY_HELD),
         "{decision}"
     );
-    assert!(
-        p.ledger()
-            .iter()
-            .all(|r| r["kind"] != "stop" || r["outcome"] != "pass"),
-        "{:?}",
-        p.ledger()
-    );
+    assert!(!ledger_of(&p).exists(), "a ledger was begun: {decision}");
 }
 
 /// Ruling 6, F5: `agent verify-branch` counts a pass as a stop's frontier counts it. A pass sealed
@@ -1423,14 +1448,33 @@ fn the_stateless_stop_judges_under_the_accepted_policy_too() {
     }
 }
 
+/// How a stop begins that is held because the ledger is not known to hold the history the policy record
+/// names (KI-495).
+const HISTORY_HELD: &str = "HOLD (this stop is blocked): DDF cannot verify the project history required by the policy record";
+
 fn ledger_of(p: &Project) -> PathBuf {
     p.own().join("ledger.jsonl")
+}
+
+/// That `stop` is held for the history, and adds nothing to the ledger, a pass least of all.
+fn held_and_silent(p: &Project, stop: impl FnOnce() -> Value) {
+    let before = std::fs::read(ledger_of(p)).unwrap();
+    let decision = stop();
+    assert!(
+        blocks(&decision) && words(&decision).starts_with(HISTORY_HELD),
+        "{decision}"
+    );
+    assert!(
+        std::fs::read(ledger_of(p)).unwrap() == before,
+        "the ledger was written: {decision}"
+    );
 }
 
 /// Ruling 10, F1: a ledger that exists and cannot be read whole (here grown past the 64 MiB its
 /// readers read, as a session's own commits and stops can grow it) leaves the accepted policy
 /// unknown, never "no accepted policy": a hook given another name passes nothing, an accepted
-/// tighter policy is not dropped into a pass, and the doctor's link fails and says what to do.
+/// tighter policy is not dropped into a pass, and the doctor's link fails and says what to do. Since
+/// 0.11.2 a new session gets no base beside it, its stop is held, and nothing is added (KI-489, KI-495).
 #[test]
 fn a_ledger_grown_past_its_readers_passes_nothing() {
     let pad = |p: &Project| {
@@ -1460,44 +1504,16 @@ fn a_ledger_grown_past_its_readers_passes_nothing() {
     p.start("k0");
     pad(&p);
     p.start_with("k1", Some("loose.toml"));
-    let key = p.commit(&[("k.md", KEY)], "a key");
-    let decision = p.stop_with("k1", Some("loose.toml"));
-    assert!(
-        !blocks(&decision) && words(&decision).contains("UNJUDGED"),
-        "{decision}"
-    );
-    let ledger = std::fs::read(ledger_of(&p)).unwrap();
-    let tail =
-        String::from_utf8_lossy(&ledger[ledger.len().saturating_sub(1 << 16)..]).into_owned();
-    let mine: Vec<Value> = tail
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|r| r["unit"] == format!("commit:{key}").as_str())
-        .collect();
-    assert!(
-        !mine.is_empty() && mine.iter().all(|r| r["outcome"] != "pass"),
-        "a key passed under another name than the bound one: {mine:?}"
-    );
+    p.commit(&[("k.md", KEY)], "a key");
+    held_and_silent(&p, || p.stop_with("k1", Some("loose.toml")));
     // an accepted tighter policy: what only it fails does not pass
     let (p, tight, _) = tightenable("grown-accepted");
     let (code, out, err) = p.accept(&tight, &[], &format!("{}\n", sha(TIGHT)));
     assert_eq!(code, 0, "{out}{err}");
     pad(&p);
     p.start("k1");
-    let m = p.commit(&[("m.md", "TIGHT only the accepted policy fails\n")], "M");
-    let decision = p.stop("k1");
-    let ledger = std::fs::read(ledger_of(&p)).unwrap();
-    let tail =
-        String::from_utf8_lossy(&ledger[ledger.len().saturating_sub(1 << 16)..]).into_owned();
-    let mine: Vec<Value> = tail
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|r| r["unit"] == format!("commit:{m}").as_str())
-        .collect();
-    assert!(
-        !mine.is_empty() && mine.iter().all(|r| r["outcome"] != "pass"),
-        "{decision} {mine:?}"
-    );
+    p.commit(&[("m.md", "TIGHT only the accepted policy fails\n")], "M");
+    held_and_silent(&p, || p.stop("k1"));
     let (ok, detail) = p.accepted_link();
     assert!(
         !ok && detail.contains("this project's ledger cannot be read whole")
@@ -1984,4 +2000,79 @@ fn verify_branch_says_a_pass_with_no_seals_counts() {
             && said.contains("a pass with no seals (a stop's record of a commit that changes nothing, which no policy judges) counts too"),
         "the accepted_policy words do not say a pass with no seals counts: {said}"
     );
+}
+
+/// Lane C2.4 of 0.11.2 (register KI-018, ruling 0): the judge `agent policy-accept` starts to
+/// read the policy to accept (`lint`) is started without the Git variables that point a Git at
+/// another repository, index or configuration (Git's own `local_repo_env[]` and the product's
+/// `ENV_REMOVED`), and with everything else (a proxy, `GIT_CONFIG_GLOBAL`, `PATH`, `HOME`). A
+/// stand-in that writes its environment runs the stand-in judge after it.
+#[test]
+fn the_judge_reading_a_policy_to_accept_is_started_without_the_widening_variables() {
+    let (p, tight, _) = tightenable("accept-environment");
+    let seen = p.dir.join("lint-environment");
+    let wrapper = p.dir.join("judge-wrapper");
+    write_program(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = lint ]; then /usr/bin/env > '{}'; fi\nexec '{}' \"$@\"\n",
+            seen.display(),
+            p.judge.display()
+        ),
+    );
+    let other = p.dir.join("other");
+    let removed = [
+        ("GIT_DIR", other.join(".git")),
+        ("GIT_WORK_TREE", other.clone()),
+        ("GIT_INDEX_FILE", other.join("index")),
+        ("GIT_SHALLOW_FILE", other.join("shallow")),
+        ("GIT_CONFIG_COUNT", PathBuf::from("1")),
+        ("GIT_CONFIG_KEY_0", PathBuf::from("core.hooksPath")),
+        ("GIT_CONFIG_VALUE_0", other.join("hooks")),
+    ];
+    let mut command = p.command();
+    command
+        .args(["agent", "policy-accept", "--commit", &tight, "--judge"])
+        .arg(&wrapper)
+        .arg("--yes-from-pipe")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in &removed {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{}\n", sha(TIGHT)).as_bytes());
+    let out = child.wait_with_output().unwrap();
+    let text = std::fs::read_to_string(&seen).unwrap_or_else(|e| {
+        panic!(
+            "(control) the judge did not read the policy ({e}): {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+    let inherited: Vec<_> = removed
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| names.contains(name))
+        .collect();
+    assert!(
+        inherited.is_empty(),
+        "the judge reading the policy to accept inherited {inherited:?}"
+    );
+    for kept in ["HTTPS_PROXY", "GIT_CONFIG_GLOBAL", "PATH", "HOME"] {
+        assert!(
+            names.contains(&kept),
+            "(control) the judge was started without {kept}"
+        );
+    }
 }

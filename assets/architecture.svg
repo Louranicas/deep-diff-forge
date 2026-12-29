@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="760" viewBox="0 0 1280 760" role="img" aria-labelledby="title desc">
-<title id="title">How Deep-Diff-Forge v0.11.0 turns a change into a review</title>
-<desc id="desc">Inputs (a piped patch, a Git selection, a file pair, judge_patch, or source files) pass through one parse, 42-shape conformance, guard and seal path in the patch crate, producing the immutable review model. Empty stdin without --allow-empty exits 4; explicit --require-files or --require-hunks refusals exit 7. Enrichment layers (27-signal dual-reader risk and diagnostics.v0, projection, cluster, syntax, agent findings, learning) read that model and never write it. Seven surfaces serve the result: CLI, agent hooks and project ledger (state v13, HMAC-SHA-256), Unix-socket daemon (Protocol 3, 17 RPC methods), stdio rpc and 9-tool MCP server, TUI cockpit, Rust and Python SDKs, and eval/bench. The review council runs separately over a sealed snapshot with 8 rootless Podman evidence gates and a hash-chained tuicr decision journal.</desc>
+<title id="title">How Deep-Diff-Forge turns a change into a review</title>
+<desc id="desc">Inputs (a piped patch, a Git selection, a file pair, judge_patch, or source files) pass through one parse, Git-shape conformance, guard and seal path in the patch crate, producing the immutable review model. Empty stdin without --allow-empty exits 4; explicit --require-files or --require-hunks refusals exit 7. Enrichment layers (dual-reader risk signals and diagnostics.v0, projection, cluster, syntax, agent findings, learning) read that model and never write it. Seven surfaces serve the result: CLI, agent hooks and project ledger (HMAC-SHA-256), Unix-socket daemon (Protocol 3), stdio rpc and read-only MCP server, TUI cockpit, Rust and Python SDKs, and eval/bench. The review council runs separately over a sealed snapshot with Podman evidence gates and a hash-chained tuicr decision journal.</desc>
 <style>
   :root { --bg:#ffffff; --panel:#f6f8fa; --line:#d0d7de; --ink:#1f2328; --soft:#57606a; --faint:#8c959f; --accent:#bc4c00; --accent-bg:#fff1e5; --ok:#1a7f37; }
   @media (prefers-color-scheme: dark) {
@@ -30,7 +30,7 @@
 <text class="head" x="40" y="48">INPUT</text>
 <text class="head" x="312" y="48">PATCH TRUTH</text>
 <text class="head" x="622" y="48">ENRICHMENT · NEVER WRITES THE PATCH</text>
-<text class="head" x="962" y="48">SURFACES · v0.11.0</text>
+<text class="head" x="962" y="48">SURFACES</text>
 
 <!-- inputs -->
 <rect class="panel" x="40" y="68" width="240" height="88" rx="10"/>
@@ -55,13 +55,13 @@
 <text class="name" x="330" y="96">Parse → guard → seal</text>
 <text class="crate" x="330" y="116">patch · SealedReview</text>
 <circle class="accent" cx="336" cy="140" r="3"/>
-<text class="note" x="348" y="144">42-shape Git conformance; -U0 refused</text>
+<text class="note" x="348" y="144">Git-shape conformance; -U0 refused</text>
 <circle class="accent" cx="336" cy="166" r="3"/>
 <text class="note" x="348" y="170">empty stdin → exit 4 (--allow-empty)</text>
 <circle class="accent" cx="336" cy="192" r="3"/>
 <text class="note" x="348" y="196">--require-files / --require-hunks → 7</text>
 <circle class="accent" cx="336" cy="218" r="3"/>
-<text class="note" x="348" y="222">input_sha256 · 64 MiB / 1M-line cap</text>
+<text class="note" x="348" y="222">input_sha256 · byte and line caps</text>
 <circle class="accent" cx="336" cy="244" r="3"/>
 <text class="note" x="348" y="248">stray-byte re-read → diff_suppressed</text>
 <text class="tiny" x="330" y="284">the apply-able patch is never rewritten</text>
@@ -79,7 +79,7 @@
 <g>
   <rect class="panel" x="622" y="68" width="308" height="48" rx="9"/>
   <text class="name" x="638" y="89">Risk &amp; diagnostics (graph)</text>
-  <text class="tiny" x="638" y="106">27 signals · dual-reader · rank.v0 · diagnostics.v0</text>
+  <text class="tiny" x="638" y="106">signals · dual-reader · rank.v0 · diagnostics.v0</text>
 
   <rect class="panel" x="622" y="126" width="308" height="48" rx="9"/>
   <text class="name" x="638" y="147">Projection</text>
@@ -111,15 +111,15 @@
 
   <rect class="panel" x="962" y="119" width="278" height="44" rx="9"/>
   <text class="name" x="978" y="138">Agent hooks &amp; ledger</text>
-  <text class="tiny" x="978" y="154">state v13 · HMAC · .git/deep-diff-forge/</text>
+  <text class="tiny" x="978" y="154">state · HMAC · .git/deep-diff-forge/</text>
 
   <rect class="panel" x="962" y="170" width="278" height="44" rx="9"/>
   <text class="name" x="978" y="189">Daemon (Protocol 3)</text>
-  <text class="tiny" x="978" y="205">Unix socket · 17 RPC · 128 MiB · 0 cache</text>
+  <text class="tiny" x="978" y="205">Unix socket · JSON-RPC · in-flight cap · no cache</text>
 
   <rect class="panel" x="962" y="221" width="278" height="44" rx="9"/>
   <text class="name" x="978" y="240">rpc &amp; MCP server</text>
-  <text class="tiny" x="978" y="256">stdio · 9 read-only tools · dual-era</text>
+  <text class="tiny" x="978" y="256">stdio · read-only tools · dual-era</text>
 
   <rect class="panel" x="962" y="272" width="278" height="44" rx="9"/>
   <text class="name" x="978" y="291">TUI cockpit</text>
@@ -131,16 +131,16 @@
 
   <rect class="panel" x="962" y="374" width="278" height="44" rx="9"/>
   <text class="name" x="978" y="393">eval &amp; bench</text>
-  <text class="tiny" x="978" y="409">73-case corpus · deterministic receipts</text>
+  <text class="tiny" x="978" y="409">labelled corpus · deterministic receipts</text>
 </g>
 <path class="flow" d="M930 237 H958"/>
-<text class="tiny" x="962" y="440">envelope: ddf.result.v1 · 11 exit-7 reason classes</text>
+<text class="tiny" x="962" y="440">envelope: ddf.result.v1 · exit-7 reason classes</text>
 <text class="tiny" x="962" y="458">explain &amp; schema: machine-readable contracts</text>
 
 <!-- parity band -->
 <rect class="panel" x="40" y="484" width="1200" height="62" rx="10"/>
 <circle class="ok" cx="62" cy="515" r="5"/>
-<text class="note" x="78" y="510">Same bytes in, same document out: CLI --json / --rank / --diagnostics, daemon Protocol 3 (17 methods), rpc, MCP (9 tools)</text>
+<text class="note" x="78" y="510">Same bytes in, same document out: CLI --json / --rank / --diagnostics, daemon Protocol 3, rpc, MCP</text>
 <text class="note" x="78" y="530">and the Rust &amp; Python SDKs share one sealed path, canonical bytes (tool.scorer_sha256) and byte-parity tests.</text>
 
 <!-- council -->
@@ -150,10 +150,10 @@
 <text class="tiny" x="62" y="654">sealed snapshot + manifest</text>
 <path class="flow" d="M238 638 H280"/>
 <text class="name" x="290" y="634">review</text>
-<text class="tiny" x="290" y="654">6 slots · 2 rounds · typed citations</text>
+<text class="tiny" x="290" y="654">reviewer slots · rounds · typed citations</text>
 <path class="flow" d="M498 638 H540"/>
 <text class="name" x="550" y="634">gate</text>
-<text class="tiny" x="550" y="654">8 gates · rootless Podman · no network</text>
+<text class="tiny" x="550" y="654">gates · Podman · no network</text>
 <path class="flow" d="M788 638 H830"/>
 <text class="name" x="840" y="634">status &amp; journal</text>
 <text class="tiny" x="840" y="654">HOLD exit 7 · decisions.jsonl · exit 3 recovery</text>

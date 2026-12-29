@@ -120,13 +120,13 @@ fn deploy_unknown_subcommand_exits_two() {
 /// as a failure.
 const WAIT_STEPS: usize = 1000;
 
-/// A private (0700) scratch directory, removed when the test ends. The label stays short: the
-/// socket path inside it must fit macOS's 104-byte limit.
+/// A private (0700) scratch directory, removed when the test ends. The socket path inside it fits
+/// this system's limit.
 struct Dir(Scratch);
 
 impl Dir {
     fn new(name: &str) -> Self {
-        Self(Scratch::new(&format!("d-{name}")))
+        Self(Scratch::for_socket(&format!("d-{name}"), "d.sock").0)
     }
 
     fn socket(&self) -> String {
