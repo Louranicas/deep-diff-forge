@@ -19,11 +19,9 @@ use std::process::Command;
 const BIN: &str = env!("CARGO_BIN_EXE_deep-diff-forge");
 const OPTION: &str = "--allow-unaudited-git-minor";
 
-/// The words of a refused newer minor as every direct command says them (measured on the frozen
-/// binary of `3f4170da`, 2026-12-28; unchanged by this row).
-const NEWER: &str = "this Git version is not admitted for hook-free repository reads; use a Git version whose configuration-hook events DDF supports (Git 2.98.0 is newer than the versions this release audited for configuration hooks; an operator who accepts the stated residual may start deep-diff-forge with --allow-unaudited-git-minor 2.98: admitted but unaudited)";
-/// The same refusal as the agent surfaces say it: the hold's words, which name no option.
-const NEWER_AGENT: &str = "Git 2.98 is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git 2.98, or use an audited Git version.";
+/// A refused newer minor as every diagnostic says it: the words of the hooks' hold, which name no
+/// option.
+const NEWER: &str = "Git 2.98 is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git 2.98, or use an audited Git version.";
 
 /// What `agent setup`'s comment begins with, and its effect by the kind of the decision (Vesper's
 /// answer 73, row R2).
@@ -238,10 +236,12 @@ fn an_admitted_git_is_shown_with_its_version_and_program() {
 #[test]
 fn a_refused_newer_minor_is_named_and_starts_nothing_else() {
     let stand = Stand::saying("newer", "git version 2.98.0");
-    assert_eq!(
-        stand.doctor(),
-        format!("not usable: {NEWER} [program: git]")
+    let doctor = stand.doctor();
+    assert!(
+        !doctor.contains(OPTION),
+        "doctor names an option it refuses: {doctor}"
     );
+    assert_eq!(doctor, format!("not usable: {NEWER} [program: git]"));
     assert_eq!(stand.calls(), ["version"]);
     let (code, ok, detail, stderr) = stand.agent_doctor();
     assert_eq!(
@@ -250,7 +250,7 @@ fn a_refused_newer_minor_is_named_and_starts_nothing_else() {
         "agent doctor's exit under a refused Git: {stderr}"
     );
     assert!(!ok);
-    assert_eq!(detail, format!("not usable: {NEWER_AGENT} [program: git]"));
+    assert_eq!(detail, format!("not usable: {NEWER} [program: git]"));
     assert!(
         stderr.starts_with("error: the chain is not ready: ")
             && stderr.ends_with("\nrefused: 1 checks failed (agent doctor)\n")
@@ -260,11 +260,11 @@ fn a_refused_newer_minor_is_named_and_starts_nothing_else() {
     assert_eq!(stand.calls(), ["version", "version"]);
     assert_eq!(
         stand.setup(&CLAUDE).0,
-        format!("{PREFIX}not usable: {NEWER_AGENT} {LINE_HOOKS} [program: git]")
+        format!("{PREFIX}not usable: {NEWER} {LINE_HOOKS} [program: git]")
     );
     assert_eq!(
         stand.setup(&CODEX).0,
-        format!("{PREFIX}not usable: {NEWER_AGENT} {LINE_SERVER} [program: git]")
+        format!("{PREFIX}not usable: {NEWER} {LINE_SERVER} [program: git]")
     );
     assert_eq!(stand.calls(), ["version", "version"]);
 }
@@ -280,6 +280,7 @@ fn each_failed_start_and_refused_shape_keeps_its_own_reason() {
             doctor.starts_with("not usable: ") && doctor.contains(expected),
             "{case}: {doctor}"
         );
+        assert!(!doctor.contains(OPTION), "{case}: {doctor}");
         let (code, ok, detail, stderr) = stand.agent_doctor();
         assert_eq!((code, ok), (Some(7), false), "{case}: {stderr}");
         assert!(detail.contains(expected), "{case}: {detail}");
@@ -391,7 +392,7 @@ fn the_gate_keeps_its_hold_and_its_one_git_link() {
         assert_eq!(
             out.stderr,
             format!(
-                "error: agent doctor --gate could not complete its repository checks: HOLD: {NEWER_AGENT}\n"
+                "error: agent doctor --gate could not complete its repository checks: HOLD: {NEWER}\n"
             )
         );
         assert_eq!(stand.calls(), ["version"], "{args:?}");

@@ -65,12 +65,12 @@ impl GitShown {
     }
 
     /// Plain `doctor`'s value of `git=`: the decision, a refused version line in the admission's
-    /// own words.
+    /// own words, but a newer minor in the agent surfaces' (row R4 of Vesper's answer 73): the
+    /// admission's name an option that `doctor` does not take.
     pub(crate) fn doctor(&self) -> String {
         self.line(&match &self.decision {
             Err(NotAdmitted::Refused(
-                refusal @ (Refusal::Newer { .. }
-                | Refusal::Gap { .. }
+                refusal @ (Refusal::Gap { .. }
                 | Refusal::Unparseable { .. }
                 | Refusal::Vendor { why: None, .. }),
             )) => format!("not usable: {refusal}"),
