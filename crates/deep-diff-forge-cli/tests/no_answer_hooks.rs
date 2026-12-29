@@ -398,6 +398,9 @@ impl Project {
         let input = if event == "stop" {
             json!({"hook_event_name": "Stop", "session_id": session, "cwd": at.cwd,
                 "stop_hook_active": source == "active"})
+        } else if event == "post-tool" {
+            json!({"hook_event_name": "PostToolUse", "session_id": session, "cwd": at.cwd,
+                "tool_name": "Bash"})
         } else {
             json!({"hook_event_name": "SessionStart", "session_id": session, "cwd": at.cwd,
                 "source": source})
@@ -416,10 +419,10 @@ impl Project {
             at,
         );
         assert_eq!(code, Some(0), "{event}: a hook exits 0: {out}");
-        // (a start says plain text, which Claude Code gives the agent; a stop says a document)
+        // (a start says plain text, which Claude Code gives the agent; the others say a document)
         let doc: Value = if out.is_empty() {
             Value::Null
-        } else if event == "stop" {
+        } else if event != "session-start" {
             serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
         } else {
             json!({"hookSpecificOutput": {"additionalContext": out}})
@@ -4726,4 +4729,515 @@ fn the_late_words_are_the_others_without_the_claim_of_no_write() {
             words_of(&format!("{name}_LATE"))
         );
     }
+}
+
+/// The entries of starts that are not recorded, in the state directory of `p`.
+fn kept_starts(p: &Project) -> Vec<Value> {
+    let root = p.dir.join("s/deep-diff-forge/hooks/pending");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(|bucket| std::fs::read_dir(bucket.unwrap().path()).ok())
+        .flatten()
+        .map(|file| file.unwrap().path())
+        .filter(|file| {
+            file.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    files.sort();
+    let read = |file: &PathBuf| serde_json::from_str(&std::fs::read_to_string(file).unwrap());
+    files.iter().map(|file| read(file).unwrap()).collect()
+}
+
+/// Every file of the state of `session` is gone (as a person, or a cleaner, may have it).
+fn lose_state(p: &Project, session: &str) {
+    let file = p.state_file(session);
+    let stem = file.file_stem().unwrap().to_str().unwrap().to_owned();
+    for entry in std::fs::read_dir(file.parent().unwrap()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_str().unwrap().starts_with(&stem) {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    assert!(!file.exists());
+}
+
+/// The commits that the ledger of `p` says `session` began from, in its order.
+fn starts_of(p: &Project, session: &str) -> Vec<String> {
+    let key = deep_diff_forge_core::sha256_hex(session.as_bytes());
+    of_kind(&p.ledger(), "start")
+        .iter()
+        .filter(|start| start["session"] == key[..16])
+        .map(|start| start["base"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Runs the first hook of `session` at the end of a tool, over a change of the file `a.rs`.
+fn tool(p: &Project, session: &str) -> Said {
+    p.hook("post-tool", session, "", p.here())
+}
+
+/// K1 to K4 of answer 53 (KI-499). The state of k1 is gone, and the ledger names its start under
+/// TIGHT; since then LOOSEN has put the looser policy back and another session has begun there. The
+/// first hook that k1 runs then, whichever it is, goes on from k1's own start: not from the other
+/// session's, which is the last one of this tree, and not from `HEAD`. No second start is written, MARK
+/// is judged by TIGHT's policy and does not pass, at a Stop that follows a block neither. A session with
+/// a new name whose first hook is the same one has no start of its own, and begins where `HEAD` is.
+#[test]
+fn a_session_whose_state_is_gone_goes_on_from_its_own_start() {
+    let mut row = Row::new("K1 to K4");
+    for first in ["resume", "compact", "clear", "startup", "tool", "stop"] {
+        for session in ["k1", "k9"] {
+            let p = project("k14", LOOSE);
+            p.start("k0");
+            let tight = p.commit("TIGHT", &[("warden.toml", STRICT)]);
+            p.start("k1");
+            let loosen = p.commit("LOOSEN", &[("warden.toml", LOOSE)]);
+            p.start("k5");
+            lose_state(&p, "k1");
+            let mark = p.commit("MARK", &[("m.rs", KEY)]);
+            let said = match first {
+                "tool" => tool(&p, session),
+                "stop" => p.stop(session),
+                source => p.go_on(session, source),
+            };
+            let stop = p.stop(session);
+            let active = p.stop_active(session);
+            let base = p.recorded(session)["base"].to_string();
+            let seen = (&said, &stop, &active, &base, p.ledger());
+            let name = format!("first hook {first}, {session}");
+            if session == "k9" {
+                // (the start of k5 is eligible for one that goes on; the others begin at `HEAD`)
+                let own = match first {
+                    "resume" | "compact" | "clear" => &loosen,
+                    _ => &mark,
+                };
+                row.control(
+                    starts_of(&p, "k9") == [own.clone()] && base.contains(own.as_str()),
+                    &format!("{name}: a new session keeps the rule of its first hook"),
+                    &seen,
+                );
+                continue;
+            }
+            row.must(
+                base.contains(&tight) && starts_of(&p, "k1") == [tight],
+                &format!("{name}: k1 goes on from its own start, and has one"),
+                &seen,
+            );
+            // (a failure that has blocked does not block again while it stays as it is)
+            let judged = if first == "stop" { &said } else { &stop };
+            row.must(
+                judged.blocks && p.only_failed(&mark),
+                &format!("{name}: MARK fails under TIGHT's policy, and never passes"),
+                &seen,
+            );
+            row.must(
+                p.verify("HEAD~1..HEAD") == Some(7) && kept_starts(&p).is_empty(),
+                &format!("{name}: verify-branch is 7, and nothing is left open"),
+                &(kept_starts(&p), &seen),
+            );
+        }
+    }
+    row.done();
+}
+
+/// K1 to K3's negatives: what is not this session's own confirmed start is not taken for one. A start of
+/// the same session in another working tree of the project is none in this one; of two that name
+/// different commits none is taken, and the stop is held; two that name the same one agree; and where Git
+/// cannot name the commit no other is taken in its place, and the stop goes on from it once it can.
+#[test]
+fn only_a_sessions_own_start_that_git_confirms_is_its_base() {
+    let mut row = Row::new("K1 to K6, identity");
+    for how in [
+        "another tree",
+        "two commits",
+        "one commit twice",
+        "commit shut",
+    ] {
+        let p = project("k16", LOOSE);
+        p.start("k0");
+        let tight = p.commit("TIGHT", &[("warden.toml", STRICT)]);
+        if how == "another tree" {
+            let tree = p.dir.join("wt");
+            p.linked(&tree);
+            let at = At {
+                cwd: &tree,
+                client: None,
+            };
+            p.hook("session-start", "k1", "startup", at);
+        } else {
+            p.start("k1");
+        }
+        let loosen = p.commit("LOOSEN", &[("warden.toml", LOOSE)]);
+        let ledger = p.own().join("ledger.jsonl");
+        let text = std::fs::read_to_string(&ledger).unwrap();
+        let own = text
+            .lines()
+            .rfind(|line| line.contains("\"kind\":\"start\""));
+        let again = match how {
+            "two commits" => own.unwrap().replace(&tight, &loosen) + "\n",
+            "one commit twice" => own.unwrap().to_owned() + "\n",
+            _ => String::new(),
+        };
+        std::fs::write(&ledger, text + &again).unwrap();
+        lose_state(&p, "k1");
+        let mark = p.commit("MARK", &[("m.rs", KEY)]);
+        let object = p.object(&tight);
+        if how == "commit shut" {
+            shut(&object);
+        }
+        let before = starts_of(&p, "k1");
+        let said = p.stop("k1");
+        let active = p.stop_active("k1");
+        if how == "commit shut" {
+            mode(&object, 0o444);
+        }
+        let after = starts_of(&p, "k1");
+        let seen = (&said, &active, &after, p.recorded("k1"), p.outcomes(&mark));
+        match how {
+            // (its first hook here is this stop: it begins at `HEAD`, by the rule of a first hook)
+            "another tree" => row.control(
+                after == [tight.clone(), mark.clone()],
+                "the start in the other tree is not one in this tree",
+                &seen,
+            ),
+            "one commit twice" => row.must(
+                said.blocks && p.only_failed(&mark) && after == before,
+                "two records that agree name one base",
+                &seen,
+            ),
+            _ => {
+                row.must(
+                    said.blocks && active.blocks && after == before,
+                    &format!("{how}: each stop is held, and no start is written"),
+                    &seen,
+                );
+                row.must(
+                    p.outcomes(&mark).is_empty() && p.recorded("k1").is_null(),
+                    &format!("{how}: nothing is judged from another base, and none is recorded"),
+                    &seen,
+                );
+            }
+        }
+        if how == "commit shut" {
+            let said = p.stop("k1");
+            row.must(
+                said.blocks && p.only_failed(&mark) && starts_of(&p, "k1") == [tight],
+                "once Git names the commit the session goes on from it",
+                &(said, p.ledger()),
+            );
+        }
+    }
+    row.done();
+}
+
+/// B's own set. A start that could not be recorded is retained, is recorded once, from the commit it
+/// began from, by the next hook of the project that can, and is then no longer kept; a healthy start
+/// leaves nothing. A start whose record is in the ledger while its state could not be saved is found
+/// again and not written twice.
+#[test]
+fn a_start_that_is_retained_is_recorded_once_and_from_its_own_base() {
+    let mut row = Row::new("B recovery");
+    let ledger = |p: &Project| p.own().join("ledger.jsonl");
+    for how in ["nothing", "ledger shut", "state shut", "not saved"] {
+        for next in ["k1 stops", "k2 starts", "k2 stops"] {
+            let p = project("brec", LOOSE);
+            let state = p.dir.join("s/deep-diff-forge/hooks");
+            if how == "not saved" {
+                // (k1's lock can be taken, as after an earlier hook of it; its state cannot be written)
+                p.start("k0");
+                std::fs::write(p.state_file("k1").with_extension("lock"), "").unwrap();
+            }
+            let set = |p: &Project, open: bool| match how {
+                "ledger shut" => mode(&ledger(p), if open { 0o600 } else { 0o400 }),
+                "state shut" | "not saved" => mode(&state, if open { 0o700 } else { 0o500 }),
+                _ => {}
+            };
+            continued(&p, |p| set(p, false), |p| set(p, true));
+            let tight = git(&p.root, &["rev-parse", "HEAD~1"]);
+            let (began, kept) = (starts_of(&p, "k1"), kept_starts(&p));
+            row.control(
+                began.is_empty() == (how == "ledger shut"),
+                "whether k1's start is in the ledger",
+                &began,
+            );
+            row.must(
+                kept.len() == usize::from(how == "ledger shut" || how == "not saved"),
+                &format!("{how}: the start is retained until the ledger and a state have it"),
+                &kept,
+            );
+            let said = match next {
+                "k1 stops" => p.stop("k1"),
+                "k2 starts" => p.start("k2"),
+                _ => p.stop("k2"),
+            };
+            let recorded = starts_of(&p, "k1");
+            row.must(
+                recorded == [tight],
+                &format!("{how}, {next}: k1's start is recorded once, from its own base"),
+                &(&said, &recorded, p.ledger()),
+            );
+            row.must(
+                kept_starts(&p).is_empty(),
+                &format!("{how}, {next}: nothing is retained any more"),
+                &kept_starts(&p),
+            );
+        }
+    }
+    row.done();
+}
+
+/// Another hook has the lock of the starts that are not recorded for longer than one waits (real: the
+/// lock is taken). The start of k1 is then neither recorded nor retained, so its base is not saved as if
+/// it were: it says so, and nothing it wrote names a base that no other session could find. A stop that
+/// is its session's first hook then records no pass, and does once the lock is free.
+#[test]
+fn a_start_that_can_be_kept_nowhere_is_not_saved_as_begun() {
+    use nix::fcntl::{Flock, FlockArg};
+    let mut row = Row::new("B kept nowhere");
+    let p = project("bnowhere", LOOSE);
+    p.start("k0");
+    let own = p.dir.join("s/deep-diff-forge/hooks/pending");
+    std::fs::create_dir_all(&own).unwrap();
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(own.join("lock"))
+        .unwrap();
+    let lock = Flock::lock(file, FlockArg::LockExclusiveNonblock)
+        .unwrap_or_else(|(_, errno)| panic!("(control) the lock was not had: {errno}"));
+    let said = p.start("k1");
+    row.must(
+        starts_of(&p, "k1").is_empty() && kept_starts(&p).is_empty(),
+        "k1's start is neither recorded nor retained",
+        &(&said, kept_starts(&p), p.ledger()),
+    );
+    row.must(
+        !p.recorded("k1")["base"].to_string().contains(&p.head()),
+        "no base is saved that is known nowhere else",
+        &(&said, p.recorded("k1")),
+    );
+    row.must(
+        (said.text).contains("held the lock of the starts that are not recorded yet"),
+        "the start says why",
+        &said,
+    );
+    let good = p.commit("GOOD", &[("g.rs", "fn g() {}\n")]);
+    let held = p.stop("k2");
+    row.must(
+        !p.outcomes(&good).iter().any(|outcome| outcome == "pass"),
+        "no pass is recorded of a session whose start is not",
+        &(&held, p.ledger()),
+    );
+    drop(lock);
+    let after = p.stop("k1");
+    row.must(
+        starts_of(&p, "k1").len() == 1 && kept_starts(&p).is_empty(),
+        "once the lock is free the start is recorded, once",
+        &(&after, p.ledger()),
+    );
+    row.control(
+        p.outcomes(&good)
+            .last()
+            .is_some_and(|outcome| outcome == "pass"),
+        "GOOD passes then",
+        &(&after, p.ledger()),
+    );
+    row.done();
+}
+
+/// K10 of answer 53, the part append (real: a limit on the size of a file cuts the write in the start's
+/// own line). Whether the hook sees the error or is ended by it, the start is not taken for recorded: it
+/// stays retained with the commit it began from, and beside the cut ledger nothing is added and nothing
+/// passes. Once a person has taken the cut line out, the session's next hook records the start, once,
+/// and a commit made since is judged from there.
+#[test]
+fn a_start_whose_record_was_cut_stays_retained_until_it_is_recorded() {
+    let mut row = Row::new("B cut append");
+    for (how, prefix) in [("an error", "trap '' XFSZ;"), ("killed", "")] {
+        let p = project("bcut", STRICT);
+        p.start("k0");
+        let ledger = p.own().join("ledger.jsonl");
+        let mut whole = std::fs::read_to_string(&ledger).unwrap();
+        let line = whole.lines().last().unwrap().to_owned() + "\n";
+        assert!(line.contains("\"kind\":\"start\""), "(control) {line}");
+        // (k0's own record again, until the next one crosses a limit the other files stay below)
+        while whole.len() < 16 * 1024 || 1024 - whole.len() % 1024 >= line.len() {
+            whole.push_str(&line);
+        }
+        std::fs::write(&ledger, &whole).unwrap();
+        let input = json!({"hook_event_name": "SessionStart", "session_id": "k1", "cwd": p.root,
+            "source": "startup"});
+        let mut child = Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "{prefix} ulimit -f {}; exec \"$0\" \"$@\"",
+                whole.len() / 1024 + 1
+            ))
+            .arg(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .args(["agent", "hook", "session-start", "--client", "claude"])
+            .current_dir(&p.root)
+            .envs(ISOLATE)
+            .env("HOME", p.dir.join("home"))
+            .env("XDG_STATE_HOME", p.dir.join("s"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = (child.stdin.take().unwrap()).write_all(input.to_string().as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let cut = std::fs::read(&ledger).unwrap();
+        row.control(
+            (out.status.code() == Some(0)) == (how == "an error")
+                && cut.starts_with(whole.as_bytes())
+                && cut.len() > whole.len()
+                && cut.len() < whole.len() + line.len(),
+            &format!("{how}: the record was cut"),
+            &(&out, whole.len(), cut.len()),
+        );
+        let base = p.head();
+        let kept = kept_starts(&p);
+        row.must(
+            kept.len() == 1 && kept.iter().all(|entry| entry.to_string().contains(&base)),
+            &format!("{how}: the start stays retained, with its base"),
+            &(&kept, &out),
+        );
+        let mark = p.commit("MARK", &[("m.rs", KEY)]);
+        let beside = [p.stop("k1"), p.start("k2"), p.stop("k2")];
+        row.must(
+            std::fs::read(&ledger).unwrap() == cut && !kept_starts(&p).is_empty(),
+            &format!("{how}: nothing is added to the cut ledger, and k1's start is still retained"),
+            &(&beside, kept_starts(&p)),
+        );
+        std::fs::write(&ledger, &whole).unwrap();
+        let after = p.stop("k1");
+        row.must(
+            starts_of(&p, "k1") == [base],
+            &format!("{how}: k1's start is recorded once, from its own base"),
+            &(&after, kept_starts(&p)),
+        );
+        row.must(
+            !p.outcomes(&mark).is_empty() && p.only_failed(&mark),
+            &format!("{how}: MARK is judged from there, and does not pass"),
+            &(&after, p.outcomes(&mark)),
+        );
+    }
+    row.done();
+}
+
+/// The start of a session whose first hook is a stop finds the write turn of the state directory taken
+/// (real), and no directory for the starts that are not recorded: it is neither recorded nor retained
+/// before the judge runs. The turn is free from then on (the judge says when, so no clock decides), and
+/// the stop records the start after it has judged. What passed before that is no pass, and it says so;
+/// the next stop records the pass.
+#[test]
+fn a_start_recorded_only_after_the_judge_gives_no_pass() {
+    use nix::fcntl::{Flock, FlockArg};
+    let mut row = Row::new("B late record");
+    let p = project("blate", LOOSE);
+    p.start("k0");
+    let good = p.commit("GOOD", &[("g.rs", "fn g() {}\n")]);
+    let state = p.dir.join("s/deep-diff-forge/hooks");
+    let _ = std::fs::remove_dir_all(state.join("pending"));
+    let (go, done) = (p.dir.join("go"), p.dir.join("done"));
+    std::fs::write(
+        p.dir.join("while"),
+        format!(
+            ": >'{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 400 ]; do n=$((n+1)); sleep 0.05; done\n",
+            go.display(),
+            done.display()
+        ),
+    )
+    .unwrap();
+    let turn = Flock::lock(
+        std::fs::File::open(&state).unwrap(),
+        FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap_or_else(|(_, errno)| panic!("(control) the write turn was not had: {errno}"));
+    let (waits, frees) = (go.clone(), done);
+    let other = std::thread::spawn(move || {
+        for _ in 0..6000 {
+            if waits.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(turn);
+        std::fs::write(frees, "").unwrap();
+    });
+    let said = p.stop("k2");
+    let judged = go.exists();
+    other.join().unwrap();
+    row.control(judged, "the judge ran while the turn was taken", &said);
+    row.must(
+        starts_of(&p, "k2").len() == 1 && kept_starts(&p).is_empty(),
+        "the start is recorded once, after the judge",
+        &(&said, kept_starts(&p), p.ledger()),
+    );
+    row.must(
+        !p.outcomes(&good).iter().any(|outcome| outcome == "pass"),
+        "what passed before the start was recorded is no pass",
+        &(&said, p.outcomes(&good)),
+    );
+    row.must(
+        said.text.contains("only after this stop had judged"),
+        "the stop says so",
+        &said,
+    );
+    let next = p.stop("k2");
+    row.control(
+        p.outcomes(&good)
+            .last()
+            .is_some_and(|outcome| outcome == "pass"),
+        "the next stop records the pass",
+        &(&next, p.outcomes(&good)),
+    );
+    row.done();
+}
+
+/// A start whose commit nothing names (real: its branch cannot be read as it begins, by Git or by the
+/// files) and whose session never runs again stays open for good. The starts after it are recorded all
+/// the same, and what is kept of them does not pile up until the project's starts cannot be listed any
+/// more: that would be the end of every later session there.
+#[test]
+fn a_start_that_stays_open_does_not_pile_up_the_later_ones() {
+    let mut row = Row::new("B pile");
+    let p = project("bpile", LOOSE);
+    p.start("k0");
+    let branch = git(&p.root, &["symbolic-ref", "HEAD"]);
+    let file = p.root.join(".git").join(&branch);
+    mode(&file, 0o000);
+    let lost = p.start("dead");
+    mode(&file, 0o600);
+    row.control(
+        kept_starts(&p).len() == 1 && starts_of(&p, "dead").is_empty(),
+        "the start of the session that is gone is open",
+        &(&lost, kept_starts(&p)),
+    );
+    let (mut most, mut recorded) = (0, 0);
+    for n in 0..40 {
+        let session = format!("later{n}");
+        p.start(&session);
+        recorded += starts_of(&p, &session).len();
+        most = most.max(kept_starts(&p).len());
+    }
+    row.must(recorded == 40, "each later start is recorded", &recorded);
+    row.must(
+        most <= 34 && kept_starts(&p).len() < 20,
+        "what is kept of them does not pile up",
+        &(most, kept_starts(&p).len()),
+    );
+    let dead = deep_diff_forge_core::sha256_hex(b"dead");
+    row.must(
+        (kept_starts(&p).iter()).any(|entry| entry.to_string().contains(&dead[..32])),
+        "the open one is not given up",
+        &kept_starts(&p),
+    );
+    row.done();
 }

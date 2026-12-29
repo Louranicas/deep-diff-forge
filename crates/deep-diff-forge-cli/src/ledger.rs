@@ -185,15 +185,29 @@ fn salted(salt: &str, digest: &str) -> String {
 /// Where there is no ledger one is begun only with the project lock (`held`), under which alone the
 /// policy record is bound: so what [`not_begun_anew`] was told before the file was made still holds
 /// when it is written, and no empty ledger is left by a refusal.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the ledger door: a hook waits a bounded time, in short sleeps, for another writer of the ledger"
-)]
 fn append(
     own: &Path,
     held: Option<&crate::policy_record::ProjectLock>,
     wait: Duration,
     records: impl FnOnce(&[u8]) -> Vec<Value>,
+) -> Result<(), String> {
+    append_or(own, held, wait, |bytes| Ok(records(bytes)))
+}
+
+/// [`append`] of what `records` answers, or of nothing where that refuses, with its words.
+///
+/// What is written is given to the disk and read back under the same lock: the old bytes must stand
+/// unchanged, with exactly the new records after them. `Err` otherwise: such an append is not known to
+/// have been made, whatever stands there (Vesper's answer 33, points 5 and 9).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the ledger door: a hook waits a bounded time, in short sleeps, for another writer of the ledger"
+)]
+fn append_or(
+    own: &Path,
+    held: Option<&crate::policy_record::ProjectLock>,
+    wait: Duration,
+    records: impl FnOnce(&[u8]) -> Result<Vec<Value>, String>,
 ) -> Result<(), String> {
     use nix::fcntl::{Flock, FlockArg};
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -267,16 +281,35 @@ fn append(
     if bytes.last().is_some_and(|last| *last != b'\n') {
         out.push('\n');
     }
-    for record in records(&bytes) {
+    let new = records(&bytes)?;
+    if new.is_empty() {
+        return Ok(());
+    }
+    for record in new {
         out.push_str(&record.to_string());
         out.push('\n');
     }
-    if !out.is_empty() {
-        writing();
-    }
+    writing();
     handle
         .write_all(out.as_bytes())
-        .map_err(|e| format!("it could not be written: {e}"))
+        .map_err(|e| format!("it could not be written: {e}"))?;
+    let not = |why: &dyn std::fmt::Display| {
+        format!("what was written to it could not be confirmed: {why}")
+    };
+    handle.sync_all().map_err(|e| not(&e))?;
+    if none {
+        crate::hook_run::sync_directory_at(own).map_err(|e| not(&e))?;
+    }
+    let mut now = Vec::new();
+    handle
+        .seek(std::io::SeekFrom::Start(0))
+        .and_then(|_| std::io::Read::take(&mut *handle, WHOLE + 1).read_to_end(&mut now))
+        .map_err(|e| not(&e))?;
+    let (old, added) = now.split_at_checked(bytes.len()).unwrap_or((&now, &[]));
+    if old != bytes || added != out.as_bytes() || !has_the_name(&lock, &path) {
+        return Err(not(&"other bytes stand there"));
+    }
+    check(&now, &shown(own)).map_err(|why| not(&why))
 }
 
 /// Whether `file` is what stands at `path` now, and not something that stood there before.
@@ -522,6 +555,218 @@ pub(crate) fn frontier(own: &Path) -> Result<Frontier, String> {
     Ok(out)
 }
 
+/// What the ledger in `own` is at this moment, in its actual bytes; `None` where there is none.
+pub(crate) fn bytes_now(own: &Path) -> Result<Option<Extent>, String> {
+    match std::fs::symlink_metadata(own) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("its directory could not be read: {e}")),
+        Ok(found) if !found.file_type().is_dir() => {
+            return Err(crate::hook_run::not_own_words(own));
+        }
+        Ok(_) => {}
+    }
+    Ok(whole_bytes(own)?.as_deref().map(Extent::of))
+}
+
+/// The commits that the starts of the session `session` in the working tree `worktree` began from, by
+/// the whole ledger in `own`: within its first `within` bytes, and after them (all are within where that
+/// is `None`). Each is named once. `Err` where the ledger is not whole: no start is then known not to be
+/// there (package NOANS of 0.11.2, register KI-499).
+pub(crate) fn own_starts(
+    own: &Path,
+    session: &str,
+    worktree: &str,
+    within: Option<u64>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let bytes = sound_bytes(own)?.unwrap_or_default();
+    let key = session_key(session);
+    let (mut first, mut after): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut at = 0_u64;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let inside = within.is_none_or(|within| at < within);
+        at += line.len() as u64;
+        let line = std::str::from_utf8(line).ok().map(str::trim_end);
+        let Some(record) = line
+            .and_then(record)
+            .filter(|r| is_start(r, &key, worktree))
+        else {
+            continue;
+        };
+        let base = record["base"].as_str().unwrap_or_default().to_owned();
+        let named = if inside { &mut first } else { &mut after };
+        if !named.contains(&base) {
+            named.push(base);
+        }
+    }
+    Ok((first, after))
+}
+
+/// The commit that the ledger in `own` says the session `key`, as records name it, began from in the
+/// working tree `worktree`; `None` where it names none or more than one, or is not whole.
+pub(crate) fn start_of(own: &Path, key: &str, worktree: &str) -> Option<String> {
+    let bytes = sound_bytes(own).ok()??;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut bases = (text.lines().filter_map(record))
+        .filter(|record| is_start(record, key, worktree))
+        .filter_map(|record| record["base"].as_str().map(str::to_owned));
+    let one = bases.next()?;
+    bases.all(|other| other == one).then_some(one)
+}
+
+/// Whether `record` is a start of the session `key` in the tree `worktree`.
+fn is_start(record: &Value, key: &str, worktree: &str) -> bool {
+    record["kind"] == "start" && record["session"] == key && record["worktree"] == worktree
+}
+
+/// A start whose record is to stand in the ledger, once ([`begin`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Begin<'a> {
+    /// Its session, as records name it, and its working tree.
+    pub(crate) key: &'a str,
+    pub(crate) worktree: &'a str,
+    /// The commit it began from; `None` where there was none, of which no record is written.
+    pub(crate) base: Option<&'a str>,
+    /// The project's first record, where the ledger has none.
+    pub(crate) baseline: Option<&'a Baseline>,
+    /// Whether the start is written also where the ledger has no first record and none is proposed:
+    /// the commits that were there were all listed, and are more than such a record names.
+    pub(crate) alone: bool,
+    /// What the ledger was as the start was published (`None`: not known).
+    pub(crate) before: Option<&'a Extent>,
+    /// The starts, by session and tree, that were not confirmed as it was published, and those
+    /// published since: a record of one of them after `before` is explained.
+    pub(crate) explained: &'a [(&'a str, &'a str)],
+}
+
+/// Have the ledger in `own` hold the start `begin` once, with the project's first record before it where
+/// it has none and one is proposed: what stands there already is not written again. `Ok(true)` where
+/// this call wrote the first record. `Err` where it cannot be told or confirmed, or where the ledger
+/// says something else since the start was published: nothing is settled by taking either. Where the
+/// ledger has no first record and none is proposed nothing is written, but for a start that may stand
+/// `alone`.
+pub(crate) fn begin(
+    own: &Path,
+    begin: &Begin<'_>,
+    held: Option<&crate::policy_record::ProjectLock>,
+    wait: Duration,
+) -> Result<bool, String> {
+    let mut first = false;
+    append_or(own, held, wait, |bytes| {
+        let recorded = baseline_in(bytes).is_some();
+        if !recorded && begin.baseline.is_none() && !begin.alone {
+            return Err(NO_FIRST.to_owned());
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| "it is not text".to_owned())?;
+        let mut there = false;
+        for record in (text.lines().filter_map(record))
+            .filter(|record| is_start(record, begin.key, begin.worktree))
+        {
+            if record["base"].as_str() != begin.base {
+                return Err(
+                    "it names another commit that this session began from in this working tree"
+                        .to_owned(),
+                );
+            }
+            there = true;
+        }
+        let since = since(bytes, begin.before)?;
+        let since = || since.lines().filter_map(record);
+        if (!there && begin.base.is_some())
+            && let Some(other) = since().find(|record| {
+                let key = record["session"].as_str().unwrap_or_default();
+                record["kind"] == "start"
+                    && record["worktree"] == begin.worktree
+                    && !begin.explained.contains(&(key, begin.worktree))
+            })
+        {
+            return Err(format!(
+                "it holds a start of this working tree by the session {} that nothing explains, made since this one began and before this one was recorded",
+                other["session"].as_str().unwrap_or_default()
+            ));
+        }
+        let installed = (since().filter(|record| record["kind"] == "baseline"))
+            .find_map(|record| baseline_of(&record));
+        if let (false, Some(now), Some(ours)) = (there, &installed, begin.baseline)
+            && begin.explained.is_empty()
+            && (now.head != ours.head || now.tips != ours.tips)
+        {
+            return Err("it has another first record than the one this start proposed, and nothing explains it".to_owned());
+        }
+        let mut out = Vec::new();
+        if let Some(baseline) = begin.baseline.filter(|_| !recorded) {
+            first = true;
+            out.push(baseline_value(baseline));
+        }
+        if let Some(base) = begin.base.filter(|_| !there) {
+            out.push(json!({
+                "v": VERSION, "kind": "start", "session": begin.key, "worktree": begin.worktree,
+                "base": base,
+            }));
+        }
+        Ok(out)
+    })?;
+    Ok(first)
+}
+
+/// Why a start is not written to a ledger with no first record of the project where it proposes none.
+const NO_FIRST: &str = "it has no first record of this project, and the commits that were there when this start, or one before it, began could not all be listed";
+
+/// The part of the ledger's `bytes` after `before`, which must stand there unchanged. Nothing where
+/// `before` is not known, and nothing where it was damaged then and the ledger is whole now, with what
+/// was sound of it unchanged: what stands in the place of the damage was there before, and nothing was
+/// added to a damaged ledger.
+fn since<'a>(bytes: &'a [u8], before: Option<&Extent>) -> Result<&'a str, String> {
+    let Some(before) = before else {
+        return Ok("");
+    };
+    let stands = |count: u64, sha256: &str| {
+        let (first, rest) = bytes.split_at_checked(usize::try_from(count).ok()?)?;
+        let ends = first.last().is_none_or(|last| *last == b'\n')
+            || rest.first().is_none_or(|next| *next == b'\n');
+        (ends && deep_diff_forge_core::sha256_hex(first) == sha256).then_some(rest)
+    };
+    let damaged = before.sound_bytes != before.bytes;
+    let rest = match stands(before.bytes, &before.sha256) {
+        Some(rest) => rest,
+        None if damaged && stands(before.sound_bytes, &before.sound_sha256).is_some() => &[],
+        None => return Err("it no longer begins with what it held as this start began".to_owned()),
+    };
+    std::str::from_utf8(rest).map_err(|_| "it is not text".to_owned())
+}
+
+/// Whether the ledger in `own` names a start in the working tree `worktree` of a session other than
+/// `session` that stands after its first `from` bytes and within its first `to`.
+pub(crate) fn start_between(
+    own: &Path,
+    session: &str,
+    worktree: &str,
+    (from, to): (u64, u64),
+) -> Result<bool, String> {
+    let bytes = sound_bytes(own)?.unwrap_or_default();
+    let key = session_key(session);
+    let mut at = 0_u64;
+    Ok(bytes.split_inclusive(|byte| *byte == b'\n').any(|line| {
+        let here = at;
+        at += line.len() as u64;
+        let line = std::str::from_utf8(line).ok().map(str::trim_end);
+        (from..to).contains(&here)
+            && line.and_then(record).is_some_and(|record| {
+                record["kind"] == "start"
+                    && record["worktree"] == worktree
+                    && record["session"] != key.as_str()
+            })
+    }))
+}
+
+/// The record of the project's first record `baseline`.
+fn baseline_value(baseline: &Baseline) -> Value {
+    json!({
+        "v": VERSION, "kind": "baseline", "head": baseline.head,
+        "tips_count": baseline.tips.len(), "tips_sha256": tips_sha256(&baseline.tips),
+        "tips": baseline.tips,
+    })
+}
+
 /// How far the ledger went at a moment, and what stood in it then: what a resumption that is pending
 /// is measured by, whatever is appended after (package RBASE of 0.11.2, register KI-487; Vesper's
 /// answer 33, point 2).
@@ -690,44 +935,6 @@ fn last_start(bytes: &[u8], key: &str, worktree: &str) -> Result<Option<String>,
     Ok(None)
 }
 
-/// Record that the session `session` found the project in the working tree `worktree` and
-/// began from `base` (a `start` record, F13.b), and, when the ledger has no baseline yet, the
-/// project's baseline first. `Ok(true)` when the baseline was written by this call. Where the ledger
-/// is missing beside a policy record that names its history no other is begun
-/// ([`History::Missing`]).
-pub(crate) fn append_start(
-    own: &Path,
-    session: &str,
-    worktree: &str,
-    base: Option<&str>,
-    baseline: Option<&Baseline>,
-    held: Option<&crate::policy_record::ProjectLock>,
-    wait: Duration,
-) -> Result<bool, String> {
-    let baseline = baseline.filter(|b| b.tips.len() <= BASELINE_TIPS);
-    let mut first = false;
-    let key = session_key(session);
-    append(own, held, wait, |bytes| {
-        let mut out = Vec::new();
-        // (looked for under the lock: of two starts at once only one writes it)
-        if let Some(baseline) = baseline.filter(|_| baseline_in(bytes).is_none()) {
-            first = true;
-            out.push(json!({
-                "v": VERSION, "kind": "baseline", "head": baseline.head,
-                "tips_count": baseline.tips.len(), "tips_sha256": tips_sha256(&baseline.tips),
-                "tips": baseline.tips,
-            }));
-        }
-        if let Some(base) = base {
-            out.push(json!({
-                "v": VERSION, "kind": "start", "session": key, "worktree": worktree, "base": base,
-            }));
-        }
-        out
-    })?;
-    Ok(first)
-}
-
 /// Write the project's baseline when the ledger in `own` has none: at a stop whose session
 /// began before the ledger had one. Never in the place of a history that the policy record names
 /// ([`History`]). `Ok(true)` when written.
@@ -743,12 +950,10 @@ pub(crate) fn append_baseline(
     let mut written = false;
     append(own, held, wait, |bytes| {
         written = baseline_in(bytes).is_none();
-        let record = json!({
-            "v": VERSION, "kind": "baseline", "head": baseline.head,
-            "tips_count": baseline.tips.len(), "tips_sha256": tips_sha256(&baseline.tips),
-            "tips": baseline.tips,
-        });
-        written.then_some(record).into_iter().collect()
+        written
+            .then(|| baseline_value(baseline))
+            .into_iter()
+            .collect()
     })?;
     Ok(written)
 }
@@ -1268,7 +1473,7 @@ const OUTCOMES: [&str; 5] = ["fail", "fail_stands", "hold", "pass", "unjudged"];
 /// member this build writes for the kind is there, of its type and with a value this build
 /// writes, so [`verdict`] never meets a record whose `unit` or `outcome` it cannot read. The
 /// kinds and their writers: `stop` ([`append_stop`]), `check` ([`append_check`]), `baseline`
-/// and `start` ([`append_start`], [`append_baseline`]); a `clearance` is written by a person,
+/// and `start` ([`begin`], [`append_baseline`]); a `clearance` is written by a person,
 /// and its documented form is `v`, `kind` and a `unit` that names a commit. A member this build
 /// does not write is not read, and is passed over. A stop's members must also agree as the stop
 /// writes them: the outcome is the one of its class ([`outcome_of`]); a blocked turn only for a
@@ -1497,6 +1702,29 @@ mod tests {
     const ID: &str = "0123456789abcdef0123456789abcdef01234567";
     const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
     const WAIT: Duration = Duration::from_secs(5);
+
+    /// [`begin`] of a start of `session` that nothing is known of but its base: what the tests of the
+    /// ledger's writers record one with.
+    fn append_start(
+        own: &Path,
+        session: &str,
+        worktree: &str,
+        base: Option<&str>,
+        baseline: Option<&Baseline>,
+        held: Option<&crate::policy_record::ProjectLock>,
+        wait: Duration,
+    ) -> Result<bool, String> {
+        let begun = Begin {
+            key: &session_key(session),
+            worktree,
+            base,
+            baseline: baseline.filter(|b| b.tips.len() <= BASELINE_TIPS),
+            alone: true,
+            before: None,
+            explained: &[],
+        };
+        begin(own, &begun, held, wait)
+    }
 
     /// A ledger written by every writer of this build in a scratch directory: a stop record for
     /// every reason class with the outcome a stop gives it, the unit names in turn (seals of a

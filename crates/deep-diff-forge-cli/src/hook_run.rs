@@ -442,6 +442,9 @@ impl From<Why> for Ended {
     }
 }
 
+mod begin;
+mod pending;
+
 /// Why the hooks hold (lane CFGHOOK of 0.11.2, register KI-429; Vesper's answers 1 to 3): a
 /// cause no stop can repair, which blocks every stop while it stands and is never UNJUDGED nor a
 /// pass. Its cause and its phase are kept apart (Vesper's answer 8, section 3: "Keep the refusal
@@ -476,6 +479,9 @@ pub(crate) enum HoldCause {
     /// event ends with it ([`Ended::Held`]). With what is said beside it where retrying cannot
     /// settle which commit that is ([`Unsettled`]).
     UnverifiedBase(Option<String>),
+    /// The start of the session is not established, for this reason: what it began from is not known, or
+    /// a start before it that it depends on is not (package NOANS, registers KI-489 and KI-499).
+    Unstarted(String),
     /// Whether a note of a resumed start stands in the state directory could not be looked at
     /// (Vesper's answers 35, point 5, and 36, point 3, on package RBASE): the session may be a new
     /// one, so nothing is said of a recorded base.
@@ -527,6 +533,9 @@ const HOLD_UNVERIFIED_BASE: &str = "HOLD (this stop is blocked): DDF could not v
 /// What a later hook says that could not look for the session's note (the lane's words, after
 /// Vesper's answer 36 on package RBASE, points 1 and 2).
 const HOLD_UNKNOWN_INITIALIZATION: &str = "HOLD (this stop is blocked): DDF could not inspect the state directory to determine whether a pending-resumption note exists. It cannot safely establish the base to use. No session base or ledger record was written. Restore access to the state directory, then retry.";
+
+/// What a stop says whose session's start is not established, before the reason (the lane's words).
+const HOLD_UNSTARTED: &str = "HOLD (this stop is blocked): DDF could not establish the start of this session in this project, so the commit its work is measured from is not known for certain.";
 
 /// What the stop's words begin with; the other callers say the cause without it.
 const HOLD_STOP_PREFIX: &str = "HOLD (this stop is blocked): ";
@@ -596,6 +605,15 @@ impl Hold {
         }
     }
 
+    /// The hold of a session whose start is not established, for `why`
+    /// ([`HoldCause::Unstarted`]).
+    fn unstarted(why: &str) -> Self {
+        Self {
+            cause: HoldCause::Unstarted(why.trim_end_matches('.').to_owned()),
+            phase: HoldPhase::Late,
+        }
+    }
+
     /// The hold of a later hook that cannot tell whether its session was resumed
     /// ([`HoldCause::UnknownInitialization`]).
     const fn unknown_initialization() -> Self {
@@ -655,6 +673,7 @@ impl Hold {
             (HoldCause::UnverifiedBase(None), _) => HOLD_UNVERIFIED_BASE.to_owned(),
             (HoldCause::UnverifiedBase(Some(why)), _) => format!("{HOLD_UNVERIFIED_BASE} {why}"),
             (HoldCause::UnknownInitialization, _) => HOLD_UNKNOWN_INITIALIZATION.to_owned(),
+            (HoldCause::Unstarted(why), _) => format!("{HOLD_UNSTARTED} The reason: {why}."),
             (HoldCause::Version(Refusal::Newer { major, minor, .. }), _) => format!(
                 "HOLD (this stop is blocked): Git {major}.{minor} is newer than the versions this DDF release audited for configuration hooks. No repository-dependent Git command or judge ran. Install a DDF release that admits Git {major}.{minor}, or use an audited Git version."
             ),
@@ -1303,6 +1322,30 @@ fn own_directory(own: &Path) -> Result<(), String> {
         }
         Err(error) => Err(format!("its directory could not be read: {error}")),
     }
+}
+
+/// Whether a directory's sync is refused with the answer of a file system that has none: then what was
+/// written there is seen by every process, and a power cut can still lose it. Any other answer is a
+/// failure (Vesper's answer 33, point 6).
+fn no_directory_sync(error: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    let errno = error.raw_os_error().map(Errno::from_raw);
+    errno.is_some_and(|errno| {
+        errno == Errno::EINVAL || errno == Errno::EOPNOTSUPP || errno == Errno::ENOTSUP
+    })
+}
+
+/// Give what was made, moved or removed in the open directory `dir` to the disk.
+fn sync_directory(dir: &std::fs::File) -> std::io::Result<()> {
+    match dir.sync_all() {
+        Err(error) if !no_directory_sync(&error) => Err(error),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
+/// [`sync_directory`] of the directory at `path`.
+pub(crate) fn sync_directory_at(path: &Path) -> std::io::Result<()> {
+    sync_directory(&std::fs::File::open(path)?)
 }
 
 /// What is said of a directory of the hooks where a symbolic link or a file stands.
@@ -2885,6 +2928,19 @@ impl At {
         })
     }
 
+    /// The directory `name` in it, open, whatever its own name names by then; no link is followed.
+    fn child(&self, name: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = self.file(name, Self::DIRECTORY)?;
+        let found = dir.metadata()?;
+        Ok(Self {
+            dir,
+            name: self.path(name),
+            follow: false,
+            id: (found.dev(), found.ino()),
+        })
+    }
+
     /// The path of `file` in it, as it was named: for what is said.
     fn path(&self, file: &Path) -> PathBuf {
         self.name.join(file)
@@ -2940,6 +2996,15 @@ impl At {
             &self.dir,
             file,
             nix::unistd::UnlinkatFlags::NoRemoveDir,
+        )?)
+    }
+
+    /// Remove the directory `name` from it, which the system refuses where anything is in it.
+    fn remove_directory(&self, name: &Path) -> std::io::Result<()> {
+        Ok(nix::unistd::unlinkat(
+            &self.dir,
+            name,
+            nix::unistd::UnlinkatFlags::RemoveDir,
         )?)
     }
 
@@ -3946,6 +4011,8 @@ struct Session {
     /// ([`Pending::go_on_in`]): its note is read and changed there. Every other hook has none, and
     /// opens the directory by its name.
     bound: Option<Rc<At>>,
+    /// What this hook knows of the session's start, while the ledger is not known to hold it.
+    begin: begin::Beginning,
 }
 
 impl Session {
@@ -3964,6 +4031,7 @@ impl Session {
             resuming: None,
             no_candidate: false,
             bound: None,
+            begin: begin::Beginning::default(),
         }
     }
 
@@ -4002,6 +4070,7 @@ impl Session {
             resuming: None,
             no_candidate: false,
             bound: None,
+            begin: begin::Beginning::default(),
         };
         if session.state.project.is_none() {
             // (not to be told: a state that cannot be used, and [`unresolved`] says whose hook is held)
@@ -4142,6 +4211,11 @@ impl Session {
         }
     }
 
+    /// `Err` with the hold that a save of this hook met ([`Session::keep_held`]).
+    fn not_barred(&mut self) -> Result<(), Hold> {
+        self.begin.hold.take().map_or(Ok(()), Err)
+    }
+
     /// `Err` with the hold where a resumed start of this session is pending at all, however far it
     /// came: asked where the project should have been found and was not, and at each way a stop
     /// ends without the look-up (Vesper's ruling on the fix round of package RBASE, point 5).
@@ -4204,6 +4278,16 @@ impl Session {
         if self.nothing_to_keep() {
             return Ok(());
         }
+        self.of_this_lock(writable)?;
+        // (held to the end of the writes)
+        let _turn = (writable.at().write_turn(wait))
+            .map_err(|why| format!("its state could not be saved: {why}"))?;
+        self.keep_held(writable)
+    }
+
+    /// `Err` where `writable` is no token of this session's lock, or its directory was reached through a
+    /// link.
+    fn of_this_lock(&self, writable: &Writable<'_>) -> Result<(), String> {
         let saved = |why: String| format!("its state could not be saved: {why}");
         if writable.state() != self.file {
             return Err(saved(format!(
@@ -4212,24 +4296,36 @@ impl Session {
                 shown(&self.file)
             )));
         }
-        let at = writable.at();
         // The lock may be taken through a symbolic link to a directory, as in 0.11.0; the state
         // is never written through one (review of P5c round 2, M1: an advice hook read its state
         // in the directory, a link was put at its name before it took the lock, and the state
         // went into the link's target).
-        if at.through_link() {
+        if writable.at().through_link() {
             return Err(not_own_words(&self.dir));
         }
-        let moved = || {
-            format!(
-                "the state directory {} is no longer the directory the session's lock was taken in (another process moved it away or put another in its place while this hook ran)",
-                shown(&self.dir)
-            )
-        };
-        // (held to the end of the writes)
-        let _turn = at.write_turn(wait).map_err(saved)?;
+        Ok(())
+    }
+
+    /// What is said of a state directory that its name does not name any more.
+    fn moved_words(&self) -> String {
+        format!(
+            "the state directory {} is no longer the directory the session's lock was taken in (another process moved it away or put another in its place while this hook ran)",
+            shown(&self.dir)
+        )
+    }
+
+    /// Whether this hook may write what its session's state is: `writable` is of this session's lock, the
+    /// lock and the directory still have their names, and the state there is the one this hook read.
+    /// Looked at in the directory's write turn, which the caller has ([`Session::keep`]).
+    fn admits(&self, writable: &Writable<'_>) -> Result<(), String> {
+        self.of_this_lock(writable)?;
+        let saved = |why: String| format!("its state could not be saved: {why}");
+        let at = writable.at();
         if !at.still_named() {
-            return Err(saved(format!("{}; nothing was written", moved())));
+            return Err(saved(format!(
+                "{}; nothing was written",
+                self.moved_words()
+            )));
         }
         if !writable.lock_named() {
             return Err(saved(format!(
@@ -4237,37 +4333,46 @@ impl Session {
                 shown(&self.dir)
             )));
         }
+        let state = PathBuf::from(self.file.file_name().unwrap_or_default());
+        match load_read_at(at, &state) {
+            Err(StateRefusal::Newer(number)) => Err(saved(newer_written(&self.file, number))),
+            // (the state there is the one this hook read, or none where it read none; or none,
+            // removed since: no hook removes a state, and its lock is still the one named)
+            Ok(there)
+                if there
+                    .as_ref()
+                    .is_none_or(|(state, _)| Some(state) == self.kept.as_ref()) =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(saved(format!(
+                "another hook kept this session's state in {} after this hook read it; nothing was written",
+                shown(&self.dir)
+            ))),
+            Err(refusal) => Err(saved(format!(
+                "this session's state file {} is no longer the state this hook read ({refusal}); nothing was written",
+                shown(&self.file)
+            ))),
+        }
+    }
+
+    /// [`Session::keep`] by a hook that has the directory's write turn already.
+    fn keep_held(&mut self, writable: &Writable<'_>) -> Result<(), String> {
+        if self.nothing_to_keep() {
+            return Ok(());
+        }
+        let saved = |why: String| format!("its state could not be saved: {why}");
+        let at = writable.at();
+        self.admits(writable)?;
         // (a hook that is held says so in the same turn: [`Session::note_held`])
         if self.no_candidate && self.held_meanwhile(at) {
+            self.begin.hold = Some(Hold::unverified_base());
             return Err(saved(
                 "another hook of this resumed session was held meanwhile because the earlier session's base could not be verified; nothing was written".to_owned(),
             ));
         }
         let name = |file: &Path| PathBuf::from(file.file_name().unwrap_or_default());
         let state = name(&self.file);
-        match load_read_at(at, &state) {
-            Err(StateRefusal::Newer(number)) => {
-                return Err(saved(newer_written(&self.file, number)));
-            }
-            // (the state there is the one this hook read, or none where it read none; or none,
-            // removed since: no hook removes a state, and its lock is still the one named)
-            Ok(there)
-                if there
-                    .as_ref()
-                    .is_none_or(|(state, _)| Some(state) == self.kept.as_ref()) => {}
-            Ok(_) => {
-                return Err(saved(format!(
-                    "another hook kept this session's state in {} after this hook read it; nothing was written",
-                    shown(&self.dir)
-                )));
-            }
-            Err(refusal) => {
-                return Err(saved(format!(
-                    "this session's state file {} is no longer the state this hook read ({refusal}); nothing was written",
-                    shown(&self.file)
-                )));
-            }
-        }
         ignore_everything_at(at);
         // (the key stays pending until it is in place: a later keep tries it again, and a key
         // that still cannot be put in place is that keep's error; review of P5e, R3-M1). Where
@@ -4299,7 +4404,7 @@ impl Session {
         if !at.still_named() {
             return Err(format!(
                 "its state could not be saved where the next hook looks for it: {}; it was written into the directory the lock was taken in",
-                moved()
+                self.moved_words()
             ));
         }
         self.kept = Some(self.state.clone());
@@ -4337,6 +4442,30 @@ impl Session {
             Some(writable) => self.keep(&writable, wait),
             None if self.nothing_to_keep() => Ok(()),
             None => Err(turn.unkept()),
+        }
+    }
+
+    /// Keep the session at the end of its start. What the start says of that where it could not; `Err`: it
+    /// is held. That its record is not in the ledger is said apart ([`unrecorded_start`]).
+    fn start_kept(
+        &mut self,
+        fresh: bool,
+        turn: &Turn,
+        deadline: Deadline,
+    ) -> Result<Option<String>, Hold> {
+        if let Some(why) = self.lost(fresh) {
+            return Ok(Some(why));
+        }
+        let kept = self.keep_in(turn, write_wait(deadline));
+        self.not_barred()?;
+        Ok(kept.err())
+    }
+
+    /// [`Session::keep_in`], or [`Session::keep_held`] where this hook has the write turn (`held`).
+    fn keep_by(&mut self, turn: &Turn, held: bool, deadline: Deadline) -> Result<(), String> {
+        match turn.writable().filter(|_| held) {
+            Some(writable) => self.keep_held(&writable),
+            None => self.keep_in(turn, write_wait(deadline)),
         }
     }
 
@@ -4410,6 +4539,9 @@ impl Session {
     /// The session's tips: the ones this hook recorded and could not write yet, else the ones
     /// in its tips file, held against the state.
     fn tips(&self, project: &Project) -> Result<Tips, String> {
+        if let Some(lost) = Self::list_lost(project) {
+            return Ok(lost);
+        }
         if let Some(why) = &project.no_baseline {
             return Ok(Tips::Unavailable(why.clone()));
         }
@@ -4531,14 +4663,43 @@ struct Work {
     fresh: bool,
 }
 
-/// Record the project at `place` for a session that has none: the commit `HEAD` names, which
-/// repository it is, and the commits that were there (the tips, returned beside it).
-fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<String>>), Why> {
-    let failed = |text: String| Why::new(ReasonClass::PlaceGitFailed, text);
-    let Some(top) = place.top.to_str() else {
-        return Err(failed("the project's path is not UTF-8".to_owned()));
+/// Record the project at `place` for a `session` that has none, in this order: that it begins there
+/// ([`Session::opens`]), the commit it starts from (the one it is known to have begun from, else the one
+/// `HEAD` names), and the commits that were there.
+fn record_in(
+    input: &Input,
+    session: &mut Session,
+    place: &Place,
+    deadline: Deadline,
+) -> Result<(Project, Option<Vec<String>>), Why> {
+    if place.top.to_str().is_none() {
+        return Err(Why::new(
+            ReasonClass::PlaceGitFailed,
+            "the project's path is not UTF-8",
+        ));
+    }
+    session.opens(input, place, deadline)?;
+    let base = match session.base_known(input, place, deadline)? {
+        Some(base) => base,
+        None => base_at(place, deadline)?,
     };
-    let base = match head_state(&place.top, &deadline.git()) {
+    session.starts_from(&base);
+    match record(place, base, deadline) {
+        Ok((mut project, mut tips)) => {
+            session.listed(place, &mut project, &mut tips);
+            Ok((project, tips))
+        }
+        Err(why) => {
+            session.unlisted(deadline);
+            Err(why)
+        }
+    }
+}
+
+/// The commit that `HEAD` names in `place`, where a session that begins there starts from.
+fn base_at(place: &Place, deadline: Deadline) -> Result<Base, Why> {
+    let failed = |text: String| Why::new(ReasonClass::PlaceGitFailed, text);
+    Ok(match head_state(&place.top, &deadline.git()) {
         Ok(HeadState::Commit(id)) if is_commit_id(&id) => Base::Commit(id),
         Ok(HeadState::Commit(_)) => {
             return Err(failed(
@@ -4558,6 +4719,19 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
                 ),
             ));
         }
+    })
+}
+
+/// The project at `place` for a session that starts from `base`: which repository it is, and the
+/// commits that are there (the tips, returned beside it).
+fn record(
+    place: &Place,
+    base: Base,
+    deadline: Deadline,
+) -> Result<(Project, Option<Vec<String>>), Why> {
+    let failed = |text: String| Why::new(ReasonClass::PlaceGitFailed, text);
+    let Some(top) = place.top.to_str() else {
+        return Err(failed("the project's path is not UTF-8".to_owned()));
     };
     // Everything that names a commit now: every ref, every working tree's `HEAD`, and the
     // reflogs, whose older entries no ref leads to and which are not this session's either.
@@ -4639,8 +4813,11 @@ const CONTINUING: [&str; 3] = ["resume", "compact", "clear"];
 /// session's own state still holds its base.
 ///
 /// `Ok(Ok(true))` when this call wrote the project's baseline: the project is recorded from now.
-/// Without `write` (another hook of the session holds its state) the base is looked up and nothing
-/// is written.
+/// Without the session's `turn` (another hook of the session holds its state) the base is looked up and
+/// nothing is written.
+///
+/// A start that the ledger does not hold when this ends is retained ([`begin::Beginning`]), and why is in
+/// [`begin::Beginning::unconfirmed`]; one beside a history that cannot be used keeps its base there alone.
 ///
 /// `Ok(Err)`: the project's history cannot be used ([`history_lost`]). Nothing is written, and the
 /// session has no base and no list of commits: the caller says why, and the session's next hook is
@@ -4650,22 +4827,21 @@ fn begin_in_ledger(
     session: &mut Session,
     work: &mut Work,
     deadline: Deadline,
-    write: bool,
+    turn: &Turn,
 ) -> Result<Result<bool, Why>, Hold> {
     if !work.fresh {
-        return Ok(Ok(false));
+        return session.finishes(work, turn, deadline).map(Ok);
     }
     let own = &work.place.own;
-    let worktree = tree_instance(&work.place);
-    let head = match &work.project.base {
-        Base::Commit(id) => Some(id.clone()),
-        Base::NoCommit | Base::Orphan => None,
-    };
-    if goes_on(input, session) {
+    if goes_on(input, session) && !session.is_retained() {
         let base = session
             .target(&work.place)
-            .and_then(|target| earlier_base(&work.place, &input.session, &target, deadline));
+            .and_then(|target| earlier_start(input, session, &work.place, &target, deadline));
         let unverified = match base {
+            Err(Unverified::Held(hold)) => {
+                let _ = session.note_held();
+                return Err(hold);
+            }
             // (the note as it is now: another hook may have been held since this one read it)
             Ok(None) if session.not_held().is_err() || session.held_now() => {
                 Some(Unverified::Unsettled(Unsettled::NoStart))
@@ -4678,7 +4854,7 @@ fn begin_in_ledger(
                 None
             }
             Ok(Some(base)) => {
-                work.project.base = Base::Commit(base);
+                work.project.base = base;
                 work.project.by_start = true;
                 session.state.project = Some(work.project.clone());
                 None
@@ -4695,10 +4871,11 @@ fn begin_in_ledger(
             return Err(match unverified {
                 Unverified::Now => Hold::unverified_base(),
                 Unverified::Unsettled(why) => session.unsettled(why),
+                Unverified::Held(hold) => hold,
             });
         }
     }
-    if !write {
+    if matches!(turn, Turn::Taken) {
         return Ok(Ok(false));
     }
     let linked = work.place.git_dir != work.place.common;
@@ -4711,46 +4888,83 @@ fn begin_in_ledger(
             ),
         )
     });
-    let refused = |session: &mut Session, why: Why| {
-        session.not_pending()?;
-        (session.state.project, session.tips) = (None, None);
-        Ok(Err(why))
-    };
-    if let Some(why) = history_lost(own).or(unknown) {
+    if let Some(why) = unknown {
         return refused(session, why);
     }
-    if own_directory(own).is_err() {
-        return Ok(Ok(false));
+    if session.begin.at_start {
+        work.project.by_start = true;
     }
-    let base = match &work.project.base {
-        Base::Commit(id) => Some(id.as_str()),
-        Base::NoCommit | Base::Orphan => None,
-    };
-    // (no first record of the project while the history of a registered tree could not be read: what
-    // it alone names would be taken for later work; Vesper's answer 29, point 9)
-    let whole = registered_trees(&work.place.common).is_ok_and(|trees| trees.all_there());
-    let baseline = (session.tips.clone())
-        .filter(|_| whole)
-        .map(|tips| crate::ledger::Baseline { tips, head });
-    let wait = LEDGER_WAIT.min(deadline.left());
-    let lock = beginners_lock(own, ADVICE_LOCK_WAIT.min(deadline.left()));
-    let first = crate::ledger::append_start(
-        own,
+    if let Some(project) = &mut session.state.project {
+        project.by_start = work.project.by_start;
+    }
+    // (beside a history that cannot be used nothing is recorded, and what is known is retained)
+    let committed = session.commits(work, turn, deadline)?;
+    match (committed, history_lost(own)) {
+        (Ok(first), None) => Ok(Ok(first)),
+        (Err(why), None) => {
+            session.begin.unconfirmed = Some(why);
+            Ok(Ok(false))
+        }
+        (_, Some(why)) => refused(session, why),
+    }
+}
+
+/// A session that is refused its first record for `why`: it has no base and no list of commits in its
+/// state, and its next hook is its first again. What it began from stays known to this hook where it is
+/// retained.
+fn refused(session: &mut Session, why: Why) -> Result<Result<bool, Why>, Hold> {
+    session.not_pending()?;
+    session.state.project = None;
+    if !session.is_retained() {
+        session.tips = None;
+    }
+    Ok(Err(why))
+}
+
+/// The commit that a session which goes on with a conversation goes on from, by what its note fixed
+/// (`target`): its own start, where the ledger has one; else the last start before it in its working tree,
+/// be it recorded ([`earlier_base`]) or only retained ([`Session::opened_before`]). `Ok(None)`: there was
+/// none.
+fn earlier_start(
+    input: &Input,
+    session: &Session,
+    place: &Place,
+    target: &Target,
+    deadline: Deadline,
+) -> Result<Option<Base>, Unverified> {
+    // (first what the part of the ledger that was fixed says: its refusals have words of their own)
+    let recorded = last_before(place, &input.session, target)?;
+    let own = crate::ledger::own_starts(
+        &place.own,
         &input.session,
-        &worktree,
-        base,
-        baseline.as_ref(),
-        lock.as_ref(),
-        wait,
+        &target.worktree,
+        Some(target.ledger.bytes),
     );
-    drop(lock);
-    // (the ledger can have gone since it was looked at: a start refused for that leaves no base)
-    match first {
-        Ok(first) => Ok(Ok(first)),
-        Err(_) => match history_lost(own) {
-            Some(why) => refused(session, why),
-            None => Ok(Ok(false)),
+    let own = own.map_err(|_| Unverified::Now)?;
+    let select = || {
+        let base = session.opened_before(input, place, target, deadline);
+        match base.map_err(Unverified::Held)? {
+            Some(base) => Ok(Some(base)),
+            None => earlier_base(place, recorded.as_deref(), deadline),
+        }
+    };
+    let one = match (own.0.as_slice(), own.1.as_slice()) {
+        ([one], []) => one,
+        ([one], [again]) if one == again => one,
+        // One after that part is what the completion of this same resumption wrote where it is what the
+        // look-up selects, or where that finds none. Another says nothing of this resumption: it is not
+        // taken, and the ledger does not take a second start beside it ([`crate::ledger::begin`]).
+        ([], after) => match (select()?, after) {
+            (None, [one]) => one,
+            (None, []) => return Ok(None),
+            (None, _) => return Err(Unverified::Held(begin::two_starts())),
+            (selected, _) => return Ok(selected),
         },
+        _ => return Err(Unverified::Held(begin::two_starts())),
+    };
+    match commit_of(place, deadline, one) {
+        Ok(named) if named == *one => Ok(Some(Base::Commit(named))),
+        Ok(_) | Err(_) => Err(Unverified::Now),
     }
 }
 
@@ -4807,12 +5021,12 @@ enum Unverified {
     Now,
     /// Which start it is cannot be settled by looking again.
     Unsettled(Unsettled),
+    /// A start before it, or its own, is not established.
+    Held(Hold),
 }
 
-/// The commit the last session of the working tree of `target` before `session` began from, by the
-/// ledger as it was when the resumption began ([`crate::ledger::start_within`]), verified: Git
-/// names that very commit by it. `Ok(None)` only where the project had no ledger then, or a readable
-/// one that names no such session.
+/// The commit `recorded`, which [`last_before`] found, as a base, verified: Git names that very commit by
+/// it. `Ok(None)` where there is none.
 ///
 /// Every failure is [`Unverified`], and none is read as "that commit is gone" (Vesper's answer 26,
 /// point 3): [`commit_of`] gives the same `Err` for Git's own "no such commit", for a refused or
@@ -4820,9 +5034,26 @@ enum Unverified {
 /// is gone holds too.
 fn earlier_base(
     place: &Place,
+    recorded: Option<&str>,
+    deadline: Deadline,
+) -> Result<Option<Base>, Unverified> {
+    let Some(base) = recorded else {
+        return Ok(None);
+    };
+    match commit_of(place, deadline, base) {
+        Ok(named) if named == base => Ok(Some(Base::Commit(named))),
+        Ok(_) | Err(_) => Err(Unverified::Now),
+    }
+}
+
+/// The commit the last session of the working tree of `target` before `session` began from, as the
+/// ledger names it, by the ledger as it was when the resumption began
+/// ([`crate::ledger::start_within`]). `Ok(None)` only where the project had no ledger then, or a
+/// readable one that names no such session.
+fn last_before(
+    place: &Place,
     session: &str,
     target: &Target,
-    deadline: Deadline,
 ) -> Result<Option<String>, Unverified> {
     use crate::ledger::StartUnknown;
     match std::fs::symlink_metadata(&place.own) {
@@ -4832,17 +5063,24 @@ fn earlier_base(
         Ok(_) | Err(_) => return Err(Unverified::Now),
     }
     let last = crate::ledger::start_within(&place.own, session, &target.worktree, &target.ledger);
-    let base = match last {
-        Ok(Some(base)) => base,
-        Ok(None) => return Ok(None),
-        Err(StartUnknown::Unreadable(_)) => return Err(Unverified::Now),
-        Err(StartUnknown::Changed) => return Err(Unverified::Unsettled(Unsettled::LedgerChanged)),
-        Err(StartUnknown::Hidden) => return Err(Unverified::Unsettled(Unsettled::StartHidden)),
+    last.map_err(|why| match why {
+        StartUnknown::Unreadable(_) => Unverified::Now,
+        StartUnknown::Changed => Unverified::Unsettled(Unsettled::LedgerChanged),
+        StartUnknown::Hidden => Unverified::Unsettled(Unsettled::StartHidden),
+    })
+}
+
+/// What a session's start says whose state is kept and whose record is not in the project's ledger (the
+/// lane's words); nothing where the state is not kept either (`unsaved`): that is said.
+fn unrecorded_start(session: &mut Session, unsaved: bool) -> String {
+    let why = session.begin.unconfirmed.take();
+    let Some(why) = why.filter(|_| !unsaved) else {
+        return String::new();
     };
-    match commit_of(place, deadline, &base) {
-        Ok(named) if named == base => Ok(Some(base)),
-        Ok(_) | Err(_) => Err(Unverified::Now),
-    }
+    format!(
+        "- This session's start is kept, and is not in the project's ledger yet ({}). Until it is, a stop records what passes as UNJUDGED, not as a pass. The next hook of this session tries again.\n",
+        deep_diff_forge_core::display_safe(why.trim_end_matches('.'))
+    )
 }
 
 /// What a session's start says when it wrote the project's baseline (F13.b): the project is
@@ -4912,7 +5150,7 @@ fn locate(input: &Input, session: &mut Session, deadline: Deadline) -> Located {
                 }
             }
         };
-        return match record(&place, deadline) {
+        return match record_in(input, session, &place, deadline) {
             Ok((project, tips)) => {
                 session.state.project = Some(project.clone());
                 session.tips = tips;
@@ -5623,13 +5861,18 @@ fn post_tool(input: &Input, args: &[String]) -> Result<Option<String>, Hold> {
     // first, and the state is read again after. Where another hook holds it nothing is recorded;
     // where it cannot be had otherwise, what is recorded is not kept under it ([`Turn`]). (A session
     // with nothing pending takes it only to write.)
-    let turn = if session.resuming.is_some() {
+    // (so is a first look at a project: what it starts from is retained before Git is asked)
+    let mut turn = if session.resuming.is_some() || session.state.project.is_none() {
         let turn = session_lock(&input.session, ADVICE_LOCK_WAIT.min(deadline.left()));
+        // (one hook uses one key: the one that was drawn first is the one its digests are made with)
+        let drawn = session.new_key;
         let Ok(again) = Session::open(&input.session) else {
             let hold = unresolved(Event::PostTool, input);
             return Err(hold.unwrap_or_else(Hold::unverified_base));
         };
         session = again;
+        session.new_key = drawn.or(session.new_key);
+        session.works_in(&turn);
         Some(turn)
     } else {
         None
@@ -5649,14 +5892,22 @@ fn post_tool(input: &Input, args: &[String]) -> Result<Option<String>, Hold> {
                 ));
             }
             let write = !matches!(turn, Some(Turn::Taken));
-            let begun = begin_in_ledger(input, &mut session, &mut work, deadline, write)?;
-            if let Some(turn) = turn {
+            let begun = match &turn {
+                Some(turn) => begin_in_ledger(input, &mut session, &mut work, deadline, turn)?,
+                None => Ok(false),
+            };
+            if let Some(turn) = turn.take() {
                 // (another hook of the session is at work on its state: nothing is written, the
                 // note stands, and nothing is said, as where the advice cannot be kept)
                 if !write {
                     return Ok(None);
                 }
-                if let Err(why) = session.keep_in(&turn, write_wait(deadline)) {
+                let kept = match session.lost(work.fresh) {
+                    Some(why) => Err(why),
+                    None => session.keep_in(&turn, write_wait(deadline)),
+                };
+                session.not_barred()?;
+                if let Err(why) = kept {
                     return Ok(mark_said(Some(&work.place.own), &input.session, &why)
                         .map(|()| hook::unrecorded_output(&why)));
                 }
@@ -5676,6 +5927,8 @@ fn post_tool(input: &Input, args: &[String]) -> Result<Option<String>, Hold> {
         Ok(advice) => advice,
         Err(reason) => notice(&mut session.state, &reason),
     };
+    // (where the project was not found this hook has the lock still, and it is asked for again below)
+    drop(turn);
     let out = match session.keep_advice(&input.session, deadline) {
         Ok(true) => out,
         // Another hook of the session holds its state: nothing is written, so nothing is
@@ -5861,6 +6114,8 @@ fn session_start(
     if let Pending::NotKept(why) = pending {
         return Ok(Some(begun_with_no_note(why)));
     }
+    session.works_in(&turn);
+    session.begin.at_start = true;
     let mut work = match locate_at_start(input, &mut session, pending, deadline)? {
         Located::Nowhere => return Ok(None),
         Located::Trouble(reason) => return Ok(Some(hook::contract_trouble(&reason))),
@@ -5873,14 +6128,12 @@ fn session_start(
         session.forget_note();
         return Ok(Some(hook::contract_trouble(&why)));
     }
-    let write = !matches!(turn, Turn::Taken);
-    let first_record = match begin_in_ledger(input, &mut session, &mut work, deadline, write)? {
+    let begun = begin_in_ledger(input, &mut session, &mut work, deadline, &turn)?;
+    let begun = begun.and_then(|first| lists_damaged(&session, &work).map_or(Ok(first), Err));
+    let first_record = match begun {
         Ok(first_record) => first_record,
         Err(why) => return Ok(Some(hook::contract_trouble(&why))),
     };
-    if let Some(why) = lists_damaged(&session, &work) {
-        return Ok(Some(hook::contract_trouble(&why)));
-    }
     if work.fresh
         && let Some(project) = &mut session.state.project
     {
@@ -5892,8 +6145,9 @@ fn session_start(
             "another hook of this session was running, so this start recorded nothing".to_owned()
         })
     } else {
-        session.keep_in(&turn, write_wait(deadline)).err()
+        session.start_kept(work.fresh, &turn, deadline)?
     };
+    let unrecorded = unrecorded_start(&mut session, unsaved.is_some());
     // the checks that follow take time and write nothing of the session
     drop(turn);
     let top = work.place.top.to_string_lossy();
@@ -5905,7 +6159,8 @@ fn session_start(
                 _ => StartBase::NoCommit,
             };
             let unsaved = unsaved.as_deref();
-            return Ok(Some(hook::contract(&top, base, &[], false, unsaved)));
+            let said = hook::contract(&top, base, &[], false, unsaved);
+            return Ok(Some(under_first_line(said, &unrecorded)));
         }
     };
     // What the start says of the accepted policy (release 0.11.1), the name bound on first use
@@ -5929,7 +6184,7 @@ fn session_start(
         .collect();
     #[cfg(all(test, target_os = "linux"))]
     start_clock::closes(&not_ready);
-    let mut said = hook::contract(
+    let said = hook::contract(
         &top,
         StartBase::Commit {
             id,
@@ -5946,11 +6201,17 @@ fn session_start(
     } else {
         String::new()
     };
+    lines.push_str(&unrecorded);
     lines.push_str(&accepted_lines);
+    Ok(Some(under_first_line(said, &lines)))
+}
+
+/// `said` with the whole lines `lines` under its first line.
+fn under_first_line(mut said: String, lines: &str) -> String {
     if let Some(at) = said.find('\n') {
-        said.insert_str(at + 1, &lines);
+        said.insert_str(at + 1, lines);
     }
-    Ok(Some(said))
+    said
 }
 
 /// What a session's start says of the project's accepted policy (release 0.11.1): that this
@@ -13327,11 +13588,19 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
             };
         }
     };
+    session.works_in(&turn);
     let located = locate(input, &mut session, deadline);
     session.not_unresolved(&located, false)?;
     let mut work = match located {
         Located::Nowhere => return Ok(None),
-        Located::Trouble(reason) => return Ok(Some(hook::unjudged_output(&reason.text))),
+        Located::Trouble(reason) => {
+            // (that the start of this session is open was known before this stop: none goes past it)
+            session.not_barred()?;
+            if session.was_retained() {
+                return Err(Hold::unstarted(&reason.text).into());
+            }
+            return Ok(Some(hook::unjudged_output(&reason.text)));
+        }
         Located::Here(work) => work,
     };
     let deadline = deadline.with_project(&work.place);
@@ -13340,11 +13609,23 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
         return not_judged(&work.place.own, false, why)
             .or_else(|why| Ok(Some(hook::unjudged_output(&why.text))));
     }
-    if let Err(why) = begin_in_ledger(input, &mut session, &mut work, deadline, true)? {
-        return Ok(refused_stop(&work.place.own, &why));
-    }
+    // A session that is refused its first record is judged from the base that is retained of its start,
+    // and held all the same; where nothing is, and beside a missing history, it is refused. So it is
+    // beside a whole ledger whose policy record cannot be read: what is not known there is the accepted
+    // policy, not the project's history (Vesper's answer 54, point 3).
+    let refused = match begin_in_ledger(input, &mut session, &mut work, deadline, &turn)? {
+        Ok(_) => None,
+        Err(why) if session.is_retained() && held_beside(&work.place.own) => Some(why),
+        Err(why) => return Ok(refused_stop(&work.place.own, &why)),
+    };
+    let open = refused.is_some() || session.begin.unconfirmed.is_some();
     // The project and the base are recorded before anything else can fail.
-    let mut unsaved = session.keep_in(&turn, write_wait(deadline)).err();
+    let mut unsaved = match session.lost(work.fresh) {
+        _ if refused.is_some() => None,
+        Some(why) => Some(why),
+        None => session.keep_in(&turn, write_wait(deadline)).err(),
+    };
+    session.not_barred()?;
     let mut beside: Vec<Note> = Vec::new();
     let mut memory: Vec<String> = Vec::new();
     // what the project's ledger records of this stop (F11): a stop that judged nothing is one
@@ -13356,6 +13637,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     // snapshot the stop judged by no longer held (release 0.11.1, ruling 4)
     let mut project_lock: Option<crate::policy_record::ProjectLock> = None;
     let mut stale: Option<String> = None;
+    // whether a pass was taken back because the session's start was not recorded
+    let mut late = false;
     let own = work.place.own.clone();
     let gone = history_gone(&own);
     let mut judged_before: Vec<String> = Vec::new();
@@ -13406,8 +13689,10 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                             PROJECT_LOCK_WAIT.min(deadline.left()),
                         )
                     });
+                    // (a start that is not recorded makes no first record of the project)
+                    let first = if open { &Tips::Stateless } else { &tips };
                     let (mut frontier, mut said, read) =
-                        project_frontier(&work, &tips, &base, held.as_ref().ok(), deadline);
+                        project_frontier(&work, first, &base, held.as_ref().ok(), deadline);
                     // The project's accepted policy, before anything is judged (release 0.11.1:
                     // the time a run leaves for the asks depends on it, critic note N6).
                     let projected = match &held {
@@ -13485,6 +13770,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                     {
                         stale = Some(change);
                     }
+                    // (nor is a pass of a session whose start is not recorded)
+                    let unpassed = open && unpass(&mut records, &mut judging.commits);
                     // The stops are counted for the commits that are asked about and get no
                     // verdict, which are marked with the number: a stop with none of them
                     // changes nothing by having been made.
@@ -13503,6 +13790,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                     }
                     beside = judging.beside;
                     beside.extend(said);
+                    late = unpassed;
                     decision
                 }
             }
@@ -13523,6 +13811,31 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
         stale = None;
         session.forget_passes(&judged_before);
     }
+    // (a start that is neither recorded nor retained, for a lock that another hook had, is tried once more;
+    // the project lock is asked for again there)
+    if !gone && refused.is_none() && session.lost(work.fresh).is_some() {
+        project_lock = None;
+        match session.commits(&work, &turn, deadline)? {
+            Ok(_) => {
+                session.begin.unconfirmed = None;
+                if session.nothing_to_keep() {
+                    unsaved = None;
+                }
+            }
+            Err(why) => session.begin.unconfirmed = Some(why),
+        }
+    }
+    let nowhere = session.lost(work.fresh);
+    let unconfirmed = session.begin.unconfirmed.take();
+    late &= unconfirmed.is_none();
+    if let Some(why) = &refused {
+        decision = held_for_start(decision, why);
+    }
+    if refused.is_some()
+        || (unconfirmed.is_some() && !matches!(crate::ledger::first_baseline(&own), Ok(Some(_))))
+    {
+        records.clear();
+    }
     // what the memory cost is said whole, at this stop: the other notes get the room it leaves
     let mut notes = notes_of(
         &mut session.state,
@@ -13536,10 +13849,19 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     // is still pending: this keep puts it in place before the state, or fails (R3-M1); one that
     // lost to another hook's key fails every keep (review of C1, Astra M1).
     let pending = !session.nothing_to_keep();
-    match session.keep_in(&turn, write_wait(deadline)) {
-        Ok(()) if pending => unsaved = None,
-        Ok(()) => {}
-        Err(why) => unsaved = Some(why),
+    // (held to the end where a resumption was completed and its note still stands)
+    let last = session.last_look(deadline)?;
+    if refused.is_none() {
+        let kept = match nowhere {
+            Some(why) => Err(why),
+            None => session.keep_by(&turn, last.is_some(), deadline),
+        };
+        match kept {
+            Ok(()) if pending => unsaved = None,
+            Ok(()) => {}
+            Err(why) => unsaved = Some(why),
+        }
+        session.not_barred()?;
     }
     // A state that cannot be saved must not hide the decision, and is said with it: the same
     // failure then blocks at every stop, which used to happen with no word of why
@@ -13553,6 +13875,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
         // again (fourth independent review of the hooks, HR4-M-3).
         if input.stop_hook_active
             && !gone
+            && refused.is_none()
             && let StopDecision::Block { reason } = &decision
         {
             let failed = let_through(&mut records);
@@ -13585,6 +13908,12 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     if let Some(change) = &stale {
         notes.push(unpassed_words(change));
     }
+    if let Some(why) = &unconfirmed {
+        notes.push(unconfirmed_words(why));
+    }
+    if late {
+        notes.push(RECORDED_LATE.to_owned());
+    }
     // The ledger changes no decision: one that cannot be written is said beside it.
     if !records.is_empty() {
         let wait = LEDGER_WAIT.min(deadline.left());
@@ -13605,7 +13934,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
                 let cause = history_cause(session.keeps_base(&work.project.base));
                 decision = held_for_history(own, decision, cause);
                 session.forget_passes(&judged_before);
-                if let Err(why) = session.keep_in(&turn, write_wait(deadline)) {
+                if let Err(why) = session.keep_by(&turn, last.is_some(), deadline) {
                     notes.push(format!(
                         "The hook could not keep its state ({}).",
                         deep_diff_forge_core::display_safe(&why)
@@ -13621,6 +13950,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Ended> {
     }
     // (held through the append: ruling 4)
     drop(project_lock);
+    drop(last);
     // Where the session's lock cannot be taken in its state directory, this hook keeps no
     // state, and the cause is said first (review of P5c, L1). Where no state of the session
     // was ever kept, no hook of it kept one, its start included: the sentences a stop says of
@@ -13738,6 +14068,41 @@ fn held_for_history(own: &Path, decision: StopDecision, cause: &str) -> StopDeci
     }
     StopDecision::Block {
         reason: format!("{HOLD_STOP_PREFIX}{cause}\n{said}"),
+    }
+}
+
+/// What a stop says that could record its session's start only after it had judged (the lane's words).
+const RECORDED_LATE: &str = "UNJUDGED: this session's start was recorded in the project's ledger only after this stop had judged. What passed at this stop is recorded as UNJUDGED, not as a pass, and can be judged at a later stop.";
+
+/// Whether a stop whose session is refused its record beside the ledger in `own` is held for the start that
+/// is not established: the ledger is there and cannot be used, and nothing says that the project had an
+/// earlier history (a stop beside that is held for the history, in the words of [`refused_stop`]).
+fn held_beside(own: &Path) -> bool {
+    matches!(
+        crate::ledger::history(own),
+        crate::ledger::History::Damaged(_, false)
+    )
+}
+
+/// What a stop says whose session's start is not recorded, for `why`, beside a history that can be used.
+fn unconfirmed_words(why: &str) -> String {
+    format!(
+        "UNJUDGED: this session's start, or the first record of this project, is not in the project's ledger ({}). What passed at this stop is recorded as UNJUDGED, not as a pass. The next hook of this session tries again.",
+        deep_diff_forge_core::display_safe(why.trim_end_matches('.'))
+    )
+}
+
+/// `decision` as the hold of a session whose start is retained and cannot be recorded, for `why`, with
+/// what the stop said of its units after it. Blocked at every stop, one that follows a block among them.
+fn held_for_start(decision: StopDecision, why: &Why) -> StopDecision {
+    let said = match decision {
+        StopDecision::Block { reason } => reason,
+        StopDecision::Allow { message } => message.unwrap_or_default(),
+    };
+    let said = (said.replace(hook::AGAIN_FAILED, "")).replace(hook::AGAIN_HELD, "");
+    let held = Hold::unstarted(&why.text).stop_words();
+    StopDecision::Block {
+        reason: format!("{held} DDF recorded nothing of this stop.\n{said}"),
     }
 }
 
@@ -14676,6 +15041,16 @@ pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
             "the judged commits",
         )?
     };
+    let open = match pending::open_start(&dir, &file) {
+        Ok(None) => None,
+        Ok(Some(open)) => Some(format!(
+            "its start is not recorded in the project's ledger ({})",
+            shown(&open)
+        )),
+        Err(error) => Some(format!(
+            "whether its start is recorded in the project's ledger could not be looked at: {error}"
+        )),
+    };
     Ok(SessionSeen {
         tips,
         answered_not_pass: answered
@@ -14686,7 +15061,7 @@ pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
             })
             .collect(),
         // (a key a stop would make where there is none is no cause: nothing is made here)
-        unusable: not_own.or_else(|| hook_key(&dir, || Ok([0; 32])).err()),
+        unusable: (not_own.or(open)).or_else(|| hook_key(&dir, || Ok([0; 32])).err()),
         answered: answered
             .iter()
             .filter_map(|entry| Some(entry.split_once(':')?.0.to_owned()))
@@ -16954,6 +17329,7 @@ mod tests {
             resuming: None,
             no_candidate: false,
             bound: None,
+            begin: begin::Beginning::default(),
         };
         let input = hook::Input {
             session: "s".to_owned(),
@@ -19325,6 +19701,7 @@ mod tests {
             resuming: None,
             no_candidate: false,
             bound: None,
+            begin: begin::Beginning::default(),
             tips: Some(vec!["0123456789abcdef0123456789abcdef01234567".to_owned()]),
             judged: Some(vec![
                 "0123456789abcdef0123456789abcdef01234567:p".to_owned(),
@@ -21659,6 +22036,7 @@ mod tests {
             resuming: None,
             no_candidate: false,
             bound: None,
+            begin: begin::Beginning::default(),
             tips: None,
             judged: None,
         };
@@ -21785,6 +22163,7 @@ mod tests {
             resuming: None,
             no_candidate: false,
             bound: None,
+            begin: begin::Beginning::default(),
             tips: None,
             judged: None,
         }
@@ -22231,6 +22610,7 @@ mod tests {
             resuming: None,
             no_candidate: false,
             bound: None,
+            begin: begin::Beginning::default(),
             tips: None,
             judged: None,
         };
@@ -22278,6 +22658,7 @@ mod tests {
                 resuming: None,
                 no_candidate: false,
                 bound: None,
+                begin: begin::Beginning::default(),
                 tips: None,
                 judged: None,
             };
@@ -22351,6 +22732,7 @@ mod tests {
                 resuming: None,
                 no_candidate: false,
                 bound: None,
+                begin: begin::Beginning::default(),
                 tips: None,
                 judged: None,
             };
@@ -22834,6 +23216,7 @@ mod tests {
             resuming: None,
             no_candidate: false,
             bound: None,
+            begin: begin::Beginning::default(),
             tips: None,
             judged: None,
         };

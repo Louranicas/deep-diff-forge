@@ -2829,18 +2829,24 @@ const BOUND: &str = "hooks.bound";
 /// Put it there, as another process may at any time.
 const REPLACE: &str = "mv hooks hooks.bound\nmv hooks.other hooks\n";
 
-/// The files of the directory `dir`, but for the lock files, with what each holds.
+/// The files of the directory `dir`, but for the lock files, with what each holds; those of the
+/// directories in it too (the starts that are not recorded yet), but for what is empty.
 fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let entries = std::fs::read_dir(dir).unwrap();
-    let mut files: Vec<_> = (entries.map(|entry| entry.unwrap().path()))
-        .filter(|path| path.extension().is_none_or(|kind| kind != "lock"))
-        .map(|path| {
-            (
-                path.file_name().unwrap().into(),
-                std::fs::read(&path).unwrap(),
-            )
-        })
-        .collect();
+    let mut files = Vec::new();
+    let mut open = vec![dir.to_owned()];
+    while let Some(at) = open.pop() {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                open.push(path);
+            } else if path.extension().is_none_or(|kind| kind != "lock")
+                && path.file_name() != Some("lock".as_ref())
+            {
+                let name = path.strip_prefix(dir).unwrap().to_owned();
+                files.push((name, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
     files.sort();
     files
 }
@@ -3019,4 +3025,215 @@ fn a_pending_resumption_goes_on_in_its_own_directory() {
     assert!(!said.contains("HOLD"), "A COMPLETED ONE IS HELD: {said}");
     assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.base), "{said}");
     assert_eq!(p.ledger_text(), ledger, "A SECOND RECORD: {said}");
+}
+
+/// A second name for the real Git on a peer's `PATH`, whose look at a commit gives no answer.
+const PEER_GIT: &str = r#"#!/bin/sh
+case "@FAILS@ $* " in 1*"^{commit}"*) echo 'fatal: a failure of the stand-in' >&2; exit 128;; esac
+exec '@GIT@' "$@"
+"#;
+
+impl Project {
+    /// A script that runs one more hook of the resumed session, a tool's end, for as long as `apart` has
+    /// changed what it finds and until `whole` has put that back; what the hook says goes to `at/peer`.
+    /// With `fails` its Git names no commit.
+    fn peer(&self, fails: bool, apart: &str, whole: &str) -> String {
+        let git = self.at("peer-bin");
+        if !git.exists() {
+            std::fs::create_dir(&git).unwrap();
+            let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|dir| dir.join("git"))
+                .find(|git| git.is_file())
+                .unwrap();
+            let text = (PEER_GIT.replace("@GIT@", &real.display().to_string()))
+                .replace("@FAILS@", if fails { "1" } else { "0" });
+            write_program(&git.join("git"), &text);
+        }
+        let input = json!({"hook_event_name": "PostToolUse", "session_id": RESUMED,
+            "cwd": self.root, "tool_name": "Bash"});
+        std::fs::write(self.at("peer-input"), input.to_string()).unwrap();
+        format!(
+            "{apart}\nenv PATH='{}':\"$PATH\" HOME='{}' '{}' agent hook post-tool --client claude --judge '{}' <'{}' >'{}'\n{whole}\n",
+            git.display(),
+            self.scratch.join("home").display(),
+            env!("CARGO_BIN_EXE_deep-diff-forge"),
+            self.scratch.join("judge").display(),
+            self.at("peer-input").display(),
+            self.at("peer").display(),
+        )
+    }
+
+    /// What the peer said, once.
+    fn peer_said(&self) -> String {
+        let said = std::fs::read_to_string(self.at("peer")).unwrap_or_default();
+        let _ = std::fs::remove_file(self.at("peer"));
+        said
+    }
+
+    /// The parts of the ledger that a hook which must not go on has not added to: starts and verdicts.
+    fn recorded(&self) -> usize {
+        self.ledger().len()
+    }
+}
+
+/// Answer 53, K7 to K9 (KI-500), a peer before the completion. A resumption of a project that was never
+/// recorded has no earlier start to go on with, and its note says only that it began. While the hook that
+/// would complete it runs its last Git before that, another hook of the session cannot look into the
+/// history (its directory is a symbolic link then) and is held: the note says so. The first one does not
+/// complete the resumption over that hold, whichever event it is: no base, no start, no first record, no
+/// verdict, the note as the peer left it; and each stop after it blocks. Where the peer runs with nothing
+/// in its way (the control) the note is no hold, and the resumption is completed once.
+#[test]
+fn a_peer_held_before_the_completion_is_not_passed_over() {
+    for next in EACH_NEXT {
+        for held in [false, true] {
+            let p = never_recorded("peer-before");
+            let own = p.ledger_file().parent().unwrap().to_path_buf();
+            std::fs::create_dir(&own).unwrap();
+            p.entry_held(Entry::Definition, "resume", "begun");
+            let (own, moved) = (own.display(), p.root.join(".git/moved"));
+            let moved = moved.display();
+            let script = if held {
+                p.peer(
+                    false,
+                    &format!("mv '{own}' '{moved}'; ln -s '{moved}' '{own}'"),
+                    &format!("rm '{own}'; mv '{moved}' '{own}'"),
+                )
+            } else {
+                p.peer(false, ":", ":")
+            };
+            p.arm_script("for-each-ref", 1, &script);
+            let said = p.next(next, RESUMED);
+            assert!(p.disarm(), "(control) the start was not met");
+            let what = format!("{next:?}, the peer held {held}: {said}");
+            let peer = p.peer_said();
+            assert_eq!(peer.contains("HOLD"), held, "(control) {what}: {peer}");
+            if !held {
+                assert!(!said.contains("HOLD"), "{what}");
+                assert_eq!(p.kept_base(RESUMED).as_ref(), Some(&p.head), "{what}");
+                assert_eq!(p.starts().len(), 1, "{what}");
+                assert_eq!(p.note(), None, "{what}");
+                continue;
+            }
+            p.is_unsettled(next, &said, NO_START, "", &what);
+            assert_eq!(p.note().as_deref(), Some("held"), "THE NOTE: {what}");
+            for active in [false, true] {
+                let said = p.stop(RESUMED, active);
+                assert_eq!(said["decision"], "block", "{what}, then {said}");
+                assert_eq!(p.recorded(), 0, "{what}, then {said}");
+            }
+        }
+    }
+}
+
+/// K7 and K8, a peer after the completion whose state could not be saved. The ledger holds the start, and
+/// the note stands because the state directory could not be written (mode 0500). Where another hook of the
+/// session is held before the stop publishes anything, the stop blocks for that, one that follows a block
+/// too, and gives no verdict; where nothing is held (the control: the same failed save alone) it judges, and
+/// says that its state was not saved. The hook after it completes the resumption and writes no second start.
+#[test]
+fn a_peer_held_after_a_completion_that_was_not_saved_holds_the_stop() {
+    for (active, earlier) in [(false, false), (true, false), (false, true), (true, true)] {
+        for held in [false, true] {
+            let p = if earlier {
+                project("peer-after", Some(LOOSE), STRICT, "fn b() {}\n")
+            } else {
+                let p = never_recorded("peer-after");
+                std::fs::write(p.root.join("n.rs"), "fn n() {}\n").unwrap();
+                p
+            };
+            let base = if earlier { &p.base } else { &p.head };
+            p.entry_held(Entry::Definition, "resume", "begun");
+            let judge = p.scratch.join("judge");
+            let inner = p.scratch.join("judge.inner");
+            std::fs::rename(&judge, &inner).unwrap();
+            let (hooks, once) = (p.sessions().display().to_string(), p.at("once"));
+            let once = once.display();
+            // (it cannot look into the history, and says so in the note)
+            let own = p.ledger_file().parent().unwrap().to_path_buf();
+            let (own, moved) = (own.display(), p.root.join(".git/moved"));
+            let (moved, seen) = (moved.display(), p.at("peer-note"));
+            let peer = if held {
+                p.peer(
+                    false,
+                    &format!("mv '{own}' '{moved}'; ln -s '{moved}' '{own}'"),
+                    &format!(
+                        "rm '{own}'; mv '{moved}' '{own}'; cat '{hooks}'/*.resuming >'{}'",
+                        seen.display()
+                    ),
+                )
+            } else {
+                String::new()
+            };
+            write_program(
+                &judge,
+                &format!(
+                    "#!/bin/sh\nif [ \"$2\" != --help ] && [ -e '{once}' ]; then rm '{once}'\nchmod 0700 '{hooks}'\n{{ {peer}\n:; }} >&2\nfi\nexec '{}' \"$@\"\n",
+                    inner.display()
+                ),
+            );
+            std::fs::write(p.at("once"), "").unwrap();
+            let words = "for-each-ref";
+            p.arm_script(words, 1, &format!("chmod 0500 '{hooks}'\n"));
+            let said = p.stop(RESUMED, active);
+            assert!(p.disarm(), "(control) the start was not met");
+            allow(&p.sessions(), 0o700);
+            let what = format!("active {active}, earlier {earlier}, the peer held {held}: {said}");
+            assert!(!p.at("once").exists(), "(control) no judge ran: {what}");
+            let peer = p.peer_said();
+            assert_eq!(peer.contains("HOLD"), held, "(control) {what}: {peer}");
+            let mark = std::fs::read_to_string(p.at("peer-note")).unwrap_or_default();
+            assert_eq!(
+                mark.contains("held"),
+                held,
+                "(control) the mark, {what}: {mark}"
+            );
+            assert_eq!(p.resumed_starts(), [base.as_str()], "{what}");
+            let verdicts = p.trees().len();
+            // (a verified base whose start the ledger holds is not undone by another hook that could not
+            // verify it; "there was none" is)
+            if held && !earlier {
+                assert_eq!(said["decision"], "block", "NO BLOCK: {what}");
+                assert_eq!(verdicts, 0, "A VERDICT: {what}");
+                assert_eq!(p.note().as_deref(), Some("held"), "THE NOTE: {what}");
+            } else {
+                assert_eq!(verdicts, 1, "{what}");
+            }
+            let said = p.next(Next::Stop, RESUMED);
+            assert!(!said.contains("HOLD"), "{what}, then {said}");
+            assert_eq!(p.resumed_starts(), [base.as_str()], "{what}, then");
+            assert_eq!(p.kept_base(RESUMED).as_ref(), Some(base), "{what}, then");
+            assert_eq!(p.note(), None, "{what}, then {said}");
+        }
+    }
+}
+
+/// K7 to K9 of Vesper's answer 53, the serialized counterpart: while another hook has the state
+/// directory's write turn, as one that completes the resumption has it until the ledger and the state
+/// are written, a hook of the session that is held cannot mark the note. It says that it is held, and
+/// the note stays as it was, byte for byte. The turn let go, the session goes on from its earlier base;
+/// the control, with nobody in the turn, marks the note and keeps its target.
+#[test]
+fn a_held_hook_leaves_no_mark_while_another_has_the_write_turn() {
+    for next in EACH_NEXT {
+        for busy in [true, false] {
+            let p = finding("no-mark");
+            p.entry_held(Entry::Definition, "resume", "begun");
+            let note = || std::fs::read_to_string(p.state_file(RESUMED, "resuming")).unwrap();
+            let (begun, ledger) = (note(), p.ledger_text());
+            let turn = busy.then(|| locked(&p.sessions()));
+            let [(words, nth), ..] = p.verifying();
+            p.arm(&words, nth, "fatal");
+            let said = p.next(next, RESUMED);
+            assert!(p.disarm(), "(control) the verification was not met");
+            drop(turn);
+            let what = format!("{next:?}, the turn taken {busy}: {said}");
+            p.is_held(next, &said, &ledger, &what);
+            let marked = begun.replace("\"phase\":\"begun\"", "\"phase\":\"held\"");
+            assert_ne!(marked, begun, "(control)");
+            let expected = if busy { &begun } else { &marked };
+            assert_eq!(&note(), expected, "THE NOTE: {what}");
+            p.recovers(next, &what);
+        }
+    }
 }

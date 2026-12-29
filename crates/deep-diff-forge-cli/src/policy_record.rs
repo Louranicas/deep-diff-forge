@@ -16,13 +16,15 @@
 //! **One lock for both files** ([`lock`]): `deep-diff-forge/project.lock`. A stop takes it to read
 //! the ledger and this record (and to write the binding where there is none), and again from
 //! before its records are made until after its ledger append; `agent policy-accept` takes it for
-//! its compare-and-swap and its append. **Lock order:** a session's own lock (the stop's state),
-//! then the project lock, then the ledger's own lock (taken inside `ledger::append`); never the
-//! reverse. The state directory's write turn (a `flock` on the hooks' state directory, held for
-//! a write of a session's state alone: `hook_run`'s `Session::keep`) is taken last, also while
-//! a stop holds the project lock, and its holder waits for no other lock. `agent policy-accept`
-//! takes the project lock alone. Every wait is bounded, so no two of them can wait on each
-//! other for ever.
+//! its compare-and-swap and its append. **Lock order**, never the reverse: 1 a session's own lock
+//! (its state), 2 the project lock, 3 the lock of the starts that are not recorded yet
+//! (`hook_run::pending`), 4 the write turn of the state directory (a `flock` on it), 5 the ledger's own
+//! lock (taken inside the ledger's `append`). A hook waits for one only while it holds none after it: a
+//! write of a session's state takes 4, also while a stop holds 2; a session's start is recorded with 2,
+//! 3 and 4 held while 5 is waited for (`Session::commits`), and saves its state in the 4 it has; a
+//! holder of 5 waits for none. The directory of 3 is made under 4, which is let go before 3 is waited
+//! for. `agent policy-accept` takes 2 alone, `agent check` 5 alone. Every wait is bounded, so no two
+//! of them can wait on each other for ever.
 
 use serde_json::{Value, json};
 use std::io::{Read as _, Seek as _, Write as _};
