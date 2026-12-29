@@ -14104,8 +14104,9 @@ fn a_stop_whose_last_keep_saved_says_nothing_of_an_earlier_keep_that_could_not()
 /// its scratch directory, the repository, the judge and the hooks' state directory.
 ///
 /// How the first keep meets the refusal: the test holds the state directory's write turn while
-/// the stop starts; once the stop has written its start into the project's ledger (after it
-/// looked for a key and found none), a directory is put at the key's name and the turn let go.
+/// the stop starts; once the stop has retained its start in the directory of the starts that the
+/// ledger does not hold yet (after it looked for a key and found none; the ledger is written under
+/// the write turn since 0.11.2, package NOANS), a directory is put at the key's name and the turn let go.
 /// The first keep then makes the directory's `.gitignore`, finds no key it can read at the
 /// name, and writes no state; the judge's first call waits for the test (go-files). Where the
 /// stop's wait for the turn ran out before the test let it go (a host far too slow for the
@@ -14128,7 +14129,14 @@ fn stop_whose_first_key_is_refused(
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (key, held) = (dir.join("key"), scratch.join("judge.held"));
-        let started = root.join(".git/deep-diff-forge/ledger.jsonl");
+        let retained = || {
+            files_under(&dir.join("pending"))
+                .iter()
+                .any(|(path, _)| path.extension().is_some_and(|kind| kind == "json"))
+        };
+        // (made before, as another session's hook leaves it: it is made in the write turn)
+        std::fs::create_dir(dir.join("pending")).unwrap();
+        std::fs::write(dir.join("pending/lock"), "").unwrap();
         let turn = nix::fcntl::Flock::lock(
             std::fs::File::open(&dir).unwrap(),
             nix::fcntl::FlockArg::LockExclusiveNonblock,
@@ -14142,10 +14150,10 @@ fn stop_whose_first_key_is_refused(
             });
             // (each bound is a guard against a hang, not a margin)
             let asked = std::time::Instant::now();
-            while !std::fs::read_to_string(&started).is_ok_and(|text| text.contains("\"start\"")) {
+            while !retained() {
                 assert!(
                     !stop.is_finished() && asked.elapsed() < std::time::Duration::from_secs(60),
-                    "{label}: the stop wrote no start into the ledger"
+                    "{label}: the stop retained no start"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -18475,12 +18483,9 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     // (another session's start makes the state directory)
     start(&root, "other");
     let listing = || -> Vec<(String, Vec<u8>)> {
-        names_in(&sessions())
-            .into_iter()
-            .map(|name| {
-                let bytes = std::fs::read(sessions().join(&name)).unwrap();
-                (name, bytes)
-            })
+        // (every file, those of the directories in it too)
+        (tree_digest(&sessions()).into_iter())
+            .map(|(path, bytes)| (path.to_string_lossy().into_owned(), bytes))
             .collect()
     };
     let lock = sessions().join(format!("{}.lock", stem("s")));
