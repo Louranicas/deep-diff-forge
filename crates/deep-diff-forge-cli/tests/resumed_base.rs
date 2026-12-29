@@ -1422,10 +1422,12 @@ fn a_pending_resumption_with_no_discovery_is_held() {
     for words in ["rev-parse", "for-each-ref"] {
         let p = finding("no-discovery");
         let ledger = p.ledger_text();
-        p.arm(words, 0, "fatal");
-        let control = p.next(Next::Stop, "k3");
+        // (in a project of its own: a session that began there is an earlier start of this one's tree)
+        let other = finding("no-discovery-control");
+        other.arm(words, 0, "fatal");
+        let control = other.next(Next::Stop, "k3");
         assert!(control.contains("UNJUDGED"), "(control) {words}: {control}");
-        p.disarm();
+        other.disarm();
         p.entry_held(Entry::Definition, "resume", "begun");
         p.arm(words, 0, "fatal");
         for next in [Next::Stop, Next::Tool, Next::Stop, Next::Start] {
