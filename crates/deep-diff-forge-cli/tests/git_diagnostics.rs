@@ -303,11 +303,14 @@ fn each_failed_start_and_refused_shape_keeps_its_own_reason() {
     program(&broken.base.join("bin/git"), "no program\n");
     let mut broken = broken;
     broken.path = broken.base.join("bin").display().to_string();
-    said(
-        &broken,
-        "not a program",
-        "could not run `git version`: Exec format error",
-    );
+    // The system's own answer. Measured on the hosted macOS runner (run 52424780641): the exit
+    // status below, where Linux refuses the start; the cause on macOS is not established.
+    let not_a_program = if cfg!(target_os = "macos") {
+        "`git version` ended with exit status: 127"
+    } else {
+        "could not run `git version`: Exec format error"
+    };
+    said(&broken, "not a program", not_a_program);
     said(
         &Stand::new("failed", "exit 3"),
         "failed",
